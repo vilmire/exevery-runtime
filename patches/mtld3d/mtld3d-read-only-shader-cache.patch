@@ -1,0 +1,164 @@
+Keep the shader cache when the game directory is read-only.
+
+The device creation record appends a tagged executable key to the existing
+cache path. Rebuild the two halves together. Writable folders keep their
+current cache. On a read-only volume each executable
+gets a separate cache under its Wine prefix.
+
+Exevery modification to mtld3d v0.21.0 (Zlib).
+
+diff --git a/unix/unix/src/encoder_service.rs b/unix/unix/src/encoder_service.rs
+index 4c0bb6d..3ffd10e 100644
+--- a/unix/unix/src/encoder_service.rs
++++ b/unix/unix/src/encoder_service.rs
+@@ -3,6 +3,8 @@
+ //! The API lock serializes access to the opaque allocation. Native workers own their
+ //! messages and complete before destruction returns to the PE allocation owner.
+ 
++mod cache_path;
++
+ use std::{path::PathBuf, sync::Arc};
+ 
+ use mtld3d_core::{
+@@ -319,9 +321,8 @@ fn decode_settings(bytes: &[u8]) -> Result<(Mtld3dConfig, GpuCaps, Option<PathBu
+     let config = Mtld3dConfig::read_wire(&mut record.payload)?;
+     let caps = GpuCaps::read_wire(&mut record.payload)?;
+     let path = Option::<String>::read_wire(&mut record.payload)?.map(PathBuf::from);
+-    if !record.payload.is_empty() {
+-        return Err(WireError::InvalidValue);
+-    }
++    // Resolve once so prewarm, appends and compaction always use the same lock.
++    let path = cache_path::resolve(config.shader_cache_enable, path, record.payload)?;
+     Ok((config, caps, path))
+ }
+ 
+diff --git a/unix/unix/src/encoder_service/cache_path.rs b/unix/unix/src/encoder_service/cache_path.rs
+new file mode 100644
+index 0000000..bfffc67
+--- /dev/null
++++ b/unix/unix/src/encoder_service/cache_path.rs
+@@ -0,0 +1,45 @@
++use mtld3d_shared::encoder_wire::{WireError, WireReader};
++use std::{ffi::CString, io::ErrorKind, path::PathBuf};
++
++pub(super) fn resolve(
++    enabled: bool,
++    local: Option<PathBuf>,
++    mut extension: WireReader<'_>,
++) -> Result<Option<PathBuf>, WireError> {
++    // Older encoders supply only the adjacent cache path.
++    if extension.is_empty() {
++        return Ok(local.filter(|_| enabled));
++    }
++    let local = local.ok_or(WireError::InvalidValue)?;
++    if !enabled
++        || !local.is_absolute()
++        || local
++            .file_name()
++            .is_none_or(|name| !name.eq_ignore_ascii_case("mtld3d_shaders.bin"))
++        || extension.bytes(4)? != b"MTC1"
++    {
++        return Err(WireError::InvalidValue);
++    }
++    let key = extension
++        .bytes(16)?
++        .first_chunk::<16>()
++        .ok_or(WireError::Truncated)?;
++    if !extension.is_empty() {
++        return Err(WireError::InvalidValue);
++    }
++    let parent = local.parent().ok_or(WireError::InvalidValue)?;
++    let dir =
++        CString::new(parent.as_os_str().as_encoded_bytes()).map_err(|_| WireError::InvalidValue)?;
++    // Read-only mounts can report writable mode bits. Check once per device,
++    // leaving the sidecar lock and cache I/O to the prewarm thread.
++    // SAFETY: dir is NUL-terminated and remains live for this call.
++    if unsafe { libc::access(dir.as_ptr(), libc::W_OK) } == 0 {
++        return Ok(Some(local));
++    }
++    Ok(match std::io::Error::last_os_error().kind() {
++        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
++            mtld3d_core::shader_cache::prefix_path(&local, key)
++        }
++        _ => None,
++    })
++}
+diff --git a/windows/core/src/shader_cache.rs b/windows/core/src/shader_cache.rs
+index d2d0dbc..f54a9a9 100644
+--- a/windows/core/src/shader_cache.rs
++++ b/windows/core/src/shader_cache.rs
+@@ -1434,6 +1434,44 @@ pub fn compact(path: &Path) -> std::io::Result<Option<(usize, usize)>> {
+     result
+ }
+ 
++/// Use the full executable path to separate launcher children on read-only volumes.
++#[cfg(unix)]
++#[must_use]
++pub fn prefix_path(local: &Path, executable: &[u8; 16]) -> Option<PathBuf> {
++    use std::io::ErrorKind;
++    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
++
++    fn regular_or_missing(path: &Path) -> bool {
++        match fs::symlink_metadata(path) {
++            Ok(info) => info.is_file() && info.nlink() == 1,
++            Err(error) => error.kind() == ErrorKind::NotFound,
++        }
++    }
++
++    let prefix = PathBuf::from(std::env::var_os("WINEPREFIX")?);
++    if !prefix.is_absolute() || !fs::symlink_metadata(&prefix).ok()?.is_dir() {
++        return None;
++    }
++    let dir = prefix.join("mtld3d-cache");
++    match fs::DirBuilder::new().mode(0o700).create(&dir) {
++        Ok(()) => {}
++        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
++        Err(_) => return None,
++    }
++    if !fs::symlink_metadata(&dir).ok()?.is_dir() {
++        return None;
++    }
++    let mut identity = Xxh3::new();
++    identity.update(local.as_os_str().as_encoded_bytes());
++    identity.update(executable);
++    let key = identity.digest128();
++    let path = dir.join(format!("{key:032x}.bin"));
++    if !regular_or_missing(&path) || !regular_or_missing(&lock_path(&path)) {
++        return None;
++    }
++    Some(path)
++}
++
+ fn open_lock(path: &Path) -> std::io::Result<File> {
+     let path = lock_path(path);
+     loop {
+diff --git a/windows/d3d9/src/encoder.rs b/windows/d3d9/src/encoder.rs
+index 31251a2..0933250 100644
+--- a/windows/d3d9/src/encoder.rs
++++ b/windows/d3d9/src/encoder.rs
+@@ -145,12 +145,24 @@ impl EncoderThread {
+         } else {
+             None
+         };
++        // A directory the user named is used as it is, never replaced.
++        let executable = (cache_path.is_some() && config.shader_cache_dir.is_empty())
++            .then(std::env::current_exe)
++            .and_then(Result::ok);
+         let mut settings = FrameSlab::new();
+         settings
+             .push_record(CONFIG_RECORD, |writer| {
+                 config.write_wire(writer)?;
+                 gpu_caps.write_wire(writer)?;
+-                cache_path.write_wire(writer)
++                cache_path.write_wire(writer)?;
++                // Leave the original cache path intact. An older reader rejects
++                // trailing fields instead of opening an executable as a cache.
++                if let Some(exe) = &executable {
++                    let key = xxhash_rust::xxh3::xxh3_128(exe.as_os_str().as_encoded_bytes());
++                    writer.bytes(b"MTC1")?;
++                    writer.bytes(&key.to_le_bytes())?;
++                }
++                Ok(())
+             })
+             .map_err(|_| E_OUTOFMEMORY)?;
+         let counters = EncoderCounters::new();

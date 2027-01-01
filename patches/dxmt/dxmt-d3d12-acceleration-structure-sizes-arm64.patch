@@ -1,0 +1,225 @@
+Size acceleration structures with the descriptor that gets built.
+
+GetRaytracingAccelerationStructurePrebuildInfo asked Metal about a descriptor
+without buffers, so an indexed geometry was sized with an index type but no
+index buffer, while the build passes the real buffers. The size query now has
+placeholder buffers. When the application's scratch buffer still ends too
+early, the build uses scratch memory of its own and logs a warning.
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 20c5bab..e8e6a6e 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -17,8 +17,10 @@
+  */
+ 
+ #include "d3d12_command_allocator.hpp"
++#include <atomic>
+ #include <functional>
+ #include <memory>
++#include <tuple>
+ #include <vector>
+ #include "d3d12_reserved.hpp"
+ #include "d3d12_profile.hpp"
+@@ -4739,12 +4741,13 @@ public:
+       }
+     }
+     uint64_t InstanceCount = TopLevel ? std::max(1u, Inputs.NumDescs) : 0;
++    auto Sizes = RT.Sizes(*Info);
+     D3D12AccelerationStructureRef Dst;
+     if (Update && pDesc->DestAccelerationStructureData == pDesc->SourceAccelerationStructureData)
+       Dst = Src;
+     else
+       Dst = RT.Acquire(
+-          pDesc->DestAccelerationStructureData, Update ? Src->size : RT.Sizes(*Info).acceleration_structure_size,
++          pDesc->DestAccelerationStructureData, Update ? Src->size : Sizes.acceleration_structure_size,
+           InstanceCount
+       );
+     if (!Dst)
+@@ -4758,6 +4761,18 @@ public:
+       ERR("D3D12CommandList: BuildRaytracingAccelerationStructure: scratch address is in no buffer");
+       return;
+     }
++    WMT::Buffer ScratchBuffer = Scratch->buffer();
++    /* Metal writes past the end of a scratch buffer that is too small, into
++       whatever is there: another resource, or nothing (a GPU page fault) */
++    uint64_t ScratchSize = Update ? Sizes.refit_scratch_buffer_size : Sizes.build_scratch_buffer_size;
++    if (ScratchOffset > Scratch->length() || ScratchSize > Scratch->length() - ScratchOffset) {
++      static std::atomic<bool> Warned = false;
++      if (!Warned.exchange(true))
++        WARN("D3D12CommandList: BuildRaytracingAccelerationStructure: needs ", ScratchSize,
++             " bytes of scratch memory at offset ", ScratchOffset, " of a buffer of ", Scratch->length(),
++             "; using memory of its own");
++      std::tie(ScratchBuffer, ScratchOffset) = allocator_->AllocateTempBuffer(ScratchSize, 256);
++    }
+ 
+     if (TopLevel) {
+       /* D3D12 instance descriptions (structures by address) to Metal indirect
+@@ -4813,7 +4828,7 @@ public:
+     cmd.src = Update ? Src->as.handle : 0;
+     cmd.dst = (Update && Dst == Src) ? 0 : Dst->as.handle;
+     cmd.descriptor.set(Info);
+-    cmd.scratch = Scratch->buffer().handle;
++    cmd.scratch = ScratchBuffer.handle;
+     cmd.scratch_offset = ScratchOffset;
+ 
+     if (NumPostbuildInfoDescs && pPostbuildInfoDescs) {
+diff --git a/src/d3d12/d3d12_raytracing.cpp b/src/d3d12/d3d12_raytracing.cpp
+index 54a29ea..5d7e915 100644
+--- a/src/d3d12/d3d12_raytracing.cpp
++++ b/src/d3d12/d3d12_raytracing.cpp
+@@ -133,6 +133,18 @@ kernel void pad_sizes(constant ulong2 &args [[buffer(0)]],
+ 
+ } // namespace
+ 
++obj_handle_t
++D3D12RaytracingHelper::SizingBuffer() {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (!sizing_buffer_) {
++    WMTBufferInfo info{};
++    info.length = 256;
++    info.options = WMTResourceStorageModeShared;
++    sizing_buffer_ = device_->GetMTLDevice().newBuffer(info);
++  }
++  return sizing_buffer_.handle;
++}
++
+ bool
+ D3D12RaytracingHelper::Translate(
+     const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs, bool resolve_buffers,
+@@ -144,10 +156,18 @@ D3D12RaytracingHelper::Translate(
+   if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD)
+     info.usage |= 2; // MTLAccelerationStructureUsagePreferFastBuild
+ 
+-  auto resolve = [&](D3D12_GPU_VIRTUAL_ADDRESS va, obj_handle_t &buffer, uint64_t &offset) -> bool {
++  /* An application may leave the addresses out when it only asks for sizes,
++     except that a null Transform3x4 means there is no transform */
++  auto resolve = [&](D3D12_GPU_VIRTUAL_ADDRESS va, obj_handle_t &buffer, uint64_t &offset,
++                     bool optional = false) -> bool {
+     buffer = 0;
+     offset = 0;
+-    if (!resolve_buffers || !va)
++    if (!resolve_buffers) {
++      if (va || !optional)
++        buffer = SizingBuffer();
++      return true;
++    }
++    if (!va)
+       return true;
+     auto allocation = device_->LookupBufferByVA(va, &offset);
+     if (!allocation) {
+@@ -161,6 +181,7 @@ D3D12RaytracingHelper::Translate(
+   if (inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+     info.kind = WMTAccelerationStructureInstance;
+     info.instance_count = inputs.NumDescs;
++    info.instance_buffer = SizingBuffer(); // the build replaces it with the fixed-up instances
+     return true;
+   }
+ 
+@@ -198,7 +219,7 @@ D3D12RaytracingHelper::Translate(
+         return false;
+       }
+       if (!resolve(t.VertexBuffer.StartAddress, g.vertex_buffer, g.vertex_offset) ||
+-          !resolve(t.Transform3x4, g.transform_buffer, g.transform_offset))
++          !resolve(t.Transform3x4, g.transform_buffer, g.transform_offset, true))
+         return false;
+     } else if (d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS) {
+       g.type = WMTAccelerationStructureGeometryBoundingBoxes;
+diff --git a/src/d3d12/d3d12_raytracing.hpp b/src/d3d12/d3d12_raytracing.hpp
+index 3ade4b8..3b3fcdb 100644
+--- a/src/d3d12/d3d12_raytracing.hpp
++++ b/src/d3d12/d3d12_raytracing.hpp
+@@ -71,7 +71,9 @@ public:
+   D3D12RaytracingHelper(MTLD3D12Device *device) : device_(device) {}
+ 
+   /* Fills `info` (and `geometries`) from D3D12 build inputs. With
+-     resolve_buffers false only the counts that sizing needs are filled.
++     resolve_buffers false every buffer the build will have is a placeholder:
++     Metal sizes the descriptor it is given, and one with an index type but no
++     index buffer is not the geometry that will be built.
+      Returns false, with the reason in `error`, for inputs Metal cannot take. */
+   bool Translate(
+       const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs, bool resolve_buffers,
+@@ -105,6 +107,8 @@ public:
+   uint64_t NullBlasResourceId();
+ 
+ private:
++  obj_handle_t SizingBuffer();
++
+   MTLD3D12Device *device_;
+   dxmt::mutex mutex_;
+   std::map<uint64_t, D3D12AccelerationStructureRef> structures_;
+@@ -118,6 +122,7 @@ private:
+   bool fixup_failed_ = false;
+   D3D12AccelerationStructureRef null_blas_;
+   WMT::Reference<WMT::Buffer> null_blas_aabb_;
++  WMT::Reference<WMT::Buffer> sizing_buffer_; // never read or written
+ };
+ 
+ } // namespace dxmt
+diff --git a/tools/as_sizes.mm b/tools/as_sizes.mm
+new file mode 100644
+index 0000000..8647d04
+--- /dev/null
++++ b/tools/as_sizes.mm
+@@ -0,0 +1,60 @@
++/* What Metal says acceleration structures need, for the descriptor DXMT used
++   to ask about (an index type without an index buffer, no vertex or instance
++   buffer) and for the one it builds. Creates a device and small buffers only:
++   no command queue, no command buffer, nothing runs on the GPU.
++
++     clang++ -std=c++20 -fobjc-arc tools/as_sizes.mm -framework Metal -framework Foundation -o as_sizes */
++#import <Metal/Metal.h>
++#include <initializer_list>
++#include <cstdio>
++
++int main() {
++  @autoreleasepool {
++    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++    if (!dev || !dev.supportsRaytracing)
++      return 1;
++    id<MTLBuffer> any = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
++    auto print = [&](const char *kind, unsigned n, unsigned usage, const char *variant, MTLAccelerationStructureDescriptor *d) {
++      MTLAccelerationStructureSizes s = [dev accelerationStructureSizesWithDescriptor:d];
++      MTLSizeAndAlign h = [dev heapAccelerationStructureSizeAndAlignWithSize:s.accelerationStructureSize];
++      printf("%s n=%u usage=%u %-11s size=%lu build_scratch=%lu refit_scratch=%lu heap_size=%lu heap_align=%lu\n", kind, n,
++             usage, variant, (unsigned long)s.accelerationStructureSize, (unsigned long)s.buildScratchBufferSize,
++             (unsigned long)s.refitScratchBufferSize, (unsigned long)h.size, (unsigned long)h.align);
++    };
++    /* usage: 0 none, 1 refit, 2 prefer fast build, as D3D12RaytracingHelper::Translate sets it */
++    for (unsigned usage : {0u, 1u, 2u}) {
++      for (unsigned n : {2u, 32u, 512u, 8192u, 65522u}) {
++        const char *variants[] = {"no-buffers", "index-only", "vertex-only", "built"};
++        for (int v = 0; v < 4; v++) {
++          auto g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
++          g.vertexFormat = MTLAttributeFormatFloat3;
++          g.vertexStride = 32;
++          g.indexType = MTLIndexTypeUInt32;
++          g.triangleCount = n;
++          g.opaque = YES;
++          if (v & 1)
++            g.indexBuffer = any;
++          if (v & 2)
++            g.vertexBuffer = any;
++          auto d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
++          d.geometryDescriptors = @[ g ];
++          d.usage = (MTLAccelerationStructureUsage)usage;
++          print("blas", n, usage, variants[v], d);
++        }
++      }
++      for (unsigned n : {128u, 512u, 2048u, 8192u}) {
++        for (int v = 0; v < 2; v++) {
++          auto d = [MTLInstanceAccelerationStructureDescriptor descriptor];
++          d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
++          d.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
++          d.instanceCount = n;
++          d.usage = (MTLAccelerationStructureUsage)usage;
++          if (v)
++            d.instanceDescriptorBuffer = any;
++          print("tlas", n, usage, v ? "built" : "no-buffers", d);
++        }
++      }
++    }
++  }
++  return 0;
++}

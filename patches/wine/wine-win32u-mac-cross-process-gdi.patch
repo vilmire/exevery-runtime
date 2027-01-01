@@ -1,0 +1,392 @@
+win32u: Transfer GDI paints to the window owner on macOS.
+
+A GDI DC for a child window receives the top-level surface from its
+owner process. The Mac driver cannot supply a drawable for a foreign
+top-level, so operations on those DCs silently discard their pixels.
+Use a bounded, shared DIB backing for those DCs and notify the owner
+to copy the dirty rectangle into its actual window surface. Both
+ends derive dimensions locally and the owner maps the transfer
+section read-only.
+
+The windowed GDI transfer follows the design of Wine MR !11256, limited here to
+real macOS window surfaces.
+https://list.winehq.org/hyperkitty/list/wine-gitlab@list.winehq.org/message/ZSF4UDISBA3KE7H5FKDIBA4AFYBRHVAH/
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -24,6 +24,7 @@
+ #endif
+ 
+ #include <assert.h>
++#include <limits.h>
+ #include <pthread.h>
+ #include "ntstatus.h"
+ #include "ntgdi_private.h"
+@@ -41,6 +42,7 @@
+     HWND        hwnd;
+     HRGN        clip_rgn;
+     UINT        flags;
++    struct window_surface *remote_surface;
+     LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
+                                   always >= 1 for class DCEs */
+ };
+@@ -785,6 +787,246 @@
+ done:
+     pthread_mutex_unlock( &surfaces_lock );
+ }
++
++#ifdef __APPLE__
++/* The macOS driver cannot draw a foreign window DC directly. Keep the GDI
++ * back buffer in the painter and send its dirty pixels to the window owner.
++ * The owner supplies its own dimensions and opens the transfer read-only. */
++#define REMOTE_SURFACE_COUNT 4
++#define REMOTE_SURFACE_MAX_PIXELS (4096 * 4096)
++
++struct remote_surface
++{
++    struct window_surface surface;
++    HANDLE section;
++    void *pixels;
++    DWORD thread;
++};
++
++static struct window_surface *remote_surfaces[REMOTE_SURFACE_COUNT];
++static pthread_mutex_t remote_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static struct remote_surface *remote_surface_from_surface( struct window_surface *surface )
++{
++    return CONTAINING_RECORD( surface, struct remote_surface, surface );
++}
++
++static void remote_surface_attributes( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *name, WCHAR *buffer,
++                                       HWND hwnd, unsigned int width, unsigned int height )
++{
++    char text[80];
++
++    snprintf( text, sizeof(text), "\\BaseNamedObjects\\__wine_mac_gdi_%08x_%ux%u",
++              (unsigned int)(UINT_PTR)hwnd, width, height );
++    asciiz_to_unicode( buffer, text );
++    RtlInitUnicodeString( name, buffer );
++    InitializeObjectAttributes( attr, name, OBJ_CASE_INSENSITIVE, 0, NULL );
++}
++
++static BOOL valid_remote_surface_size( unsigned int width, unsigned int height )
++{
++    return width && height && width <= SHRT_MAX && height <= SHRT_MAX &&
++           (UINT64)width * height <= REMOTE_SURFACE_MAX_PIXELS;
++}
++
++static void copy_remote_surface_rows( void *dst, unsigned int dst_stride, const void *src,
++                                      unsigned int src_stride, const RECT *rect )
++{
++    unsigned int bytes = (rect->right - rect->left) * 4;
++    LONG row;
++
++    for (row = rect->top; row < rect->bottom; ++row)
++        memcpy( (char *)dst + (SIZE_T)row * dst_stride + rect->left * 4,
++                (const char *)src + (SIZE_T)row * src_stride + rect->left * 4, bytes );
++}
++
++static void remote_surface_set_clip( struct window_surface *surface, const RECT *rects, UINT count )
++{
++}
++
++static BOOL remote_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
++                                  const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
++                                  const BITMAPINFO *shape_info, const void *shape_bits )
++{
++    struct remote_surface *remote = remote_surface_from_surface( surface );
++    unsigned int stride = color_info->bmiHeader.biWidth * 4;
++    RECT clipped;
++    NTSTATUS status;
++
++    /* The common flush rounds dirty bounds to shape-bitmap blocks. Remote
++     * painting has no shape bitmap and must leave neighbouring pixels intact. */
++    if (!intersect_rect( &clipped, dirty, &surface->bounds )) return TRUE;
++    copy_remote_surface_rows( remote->pixels, stride, color_bits, stride, &clipped );
++    /* The flush holds a surface lock. Post directly to the previously resolved
++     * owner thread so this cannot take the user lock or wait on the owner. */
++    SERVER_START_REQ( send_message )
++    {
++        req->id = remote->thread;
++        req->type = MSG_POSTED;
++        req->flags = 0;
++        req->win = wine_server_user_handle( surface->hwnd );
++        req->msg = WM_WINE_MAC_FLUSH_REMOTE_SURFACE;
++        req->wparam = MAKELONG( clipped.left, clipped.top );
++        req->lparam = MAKELONG( clipped.right, clipped.bottom );
++        req->timeout = TIMEOUT_INFINITE;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    TRACE( "remote GDI flush to %p, dirty %s, status %#x\n", surface->hwnd, wine_dbgstr_rect( &clipped ), status );
++    return !status;
++}
++
++static void remote_surface_destroy( struct window_surface *surface )
++{
++    struct remote_surface *remote = remote_surface_from_surface( surface );
++
++    NtUnmapViewOfSection( GetCurrentProcess(), remote->pixels );
++    NtClose( remote->section );
++}
++
++static const struct window_surface_funcs remote_surface_funcs =
++{
++    .size = sizeof(struct remote_surface),
++    .set_clip = remote_surface_set_clip,
++    .flush = remote_surface_flush,
++    .destroy = remote_surface_destroy,
++};
++
++static struct window_surface *create_remote_surface( HWND hwnd, const RECT *rect, DWORD thread )
++{
++    unsigned int width = rect->right, height = rect->bottom;
++    BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = width,
++                                    .biHeight = -(LONG)height, .biPlanes = 1, .biBitCount = 32,
++                                    .biCompression = BI_RGB, .biSizeImage = width * height * 4}};
++    LARGE_INTEGER size = {.QuadPart = info.bmiHeader.biSizeImage};
++    struct window_surface *surface;
++    struct remote_surface *remote;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    WCHAR buffer[80];
++    SIZE_T mapped_size = 0;
++    void *pixels = NULL;
++    HANDLE section;
++
++    remote_surface_attributes( &attr, &name, buffer, hwnd, width, height );
++    attr.Attributes |= OBJ_OPENIF;
++    if (!NT_SUCCESS( NtCreateSection( &section, SECTION_MAP_READ | SECTION_MAP_WRITE, &attr, &size,
++                                       PAGE_READWRITE, SEC_COMMIT, NULL ))) return NULL;
++    if (!NT_SUCCESS( NtMapViewOfSection( section, GetCurrentProcess(), &pixels, 0, 0, NULL, &mapped_size,
++                                          ViewUnmap, 0, PAGE_READWRITE ))) goto failed;
++    if (mapped_size < size.QuadPart) goto failed;
++
++    if (!(surface = window_surface_create( &remote_surface_funcs, hwnd, rect, &info, 0 ))) goto failed;
++    remote = remote_surface_from_surface( surface );
++    remote->thread = thread;
++    remote->pixels = pixels;
++    remote->section = section;
++    return surface;
++
++failed:
++    if (pixels) NtUnmapViewOfSection( GetCurrentProcess(), pixels );
++    NtClose( section );
++    return NULL;
++}
++
++static struct window_surface *get_remote_window_surface( HWND hwnd, const RECT *top_rect )
++{
++    RECT rect = {0, 0, top_rect->right - top_rect->left, top_rect->bottom - top_rect->top};
++    struct window_surface *surface, *expired = NULL, *created = NULL;
++    DWORD thread;
++    unsigned int i;
++
++    if (!valid_remote_surface_size( rect.right, rect.bottom ) || !(thread = get_window_thread( hwnd, NULL )))
++        return NULL;
++
++    /* The bounded cache keeps sections alive across short GetDC/ReleaseDC
++     * pairs. Allocating a DIB can take GDI locks, so do it outside the cache. */
++    for (;;)
++    {
++        pthread_mutex_lock( &remote_surfaces_lock );
++        for (i = 0; i < ARRAY_SIZE(remote_surfaces); ++i)
++        {
++            surface = remote_surfaces[i];
++            if (surface && surface->hwnd == hwnd && EqualRect( &surface->rect, &rect )) break;
++        }
++        if (i != ARRAY_SIZE(remote_surfaces)) break;
++        if (created)
++        {
++            i = ARRAY_SIZE(remote_surfaces) - 1;
++            expired = remote_surfaces[i];
++            surface = created;
++            created = NULL;
++            break;
++        }
++        pthread_mutex_unlock( &remote_surfaces_lock );
++        if (!(created = create_remote_surface( hwnd, &rect, thread ))) return NULL;
++    }
++
++    memmove( remote_surfaces + 1, remote_surfaces, i * sizeof(*remote_surfaces) );
++    remote_surfaces[0] = surface;
++    window_surface_add_ref( surface );
++    pthread_mutex_unlock( &remote_surfaces_lock );
++
++    if (created) window_surface_release( created );
++    if (expired) window_surface_release( expired );
++    return surface;
++}
++
++LRESULT flush_mac_remote_window_surface( HWND hwnd, WPARAM upper, LPARAM lower )
++{
++    RECT dirty = {LOWORD(upper), HIWORD(upper), LOWORD(lower), HIWORD(lower)}, bounds;
++    struct window_surface *surface;
++    unsigned int width, height;
++    char info_buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
++    BITMAPINFO *info = (BITMAPINFO *)info_buffer;
++    struct ratio raw_dpi;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    WCHAR buffer[80];
++    SIZE_T mapped_size = 0;
++    void *pixels = NULL, *dst;
++    HANDLE section;
++    WND *win;
++
++    get_win_monitor_dpi( hwnd, &raw_dpi );
++    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return 0;
++    surface = get_driver_window_surface( win->surface, raw_dpi );
++    if (surface && surface != &dummy_surface) window_surface_add_ref( surface );
++    release_win_ptr( win );
++    if (!surface || surface == &dummy_surface) return 0;
++
++    width = surface->rect.right - surface->rect.left;
++    height = surface->rect.bottom - surface->rect.top;
++    SetRect( &bounds, 0, 0, width, height );
++    if (!valid_remote_surface_size( width, height ) || !intersect_rect( &dirty, &dirty, &bounds )) goto done;
++
++    remote_surface_attributes( &attr, &name, buffer, hwnd, width, height );
++    if (NtOpenSection( &section, SECTION_MAP_READ, &attr )) goto done;
++    if (NT_SUCCESS( NtMapViewOfSection( section, GetCurrentProcess(), &pixels, 0, 0, NULL, &mapped_size,
++                                         ViewUnmap, 0, PAGE_READONLY )))
++    {
++        if (mapped_size >= (SIZE_T)width * height * 4)
++        {
++            window_surface_lock( surface );
++            dst = window_surface_get_color( surface, info );
++            if (dst && info->bmiHeader.biBitCount == 32 && info->bmiHeader.biWidth >= (LONG)width &&
++                info->bmiHeader.biHeight <= -(LONG)height)
++            {
++                copy_remote_surface_rows( dst, info->bmiHeader.biWidth * 4, pixels, width * 4, &dirty );
++                add_bounds_rect( &surface->bounds, &dirty );
++            }
++            window_surface_unlock( surface );
++            window_surface_flush( surface );
++        }
++        NtUnmapViewOfSection( GetCurrentProcess(), pixels );
++    }
++    NtClose( section );
++
++done:
++    window_surface_release( surface );
++    return 0;
++}
++#endif
+ 
+ /***********************************************************************
+  *           dump_rdw_flags
+@@ -840,7 +1082,7 @@
+     DWORD paint_flags = 0;
+     size_t size = 256;
+     RECT win_rect, top_rect;
+-    WND *win;
++    WND *win = NULL;
+ 
+     /* don't clip siblings if using parent clip region */
+     if (flags & DCX_PARENTCLIP) flags &= ~DCX_CLIPSIBLINGS;
+@@ -894,6 +1136,17 @@
+         }
+     }
+ 
++#ifdef __APPLE__
++    if (!surface && top_win != dce->hwnd && win == WND_OTHER_PROCESS && !IsRectEmpty( &top_rect ))
++        surface = get_remote_window_surface( top_win, &top_rect );
++    if (dce->remote_surface != surface)
++    {
++        if (dce->remote_surface) window_surface_release( dce->remote_surface );
++        dce->remote_surface = NULL;
++        if (surface && surface->funcs == &remote_surface_funcs)
++            window_surface_add_ref( (dce->remote_surface = surface) );
++    }
++#endif
+     if (!surface) SetRectEmpty( &top_rect );
+     set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, surface );
+     if (surface) window_surface_release( surface );
+@@ -905,6 +1158,11 @@
+ static void release_dce( struct dce *dce )
+ {
+     if (!dce->hwnd) return;  /* already released */
++    if (dce->remote_surface)
++    {
++        window_surface_release( dce->remote_surface );
++        dce->remote_surface = NULL;
++    }
+ 
+     set_visible_region( dce->hdc, 0, &dummy_surface.rect, &dummy_surface.rect, &dummy_surface );
+     user_driver->pReleaseDC( dce->hwnd, dce->hdc );
+@@ -993,6 +1251,7 @@
+     dce->clip_rgn  = 0;
+     dce->flags     = 0;
+     dce->count     = 1;
++    dce->remote_surface = NULL;
+ 
+     set_dc_dce( dce->hdc, dce );
+     return dce;
+@@ -1246,6 +1505,7 @@
+ static INT release_dc( HWND hwnd, HDC hdc, BOOL end_paint )
+ {
+     struct list drawables = LIST_INIT( drawables );
++    struct window_surface *surface = NULL;
+     struct dce *dce;
+     BOOL ret = FALSE;
+ 
+@@ -1255,6 +1515,7 @@
+     dce = get_dc_dce( hdc );
+     if (dce && dce->count && dce->hwnd)
+     {
++        if ((surface = dce->remote_surface)) window_surface_add_ref( surface );
+         if (!(dce->flags & DCX_NORESETATTRS)) set_dce_flags( dce->hdc, DCHF_RESETDC );
+         if (end_paint || (dce->flags & DCX_CACHE)) delete_clip_rgn( dce );
+         if (dce->flags & DCX_CACHE)
+@@ -1267,6 +1528,11 @@
+     }
+     user_unlock();
+ 
++    if (surface)
++    {
++        window_surface_flush( surface );
++        window_surface_release( surface );
++    }
+     release_opengl_drawables( &drawables );
+     return ret;
+ }
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2271,6 +2271,10 @@
+         return present_opengl_swapchain( hwnd, wparam, lparam );
+     case WM_WINE_SWAPCHAIN_DESTROY:
+         return destroy_opengl_swapchain( hwnd, wparam );
++#ifdef __APPLE__
++    case WM_WINE_MAC_FLUSH_REMOTE_SURFACE:
++        return flush_mac_remote_window_surface( hwnd, wparam, lparam );
++#endif
+     case WM_WINE_SETPIXELFORMAT:
+         set_window_pixel_format( hwnd, wparam, lparam );
+         return 0;
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -240,4 +240,8 @@
+ BOOL is_window( HWND hwnd );
+ extern WNDPROC get_window_wndproc_handle( HWND hwnd, BOOL *ansi );
+ 
++#ifdef __APPLE__
++extern LRESULT flush_mac_remote_window_surface( HWND hwnd, WPARAM upper, LPARAM lower );
++#endif
++
+ #endif /* __WINE_NTUSER_PRIVATE_H */
+diff --git a/include/ntuser.h b/include/ntuser.h
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -643,6 +643,7 @@
+     WM_WINE_SWAPCHAIN_PRESENT,
+     WM_WINE_SWAPCHAIN_DESTROY,
+     WM_WINE_SETPIXELFORMAT,
++    WM_WINE_MAC_FLUSH_REMOTE_SURFACE,
+     WM_WINE_FIRST_DRIVER_MSG = 0x80001000,  /* range of messages reserved for the USER driver */
+     WM_WINE_CLIPCURSOR = 0x80001ff0, /* internal driver notification messages */
+     WM_WINE_SETCURSOR,

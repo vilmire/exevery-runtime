@@ -1,0 +1,1044 @@
+DLSS on Direct3D 11 answered with MetalFX.
+
+- A content size of 0 means the whole input.
+- Jitter is taken out of low-resolution motion vectors (MotionVectorOffset).
+- Contrast-adaptive sharpening after the upscale (d3d11.metalfxSharpness).
+- NGX failure codes are ones that NVSDK_NGX_FAILED reads as failures. A scaler
+  MetalFX refuses is remembered, and the program is told that its evaluation
+  failed.
+- NvAPI_GPU_GetThermalSettings, and an NVIDIA device id when the extension is
+  on.
+
+From Recall's MetalFX patch (https://github.com/AsherJN/recall). The temporal
+dispatch, the NGX evaluation and the motion vector pass are Exevery's, written
+with Recall's in view; the sharpening shader and the rest are Recall's.
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 5acd941..de31ba8 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -39,6 +39,7 @@
+ #include "d3d11_resource.hpp"
+ #include "dxmt_texture.hpp"
+ #include "util_flags.hpp"
++#include "config/config.hpp"
+ #include "util_math.hpp"
+ #include "util_win32_compat.h"
+ 
+@@ -5911,6 +5912,11 @@ class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
+     uint32_t output_height;
+     Rc<TemporalScaler> scaler;
+     Rc<Texture> mv_downscaled;
++    bool mv_offset;
++    Rc<Texture> mv_offset_texture;
++    bool sharpen;
++    bool mv_highres;
++    Rc<Texture> sharpen_texture;
+   };
+ public:
+   MTLD3D11ContextExt(MTLD3D11DeviceContextImplBase<ContextInternalState> *context) : ctx_(context){};
+@@ -5948,28 +5954,61 @@ public:
+     return WMTPixelFormatInvalid;
+   }
+ 
+-  void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
++  HRESULT STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
+     std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
+     Rc<Texture> input, output, depth, motion_vector, exposure;
+     if (!(input = static_cast<D3D11ResourceCommon *>(pDesc->Color)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (!(output = static_cast<D3D11ResourceCommon *>(pDesc->Output)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (!(depth = static_cast<D3D11ResourceCommon *>(pDesc->Depth)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (!(motion_vector = static_cast<D3D11ResourceCommon *>(pDesc->MotionVector)->texture()))
+-      return;
++      return E_INVALIDARG;
+     if (pDesc->ExposureTexture && !(exposure = static_cast<D3D11ResourceCommon *>(pDesc->ExposureTexture)->texture()))
+-      return;
++      return E_INVALIDARG;
+ 
+     WMTPixelFormat motion_vector_format = GetCorrectMotionVectorFormat(motion_vector->pixelFormat());
+     if (motion_vector_format == WMTPixelFormatInvalid) {
+       ERR("TemporalUpscale: invalid motion vector format ", motion_vector->pixelFormat());
+-      return;
++      return E_INVALIDARG;
++    }
++
++    // An unspecified axis uses the full extent. Resolve it before recording
++    // commands so the queued work never references the caller's descriptor.
++    const auto extent = [](uint32_t requested, uint32_t available) {
++      return requested && requested < available ? requested : available;
++    };
++    const auto content_width = extent(pDesc->InputContentWidth, input->width());
++    const auto content_height = extent(pDesc->InputContentHeight, input->height());
++    // Jittered motion vectors go through a pass that takes the jitter change out; MetalFX reads its
++    // RG32Float result.
++    const bool mv_offset = !pDesc->MotionVectorInDisplayRes && pDesc->MotionVectorOffsetEnabled;
++    const auto scaler_motion_format = mv_offset ? WMTPixelFormatRG32Float : motion_vector_format;
++    // d3d11.metalfxSharpness, 0 to 1: MetalFX writes an intermediate texture and the sharpening pass
++    // writes the output from it, for output formats a compute pass can write.
++    static const float sharpness = [] {
++      float level = Config::getInstance().getOption<float>("d3d11.metalfxSharpness", 0.0f);
++      return level > 0.0f ? std::min(1.0f, level) : 0.0f;
++    }();
++    const auto output_format = output->pixelFormat();
++    bool sharpen = false;
++    switch (output_format) {
++    case WMTPixelFormatBGRA8Unorm:
++    case WMTPixelFormatRGBA8Unorm:
++    case WMTPixelFormatRGB10A2Unorm:
++    case WMTPixelFormatRG11B10Float:
++    case WMTPixelFormatRGBA32Float:
++    case WMTPixelFormatRGBA16Float:
++      sharpen = sharpness != 0;
++      break;
++    default: break;
+     }
+ 
+     Rc<TemporalScaler> scaler;
+     Rc<Texture> mv_downscaled;
++    Rc<Texture> mv_offset_texture;
++    Rc<Texture> sharpen_texture;
+ 
+     for(CachedTemporalScaler& entry: scaler_cache_) {
+       if(pDesc->AutoExposure != entry.auto_exposure) continue;
+@@ -5980,11 +6019,15 @@ public:
+       if(input->pixelFormat() != entry.color_pixel_format) continue;
+       if(output->pixelFormat() != entry.output_pixel_format) continue;
+       if(depth->pixelFormat() != entry.depth_pixel_format) continue;
+-      if(motion_vector_format != entry.motion_vector_pixel_format) continue;
+-      if(pDesc->MotionVectorInDisplayRes != (entry.mv_downscaled != nullptr)) continue;
++      if(scaler_motion_format != entry.motion_vector_pixel_format) continue;
++      if((bool)pDesc->MotionVectorInDisplayRes != entry.mv_highres) continue;
++      if(mv_offset != entry.mv_offset) continue;
++      if(sharpen != entry.sharpen) continue;
+ 
+       scaler = entry.scaler;
+       mv_downscaled = entry.mv_downscaled;
++      mv_offset_texture = entry.mv_offset_texture;
++      sharpen_texture = entry.sharpen_texture;
+       break;
+     }
+ 
+@@ -5993,12 +6036,15 @@ public:
+       scaler_entry.color_pixel_format = input->pixelFormat();
+       scaler_entry.output_pixel_format = output->pixelFormat();
+       scaler_entry.depth_pixel_format = depth->pixelFormat();
+-      scaler_entry.motion_vector_pixel_format = motion_vector_format;
++      scaler_entry.motion_vector_pixel_format = scaler_motion_format;
++      scaler_entry.mv_offset = mv_offset;
++      scaler_entry.sharpen = sharpen;
++      scaler_entry.mv_highres = pDesc->MotionVectorInDisplayRes;
+       WMTFXTemporalScalerInfo info;
+       info.color_format = scaler_entry.color_pixel_format;
+       info.output_format = scaler_entry.output_pixel_format;
+       info.depth_format = scaler_entry.depth_pixel_format;
+-      info.motion_format = motion_vector_format;
++      info.motion_format = scaler_motion_format;
+       scaler_entry.auto_exposure = pDesc->AutoExposure;
+       scaler_entry.input_width = input->width();
+       scaler_entry.input_height = input->height();
+@@ -6014,30 +6060,52 @@ public:
+       info.input_content_max_scale =  3.0f;
+       info.requires_synchronous_initialization = true;
+       scaler_entry.scaler = new TemporalScaler(ctx_->device->GetMTLDevice(), info);
+-      if (pDesc->MotionVectorInDisplayRes) {
+-        WMTTextureInfo tex_info;
+-        tex_info.width = scaler_entry.input_width;
+-        tex_info.height = scaler_entry.input_height;
+-        tex_info.depth = 1;
+-        tex_info.array_length = 1;
+-        tex_info.mipmap_level_count = 1;
+-        tex_info.pixel_format = motion_vector_format;
+-        tex_info.sample_count = 1;
+-        tex_info.type = WMTTextureType2D;
+-        tex_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
+-        tex_info.options = WMTResourceStorageModePrivate;
+-        scaler_entry.mv_downscaled = new Texture(tex_info, this->ctx_->device->GetMTLDevice());
+-        mv_downscaled = scaler_entry.mv_downscaled;
+-        Flags<TextureAllocationFlag> flags;
+-        flags.set(TextureAllocationFlag::GpuPrivate);
+-        mv_downscaled->rename(mv_downscaled->allocate(flags));
+-      }
++      const bool refused = !scaler_entry.scaler->scaler();
++      WARN("TemporalUpscale: MetalFX ", refused ? "refused a scaler " : "scaler ", info.input_width, "x",
++           info.input_height, " -> ", info.output_width, "x", info.output_height, ", content ", content_width, "x",
++           content_height, " (asked ", pDesc->InputContentWidth, "x", pDesc->InputContentHeight, "); formats: color ",
++           info.color_format, ", output ", info.output_format, ", depth ", info.depth_format, " (", depth->width(), "x",
++           depth->height(), "), motion ", motion_vector->pixelFormat(), " read as ", motion_vector_format, " (",
++           motion_vector->width(), "x", motion_vector->height(), "); mips color ", input->miplevelCount(), " depth ",
++           depth->miplevelCount(), " output ", output->miplevelCount(), ", samples color ", input->sampleCount(),
++           " depth ", depth->sampleCount(), "; auto exposure ", info.auto_exposure, ", exposure texture ",
++           exposure ? "yes" : "no", ", motion in display size ", pDesc->MotionVectorInDisplayRes,
++           ", jitter taken out of motion ", mv_offset, ", sharpening ", sharpen ? sharpness : 0.0f);
++      // These intermediates have the same lifetime as their cached scaler.
++      auto scratch = [&](bool detail, WMTPixelFormat format) -> Rc<Texture> {
++        WMTTextureInfo spec{};
++        spec.type = WMTTextureType2D;
++        spec.width = detail ? info.output_width : info.input_width;
++        spec.height = detail ? info.output_height : info.input_height;
++        spec.sample_count = spec.depth = spec.mipmap_level_count = spec.array_length = 1;
++        spec.options = WMTResourceStorageModePrivate;
++        spec.pixel_format = format;
++        spec.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
++        if (detail) spec.usage = spec.usage | WMTTextureUsageRenderTarget;
++        Rc<Texture> temporary = new Texture(spec, this->ctx_->device->GetMTLDevice());
++        Flags<TextureAllocationFlag> placement;
++        placement.set(TextureAllocationFlag::GpuPrivate);
++        temporary->rename(temporary->allocate(placement));
++        return temporary;
++      };
++      if (!refused && sharpen) scaler_entry.sharpen_texture = scratch(true, output_format);
++      if (!refused && mv_offset) scaler_entry.mv_offset_texture = scratch(false, scaler_motion_format);
++      if (!refused && pDesc->MotionVectorInDisplayRes)
++        scaler_entry.mv_downscaled = scratch(false, motion_vector_format);
++      mv_downscaled = scaler_entry.mv_downscaled;
++      mv_offset_texture = scaler_entry.mv_offset_texture;
++      sharpen_texture = scaler_entry.sharpen_texture;
+       scaler = scaler_entry.scaler;
+       scaler_cache_.push_back(std::move(scaler_entry));
+       // to simplify implementation, the created scalers are never destroyed
+       // as they are not expected to be created frequently
+     }
+ 
++    // A refusal is cached as well: asking MetalFX again each frame would cost a scaler's creation and
++    // a log line per frame for the same answer. The caller hears of it every time.
++    if (!scaler->scaler())
++      return E_FAIL;
++
+     ctx_->InvalidateCurrentPass();
+     ctx_->EmitOP([input = std::move(input), output = std::move(output),
+                   depth = std::move(depth),
+@@ -6045,8 +6113,8 @@ public:
+                   exposure = std::move(exposure), scaler = std::move(scaler),
+                   props =
+                       WMTFXTemporalScalerProps{
+-                          pDesc->InputContentWidth,
+-                          pDesc->InputContentHeight,
++                          content_width,
++                          content_height,
+                           (bool)pDesc->InReset,
+                           (bool)pDesc->DepthReversed,
+                           pDesc->MotionVectorScaleX,
+@@ -6055,8 +6123,13 @@ public:
+                           pDesc->JitterOffsetY,
+                           pDesc->PreExposure,
+                       },
+-                  motion_vector_format, mv_downscaled = std::move(mv_downscaled)
++                  motion_vector_format, mv_downscaled = std::move(mv_downscaled),
++                  mv_offset_texture = std::move(mv_offset_texture), mv_offset_x = pDesc->MotionVectorOffsetX,
++                  mv_offset_y = pDesc->MotionVectorOffsetY, sharpen_texture = std::move(sharpen_texture)
+                 ](ArgumentEncodingContext &enc) mutable {
++      auto &filters = enc.mv_scale_cmd;
++      const bool sharpen_now = sharpen_texture && filters.sharpenAvailable();
++      auto &destination = sharpen_now ? sharpen_texture : output;
+       auto mv_view = motion_vector->createView(
+           {.format = motion_vector_format,
+            .type = WMTTextureType2D,
+@@ -6074,18 +6147,28 @@ public:
+ 
+       scaler_info.motion_vector_highres = mv_downscaled != nullptr;
+ 
+-      if (scaler_info.motion_vector_highres) {
+-        enc.mv_scale_cmd.dispatch(
+-            motion_vector, mv_view, mv_downscaled, 0, props.motion_vector_scale_x, props.motion_vector_scale_y
+-        );
+-        WMTFXTemporalScalerProps new_props = props;
+-        new_props.motion_vector_scale_x = 1.0;
+-        new_props.motion_vector_scale_y = 1.0;
+-        enc.upscaleTemporal(input, output, depth, mv_downscaled, mv_downscaled->fullView, exposure, scaler, new_props);
+-      } else {
+-        enc.upscaleTemporal(input, output, depth, motion_vector, mv_view, exposure, scaler, props);
++      // Convert at most once. The scaler receives unit factors only when
++      // an intermediate already contains motion in pixel coordinates.
++      auto *vectors = &motion_vector;
++      if (mv_downscaled) {
++        filters.dispatch(motion_vector, mv_view, mv_downscaled, 0,
++                         props.motion_vector_scale_x, props.motion_vector_scale_y);
++        vectors = &mv_downscaled;
++      } else if (mv_offset_texture &&
++                 filters.dispatchOffset(motion_vector, mv_view, mv_offset_texture,
++                                        props.motion_vector_scale_x, props.motion_vector_scale_y,
++                                        mv_offset_x, mv_offset_y, props.input_content_width, props.input_content_height)) {
++        vectors = &mv_offset_texture;
++      }
++      if (vectors != &motion_vector) {
++        props.motion_vector_scale_x = props.motion_vector_scale_y = 1.0f;
++        mv_view = (*vectors)->fullView;
+       }
++      enc.upscaleTemporal(input, destination, depth, *vectors, mv_view, exposure, scaler, props);
++      if (sharpen_now)
++        filters.dispatchSharpen(destination, output, sharpness, output->width(), output->height());
+     });
++    return S_OK;
+   }
+ 
+   void STDMETHODCALLTYPE BeginUAVOverlap() final {
+diff --git a/src/d3d11/d3d11_interfaces.hpp b/src/d3d11/d3d11_interfaces.hpp
+index ff4bb2b..25b7527 100644
+--- a/src/d3d11/d3d11_interfaces.hpp
++++ b/src/d3d11/d3d11_interfaces.hpp
+@@ -19,12 +19,19 @@ struct MTL_TEMPORAL_UPSCALE_D3D11_DESC {
+   ID3D11Resource *ExposureTexture;
+   FLOAT JitterOffsetX;
+   FLOAT JitterOffsetY;
++  // Jittered motion vectors (DLSS's MVJittered flag) also hold the change in jitter since the last
++  // frame; MetalFX expects motion without it. When enabled, this offset (input pixels, added after
++  // MotionVectorScale) is applied first.
++  BOOL MotionVectorOffsetEnabled;
++  FLOAT MotionVectorOffsetX;
++  FLOAT MotionVectorOffsetY;
+ };
+ 
+ DEFINE_COM_INTERFACE("43ace3ce-1956-448b-a4eb-aee68bdeb283",
+                      IMTLD3D11ContextExt)
+     : public IUnknown{
+-   virtual void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) = 0;
++   /* Fails, with nothing encoded, when an input cannot be used or MetalFX refuses the scaler. */
++   virtual HRESULT STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) = 0;
+    virtual void STDMETHODCALLTYPE BeginUAVOverlap() = 0;
+    virtual void STDMETHODCALLTYPE EndUAVOverlap() = 0;
+ };
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index 7ae5b54..2886cbc 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -155,6 +155,14 @@ public:
+           pDesc->Description,
+           sizeof(pDesc->Description) / sizeof(pDesc->Description[0]) - 1,
+           options_.customDeviceDesc.c_str(), options_.customDeviceDesc.size());
++    } else if (g_extension_enabled == VendorExtension::Nvidia) {
++      // With NVEXT the adapter is the GPU NVAPI reports (nvapi.cpp: an RTX 4090, AD102), so a
++      // game that checks the DXGI adapter before offering DLSS sees the same card.
++      static const std::string nvidia_desc = "NVIDIA GeForce RTX 4090";
++      str::transcodeString(
++          pDesc->Description,
++          sizeof(pDesc->Description) / sizeof(pDesc->Description[0]) - 1,
++          nvidia_desc.c_str(), nvidia_desc.size());
+     } else {
+       device_.name().getCString((char *)pDesc->Description, sizeof(pDesc->Description), WMTUTF16StringEncoding);
+     }
+@@ -170,12 +178,14 @@ public:
+ 
+     if (options_.customDeviceId >= 0) {
+       pDesc->DeviceId = options_.customDeviceId;
++    } else if (g_extension_enabled == VendorExtension::Nvidia) {
++      pDesc->DeviceId = 0x2684; // GeForce RTX 4090
+     } else {
+       pDesc->DeviceId = 0;
+     }
+ 
+     pDesc->SubSysId = 0;
+-    pDesc->Revision = 0;
++    pDesc->Revision = g_extension_enabled == VendorExtension::Nvidia ? 0xA1 : 0;
+     if (device_.hasUnifiedMemory())
+       pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize() / 2; // FIXME: use a more appropriate value
+     else
+@@ -214,8 +224,13 @@ public:
+ 
+     // We can't really reconstruct the version numbers
+     // returned by Windows drivers from Metal
+-    if (SUCCEEDED(hr) && umd_version)
+-      umd_version->QuadPart = ~0ull;
++    if (SUCCEEDED(hr) && umd_version) {
++      if (g_extension_enabled == VendorExtension::Nvidia)
++        // NVIDIA's numbering (32.0.19.9999) for driver 999.99, which NVAPI reports (nvapi.cpp)
++        umd_version->QuadPart = 32ull << 48 | 19ull << 16 | 9999;
++      else
++        umd_version->QuadPart = ~0ull;
++    }
+ 
+     if (FAILED(hr)) {
+       Logger::err("DXGI: CheckInterfaceSupport: Unsupported interface");
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index 144c5b8..b0fbb7c 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -361,6 +361,143 @@ struct downscale_dilated_mv_desc {
+   float scale_y;
+ };
+ 
++// D3D11 MetalFX passes, compiled from source at first use (by macOS, which needs no developer
++// tools), so the precompiled library stays as it is. The grid is the rectangle to write.
++namespace {
++// Motion in input pixels, with the jitter change taken out: scale, then offset.
++constexpr char motion_filter[] = R"msl(
++#include <metal_stdlib>
++using namespace metal;
++kernel void align_vectors(texture2d<float, access::read> src [[texture(0)]],
++                          texture2d<float, access::write> dst [[texture(1)]],
++                          constant float4& transform [[buffer(0)]],
++                          uint2 xy [[thread_position_in_grid]]) {
++  float2 pixels = fma(src.read(xy).rg, transform.xy, transform.zw);
++  dst.write(float4(pixels, 0.0f, 0.0f), xy);
++}
++)msl";
++
++// Sharpening after MetalFX, unchanged from Recall's MetalFX upscaling patch. The method is AMD
++// FidelityFX RCAS (robust contrast-adaptive sharpening): each pixel gets a negative lobe on its four
++// neighbours, as strong as it can be without leaving the neighbours' range, times `amount`. RCAS
++// expects values from 0 to 1, and the game hands MetalFX HDR colour, so each pixel is divided by 1 +
++// its brightest channel (Reinhard) and the result scaled back by the centre pixel's own factor: a
++// lone bright highlight changes by as little as the rest of the picture. Alpha is kept.
++constexpr char sharpen_filter[] = R"msl(
++#include <metal_stdlib>
++using namespace metal;
++
++struct sharpen_desc {
++  float amount;
++  uint width;
++  uint height;
++};
++
++static float3 compress(float3 c) {
++  c = max(c, 0.0f);
++  return c / (1.0f + max3(c.r, c.g, c.b));
++}
++
++[[kernel]] void cs_sharpen(
++  uint2 pos [[thread_position_in_grid]],
++  constant sharpen_desc& desc [[buffer(0)]],
++  texture2d<float, access::read> source [[texture(0)]],
++  texture2d<float, access::write> target [[texture(1)]]
++) {
++  if (pos.x >= desc.width || pos.y >= desc.height)
++    return;
++  uint2 last = uint2(desc.width - 1, desc.height - 1);
++  float4 center = source.read(pos);
++  float3 c = max(center.rgb, 0.0f);
++  float scale = 1.0f + max3(c.r, c.g, c.b);
++  float3 e = c / scale;
++  float3 b = compress(source.read(uint2(pos.x, pos.y > 0 ? pos.y - 1 : 0)).rgb);
++  float3 d = compress(source.read(uint2(pos.x > 0 ? pos.x - 1 : 0, pos.y)).rgb);
++  float3 f = compress(source.read(uint2(min(pos.x + 1, last.x), pos.y)).rgb);
++  float3 h = compress(source.read(uint2(pos.x, min(pos.y + 1, last.y))).rgb);
++  float3 lo = min(min(b, d), min(f, h));
++  float3 hi = max(max(b, d), max(f, h));
++  float3 hit_lo = min(lo, e) / max(4.0f * hi, 1.0e-6f);
++  float3 hit_hi = (1.0f - max(hi, e)) / min(4.0f * lo - 4.0f, -1.0e-6f);
++  float3 lobes = max(-hit_lo, hit_hi);
++  float lobe = max(-0.1875f, min(max3(lobes.r, lobes.g, lobes.b), 0.0f)) * desc.amount;
++  float3 sharp = (lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f);
++  target.write(float4(sharp * scale, center.a), pos);
++}
++)msl";
++} // namespace
++
++bool MTLFXMVScaleContext::prepareFilter(Filter which) {
++  const bool motion = which == Filter::Motion;
++  Stage &stage = motion ? motion_stage_ : sharpen_stage_;
++  if (!stage.attempted) {
++    stage.attempted = true;
++    WMT::Reference<WMT::Error> error;
++    auto library = device_.newLibraryWithSource(motion ? motion_filter : sharpen_filter, error);
++    if (library) {
++      auto entry = library.newFunction(motion ? "align_vectors" : "cs_sharpen");
++      if (entry) stage.pipeline = device_.newComputePipelineState(entry, error);
++    }
++    if (!stage.pipeline) 
++      ERR("MetalFX: the ", motion ? "motion vector offset" : "sharpening", " pass did not compile; ",
++          motion ? "jittered motion vectors stay as they are" : "the picture stays unsharpened");
++  }
++  return stage.pipeline != nullptr;
++}
++
++void MTLFXMVScaleContext::runFilter(Filter which, const Rc<Texture> &input, TextureViewKey view,
++                                   const Rc<Texture> &output, uint32_t width, uint32_t height,
++                                   const void *params, size_t params_size) {
++  if (!width || !height) return;
++  ctx_.startComputePass(0);
++  auto src = ctx_.access(input, view, ResourceAccess::Read).texture;
++  auto dst = ctx_.access(output, output->fullView, ResourceAccess::Write).texture;
++  auto &stage = which == Filter::Motion ? motion_stage_ : sharpen_stage_;
++  auto &pipeline = ctx_.encodeComputeCommand<wmtcmd_compute_setpso>();
++  pipeline.type = WMTComputeCommandSetPSO;
++  pipeline.pso = stage.pipeline;
++  pipeline.threadgroup_size = {8, 8, 1};
++  for (unsigned slot = 0; slot < 2; ++slot) {
++    auto &binding = ctx_.encodeComputeCommand<wmtcmd_compute_settexture>();
++    binding.type = WMTComputeCommandSetTexture;
++    binding.index = slot;
++    binding.texture = slot ? dst : src;
++  }
++  auto &uniform = ctx_.encodeComputeCommand<wmtcmd_compute_setbytes>();
++  uniform.type = WMTComputeCommandSetBytes;
++  uniform.index = 0;
++  uniform.length = params_size;
++  auto memory = ctx_.allocate_cpu_heap(params_size, 16);
++  memcpy(memory, params, params_size);
++  uniform.bytes.set(memory);
++  auto &grid = ctx_.encodeComputeCommand<wmtcmd_compute_dispatch>();
++  grid.type = WMTComputeCommandDispatchThreads;
++  grid.size = {width, height, 1};
++  ctx_.endPass();
++}
++
++bool MTLFXMVScaleContext::dispatchOffset(const Rc<Texture> &motion, TextureViewKey view,
++                                        const Rc<Texture> &offset, float sx, float sy, float dx,
++                                        float dy, uint32_t width, uint32_t height) {
++  if (!width || !height || !prepareFilter(Filter::Motion)) return false;
++  const float transform[4] = {sx, sy, dx, dy};
++  runFilter(Filter::Motion, motion, view, offset, width, height, transform, sizeof(transform));
++  return true;
++}
++
++bool MTLFXMVScaleContext::sharpenAvailable() {
++  return prepareFilter(Filter::Sharpen);
++}
++
++void MTLFXMVScaleContext::dispatchSharpen(const Rc<Texture> &source, const Rc<Texture> &target,
++                                         float amount, uint32_t width, uint32_t height) {
++  const struct {
++    float amount;
++    uint32_t width, height;
++  } desc{amount, width, height};
++  runFilter(Filter::Sharpen, source, source->fullView, target, width, height, &desc, sizeof(desc));
++}
++
+ void
+ MTLFXMVScaleContext::dispatch(
+     const Rc<Texture> &dilated, TextureViewKey view_dilated, const Rc<Texture> &downscaled,
+diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
+index 99ff4d2..8e5dafe 100644
+--- a/src/dxmt/dxmt_command.hpp
++++ b/src/dxmt/dxmt_command.hpp
+@@ -268,10 +268,41 @@ public:
+       TextureViewKey view_downscaled, float mv_scale_x, float mv_scale_y
+   );
+ 
++  /**
++  Writes width x height motion vectors scaled and then offset (in pixels) to `offset`, for MetalFX.
++  Returns false, writing nothing, when the pass is unavailable.
++  */
++  bool dispatchOffset(
++      const Rc<Texture> &motion, TextureViewKey view_motion, const Rc<Texture> &offset, float scale_x,
++      float scale_y, float offset_x, float offset_y, uint32_t width, uint32_t height
++  );
++
++  /**
++  Whether the sharpening pass can run; it is compiled the first time this is asked.
++  */
++  bool sharpenAvailable();
++
++  /**
++  Writes `target` from `source`, both width x height, with contrast-adaptive sharpening of
++  `amount` (0 to 1). Only after sharpenAvailable() returned true.
++  */
++  void dispatchSharpen(
++      const Rc<Texture> &source, const Rc<Texture> &target, float amount, uint32_t width, uint32_t height
++  );
++
+ private:
+   ArgumentEncodingContext &ctx_;
+   WMT::Device device_;
+   WMT::Reference<WMT::ComputePipelineState> pso_downscale_dilated_mv_;
++  enum class Filter { Motion, Sharpen };
++  struct Stage {
++    bool attempted = false;
++    WMT::Reference<WMT::ComputePipelineState> pipeline;
++  };
++  Stage motion_stage_, sharpen_stage_;
++  bool prepareFilter(Filter which);
++  void runFilter(Filter which, const Rc<Texture> &input, TextureViewKey view, const Rc<Texture> &output,
++                 uint32_t width, uint32_t height, const void *params, size_t params_size);
+ };
+ 
+ constexpr auto kBarrierTileSize = 16;
+diff --git a/src/nvapi/nvapi.cpp b/src/nvapi/nvapi.cpp
+index b4e8eac..983a377 100644
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -796,6 +796,41 @@ NvAPI_GPU_GetLogicalGpuInfo(NvLogicalGpuHandle hLogicalGpu, NV_LOGICAL_GPU_DATA
+   return NVAPI_OK;
+ }
+ 
++NVAPI_INTERFACE
++NvAPI_GPU_GetThermalSettings(NvPhysicalGpuHandle hPhysicalGpu, NvU32 sensorIndex,
++                             NV_GPU_THERMAL_SETTINGS *pThermalSettings) {
++  if (!hPhysicalGpu || !pThermalSettings)
++    return NVAPI_INVALID_ARGUMENT;
++  if (sensorIndex != 0 && sensorIndex != NVAPI_THERMAL_TARGET_ALL)
++    return NVAPI_INVALID_ARGUMENT;
++  // Metal exposes no GPU temperature: one internal sensor at a steady, unremarkable reading.
++  switch (pThermalSettings->version) {
++  case NV_GPU_THERMAL_SETTINGS_VER_1: {
++    auto settings = (NV_GPU_THERMAL_SETTINGS_V1 *)pThermalSettings;
++    memset(settings->sensor, 0, sizeof(settings->sensor));
++    settings->count = 1;
++    settings->sensor[0].controller = NVAPI_THERMAL_CONTROLLER_GPU_INTERNAL;
++    settings->sensor[0].defaultMaxTemp = 90;
++    settings->sensor[0].currentTemp = 50;
++    settings->sensor[0].target = NVAPI_THERMAL_TARGET_GPU;
++    break;
++  }
++  case NV_GPU_THERMAL_SETTINGS_VER_2: {
++    auto settings = (NV_GPU_THERMAL_SETTINGS_V2 *)pThermalSettings;
++    memset(settings->sensor, 0, sizeof(settings->sensor));
++    settings->count = 1;
++    settings->sensor[0].controller = NVAPI_THERMAL_CONTROLLER_GPU_INTERNAL;
++    settings->sensor[0].defaultMaxTemp = 90;
++    settings->sensor[0].currentTemp = 50;
++    settings->sensor[0].target = NVAPI_THERMAL_TARGET_GPU;
++    break;
++  }
++  default:
++    return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
++  }
++  return NVAPI_OK;
++}
++
+ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
+   switch (id) {
+   case 0x0150e828:
+@@ -900,6 +935,8 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
+     return (void *)&NvAPI_GPU_GetAdapterIdFromPhysicalGpu;
+   case 0x842b066e:
+     return (void *)&NvAPI_GPU_GetLogicalGpuInfo;
++  case 0xe3640a56:
++    return (void *)&NvAPI_GPU_GetThermalSettings;
+   default:
+     break;
+   }
+diff --git a/src/nvngx/nvngx.cpp b/src/nvngx/nvngx.cpp
+index 1b353e8..85eb1cf 100644
+--- a/src/nvngx/nvngx.cpp
++++ b/src/nvngx/nvngx.cpp
+@@ -6,7 +6,9 @@
+ #include "nvngx_parameter.hpp"
+ #include "../d3d11/d3d11_interfaces.hpp"
+ #include "../dxgi/dxgi_interfaces.h"
++#include <algorithm>
+ #include <cmath>
++#include <sstream>
+ 
+ namespace dxmt {
+ Logger Logger::s_instance("nvngx.log");
+@@ -81,77 +83,122 @@ NVSDK_NGX_D3D11_CreateFeature(
+   return NVNGX_RESULT_FAIL;
+ }
+ 
++// "name WxH format F mips M samples S at X,Y" for one of the textures a game hands to DLSS.
++static void
++AppendTexture(std::stringstream &out, NVNGXParameter *params, const char *name, ID3D11Resource *resource, const char *region) {
++  out << "; " << name;
++  Com<ID3D11Texture2D> texture;
++  if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
++    out << (resource ? " not a 2D texture" : " none");
++    return;
++  }
++  D3D11_TEXTURE2D_DESC desc;
++  texture->GetDesc(&desc);
++  out << " " << desc.Width << "x" << desc.Height << " format " << desc.Format << " mips " << desc.MipLevels
++      << " samples " << desc.SampleDesc.Count;
++  if (!region)
++    return;
++  unsigned int x = 0, y = 0;
++  const std::string base = std::string("DLSS.") + region + ".Subrect.Base.";
++  const bool has_x = !NVNGX_FAILED(params->Get((base + "X").c_str(), &x));
++  const bool has_y = !NVNGX_FAILED(params->Get((base + "Y").c_str(), &y));
++  if (has_x || has_y)
++    out << " at " << x << "," << y;
++}
++
++// Logs what the game hands to DLSS when it changes, 32 times at most per feature, so a dynamic
++// render scale shows without flooding the log; the first frame also lists every parameter.
++static void
++ReportInputs(DLSSFeature &feature, NVNGXParameter *params, const MTL_TEMPORAL_UPSCALE_D3D11_DESC &frame) {
++  if (feature.evaluations == 1)
++    Logger::info(str::format(
++        "NVSDK_NGX_D3D11_EvaluateFeature: parameters\n", static_cast<ParametersImpl *>(params)->Describe()
++    ));
++  if (feature.reports >= 32)
++    return;
++  std::stringstream out;
++  out << "render " << frame.InputContentWidth << "x" << frame.InputContentHeight << " (created " << feature.width << "x"
++      << feature.height << " -> " << feature.target_width << "x" << feature.target_height << ")";
++  AppendTexture(out, params, "color", frame.Color, "Input.Color");
++  AppendTexture(out, params, "depth", frame.Depth, "Input.Depth");
++  AppendTexture(out, params, "motion", frame.MotionVector, "Input.MV");
++  AppendTexture(out, params, "output", frame.Output, "Output");
++  AppendTexture(out, params, "exposure", frame.ExposureTexture, nullptr);
++  auto report = out.str();
++  if (report == feature.last_report)
++    return;
++  feature.reports++;
++  feature.last_report = std::move(report);
++  WARN("NVSDK_NGX_D3D11_EvaluateFeature #", feature.evaluations, ": ", feature.last_report);
++}
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_EvaluateFeature(
+     ID3D11DeviceContext *context, const unsigned int *handle, NVNGXParameter *params, void *callback
+ ) {
+-  auto parameters = static_cast<ParametersImpl *>(params);
+-  switch (static_cast<CommonFeature *>((void *)handle)->feature) {
+-  case NVNGX_FEATURE_SUPERSAMPLING: {
+-    auto dlss = static_cast<DLSSFeature *>((void *)handle);
+-
+-    IMTLD3D11ContextExt *pCtxExt = nullptr;
+-    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&pCtxExt))))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-
+-    ID3D11Texture2D *input, *output, *depth, *mv, *exposure = nullptr;
+-
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Color, (ID3D11Resource **)&input)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Output, (ID3D11Resource **)&output)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Depth, (ID3D11Resource **)&depth)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MotionVectors, (ID3D11Resource **)&mv)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    parameters->Get(NVNGX_Parameter_ExposureTexture, (ID3D11Resource **)&exposure);
+-
+-    uint32_t width = 0, height = 0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &width)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &height)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-
+-    MTL_TEMPORAL_UPSCALE_D3D11_DESC desc = {};
+-    desc.InputContentWidth = width;
+-    desc.InputContentHeight = height;
+-
+-    desc.Color = input;
+-    desc.Output = output;
+-    desc.Depth = depth;
+-    desc.MotionVector = mv;
+-    desc.ExposureTexture = exposure;
+-    desc.DepthReversed = bool(dlss->flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED);
+-    desc.AutoExposure = bool(dlss->flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE);
+-    desc.MotionVectorInDisplayRes = !bool(dlss->flag & NVNGX_DLSS_FLAG_MV_LOWRES);
+-
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Jitter_Offset_X, &desc.JitterOffsetX)))
+-      desc.JitterOffsetX = 0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Jitter_Offset_Y, &desc.JitterOffsetY)))
+-      desc.JitterOffsetY = 0;
+-
+-    int reset = 0;
+-    parameters->Get(NVNGX_Parameter_Reset, &reset);
+-    desc.InReset = reset;
+-
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_X, &desc.MotionVectorScaleX)))
+-      desc.MotionVectorScaleX = 1.0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MV_Scale_Y, &desc.MotionVectorScaleY)))
+-      desc.MotionVectorScaleY = 1.0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Pre_Exposure, &desc.PreExposure)))
+-      desc.PreExposure = 1.0;
+-
+-    pCtxExt->TemporalUpscale(&desc);
+-
+-    pCtxExt->Release();
++  if (!context || !params || !handle) return NVNGX_RESULT_INVALID_PARAMETER;
++  auto *base = reinterpret_cast<CommonFeature *>(const_cast<unsigned int *>(handle));
++  if (base->feature != NVNGX_FEATURE_SUPERSAMPLING) return NVNGX_RESULT_FAIL;
++  auto &feature = *static_cast<DLSSFeature *>(base);
++  MTL_TEMPORAL_UPSCALE_D3D11_DESC frame{};
++  auto required = [&](const char *key, auto &value) {
++    return !NVNGX_FAILED(params->Get(key, &value));
++  };
++  if (!required(NVNGX_Parameter_Color, frame.Color) || !frame.Color ||
++      !required(NVNGX_Parameter_Output, frame.Output) || !frame.Output ||
++      !required(NVNGX_Parameter_Depth, frame.Depth) || !frame.Depth ||
++      !required(NVNGX_Parameter_MotionVectors, frame.MotionVector) || !frame.MotionVector ||
++      !required(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, frame.InputContentWidth) ||
++      !required(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, frame.InputContentHeight))
++    return NVNGX_RESULT_INVALID_PARAMETER;
+ 
+-    return NVNGX_RESULT_OK;
+-    break;
++  Com<IMTLD3D11ContextExt> encoder;
++  if (FAILED(context->QueryInterface(IID_PPV_ARGS(&encoder)))) return NVNGX_RESULT_INVALID_PARAMETER;
++  auto scalar = [&](const char *key, float fallback) {
++    float value = fallback;
++    return required(key, value) && std::isfinite(value) ? value : fallback;
++  };
++  int reset = 0;
++  params->Get(NVNGX_Parameter_Reset, &reset);
++  params->Get(NVNGX_Parameter_ExposureTexture, &frame.ExposureTexture);
++  frame.InReset = reset != 0;
++  frame.DepthReversed = (feature.flag & NVNGX_DLSS_FLAG_DEPTH_INVERTED) != 0;
++  frame.AutoExposure = (feature.flag & NVNGX_DLSS_FLAG_AUTO_EXPOSURE) != 0;
++  frame.MotionVectorInDisplayRes = !(feature.flag & NVNGX_DLSS_FLAG_MV_LOWRES);
++  frame.JitterOffsetX = scalar(NVNGX_Parameter_Jitter_Offset_X, 0.f);
++  frame.JitterOffsetY = scalar(NVNGX_Parameter_Jitter_Offset_Y, 0.f);
++  frame.MotionVectorScaleX = scalar(NVNGX_Parameter_MV_Scale_X, 1.f);
++  frame.MotionVectorScaleY = scalar(NVNGX_Parameter_MV_Scale_Y, 1.f);
++  frame.PreExposure = scalar(NVNGX_Parameter_DLSS_Pre_Exposure, 1.f);
++
++  // Jittered motion vectors (the game's flag) also hold the change in jitter since
++  // the last frame. DLSS takes it out; MetalFX does not, so its history moved by up to a pixel every
++  // frame and the picture shook. Remove it here, in this frame's pixels.
++  if ((feature.flag & NVNGX_DLSS_FLAG_MV_JITTERED) && !frame.MotionVectorInDisplayRes) {
++    const auto width = frame.InputContentWidth ? frame.InputContentWidth : feature.width;
++    const auto height = frame.InputContentHeight ? frame.InputContentHeight : feature.height;
++    const bool continuous = !reset && feature.previous_width && feature.previous_height;
++    auto delta = [continuous](float current, float prior, unsigned extent, unsigned previous) {
++      return continuous ? current - (prior / float(previous)) * float(extent) : 0.f;
++    };
++    frame.MotionVectorOffsetEnabled = TRUE;
++    frame.MotionVectorOffsetX = delta(frame.JitterOffsetX, feature.previous_jitter_x, width, feature.previous_width);
++    frame.MotionVectorOffsetY = delta(frame.JitterOffsetY, feature.previous_jitter_y, height, feature.previous_height);
++    feature.previous_width = width;
++    feature.previous_height = height;
++    feature.previous_jitter_x = frame.JitterOffsetX;
++    feature.previous_jitter_y = frame.JitterOffsetY;
+   }
+-  default:
+-    break;
+-  }
+-  return NVNGX_RESULT_FAIL;
++  feature.evaluations++;
++  ReportInputs(feature, params, frame);
++  if (feature.evaluations <= 8 || feature.evaluations % 3000 == 0)
++    Logger::info(str::format(
++        "NVSDK_NGX_D3D11_EvaluateFeature #", feature.evaluations, ": jitter ", frame.JitterOffsetX, ",",
++        frame.JitterOffsetY, " motion scale ", frame.MotionVectorScaleX, ",", frame.MotionVectorScaleY,
++        " motion offset ", frame.MotionVectorOffsetX, ",", frame.MotionVectorOffsetY, " pre-exposure ",
++        frame.PreExposure, " reset ", reset
++    ));
++  return SUCCEEDED(encoder->TemporalUpscale(&frame)) ? NVNGX_RESULT_OK : NVNGX_RESULT_FAIL;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+@@ -245,12 +292,25 @@ NVNGX_DLSS_GetOptimalSettingsCallback(NVNGXParameter *params) {
+   params->Set(NVNGX_Parameter_OutHeight, out_height);
+   params->Set(NVNGX_Parameter_Sharpness, 0.0f);
+ 
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, (unsigned int)std::ceil(width / 3));
+-  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, (unsigned int)std::ceil(height / 3));
++  // The chosen mode is the floor of the dynamic range. Offered one third of the output, a program
++  // can move its render size far down (853x480 at 1440p Quality), softening the picture
++  // below the mode the player picked. A program may step through the range in fifteenths, so the range
++  // stays at least 15 pixels wide (DLAA).
++  unsigned int min_width = std::min(out_width, width > 15 ? width - 15 : width);
++  unsigned int min_height = std::min(out_height, height > 15 ? height - 15 : height);
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, min_width);
++  params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, min_height);
+ 
+   params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, width);
+   params->Set(NVNGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, height);
+ 
++  static uint32_t reports = 0;
++  if (reports++ < 32)
++    Logger::info(str::format(
++        "DLSS optimal settings: ", width, "x", height, " quality ", perf_quality_value, " -> render ", out_width, "x",
++        out_height, ", dynamic ", min_width, "x", min_height, " to ", width, "x", height
++    ));
++
+   params->Set("DLSSMode", 1);
+ 
+   params->Set(NVNGX_Parameter_DLSS_Hint_Render_Preset_DLAA, (unsigned int)0);
+@@ -326,6 +386,121 @@ NVSDK_NGX_D3D11_GetFeatureRequirements(
+   return NVNGX_RESULT_FAIL;
+ }
+ 
++// Direct3D 12. In a Direct3D 11 game NVIDIA Streamline also initialises NGX for its "DX11 on
++// DX12" helper device (see d3d12stub) and unloads every NGX feature when that fails. DXMT has
++// no Direct3D 12: these accept initialisation and report that nothing runs on it.
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_Init_Ext(
++    unsigned long long id, const wchar_t *path, void *device, unsigned int sdk_version, const void *feature_info
++) {
++  WARN("NVSDK_NGX_D3D12_Init_Ext: app ", id, ", sdk ", std::hex, sdk_version);
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_Init(
++    unsigned long long id, const wchar_t *path, void *device, const void *feature_info, unsigned int sdk_version
++) {
++  WARN("NVSDK_NGX_D3D12_Init: app ", id, ", sdk ", std::hex, sdk_version);
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_Init_ProjectID(
++    const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path, void *device,
++    unsigned int sdk_version, const void *feature_info
++) {
++  WARN("NVSDK_NGX_D3D12_Init_ProjectID: ", project ? project : "", ", sdk ", std::hex, sdk_version);
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_Init_with_ProjectID(
++    const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path, void *device,
++    const void *feature_info, unsigned int sdk_version
++) {
++  WARN("NVSDK_NGX_D3D12_Init_with_ProjectID: ", project ? project : "", ", sdk ", std::hex, sdk_version);
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_Shutdown() {
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_Shutdown1(void *device) {
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_GetCapabilityParameters(NVNGXParameter **out_params) {
++  WARN("NVSDK_NGX_D3D12_GetCapabilityParameters: nothing runs on Direct3D 12");
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  auto out_parameters = new ParametersImpl();
++  out_parameters->Set("SuperSampling.Available", 0u);
++  out_parameters->Set(NVSDK_NGX_EParameter_SuperSampling_Available, 0u);
++  out_parameters->Set("SuperSampling.FeatureInitResult", (unsigned int)NVNGX_RESULT_FEATURE_NOT_SUPPORTED);
++  *out_params = out_parameters;
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_GetParameters(NVNGXParameter **out_params) {
++  return NVSDK_NGX_D3D12_GetCapabilityParameters(out_params);
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_AllocateParameters(NVNGXParameter **out_params) {
++  if (!out_params)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  *out_params = new ParametersImpl();
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_DestroyParameters(NVNGXParameter *params) {
++  delete static_cast<ParametersImpl *>(params);
++  return NVNGX_RESULT_OK;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_GetScratchBufferSize(unsigned int feature, const NVNGXParameter *params, size_t *out_size) {
++  if (out_size)
++    *out_size = 0;
++  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_GetFeatureRequirements(
++    IDXGIAdapter *adapter, const NVNGX_FeatureDiscoveryInfo *discovery_info, NVNGX_FeatureRequirement *requirement
++) {
++  if (!requirement)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  WARN("NVSDK_NGX_D3D12_GetFeatureRequirements: feature ", discovery_info ? discovery_info->FeatureID : 0,
++       " not on Direct3D 12");
++  requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_UNSUPPORTED;
++  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_CreateFeature(void *command_list, unsigned int feature, NVNGXParameter *params, unsigned int **out_handle) {
++  ERR("NVSDK_NGX_D3D12_CreateFeature: feature ", feature, " not on Direct3D 12");
++  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_ReleaseFeature(unsigned int *handle) {
++  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D12_EvaluateFeature(void *command_list, const unsigned int *handle, NVNGXParameter *params, void *callback) {
++  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++}
++
+ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+                                LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+diff --git a/src/nvngx/nvngx.hpp b/src/nvngx/nvngx.hpp
+index 8e9ea81..3d7ad6b 100644
+--- a/src/nvngx/nvngx.hpp
++++ b/src/nvngx/nvngx.hpp
+@@ -12,7 +12,8 @@ enum NVNGX_RESULT : unsigned int {
+   NVNGX_RESULT_INVALID_PARAMETER = 0xbad00005,
+ };
+ 
+-#define NVNGX_FAILED(result) (result & NVNGX_RESULT_FAIL) == NVNGX_RESULT_FAIL
++// A failure keeps the top 12 bits of NVSDK_NGX_Result_Fail (0xBAD00000).
++#define NVNGX_FAILED(result) (((result) & 0xFFF00000) == NVNGX_RESULT_FAIL)
+ 
+ enum NVNGX_FEATURE : unsigned int {
+   NVNGX_FEATURE_SUPERSAMPLING = 1,
+diff --git a/src/nvngx/nvngx_feature.hpp b/src/nvngx/nvngx_feature.hpp
+index 05f1fd0..3a33b70 100644
+--- a/src/nvngx/nvngx_feature.hpp
++++ b/src/nvngx/nvngx_feature.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "nvngx.hpp"
+ #include <cstdint>
++#include <string>
+ 
+ namespace dxmt {
+ 
+@@ -17,6 +18,15 @@ struct DLSSFeature : CommonFeature {
+   int quality;
+   int flag;
+   int enable_output_subrects;
++  // The previous frame's jitter and render size (jittered motion vectors).
++  float previous_jitter_x = 0;
++  float previous_jitter_y = 0;
++  uint32_t previous_width = 0;
++  uint32_t previous_height = 0;
++  // Diagnostics: evaluations so far, and the last logged shape of the inputs.
++  uint32_t evaluations = 0;
++  uint32_t reports = 0;
++  std::string last_report;
+ };
+ 
+ }
+\ No newline at end of file
+diff --git a/src/nvngx/nvngx_parameter.hpp b/src/nvngx/nvngx_parameter.hpp
+index 5c5d2da..e5f35f2 100644
+--- a/src/nvngx/nvngx_parameter.hpp
++++ b/src/nvngx/nvngx_parameter.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "nvngx.hpp"
++#include <map>
+ #include <unordered_map>
+ #include <variant>
+ #include <string>
+@@ -218,6 +219,32 @@ public:
+     values_.clear();
+   }
+ 
++  // Every parameter with its type and value, sorted by name, eight to a line (diagnostics; Wine
++  // raises an exception for a debug line over about 1000 bytes).
++  std::string
++  Describe() const {
++    std::map<std::string, std::string> sorted;
++    for (auto &[name, value] : values_)
++      sorted[name] = std::visit(
++          overloads{
++              [](unsigned long long v) { return "ull " + std::to_string(v); },
++              [](float v) { return "float " + std::to_string(v); },
++              [](double v) { return "double " + std::to_string(v); },
++              [](unsigned int v) { return "uint " + std::to_string(v); },
++              [](int v) { return "int " + std::to_string(v); },
++              [](void *v) { return std::string(v ? "pointer" : "null pointer"); },
++              [](ID3D11Resource *v) { return std::string(v ? "D3D11 resource" : "null D3D11 resource"); },
++              [](ID3D12Resource *v) { return std::string(v ? "D3D12 resource" : "null D3D12 resource"); }
++          },
++          value
++      );
++    std::string out;
++    unsigned count = 0;
++    for (auto &[name, value] : sorted)
++      out += name + " = " + value + (++count % 8 ? "; " : "\n");
++    return out;
++  }
++
+ private:
+   std::unordered_map<std::string, Parameter> values_;
+ 

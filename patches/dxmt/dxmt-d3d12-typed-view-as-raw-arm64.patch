@@ -1,0 +1,320 @@
+Let a typed buffer view be read and written as a structured or raw one.
+
+The descriptor of a typed buffer view held a texture_buffer and an element
+range, so a shader that declares a (RW)StructuredBuffer or ByteAddressBuffer
+there saw a buffer of length 0. D3D12 leaves this undefined, but Windows
+drivers read the elements and applications depend on it.
+
+The descriptor now starts with the address and byte length a raw view has; the
+texture_buffer and its range follow. A typed view of a reserved buffer keeps
+its residency table there, so a raw read of such a view still reads nothing.
+
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index fe2899f8..1eef8d8e 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -22,6 +22,7 @@
+ #include "dxbc_root_signature.hpp"
+ #include "airconv_error.hpp"
+ #include "shader_common.hpp"
++#include "nt/buffer_residency.hpp"
+ #include "nt/descriptor_heap_ranges.hpp"
+ #include "llvm/IR/DerivedTypes.h"
+ #include <cassert>
+@@ -232,10 +233,15 @@ public:
+       uint32_t DescriptorOffset
+   ) {
+     auto TyTextureHandle = AIR.getTextureHandleType(Kind);
+-    auto TyTextureDescriptor = llvm::StructType::get(
+-        AIR.getContext(), {TyTextureHandle, llvm::Type::getInt64Ty(AIR.getContext()),
+-                           llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
+-    );
++    auto TyInt64 = llvm::Type::getInt64Ty(AIR.getContext());
++    /* a typed buffer view starts with the address and length a raw view has
++       (see nt/buffer_residency.hpp), a texture with its handle */
++    bool TypedBuffer = Kind == Texture::ResourceKind::texture_buffer;
++    auto TyTextureDescriptor =
++        TypedBuffer ? llvm::StructType::get(AIR.getContext(), {TyInt64, TyInt64, TyTextureHandle, TyInt64})
++                    : llvm::StructType::get(AIR.getContext(), {TyTextureHandle, TyInt64, TyInt64, TyInt64});
++    unsigned HandleQword = TypedBuffer ? kTexelBufferHandleQword : 0;
++    unsigned MetadataQword = TypedBuffer ? kTexelBufferMetadataQword : 1;
+     auto &B = AIR.builder;
+     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
+     return {
+@@ -243,14 +249,14 @@ public:
+             TyTextureHandle, //
+             B.CreateGEP(
+                 TyTextureDescriptor, B.CreatePointerCast(IntPtr, TyTextureDescriptor->getPointerTo(2)),
+-                {IdxDescriptor, AIR.getInt(0) /* pointer */}
++                {IdxDescriptor, AIR.getInt(HandleQword)}
+             )
+         ),
+         B.CreateLoad(
+             llvm::Type::getInt64Ty(AIR.getContext()),
+             B.CreateGEP(
+                 TyTextureDescriptor, B.CreatePointerCast(IntPtr, TyTextureDescriptor->getPointerTo(2)),
+-                {IdxDescriptor, AIR.getInt(1) /* metadata */}
++                {IdxDescriptor, AIR.getInt(MetadataQword)}
+             )
+         )
+     };
+diff --git a/src/airconv/nt/buffer_residency.cpp b/src/airconv/nt/buffer_residency.cpp
+index 4164a395..c2f8814e 100644
+--- a/src/airconv/nt/buffer_residency.cpp
++++ b/src/airconv/nt/buffer_residency.cpp
+@@ -30,11 +30,11 @@ TexelBufferTileStatus(air::AIRBuilder &air, Value *Descriptor, Value *Element, V
+   auto &B = air.builder;
+   if (!Descriptor)
+     return B.getInt32(0);
+-  auto *Qword = LoadQword(air, Descriptor, kTexelBufferResidencyQword);
++  auto *Qword = LoadQword(air, Descriptor, 0);
+   auto *Table = B.CreateAnd(Qword, B.getInt64(0x00FF'FFFF'FFFF'FFFFull));
+   auto *ElementSize = B.CreateLShr(Qword, B.getInt64(56));
+   auto *Tile = B.CreateLShr(B.CreateMul(B.CreateZExt(Element, B.getInt64Ty()), ElementSize), B.getInt64(16));
+-  Value *Valid = B.CreateICmpNE(Table, B.getInt64(0));
++  Value *Valid = B.CreateTrunc(B.CreateLShr(LoadQword(air, Descriptor, 1), B.getInt64(kTypedViewResidencyBit)), B.getInt1Ty());
+   if (InBounds)
+     Valid = B.CreateAnd(Valid, InBounds);
+   return TileStatus(air, Descriptor, Table, Tile, Valid);
+@@ -48,7 +48,9 @@ RawBufferTileStatus(air::AIRBuilder &air, Value *Descriptor, Value *ByteOffset,
+   auto *Table = LoadQword(air, Descriptor, kRawBufferResidencyQword);
+   auto *InTile = B.CreateAnd(LoadQword(air, Descriptor, 0), B.getInt64(0xFFFF));
+   auto *Tile = B.CreateLShr(B.CreateAdd(InTile, B.CreateZExt(ByteOffset, B.getInt64Ty())), B.getInt64(16));
+-  Value *Valid = B.CreateICmpNE(Table, B.getInt64(0));
++  // a typed view read as a raw one has its element range in this qword
++  auto *Typed = B.CreateTrunc(B.CreateLShr(LoadQword(air, Descriptor, 1), B.getInt64(kTypedViewLengthBit)), B.getInt1Ty());
++  Value *Valid = B.CreateAnd(B.CreateICmpNE(Table, B.getInt64(0)), B.CreateNot(Typed));
+   if (InBounds)
+     Valid = B.CreateAnd(Valid, InBounds);
+   return TileStatus(air, Descriptor, Table, Tile, Valid);
+diff --git a/src/airconv/nt/buffer_residency.hpp b/src/airconv/nt/buffer_residency.hpp
+index e5f78b9a..e3f92ff2 100644
+--- a/src/airconv/nt/buffer_residency.hpp
++++ b/src/airconv/nt/buffer_residency.hpp
+@@ -8,11 +8,20 @@
+  * so a reserved buffer keeps a table of one byte per 64 KB tile (bit 0 set:
+  * not mapped), updated on the D3D12 queue's timeline whenever its mappings
+  * change (d3d12_reserved.cpp). A descriptor of the buffer carries the table
+- * in a qword its kind leaves unused (32-byte descriptors,
+- * d3d12_descriptor_heap.cpp); 0 there means "not a reserved buffer":
++ * (32-byte descriptors, d3d12_descriptor_heap.cpp):
+  *
+- *   typed (texel) buffer, qword 2: table | bytes per element << 56
+- *   raw / structured,     qword 3: table + (view's byte offset >> 16)
++ *   raw / structured: { address, byte length, counter, residency }
++ *     residency: table + (view's byte offset >> 16), 0: not a reserved buffer
++ *   typed (texel):    { address, byte length | typed << 32,
++ *                       texture_buffer, first element | elements << 32 }
++ *
++ * The first two qwords of a typed view are those of a raw one, so a shader
++ * that declares a (RW)StructuredBuffer or ByteAddressBuffer reads the elements
++ * of a typed view bound there, as it does on Windows drivers. A typed view of
++ * a reserved buffer carries its table instead (such a raw read of it is out
++ * of bounds):
++ *
++ *                     { table | bytes per element << 56, (typed | residency << 1) << 32, ... }
+  *
+  * The raw form relies on reserved buffers being 64 KB aligned in GPU
+  * address, so qword 0 (the view's address) gives the offset in its tile.
+@@ -23,7 +32,11 @@
+ 
+ namespace dxmt::dxbc {
+ 
+-constexpr unsigned kTexelBufferResidencyQword = 2;
++/* where a typed view keeps its texture_buffer and element range */
++constexpr unsigned kTexelBufferHandleQword = 2;
++constexpr unsigned kTexelBufferMetadataQword = 3;
++constexpr unsigned kTypedViewLengthBit = 32;
++constexpr unsigned kTypedViewResidencyBit = 33;
+ constexpr unsigned kRawBufferResidencyQword = 3;
+ 
+ /* i32 status (0: fully mapped) of reading Element (i32, counted from the
+diff --git a/src/airconv/nt/rov_descriptors.cpp b/src/airconv/nt/rov_descriptors.cpp
+index 1ecb8884..ec18950f 100644
+--- a/src/airconv/nt/rov_descriptors.cpp
++++ b/src/airconv/nt/rov_descriptors.cpp
+@@ -5,9 +5,9 @@
+  * resource in a raster order group. A D3D12 UAV is not a function argument
+  * but a handle loaded from a descriptor table (or the descriptor heap), so
+  * the group goes on the description of the table instead: the table is
+- * declared as an array of 32-byte descriptors whose first member, the handle,
+- * belongs to group 0. The shader's loads are untouched; Metal matches a
+- * handle to that member through the pointer casts the converter emits.
++ * declared as an array of 32-byte descriptors whose handle member belongs to
++ * group 0. The shader's loads are untouched; Metal matches a handle to that
++ * member through the pointer casts the converter emits.
+  *
+  * One table has one description, so all the ROVs it holds must share the
+  * handle type of the first one; any other ROV in it stays unordered.
+@@ -28,6 +28,16 @@ static std::shared_ptr<ArgumentBufferBuilder>
+ rov_descriptor(const UnorderedAccessViewInfo &uav) {
+   auto descriptor = std::make_shared<ArgumentBufferBuilder>();
+   auto access = uav.written ? (uav.read ? MemoryAccess::read_write : MemoryAccess::write) : MemoryAccess::read;
++  if (uav.resource_type == ResourceType::TextureBuffer) {
++    // a typed buffer view: its handle comes third (buffer_residency.hpp)
++    descriptor->DefineInteger64("address", 0);
++    descriptor->DefineInteger64("length", 1);
++    descriptor->DefineTexture(
++        "handle", to_air_resource_type(uav.resource_type), access, to_air_scaler_type(uav.scaler_type), 2, 0
++    );
++    descriptor->DefineInteger64("metadata", 3);
++    return descriptor;
++  }
+   if (uav.resource_type != ResourceType::NonApplicable) {
+     descriptor->DefineTexture(
+         "handle", to_air_resource_type(uav.resource_type), access, to_air_scaler_type(uav.scaler_type), 0, 0
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index 30d66a9d..f1060568 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -275,6 +275,17 @@ public:
+     return S_OK;
+   };
+ 
++  /* The residency table of a typed view of a reserved buffer takes the place
++     of the address a raw read of that view would use. */
++  template <typename HeapT>
++  void
++  SetReservedTexelBufferDescriptor(HeapT *Heap, UINT Index, UINT BytesPerTexel) {
++    if (auto Table = ReservedTexelBufferDescriptorQword(reserved.get(), BytesPerTexel)) {
++      Heap->SetDescriptorQword(Index, 0, Table);
++      Heap->SetDescriptorQword(Index, 1, kTypedViewLengthFlag | kTypedViewResidencyFlag);
++    }
++  }
++
+   virtual HRESULT STDMETHODCALLTYPE
+   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) {
+     HRESULT hr;
+@@ -321,9 +332,7 @@ public:
+     auto view = buffer->createView(view_descriptor);
+     hr = Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
+     if (SUCCEEDED(hr))
+-      Heap->SetDescriptorQword(
+-          Index, kTexelBufferResidencyQword, ReservedTexelBufferDescriptorQword(reserved.get(), Format.BytesPerTexel)
+-      );
++      SetReservedTexelBufferDescriptor(Heap, Index, Format.BytesPerTexel);
+     return hr;
+   };
+ 
+@@ -382,9 +391,7 @@ public:
+     auto view = buffer->createView(view_descriptor);
+     hr = Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice);
+     if (SUCCEEDED(hr))
+-      Heap->SetDescriptorQword(
+-          Index, kTexelBufferResidencyQword, ReservedTexelBufferDescriptorQword(reserved.get(), Format.BytesPerTexel)
+-      );
++      SetReservedTexelBufferDescriptor(Heap, Index, Format.BytesPerTexel);
+     return hr;
+   };
+ 
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 1a67334b..e9982d0c 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -19,6 +19,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_descriptor_heap.hpp"
+ #include "d3d12_pageable.hpp"
++#include "d3d12_reserved.hpp"
+ #include "com/com_pointer.hpp"
+ #include "dxmt_sampler.hpp"
+ #include "log/log.hpp"
+@@ -33,10 +34,18 @@ struct SRVTextureGPUStorage {
+ 
+ using UAVTextureGPUStorage = SRVTextureGPUStorage;
+ 
++/* A typed buffer view is also readable as a raw or structured one: its first
++   two qwords are the ones of a UAVBufferGPUStorage, the texture_buffer comes
++   after them. Applications do declare a (RW)StructuredBuffer and bind an
++   R32_UINT view of the buffer; that is
++   undefined in D3D12 but Windows drivers read the elements, where a view
++   without the address reads as an empty buffer. See airconv
++   nt/buffer_residency.hpp for the views of reserved buffers. */
+ struct UAVTexelBufferGPUStorage {
++  uint64_t pointer;
++  uint64_t byte_length; // and kTypedViewLengthFlag
+   uint64_t resource_id;
+   uint64_t metadata;
+-  uint64_t padding[2];
+ };
+ 
+ using SRVTexelBufferGPUStorage = UAVTexelBufferGPUStorage;
+@@ -190,6 +199,7 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.SRVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.SRVTexture.metadata = TextureMetadata(Texture->arrayLength(View), ResourceMinLODClamp);
++      gpu_storage.SRVTexture.padding[0] = gpu_storage.SRVTexture.padding[1] = 0;
+     }
+     return S_OK;
+   }
+@@ -222,6 +232,7 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.UAVTexture.resource_id = texture_view.gpuResourceID;
+       gpu_storage.UAVTexture.metadata = UAV3DMetadata(WSize, FirstWSlice);
++      gpu_storage.UAVTexture.padding[0] = gpu_storage.UAVTexture.padding[1] = 0;
+     }
+     return S_OK;
+   }
+@@ -239,11 +250,12 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+         auto &buffer_view = UAVBuffer->view_(View);
++        gpu_storage.UAVTexelBuffer.pointer = UAVBuffer->current()->gpuAddress() + Slice.byteOffset;
++        gpu_storage.UAVTexelBuffer.byte_length = kTypedViewLengthFlag | (uint32_t)Slice.byteLength;
+         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
+         gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | (uint64_t)(Slice.firstElement);
+       } else {
+-        gpu_storage.UAVTexelBuffer.resource_id = 0;
+-        gpu_storage.UAVTexelBuffer.metadata = 0;
++        gpu_storage.ZeroFilled = {{}};
+       }
+     }
+     return S_OK;
+@@ -284,11 +296,12 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+         auto &buffer_view = Buffer->view_(View);
++        gpu_storage.UAVTexelBuffer.pointer = Buffer->current()->gpuAddress() + Slice.byteOffset;
++        gpu_storage.UAVTexelBuffer.byte_length = kTypedViewLengthFlag | (uint32_t)Slice.byteLength;
+         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
+         gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | (uint64_t)(Slice.firstElement);
+       } else {
+-        gpu_storage.UAVTexelBuffer.resource_id = 0;
+-        gpu_storage.UAVTexelBuffer.metadata = 0;
++        gpu_storage.ZeroFilled = {{}};
+       }
+     }
+     return S_OK;
+@@ -306,9 +319,9 @@ public:
+       if (Buffer) {
+         gpu_storage.SRVBuffer.pointer = Buffer->current()->gpuAddress() + Slice.byteOffset;
+         gpu_storage.SRVBuffer.metadata = Slice.byteLength;
++        gpu_storage.SRVBuffer.counter_pointer = 0;
+       } else {
+-        gpu_storage.SRVBuffer.pointer = 0;
+-        gpu_storage.SRVBuffer.metadata = 0;
++        gpu_storage.ZeroFilled = {{}};
+       }
+     }
+     return S_OK;
+diff --git a/src/d3d12/d3d12_reserved.hpp b/src/d3d12/d3d12_reserved.hpp
+index f31149bc..d74264bf 100644
+--- a/src/d3d12/d3d12_reserved.hpp
++++ b/src/d3d12/d3d12_reserved.hpp
+@@ -88,10 +88,12 @@ struct ReservedResourceState {
+ HRESULT ValidateReservedResourceDesc(WMT::Device device, const D3D12_RESOURCE_DESC &desc);
+ HRESULT InitReservedBufferState(ReservedResourceState &state, UINT64 width, obj_handle_t buffer);
+ 
+-/* What a buffer view's descriptor carries in its spare qword for tile
+-   residency (0 for a buffer that is not reserved): qword 2 of a typed view,
+-   qword 3 of a raw or structured one. See airconv nt/buffer_residency.hpp. */
+-constexpr unsigned kTexelBufferResidencyQword = 2;
++/* What a buffer view's descriptor carries for tile residency (0 for a buffer
++   that is not reserved): qword 3 of a raw or structured view; qword 0 of a
++   typed one, marked in the high half of qword 1. See airconv
++   nt/buffer_residency.hpp. */
++constexpr uint64_t kTypedViewLengthFlag = 1ull << 32;
++constexpr uint64_t kTypedViewResidencyFlag = 1ull << 33;
+ constexpr unsigned kRawBufferResidencyQword = 3;
+ uint64_t ReservedTexelBufferDescriptorQword(const ReservedResourceState *state, uint32_t bytes_per_element);
+ uint64_t ReservedRawBufferDescriptorQword(const ReservedResourceState *state, uint64_t view_byte_offset);

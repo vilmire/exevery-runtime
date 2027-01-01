@@ -1,0 +1,1497 @@
+ncrypt: Keep keys created with a name.
+
+A key that NCryptCreatePersistedKey() or NCryptImportKey() gives a name is
+stored once it is finalized, and NCryptOpenKey() finds it again from any
+process. NCryptDeleteKey() removes it.
+
+Each key is one file in Microsoft\Crypto\CNG Keys, below the user's roaming
+application data or, for machine keys, below the common application data. The
+file is called after a hash of the upper-cased name and holds the name, the
+private key blob, the export policy, the key usage and the properties set
+with NCRYPT_PERSIST_FLAG, followed by a hash of all that. It is written to a
+new file beside the old one and then renamed, under a mutex, so that a failure
+does not damage an existing key and a name is only taken once. The key is not
+encrypted, access is limited by the permissions of the file and the folder.
+
+License: LGPL-2.1-or-later, as Wine.
+
+diff --git a/dlls/ncrypt/Makefile.in b/dlls/ncrypt/Makefile.in
+index 86e5773..ee2013c 100644
+--- a/dlls/ncrypt/Makefile.in
++++ b/dlls/ncrypt/Makefile.in
+@@ -1,6 +1,8 @@
+ IMPORTLIB = ncrypt
+ MODULE    = ncrypt.dll
+-IMPORTS   = bcrypt
++IMPORTS   = bcrypt advapi32
++DELAYIMPORTS = shell32 ole32
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	storage.c
+diff --git a/dlls/ncrypt/main.c b/dlls/ncrypt/main.c
+index fbe8f83..dfa18af 100644
+--- a/dlls/ncrypt/main.c
++++ b/dlls/ncrypt/main.c
+@@ -28,6 +28,8 @@
+ #include "bcrypt.h"
+ #include "wine/debug.h"
+ 
++#include "ncrypt_private.h"
++
+ WINE_DEFAULT_DEBUG_CHANNEL(ncrypt);
+ 
+ enum algid
+@@ -54,6 +56,7 @@ struct object_property
+     WCHAR *key;
+     DWORD  value_size;
+     void  *value;
++    BOOL   persistent; /* is to be stored with a named key */
+ };
+ 
+ struct object
+@@ -66,9 +69,16 @@ struct object
+ 
+ struct key
+ {
+-    struct object     obj;
+-    enum algid        algid;
+-    BCRYPT_KEY_HANDLE handle;
++    struct object      obj;
++    enum algid         algid;
++    BCRYPT_KEY_HANDLE  handle;
++    NCRYPT_PROV_HANDLE provider;
++    WCHAR             *name;      /* NULL for an ephemeral key */
++    BOOL               machine;
++    BOOL               overwrite;
++    BOOL               finalized;
++    BOOL               stored;
++    GUID               id;        /* of the stored key */
+ };
+ 
+ struct provider
+@@ -124,7 +134,7 @@ static struct object_property *get_object_property(struct object *object, const
+     for (i = 0; i < object->num_properties; i++)
+     {
+         struct object_property *property = &object->properties[i];
+-        if (!lstrcmpW(property->key, name)) return property;
++        if (property->key && !wcscmp(property->key, name)) return property;
+     }
+     return NULL;
+ }
+@@ -172,7 +182,7 @@ static SECURITY_STATUS set_object_property(struct object *object, const WCHAR *n
+     if (!property && !(property = add_object_property(object, name))) return NTE_NO_MEMORY;
+ 
+     property->value_size = value_size;
+-    if (!(tmp = realloc(property->value, value_size)))
++    if (!(tmp = realloc(property->value, max(value_size, 1))))
+     {
+         ERR("Error allocating memory.\n");
+         free(property->key);
+@@ -186,6 +196,27 @@ static SECURITY_STATUS set_object_property(struct object *object, const WCHAR *n
+     return ERROR_SUCCESS;
+ }
+ 
++static void free_object(struct object *object)
++{
++    unsigned int i;
++
++    for (i = 0; i < object->num_properties; i++)
++    {
++        free(object->properties[i].key);
++        free(object->properties[i].value);
++    }
++    free(object->properties);
++    free(object);
++}
++
++static void free_key(struct key *key)
++{
++    if (key->handle) BCryptDestroyKey(key->handle);
++    NCryptFreeObject(key->provider);
++    free(key->name);
++    free_object(&key->obj);
++}
++
+ static struct key *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE provider)
+ {
+     NCRYPT_SUPPORTED_LENGTHS supported_lengths = {512, 16384, 8, 1024};
+@@ -246,16 +277,159 @@ static struct key *create_key_object(enum algid algid, NCRYPT_PROV_HANDLE provid
+     dw_value = 0;
+     set_object_property(&key->obj, NCRYPT_KEY_TYPE_PROPERTY, (BYTE *)&dw_value, sizeof(dw_value));
+     provider_addref(provider);
+-    set_object_property(&key->obj, NCRYPT_PROVIDER_HANDLE_PROPERTY, (BYTE *)&provider, sizeof(provider));
++    key->provider = provider;
+     return key;
+ }
+ 
++static BOOL is_valid_key_name(const WCHAR *name)
++{
++    return name && name[0] && wcsnlen(name, NCRYPT_MAX_KEY_NAME_LENGTH + 1) <= NCRYPT_MAX_KEY_NAME_LENGTH;
++}
++
++static SECURITY_STATUS set_key_name(struct key *key, const WCHAR *name, DWORD flags)
++{
++    DWORD size = (wcslen(name) + 1) * sizeof(WCHAR), type;
++    struct object_property *property;
++    SECURITY_STATUS ret;
++
++    if (!(key->name = wcsdup(name))) return NTE_NO_MEMORY;
++    key->machine = !!(flags & NCRYPT_MACHINE_KEY_FLAG);
++    key->overwrite = !!(flags & NCRYPT_OVERWRITE_KEY_FLAG);
++
++    type = flags & NCRYPT_MACHINE_KEY_FLAG;
++    if ((ret = set_object_property(&key->obj, NCRYPT_KEY_TYPE_PROPERTY, (BYTE *)&type, sizeof(type)))) return ret;
++    if ((ret = set_object_property(&key->obj, NCRYPT_NAME_PROPERTY, (BYTE *)name, size))) return ret;
++    /* names are unique in the storage, there is no need for another one */
++    if ((ret = set_object_property(&key->obj, NCRYPT_UNIQUE_NAME_PROPERTY, (BYTE *)name, size))) return ret;
++
++    if ((property = get_object_property(&key->obj, NCRYPT_EXPORT_POLICY_PROPERTY))) property->persistent = TRUE;
++    if ((property = get_object_property(&key->obj, NCRYPT_KEY_USAGE_PROPERTY))) property->persistent = TRUE;
++    return ERROR_SUCCESS;
++}
++
++/* Properties that follow from the key itself or that only mean something in this process. */
++static BOOL is_volatile_property(const WCHAR *name)
++{
++    static const WCHAR *const names[] =
++    {
++        NCRYPT_NAME_PROPERTY,
++        NCRYPT_UNIQUE_NAME_PROPERTY,
++        NCRYPT_ALGORITHM_PROPERTY,
++        NCRYPT_ALGORITHM_GROUP_PROPERTY,
++        NCRYPT_LENGTH_PROPERTY,
++        NCRYPT_LENGTHS_PROPERTY,
++        NCRYPT_BLOCK_LENGTH_PROPERTY,
++        NCRYPT_KEY_TYPE_PROPERTY,
++        NCRYPT_PROVIDER_HANDLE_PROPERTY,
++        NCRYPT_WINDOW_HANDLE_PROPERTY,
++        NCRYPT_UI_POLICY_PROPERTY, /* contains pointers */
++        NCRYPT_PIN_PROPERTY,
++        NCRYPT_SECURE_PIN_PROPERTY,
++        BCRYPT_SIGNATURE_LENGTH,
++        BCRYPT_PUBLIC_KEY_LENGTH,
++    };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcscmp(name, names[i])) return TRUE;
++    return FALSE;
++}
++
++static BOOL is_valid_property(const WCHAR *name, DWORD size)
++{
++    if (!wcscmp(name, NCRYPT_EXPORT_POLICY_PROPERTY) || !wcscmp(name, NCRYPT_KEY_USAGE_PROPERTY))
++        return size == sizeof(DWORD);
++    return wcslen(name) <= NCRYPT_MAX_PROPERTY_NAME && size <= NCRYPT_MAX_PROPERTY_DATA;
++}
++
++/* Applied to all that is written and read, as bcrypt relies on the sizes in the blob. */
++static BOOL is_valid_private_blob(const WCHAR *type, const BYTE *data, DWORD size)
++{
++    if (!wcscmp(type, BCRYPT_RSAPRIVATE_BLOB) || !wcscmp(type, BCRYPT_RSAFULLPRIVATE_BLOB))
++    {
++        const BCRYPT_RSAKEY_BLOB *blob = (const BCRYPT_RSAKEY_BLOB *)data;
++        BOOL full = !wcscmp(type, BCRYPT_RSAFULLPRIVATE_BLOB);
++        DWORD expected;
++
++        if (size < sizeof(*blob)) return FALSE;
++        if (blob->Magic != (full ? BCRYPT_RSAFULLPRIVATE_MAGIC : BCRYPT_RSAPRIVATE_MAGIC)) return FALSE;
++        if (blob->BitLength < 512 || blob->BitLength > 16384) return FALSE;
++        if (blob->cbModulus != (blob->BitLength + 7) / 8) return FALSE;
++        if (!blob->cbPublicExp || blob->cbPublicExp > sizeof(UINT64)) return FALSE;
++        if (!blob->cbPrime1 || blob->cbPrime1 > blob->cbModulus) return FALSE;
++        if (!blob->cbPrime2 || blob->cbPrime2 > blob->cbModulus) return FALSE;
++
++        expected = sizeof(*blob) + blob->cbPublicExp + blob->cbModulus + blob->cbPrime1 + blob->cbPrime2;
++        if (full) expected += 2 * blob->cbPrime1 + blob->cbPrime2 + blob->cbModulus;
++        return size == expected;
++    }
++    if (!wcscmp(type, BCRYPT_ECCPRIVATE_BLOB))
++    {
++        const BCRYPT_ECCKEY_BLOB *blob = (const BCRYPT_ECCKEY_BLOB *)data;
++        DWORD key_size;
++
++        if (size < sizeof(*blob)) return FALSE;
++        switch (blob->dwMagic)
++        {
++        case BCRYPT_ECDSA_PRIVATE_P256_MAGIC: key_size = 32; break;
++        case BCRYPT_ECDSA_PRIVATE_P384_MAGIC: key_size = 48; break;
++        case BCRYPT_ECDSA_PRIVATE_P521_MAGIC: key_size = 66; break;
++        default: return FALSE;
++        }
++        return blob->cbKey == key_size && size == sizeof(*blob) + 3 * key_size;
++    }
++    return FALSE;
++}
++
++static SECURITY_STATUS store_key(struct key *key, const WCHAR *type, const BYTE *blob, DWORD size)
++{
++    struct key_file file;
++    SECURITY_STATUS ret;
++    unsigned int i;
++
++    if (!is_valid_private_blob(type, blob, size)) return NTE_BAD_DATA;
++
++    if ((ret = key_file_init(&file, NULL))) return ret;
++    key_file_get_id(&file, &key->id);
++    ret = key_file_add(&file, KEY_ITEM_NAME, key->name, NULL, 0);
++    if (!ret) ret = key_file_add(&file, KEY_ITEM_BLOB, type, blob, size);
++    for (i = 0; i < key->obj.num_properties && !ret; i++)
++    {
++        const struct object_property *property = &key->obj.properties[i];
++
++        if (!property->persistent || !property->key) continue;
++        if (!is_valid_property(property->key, property->value_size)) ret = NTE_INVALID_PARAMETER;
++        else ret = key_file_add(&file, KEY_ITEM_PROPERTY, property->key, property->value, property->value_size);
++    }
++    if (!ret) ret = key_store_save(key->name, key->machine, &file, key->overwrite);
++    if (!ret) key->stored = TRUE;
++    key_file_free(&file);
++    return ret;
++}
++
++static SECURITY_STATUS export_and_store_key(struct key *key)
++{
++    const WCHAR *type = key->algid == RSA ? BCRYPT_RSAPRIVATE_BLOB : BCRYPT_ECCPRIVATE_BLOB;
++    SECURITY_STATUS ret;
++    NTSTATUS status;
++    DWORD size;
++    BYTE *blob;
++
++    if ((status = BCryptExportKey(key->handle, NULL, type, NULL, 0, &size, 0))) return map_ntstatus(status);
++    if (!(blob = malloc(size))) return NTE_NO_MEMORY;
++    if ((status = BCryptExportKey(key->handle, NULL, type, blob, size, &size, 0))) ret = map_ntstatus(status);
++    else ret = store_key(key, type, blob, size);
++    SecureZeroMemory(blob, size);
++    free(blob);
++    return ret;
++}
++
+ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *handle,
+                                                 const WCHAR *algid, const WCHAR *name, DWORD keyspec, DWORD flags)
+ {
+     struct key *key;
+     DWORD bitlen;
+     NTSTATUS status;
++    SECURITY_STATUS ret;
+     BCRYPT_ALG_HANDLE alg;
+ 
+     TRACE("(%#Ix, %p, %s, %s, %#lx, %#lx)\n", provider, handle, wine_dbgstr_w(algid), wine_dbgstr_w(name),
+@@ -263,7 +437,12 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCR
+ 
+     if (!provider) return NTE_INVALID_HANDLE;
+     if (!algid) return HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER);
+-    if (name) FIXME("Persistent keys are not supported\n");
++    if (name)
++    {
++        if (!is_valid_key_name(name)) return NTE_INVALID_PARAMETER;
++        if (!(flags & NCRYPT_OVERWRITE_KEY_FLAG) && key_store_exists(name, !!(flags & NCRYPT_MACHINE_KEY_FLAG)))
++            return NTE_EXISTS;
++    }
+ 
+     if (!wcsicmp(algid, BCRYPT_RSA_ALGORITHM))
+     {
+@@ -297,9 +476,14 @@ SECURITY_STATUS WINAPI NCryptCreatePersistedKey(NCRYPT_PROV_HANDLE provider, NCR
+ 
+     if ((status = BCryptGenerateKeyPair(alg, &key->handle, bitlen, 0)))
+     {
+-        free(key);
++        free_key(key);
+         return map_ntstatus(status);
+     }
++    if (name && (ret = set_key_name(key, name, flags)))
++    {
++        free_key(key);
++        return ret;
++    }
+     set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
+     set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
+ 
+@@ -321,10 +505,24 @@ SECURITY_STATUS WINAPI NCryptDecrypt(NCRYPT_KEY_HANDLE handle, BYTE *input, DWOR
+     return map_ntstatus(status);
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE key, DWORD flags)
++SECURITY_STATUS WINAPI NCryptDeleteKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
+ {
+-    FIXME("(%#Ix, %#lx): stub\n", key, flags);
+-    return NTE_NOT_SUPPORTED;
++    struct key *key = (struct key *)handle;
++    SECURITY_STATUS ret;
++
++    TRACE("(%#Ix, %#lx)\n", handle, flags);
++
++    if (!key || key->obj.type != KEY) return NTE_INVALID_HANDLE;
++    if (flags & ~NCRYPT_SILENT_FLAG) return NTE_BAD_FLAGS;
++
++    if (key->stored)
++    {
++        ret = key_store_delete(key->name, key->machine);
++        /* it may have been deleted through another handle */
++        if (ret && ret != NTE_BAD_KEYSET) return ret;
++    }
++    free_key(key);
++    return ERROR_SUCCESS;
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptEncrypt(NCRYPT_KEY_HANDLE handle, BYTE *input, DWORD insize, void *padding, BYTE *output,
+@@ -371,6 +569,13 @@ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
+ 
+     if (!key || key->obj.type != KEY) return NTE_INVALID_HANDLE;
+ 
++    if (key->finalized)
++    {
++        /* storing the key can be tried again after a failure */
++        if (key->name && !key->stored) return export_and_store_key(key);
++        return NTE_INVALID_HANDLE;
++    }
++
+     if (!(prop = get_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY))) return NTE_INVALID_HANDLE;
+     key_length = *(DWORD *)prop->value;
+     status = BCryptSetProperty(key->handle, BCRYPT_KEY_LENGTH, (UCHAR *)&key_length, sizeof(key_length), 0);
+@@ -386,8 +591,9 @@ SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE handle, DWORD flags)
+         ERR("Error finalizing key pair\n");
+         return map_ntstatus(status);
+     }
++    key->finalized = TRUE;
+ 
+-    return ERROR_SUCCESS;
++    return key->name ? export_and_store_key(key) : ERROR_SUCCESS;
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptFreeBuffer(PVOID buf)
+@@ -399,8 +605,7 @@ SECURITY_STATUS WINAPI NCryptFreeBuffer(PVOID buf)
+ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
+ {
+     struct object *object = (struct object *)handle;
+-    SECURITY_STATUS ret = STATUS_SUCCESS;
+-    unsigned int i;
++    SECURITY_STATUS ret;
+ 
+     TRACE("(%#Ix)\n", handle);
+ 
+@@ -416,10 +621,13 @@ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
+     {
+         struct key *key = (struct key *)object;
+         if ((ret = map_ntstatus( BCryptDestroyKey(key->handle) ))) return ret;
++        key->handle = NULL;
++        free_key(key);
+         break;
+     }
++
+     case PROVIDER:
+-        if (InterlockedDecrement(&object->refs)) return 0;
++        if (!InterlockedDecrement(&object->refs)) free_object(object);
+         break;
+ 
+     default:
+@@ -427,17 +635,7 @@ SECURITY_STATUS WINAPI NCryptFreeObject(NCRYPT_HANDLE handle)
+         return NTE_INVALID_HANDLE;
+     }
+ 
+-    for (i = 0; i < object->num_properties; i++)
+-    {
+-        if (!wcscmp(object->properties[i].key, NCRYPT_PROVIDER_HANDLE_PROPERTY))
+-            NCryptFreeObject(*(NCRYPT_HANDLE *)object->properties[i].value);
+-
+-        free(object->properties[i].key);
+-        free(object->properties[i].value);
+-    }
+-    free(object->properties);
+-    free(object);
+-    return ret;
++    return ERROR_SUCCESS;
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE handle, const WCHAR *name, BYTE *output,
+@@ -450,59 +648,49 @@ SECURITY_STATUS WINAPI NCryptGetProperty(NCRYPT_HANDLE handle, const WCHAR *name
+     if (flags) FIXME("flags %#lx not supported\n", flags);
+ 
+     if (!object) return NTE_INVALID_HANDLE;
+-    if (!(property = get_object_property(object, name))) return NTE_INVALID_PARAMETER;
++    if (object->type == KEY && !wcscmp(name, NCRYPT_PROVIDER_HANDLE_PROPERTY))
++    {
++        struct key *key = (struct key *)object;
++
++        *result = sizeof(key->provider);
++        if (!output) return ERROR_SUCCESS;
++        if (outsize < sizeof(key->provider)) return NTE_BUFFER_TOO_SMALL;
++        provider_addref(key->provider);
++        memcpy(output, &key->provider, sizeof(key->provider));
++        return ERROR_SUCCESS;
++    }
++    if (!(property = get_object_property(object, name)))
++    {
++        if (object->type == KEY && (!wcscmp(name, NCRYPT_NAME_PROPERTY) || !wcscmp(name, NCRYPT_UNIQUE_NAME_PROPERTY)))
++            return NTE_NOT_SUPPORTED;
++        return NTE_INVALID_PARAMETER;
++    }
+ 
+     *result = property->value_size;
+     if (!output) return ERROR_SUCCESS;
+     if (outsize < property->value_size) return NTE_BUFFER_TOO_SMALL;
+ 
+     memcpy(output, property->value, property->value_size);
+-    if (!wcscmp(name, NCRYPT_PROVIDER_HANDLE_PROPERTY))
+-        provider_addref(*(NCRYPT_PROV_HANDLE*)property->value);
+     return ERROR_SUCCESS;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE decrypt_key,
+-                                       const WCHAR *type, NCryptBufferDesc *params, NCRYPT_KEY_HANDLE *handle,
+-                                       BYTE *data, DWORD datasize, DWORD flags)
++static SECURITY_STATUS import_key_blob(NCRYPT_PROV_HANDLE provider, const WCHAR *type, const BYTE *data,
++                                       DWORD datasize, struct key **ret_key)
+ {
+-    BCRYPT_KEY_BLOB *header = (BCRYPT_KEY_BLOB *)data;
++    const BCRYPT_KEY_BLOB *header = (const BCRYPT_KEY_BLOB *)data;
+     struct key *key;
+     NTSTATUS status;
+-    ULONG bitlen, i;
++    ULONG bitlen;
+     BCRYPT_ALG_HANDLE alg;
+ 
+-    TRACE("(%#Ix, %#Ix, %s, %p, %p, %p, %lu, %#lx)\n", provider, decrypt_key, wine_dbgstr_w(type),
+-          params, handle, data, datasize, flags);
+-
+-    if (decrypt_key)
+-    {
+-        FIXME("Key blob decryption not implemented\n");
+-        return NTE_NOT_SUPPORTED;
+-    }
+-    if (params)
+-    {
+-        for (i = 0; i < params->cBuffers; i++)
+-            FIXME("unsupported parameter %lu\n", params->pBuffers[i].BufferType);
+-    }
+-    if (flags == NCRYPT_SILENT_FLAG)
+-    {
+-        FIXME("Silent flag not implemented\n");
+-    }
+-    else if (flags)
+-    {
+-        WARN("Invalid flags %#lx\n", flags);
+-        return NTE_BAD_FLAGS;
+-    }
+-    if (!header) return NTE_INVALID_PARAMETER;
+-
+     switch (header->Magic)
+     {
+     case BCRYPT_RSAFULLPRIVATE_MAGIC:
+     case BCRYPT_RSAPRIVATE_MAGIC:
+     case BCRYPT_RSAPUBLIC_MAGIC:
+     {
+-        BCRYPT_RSAKEY_BLOB *rsablob = (BCRYPT_RSAKEY_BLOB *)data;
++        const BCRYPT_RSAKEY_BLOB *rsablob = (const BCRYPT_RSAKEY_BLOB *)data;
++        if (datasize < sizeof(*rsablob)) return NTE_BAD_DATA;
+         if (!(key = create_key_object(RSA, provider))) return NTE_NO_MEMORY;
+         alg = BCRYPT_RSA_ALG_HANDLE;
+         bitlen = rsablob->BitLength;
+@@ -537,15 +725,93 @@ SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_H
+         return NTE_INVALID_PARAMETER;
+     }
+ 
+-    if ((status = BCryptImportKeyPair(alg, NULL, type, &key->handle, data, datasize, 0)))
++    if ((status = BCryptImportKeyPair(alg, NULL, type, &key->handle, (UCHAR *)data, datasize, 0)))
+     {
+-        free(key);
++        free_key(key);
+         return map_ntstatus(status);
+     }
++    key->finalized = TRUE;
+ 
+     set_object_property(&key->obj, NCRYPT_LENGTH_PROPERTY, (BYTE *)&bitlen, sizeof(bitlen));
+     set_object_property(&key->obj, BCRYPT_PUBLIC_KEY_LENGTH, (BYTE *)&bitlen, sizeof(bitlen));
+ 
++    *ret_key = key;
++    return ERROR_SUCCESS;
++}
++
++static BOOL is_private_blob(const BCRYPT_KEY_BLOB *header)
++{
++    switch (header->Magic)
++    {
++    case BCRYPT_RSAFULLPRIVATE_MAGIC:
++    case BCRYPT_RSAPRIVATE_MAGIC:
++    case BCRYPT_ECDSA_PRIVATE_P256_MAGIC:
++    case BCRYPT_ECDSA_PRIVATE_P384_MAGIC:
++    case BCRYPT_ECDSA_PRIVATE_P521_MAGIC:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE decrypt_key,
++                                       const WCHAR *type, NCryptBufferDesc *params, NCRYPT_KEY_HANDLE *handle,
++                                       BYTE *data, DWORD datasize, DWORD flags)
++{
++    BCRYPT_KEY_BLOB *header = (BCRYPT_KEY_BLOB *)data;
++    WCHAR name[NCRYPT_MAX_KEY_NAME_LENGTH + 1];
++    SECURITY_STATUS ret;
++    struct key *key;
++    ULONG i;
++
++    TRACE("(%#Ix, %#Ix, %s, %p, %p, %p, %lu, %#lx)\n", provider, decrypt_key, wine_dbgstr_w(type),
++          params, handle, data, datasize, flags);
++
++    if (decrypt_key)
++    {
++        FIXME("Key blob decryption not implemented\n");
++        return NTE_NOT_SUPPORTED;
++    }
++    name[0] = 0;
++    if (params)
++    {
++        for (i = 0; i < params->cBuffers; i++)
++        {
++            const NCryptBuffer *buffer = &params->pBuffers[i];
++
++            if (buffer->BufferType == NCRYPTBUFFER_PKCS_KEY_NAME)
++            {
++                /* the terminator may be missing */
++                SIZE_T len = buffer->pvBuffer ? wcsnlen(buffer->pvBuffer, buffer->cbBuffer / sizeof(WCHAR)) : 0;
++
++                if (len > NCRYPT_MAX_KEY_NAME_LENGTH) return NTE_INVALID_PARAMETER;
++                memcpy(name, buffer->pvBuffer, len * sizeof(WCHAR));
++                name[len] = 0;
++                if (!is_valid_key_name(name)) return NTE_INVALID_PARAMETER;
++            }
++            else FIXME("unsupported parameter %lu\n", buffer->BufferType);
++        }
++    }
++    if (flags & ~(NCRYPT_SILENT_FLAG | NCRYPT_MACHINE_KEY_FLAG | NCRYPT_OVERWRITE_KEY_FLAG))
++    {
++        WARN("Invalid flags %#lx\n", flags);
++        return NTE_BAD_FLAGS;
++    }
++    if (flags & NCRYPT_SILENT_FLAG) FIXME("Silent flag not implemented\n");
++    if (!header || datasize < sizeof(*header)) return NTE_INVALID_PARAMETER;
++
++    if ((ret = import_key_blob(provider, type, data, datasize, &key))) return ret;
++
++    /* only key pairs are stored, a public key does not get the name */
++    if (name[0] && is_private_blob(header))
++    {
++        if ((ret = set_key_name(key, name, flags)) || (ret = store_key(key, type, data, datasize)))
++        {
++            free_key(key);
++            return ret;
++        }
++    }
++
+     *handle = (NCRYPT_KEY_HANDLE)key;
+     return ERROR_SUCCESS;
+ }
+@@ -629,11 +895,77 @@ BOOL WINAPI NCryptIsKeyHandle(NCRYPT_KEY_HANDLE hKey)
+     return FALSE;
+ }
+ 
+-SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *key,
++static SECURITY_STATUS load_key(NCRYPT_PROV_HANDLE provider, const struct key_file *file, DWORD flags,
++                                struct key **ret_key)
++{
++    const WCHAR *name = NULL;
++    struct key *key = NULL;
++    struct key_item item;
++    SECURITY_STATUS ret;
++    DWORD pos = 0;
++
++    while (key_file_next(file, &pos, &item))
++    {
++        ret = NTE_KEYSET_ENTRY_BAD;
++        switch (item.tag)
++        {
++        case KEY_ITEM_NAME:
++            if (name) goto failed;
++            name = item.name;
++            break;
++
++        case KEY_ITEM_BLOB:
++            if (key || !name || !is_valid_private_blob(item.name, item.data, item.size)) goto failed;
++            if ((ret = import_key_blob(provider, item.name, item.data, item.size, &key)))
++            {
++                key = NULL;
++                goto failed;
++            }
++            if ((ret = set_key_name(key, name, flags))) goto failed;
++            break;
++
++        case KEY_ITEM_PROPERTY:
++            if (!key || is_volatile_property(item.name) || !is_valid_property(item.name, item.size)) goto failed;
++            if ((ret = set_object_property(&key->obj, item.name, (BYTE *)item.data, item.size))) goto failed;
++            break;
++
++        default:
++            goto failed;
++        }
++    }
++    if (!key) return NTE_KEYSET_ENTRY_BAD;
++
++    key->stored = TRUE;
++    key_file_get_id(file, &key->id);
++    *ret_key = key;
++    return ERROR_SUCCESS;
++
++failed:
++    WARN("invalid key file, status %#lx\n", ret);
++    if (key) free_key(key);
++    return ret;
++}
++
++SECURITY_STATUS WINAPI NCryptOpenKey(NCRYPT_PROV_HANDLE provider, NCRYPT_KEY_HANDLE *handle,
+                                      const WCHAR *name, DWORD keyspec, DWORD flags)
+ {
+-    FIXME("(%#Ix, %p, %s, %#lx, %#lx): stub\n", provider, key, wine_dbgstr_w(name), keyspec, flags);
+-    return NTE_NOT_SUPPORTED;
++    struct key_file file;
++    SECURITY_STATUS ret;
++    struct key *key;
++
++    TRACE("(%#Ix, %p, %s, %#lx, %#lx)\n", provider, handle, wine_dbgstr_w(name), keyspec, flags);
++
++    if (!provider) return NTE_INVALID_HANDLE;
++    if (!handle || !is_valid_key_name(name)) return NTE_INVALID_PARAMETER;
++    if (flags & ~(NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG)) FIXME("flags %#lx not supported\n", flags);
++
++    if ((ret = key_store_load(name, !!(flags & NCRYPT_MACHINE_KEY_FLAG), &file))) return ret;
++    ret = load_key(provider, &file, flags & NCRYPT_MACHINE_KEY_FLAG, &key);
++    key_file_free(&file);
++    if (ret) return ret;
++
++    *handle = (NCRYPT_KEY_HANDLE)key;
++    return ERROR_SUCCESS;
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, const WCHAR *name, DWORD flags)
+@@ -654,13 +986,28 @@ SECURITY_STATUS WINAPI NCryptOpenStorageProvider(NCRYPT_PROV_HANDLE *handle, con
+ SECURITY_STATUS WINAPI NCryptSetProperty(NCRYPT_HANDLE handle, const WCHAR *name, BYTE *input, DWORD insize, DWORD flags)
+ {
+     struct object *object = (struct object *)handle;
++    struct object_property *property;
++    SECURITY_STATUS ret;
++    struct key *key;
+ 
+     TRACE("(%#Ix, %s, %p, %lu, %#lx)\n", handle, wine_dbgstr_w(name), input, insize, flags);
+-    if (flags) FIXME("flags %#lx not supported\n", flags);
++    if (flags & ~NCRYPT_PERSIST_FLAG) FIXME("flags %#lx not supported\n", flags);
+ 
+     if (!object) return NTE_INVALID_HANDLE;
+     if (!wcscmp(name, NCRYPT_PROVIDER_HANDLE_PROPERTY)) return NTE_NOT_SUPPORTED;
+-    return set_object_property(object, name, input, insize);
++    if (object->type != KEY) return set_object_property(object, name, input, insize);
++
++    key = (struct key *)object;
++    if (!wcscmp(name, NCRYPT_NAME_PROPERTY) || !wcscmp(name, NCRYPT_UNIQUE_NAME_PROPERTY)) return NTE_NOT_SUPPORTED;
++    if (!(flags & NCRYPT_PERSIST_FLAG) || !key->name || is_volatile_property(name))
++        return set_object_property(object, name, input, insize);
++
++    if (!is_valid_property(name, insize)) return NTE_INVALID_PARAMETER;
++    if (key->stored && (ret = key_store_set_property(key->name, key->machine, &key->id, name, input, insize)))
++        return ret;
++    if ((ret = set_object_property(object, name, input, insize))) return ret;
++    if ((property = get_object_property(object, name))) property->persistent = TRUE;
++    return ERROR_SUCCESS;
+ }
+ 
+ SECURITY_STATUS WINAPI NCryptSignHash(NCRYPT_KEY_HANDLE handle, void *padding, BYTE *value, DWORD value_len,
+diff --git a/dlls/ncrypt/ncrypt_private.h b/dlls/ncrypt/ncrypt_private.h
+new file mode 100644
+index 0000000..468f77e
+--- /dev/null
++++ b/dlls/ncrypt/ncrypt_private.h
+@@ -0,0 +1,67 @@
++/*
++ * Storage of named keys
++ *
++ * Copyright 2026 Exevery
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __NCRYPT_PRIVATE_H
++#define __NCRYPT_PRIVATE_H
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ncrypt.h"
++
++enum key_item_tag
++{
++    KEY_ITEM_NAME     = 1, /* name: the key's name, no data */
++    KEY_ITEM_BLOB     = 2, /* name: the blob type, data: the private key blob */
++    KEY_ITEM_PROPERTY = 3, /* name: the property's name, data: its value */
++};
++
++struct key_item
++{
++    enum key_item_tag tag;
++    const WCHAR      *name;
++    const BYTE       *data;
++    DWORD             size;
++};
++
++/* The contents of a key file, being built or as read. */
++struct key_file
++{
++    BYTE *data;
++    DWORD size;
++    DWORD capacity;
++};
++
++SECURITY_STATUS key_file_init(struct key_file *file, const GUID *id);
++SECURITY_STATUS key_file_add(struct key_file *file, enum key_item_tag tag, const WCHAR *name,
++                             const void *data, DWORD size);
++BOOL key_file_next(const struct key_file *file, DWORD *pos, struct key_item *item);
++void key_file_get_id(const struct key_file *file, GUID *id);
++void key_file_free(struct key_file *file);
++
++BOOL key_store_exists(const WCHAR *name, BOOL machine);
++SECURITY_STATUS key_store_load(const WCHAR *name, BOOL machine, struct key_file *file);
++SECURITY_STATUS key_store_save(const WCHAR *name, BOOL machine, struct key_file *file, BOOL overwrite);
++SECURITY_STATUS key_store_set_property(const WCHAR *name, BOOL machine, const GUID *id,
++                                       const WCHAR *property, const void *value, DWORD size);
++SECURITY_STATUS key_store_delete(const WCHAR *name, BOOL machine);
++
++#endif /* __NCRYPT_PRIVATE_H */
+diff --git a/dlls/ncrypt/storage.c b/dlls/ncrypt/storage.c
+new file mode 100644
+index 0000000..c1565d2
+--- /dev/null
++++ b/dlls/ncrypt/storage.c
+@@ -0,0 +1,699 @@
++/*
++ * Storage of named keys
++ *
++ * Copyright 2026 Exevery
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * Each key is one file in Microsoft\Crypto\CNG Keys, below the user's roaming
++ * application data or, for machine keys, below the common application data.
++ * The file is called after the SHA-256 hash of the upper-cased key name, so
++ * that any name is a valid file name and names differing in case are the same.
++ *
++ * A file is a struct file_header, a list of items and the SHA-256 hash of all
++ * that precedes it. An item is a struct item_header, a null-terminated name
++ * and the data, both padded to a multiple of four bytes.
++ *
++ * The hash detects damage. The key is not encrypted, access is only limited by
++ * the permissions of the file and its folder. These must belong to the user,
++ * the system or the administrators. Rights that others have are taken away
++ * where possible, but are no reason to refuse the key: a copied file may have
++ * lost its permissions, and some volumes do not keep any.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "initguid.h"
++#include "objbase.h"
++#include "knownfolders.h"
++#include "shlobj.h"
++#include "bcrypt.h"
++#include "wine/debug.h"
++
++#include "ncrypt_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ncrypt);
++
++#define FILE_MAGIC    0x4b474e43 /* "CNGK" */
++#define FILE_VERSION  1
++#define MAX_FILE_SIZE 0x400000
++#define HASH_SIZE     32
++
++struct file_header
++{
++    DWORD magic;
++    DWORD version;
++    DWORD size; /* of the whole file */
++    GUID  id;   /* differs for each key that was given the same name */
++};
++
++struct item_header
++{
++    DWORD tag;
++    DWORD name_size;
++    DWORD data_size;
++};
++
++/* A key's place in the storage. The mutex is held while the structure is in use. */
++struct entry
++{
++    BOOL   machine;
++    WCHAR *base;
++    WCHAR *folder;
++    WCHAR *stem; /* path without extension */
++    WCHAR *path;
++    HANDLE mutex;
++};
++
++static const WCHAR *const folders[] = {L"\\Microsoft", L"\\Crypto", L"\\CNG Keys"};
++
++static DWORD align(DWORD size)
++{
++    return (size + 3) & ~3;
++}
++
++static SECURITY_STATUS map_error(DWORD error)
++{
++    switch (error)
++    {
++    case ERROR_FILE_NOT_FOUND:
++    case ERROR_PATH_NOT_FOUND:    return NTE_BAD_KEYSET;
++    case ERROR_FILE_EXISTS:
++    case ERROR_ALREADY_EXISTS:    return NTE_EXISTS;
++    case ERROR_ACCESS_DENIED:     return NTE_PERM;
++    case ERROR_NOT_ENOUGH_MEMORY:
++    case ERROR_OUTOFMEMORY:       return NTE_NO_MEMORY;
++    case ERROR_SUCCESS:           return NTE_FAIL;
++    default:                      return HRESULT_FROM_WIN32(error);
++    }
++}
++
++static BOOL hash_data(const void *data, DWORD size, BYTE *hash)
++{
++    return !BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (UCHAR *)data, size, hash, HASH_SIZE);
++}
++
++/* Writes size * 2 digits and a terminator. */
++static void to_hex(const BYTE *data, DWORD size, WCHAR *digits)
++{
++    static const WCHAR hex[] = L"0123456789abcdef";
++    DWORD i;
++
++    for (i = 0; i < size; i++)
++    {
++        *digits++ = hex[data[i] >> 4];
++        *digits++ = hex[data[i] & 0xf];
++    }
++    *digits = 0;
++}
++
++/* Writes HASH_SIZE * 2 digits and a terminator. */
++static BOOL hash_string(const WCHAR *str, WCHAR *digits)
++{
++    DWORD i, len = wcslen(str);
++    BYTE hash[HASH_SIZE];
++    WCHAR *upper;
++    BOOL ret;
++
++    if (!(upper = malloc((len + 1) * sizeof(*upper)))) return FALSE;
++    for (i = 0; i < len; i++) upper[i] = RtlUpcaseUnicodeChar(str[i]);
++    ret = hash_data(upper, len * sizeof(*upper), hash);
++    free(upper);
++    if (ret) to_hex(hash, sizeof(hash), digits);
++    return ret;
++}
++
++/* Makes sure that there is room for size more bytes. */
++static BOOL key_file_reserve(struct key_file *file, DWORD size)
++{
++    DWORD capacity;
++    BYTE *data;
++
++    if (size > MAX_FILE_SIZE - file->size) return FALSE;
++    if (size <= file->capacity - file->size) return TRUE;
++
++    capacity = min(max(file->capacity * 2, file->size + size), MAX_FILE_SIZE);
++    if (!(data = calloc(1, capacity))) return FALSE;
++    if (file->data)
++    {
++        /* realloc() could leave a copy of the key behind */
++        memcpy(data, file->data, file->size);
++        SecureZeroMemory(file->data, file->capacity);
++        free(file->data);
++    }
++    file->data = data;
++    file->capacity = capacity;
++    return TRUE;
++}
++
++/* A new id is chosen if none is given. */
++SECURITY_STATUS key_file_init(struct key_file *file, const GUID *id)
++{
++    struct file_header *header;
++
++    memset(file, 0, sizeof(*file));
++    if (!key_file_reserve(file, 4096)) return NTE_NO_MEMORY;
++
++    header = (struct file_header *)file->data;
++    header->magic = FILE_MAGIC;
++    header->version = FILE_VERSION;
++    if (id) header->id = *id;
++    else if (BCryptGenRandom(NULL, (UCHAR *)&header->id, sizeof(header->id), BCRYPT_USE_SYSTEM_PREFERRED_RNG))
++    {
++        key_file_free(file);
++        return NTE_FAIL;
++    }
++    file->size = sizeof(*header);
++    return ERROR_SUCCESS;
++}
++
++SECURITY_STATUS key_file_add(struct key_file *file, enum key_item_tag tag, const WCHAR *name,
++                             const void *data, DWORD size)
++{
++    SIZE_T name_size = (wcslen(name) + 1) * sizeof(WCHAR);
++    struct item_header *header;
++
++    if (name_size > MAX_FILE_SIZE || size > MAX_FILE_SIZE) return NTE_INVALID_PARAMETER;
++    if (!key_file_reserve(file, sizeof(*header) + align(name_size) + align(size))) return NTE_NO_MEMORY;
++
++    /* the padding is already zero */
++    header = (struct item_header *)(file->data + file->size);
++    header->tag = tag;
++    header->name_size = name_size;
++    header->data_size = size;
++    file->size += sizeof(*header);
++    memcpy(file->data + file->size, name, name_size);
++    file->size += align(name_size);
++    if (size) memcpy(file->data + file->size, data, size);
++    file->size += align(size);
++    return ERROR_SUCCESS;
++}
++
++/* Returns the item at *pos, or the first one if it is 0. Fails at the end and for a malformed item. */
++BOOL key_file_next(const struct key_file *file, DWORD *pos, struct key_item *item)
++{
++    const struct item_header *header;
++    DWORD left;
++
++    if (!*pos) *pos = sizeof(struct file_header);
++    left = file->size - *pos;
++    if (left < sizeof(*header)) return FALSE;
++    header = (const struct item_header *)(file->data + *pos);
++    left -= sizeof(*header);
++
++    if (header->name_size < sizeof(WCHAR) || header->name_size % sizeof(WCHAR)) return FALSE;
++    if (header->name_size > left || align(header->name_size) > left) return FALSE;
++    left -= align(header->name_size);
++    if (header->data_size > left || align(header->data_size) > left) return FALSE;
++
++    item->tag  = header->tag;
++    item->name = (const WCHAR *)(header + 1);
++    item->data = (const BYTE *)item->name + align(header->name_size);
++    item->size = header->data_size;
++    if (wcsnlen(item->name, header->name_size / sizeof(WCHAR)) != header->name_size / sizeof(WCHAR) - 1)
++        return FALSE;
++
++    *pos += sizeof(*header) + align(header->name_size) + align(header->data_size);
++    return TRUE;
++}
++
++void key_file_get_id(const struct key_file *file, GUID *id)
++{
++    *id = ((const struct file_header *)file->data)->id;
++}
++
++void key_file_free(struct key_file *file)
++{
++    if (file->data) SecureZeroMemory(file->data, file->capacity);
++    free(file->data);
++    memset(file, 0, sizeof(*file));
++}
++
++/* Checks a file as read from disk and removes the hash from its end. */
++static BOOL key_file_check(struct key_file *file, const WCHAR *name)
++{
++    const struct file_header *header = (const struct file_header *)file->data;
++    struct key_item item;
++    BYTE hash[HASH_SIZE];
++    DWORD pos = 0;
++
++    if (file->size < sizeof(*header) + HASH_SIZE) return FALSE;
++    if (header->magic != FILE_MAGIC || header->version != FILE_VERSION || header->size != file->size) return FALSE;
++
++    file->size -= HASH_SIZE;
++    if (!hash_data(file->data, file->size, hash) || memcmp(hash, file->data + file->size, HASH_SIZE)) return FALSE;
++
++    if (!key_file_next(file, &pos, &item) || item.tag != KEY_ITEM_NAME) return FALSE;
++    if (CompareStringOrdinal(item.name, -1, name, -1, TRUE) != CSTR_EQUAL) return FALSE;
++    while (key_file_next(file, &pos, &item)) /* nothing */;
++    return pos == file->size;
++}
++
++static WCHAR *concat(const WCHAR *str1, const WCHAR *str2, const WCHAR *str3)
++{
++    SIZE_T len = wcslen(str1) + wcslen(str2) + wcslen(str3) + 1;
++    WCHAR *ret;
++
++    if (!(ret = malloc(len * sizeof(*ret)))) return NULL;
++    wcscpy(ret, str1);
++    wcscat(ret, str2);
++    wcscat(ret, str3);
++    return ret;
++}
++
++static void close_entry(struct entry *entry)
++{
++    if (entry->mutex)
++    {
++        ReleaseMutex(entry->mutex);
++        CloseHandle(entry->mutex);
++    }
++    CoTaskMemFree(entry->base);
++    free(entry->folder);
++    free(entry->stem);
++    free(entry->path);
++}
++
++static SECURITY_STATUS open_entry(const WCHAR *name, BOOL machine, struct entry *entry)
++{
++    WCHAR file_name[HASH_SIZE * 2 + 1], mutex_name[ARRAY_SIZE(L"Global\\ncrypt_") + HASH_SIZE * 2];
++    WCHAR folder[64];
++    HANDLE mutex;
++    unsigned int i;
++    HRESULT hr;
++
++    memset(entry, 0, sizeof(*entry));
++    entry->machine = machine;
++    hr = SHGetKnownFolderPath(machine ? &FOLDERID_ProgramData : &FOLDERID_RoamingAppData, KF_FLAG_CREATE, NULL,
++                              &entry->base);
++    if (FAILED(hr))
++    {
++        ERR("no folder for keys, hr %#lx\n", hr);
++        entry->base = NULL;
++        return hr;
++    }
++
++    folder[0] = 0;
++    for (i = 0; i < ARRAY_SIZE(folders); i++) wcscat(folder, folders[i]);
++
++    /* the mutex is named after the path, as each user has their own files */
++    wcscpy(mutex_name, L"Global\\ncrypt_");
++    if (!hash_string(name, file_name) ||
++        !(entry->folder = concat(entry->base, folder, L"")) ||
++        !(entry->stem = concat(entry->folder, L"\\", file_name)) ||
++        !(entry->path = concat(entry->stem, L".cng", L"")) ||
++        !hash_string(entry->stem, mutex_name + wcslen(mutex_name)))
++    {
++        close_entry(entry);
++        return NTE_NO_MEMORY;
++    }
++
++    if (!(mutex = CreateMutexW(NULL, FALSE, mutex_name)))
++    {
++        hr = map_error(GetLastError());
++        close_entry(entry);
++        return hr;
++    }
++    /* If the last owner died, it left the old file or the new one, both of them complete. */
++    if (WaitForSingleObject(mutex, INFINITE) == WAIT_FAILED)
++    {
++        hr = map_error(GetLastError());
++        CloseHandle(mutex);
++        close_entry(entry);
++        return hr;
++    }
++    entry->mutex = mutex;
++    return ERROR_SUCCESS;
++}
++
++/* Who may use the keys. The members point into the buffers. */
++struct access
++{
++    SID  *user;
++    SID  *system;
++    SID  *admins;
++    ACL  *dacl;
++    SECURITY_DESCRIPTOR sd;
++    ULONG_PTR user_buffer[(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE) / sizeof(ULONG_PTR) + 1];
++    DWORD system_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)];
++    DWORD admins_buffer[SECURITY_MAX_SID_SIZE / sizeof(DWORD)];
++    DWORD dacl_buffer[(sizeof(ACL) + 3 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)) / sizeof(DWORD)];
++};
++
++/* Full access for the user and the system, and for the administrators if it is a machine key. */
++static BOOL init_access(struct access *access, BOOL machine, BOOL directory)
++{
++    DWORD size, mask = FILE_ALL_ACCESS;
++    HANDLE token;
++    BOOL ret;
++
++    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return FALSE;
++    ret = GetTokenInformation(token, TokenUser, access->user_buffer, sizeof(access->user_buffer), &size);
++    CloseHandle(token);
++    if (!ret) return FALSE;
++    access->user = ((TOKEN_USER *)access->user_buffer)->User.Sid;
++
++    access->system = (SID *)access->system_buffer;
++    size = sizeof(access->system_buffer);
++    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, access->system, &size)) return FALSE;
++    access->admins = (SID *)access->admins_buffer;
++    size = sizeof(access->admins_buffer);
++    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, access->admins, &size)) return FALSE;
++
++    if (!directory) mask &= ~FILE_EXECUTE;
++    access->dacl = (ACL *)access->dacl_buffer;
++    if (!InitializeAcl(access->dacl, sizeof(access->dacl_buffer), ACL_REVISION)) return FALSE;
++    if (!AddAccessAllowedAce(access->dacl, ACL_REVISION, mask, access->user)) return FALSE;
++    if (!AddAccessAllowedAce(access->dacl, ACL_REVISION, mask, access->system)) return FALSE;
++    if (machine && !AddAccessAllowedAce(access->dacl, ACL_REVISION, mask, access->admins)) return FALSE;
++
++    return InitializeSecurityDescriptor(&access->sd, SECURITY_DESCRIPTOR_REVISION) &&
++           SetSecurityDescriptorDacl(&access->sd, TRUE, access->dacl, FALSE) &&
++           SetSecurityDescriptorControl(&access->sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
++}
++
++static BOOL is_trusted(const struct access *access, SID *sid)
++{
++    return EqualSid(sid, access->user) || EqualSid(sid, access->system) || EqualSid(sid, access->admins);
++}
++
++/* Rights of a group are not visible here if the file system only knows about owner, group and others. */
++static BOOL is_open_to_others(const struct access *access, ACL *dacl)
++{
++    ACCESS_ALLOWED_ACE *ace;
++    DWORD i;
++
++    if (!dacl) return TRUE;
++    for (i = 0; i < dacl->AceCount; i++)
++    {
++        if (!GetAce(dacl, i, (void **)&ace)) return TRUE;
++        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
++        if (ace->Mask && !is_trusted(access, (SID *)&ace->SidStart)) return TRUE;
++    }
++    return FALSE;
++}
++
++/* Checks the owner of an existing file or folder and closes it to others. */
++static SECURITY_STATUS check_access(HANDLE handle, const WCHAR *path, BOOL machine, BOOL directory)
++{
++    static const SECURITY_INFORMATION info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
++    BOOL present = FALSE, defaulted;
++    SECURITY_STATUS ret = NTE_PERM;
++    SECURITY_DESCRIPTOR *sd;
++    struct access access;
++    SID *owner = NULL;
++    ACL *dacl = NULL;
++    DWORD size = 0;
++
++    if (!init_access(&access, machine, directory)) return map_error(GetLastError());
++    GetKernelObjectSecurity(handle, info, NULL, 0, &size);
++    if (!size) return map_error(GetLastError());
++    if (!(sd = malloc(size))) return NTE_NO_MEMORY;
++
++    if (!GetKernelObjectSecurity(handle, info, sd, size, &size) ||
++        !GetSecurityDescriptorOwner(sd, (PSID *)&owner, &defaulted) ||
++        !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted))
++        ret = map_error(GetLastError());
++    else if (!owner || !is_trusted(&access, owner))
++        WARN("%s belongs to someone else\n", debugstr_w(path));
++    else
++    {
++        ret = ERROR_SUCCESS;
++        if (is_open_to_others(&access, present ? dacl : NULL) &&
++            !SetFileSecurityW(path, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &access.sd))
++            WARN("cannot restrict access to %s, error %lu\n", debugstr_w(path), GetLastError());
++    }
++    free(sd);
++    return ret;
++}
++
++static SECURITY_STATUS check_folder(const struct entry *entry)
++{
++    SECURITY_STATUS ret;
++    HANDLE handle;
++
++    handle = CreateFileW(entry->folder, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++    if (handle == INVALID_HANDLE_VALUE) return map_error(GetLastError());
++    ret = check_access(handle, entry->folder, entry->machine, TRUE);
++    CloseHandle(handle);
++    return ret;
++}
++
++static BOOL create_folders(const struct entry *entry)
++{
++    struct access access;
++    SECURITY_ATTRIBUTES sa = {sizeof(sa), &access.sd, FALSE};
++    unsigned int i;
++    WCHAR *path;
++    BOOL ret = TRUE;
++
++    if (!init_access(&access, entry->machine, TRUE)) return FALSE;
++    if (!(path = wcsdup(entry->folder)))
++    {
++        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++        return FALSE;
++    }
++    path[wcslen(entry->base)] = 0;
++    for (i = 0; i < ARRAY_SIZE(folders) && ret; i++)
++    {
++        wcscat(path, folders[i]);
++        ret = CreateDirectoryW(path, i == ARRAY_SIZE(folders) - 1 ? &sa : NULL) ||
++              GetLastError() == ERROR_ALREADY_EXISTS;
++    }
++    free(path);
++    return ret;
++}
++
++/* Creates a file of a name that nobody can have prepared. */
++static HANDLE create_temp_file(const struct entry *entry, WCHAR **path)
++{
++    struct access access;
++    SECURITY_ATTRIBUTES sa = {sizeof(sa), &access.sd, FALSE};
++    HANDLE handle = INVALID_HANDLE_VALUE;
++    WCHAR name[ARRAY_SIZE(L".") + 32];
++    BYTE random[16];
++    DWORD error;
++
++    if (!init_access(&access, entry->machine, FALSE)) return handle;
++    if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG))
++    {
++        SetLastError(ERROR_GEN_FAILURE);
++        return handle;
++    }
++    name[0] = '.';
++    to_hex(random, sizeof(random), name + 1);
++    if (!(*path = concat(entry->stem, name, L".tmp")))
++    {
++        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++        return handle;
++    }
++    handle = CreateFileW(*path, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (handle == INVALID_HANDLE_VALUE)
++    {
++        error = GetLastError();
++        free(*path);
++        SetLastError(error);
++    }
++    return handle;
++}
++
++/* Deletes what processes that died while writing this key have left. No other one is writing it now, as that
++ * takes the mutex. */
++static void delete_temp_files(const struct entry *entry)
++{
++    WIN32_FIND_DATAW data;
++    WCHAR *path;
++    HANDLE find;
++
++    if (!(path = concat(entry->stem, L".*.tmp", L""))) return;
++    find = FindFirstFileW(path, &data);
++    free(path);
++    if (find == INVALID_HANDLE_VALUE) return;
++    do
++    {
++        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++        if (!(path = concat(entry->folder, L"\\", data.cFileName))) break;
++        if (!DeleteFileW(path)) WARN("cannot delete %s, error %lu\n", debugstr_w(path), GetLastError());
++        free(path);
++    } while (FindNextFileW(find, &data));
++    FindClose(find);
++}
++
++static BOOL entry_exists(const struct entry *entry)
++{
++    return GetFileAttributesW(entry->path) != INVALID_FILE_ATTRIBUTES;
++}
++
++static SECURITY_STATUS read_entry(const struct entry *entry, const WCHAR *name, struct key_file *file)
++{
++    SECURITY_STATUS ret;
++    LARGE_INTEGER size;
++    HANDLE handle;
++    DWORD read;
++
++    memset(file, 0, sizeof(*file));
++    if ((ret = check_folder(entry))) return ret;
++    handle = CreateFileW(entry->path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++    if (handle == INVALID_HANDLE_VALUE) return map_error(GetLastError());
++
++    if ((ret = check_access(handle, entry->path, entry->machine, FALSE))) /* nothing */;
++    else if (!GetFileSizeEx(handle, &size)) ret = map_error(GetLastError());
++    else if (size.QuadPart <= 0 || size.QuadPart > MAX_FILE_SIZE) ret = NTE_KEYSET_ENTRY_BAD;
++    else if (!key_file_reserve(file, size.LowPart)) ret = NTE_NO_MEMORY;
++    else if (!ReadFile(handle, file->data, size.LowPart, &read, NULL)) ret = map_error(GetLastError());
++    else
++    {
++        file->size = read;
++        if (read != size.LowPart || !key_file_check(file, name)) ret = NTE_KEYSET_ENTRY_BAD;
++    }
++    CloseHandle(handle);
++
++    if (ret)
++    {
++        WARN("cannot read %s, status %#lx\n", debugstr_w(entry->path), ret);
++        key_file_free(file);
++    }
++    return ret;
++}
++
++/* Writes beside the old file and then replaces it, so that a failure at any point leaves that one intact. */
++static SECURITY_STATUS write_entry(const struct entry *entry, struct key_file *file, BOOL overwrite)
++{
++    DWORD written, error = ERROR_SUCCESS;
++    SECURITY_STATUS ret;
++    HANDLE handle;
++    WCHAR *temp_path;
++    BYTE hash[HASH_SIZE];
++
++    if (!key_file_reserve(file, sizeof(hash))) return NTE_NO_MEMORY;
++    ((struct file_header *)file->data)->size = file->size + sizeof(hash);
++    if (!hash_data(file->data, file->size, hash)) return NTE_FAIL;
++    memcpy(file->data + file->size, hash, sizeof(hash));
++    file->size += sizeof(hash);
++
++    if (!create_folders(entry)) return map_error(GetLastError());
++    if ((ret = check_folder(entry))) return ret;
++    delete_temp_files(entry);
++    if ((handle = create_temp_file(entry, &temp_path)) == INVALID_HANDLE_VALUE) return map_error(GetLastError());
++
++    if (!WriteFile(handle, file->data, file->size, &written, NULL)) error = GetLastError();
++    else if (written != file->size) error = ERROR_DISK_FULL;
++    else if (!FlushFileBuffers(handle)) error = GetLastError();
++    CloseHandle(handle);
++
++    if (!error && !MoveFileExW(temp_path, entry->path, overwrite ? MOVEFILE_REPLACE_EXISTING : 0))
++        error = GetLastError();
++    if (error)
++    {
++        WARN("cannot write %s, error %lu\n", debugstr_w(entry->path), error);
++        DeleteFileW(temp_path);
++    }
++    free(temp_path);
++    return error ? map_error(error) : ERROR_SUCCESS;
++}
++
++BOOL key_store_exists(const WCHAR *name, BOOL machine)
++{
++    struct entry entry;
++    BOOL ret;
++
++    if (open_entry(name, machine, &entry)) return FALSE;
++    ret = entry_exists(&entry);
++    close_entry(&entry);
++    return ret;
++}
++
++SECURITY_STATUS key_store_load(const WCHAR *name, BOOL machine, struct key_file *file)
++{
++    SECURITY_STATUS ret;
++    struct entry entry;
++
++    if ((ret = open_entry(name, machine, &entry))) return ret;
++    ret = read_entry(&entry, name, file);
++    close_entry(&entry);
++    return ret;
++}
++
++SECURITY_STATUS key_store_save(const WCHAR *name, BOOL machine, struct key_file *file, BOOL overwrite)
++{
++    SECURITY_STATUS ret;
++    struct entry entry;
++
++    if ((ret = open_entry(name, machine, &entry))) return ret;
++    if (!overwrite && entry_exists(&entry)) ret = NTE_EXISTS;
++    else ret = write_entry(&entry, file, overwrite);
++    close_entry(&entry);
++    return ret;
++}
++
++/* Changes one property of the stored key, provided that it is still the key with this id. */
++SECURITY_STATUS key_store_set_property(const WCHAR *name, BOOL machine, const GUID *id,
++                                       const WCHAR *property, const void *value, DWORD size)
++{
++    struct key_file old_file, new_file = {0};
++    SECURITY_STATUS ret;
++    struct key_item item;
++    struct entry entry;
++    GUID old_id;
++    DWORD pos = 0;
++
++    if ((ret = open_entry(name, machine, &entry))) return ret;
++    if ((ret = read_entry(&entry, name, &old_file)))
++    {
++        close_entry(&entry);
++        return ret;
++    }
++
++    key_file_get_id(&old_file, &old_id);
++    if (!IsEqualGUID(&old_id, id)) ret = NTE_BAD_KEYSET;
++    else ret = key_file_init(&new_file, id);
++
++    while (!ret && key_file_next(&old_file, &pos, &item))
++    {
++        if (item.tag == KEY_ITEM_PROPERTY && !wcscmp(item.name, property)) continue;
++        ret = key_file_add(&new_file, item.tag, item.name, item.data, item.size);
++    }
++    if (!ret) ret = key_file_add(&new_file, KEY_ITEM_PROPERTY, property, value, size);
++    if (!ret) ret = write_entry(&entry, &new_file, TRUE);
++
++    key_file_free(&old_file);
++    key_file_free(&new_file);
++    close_entry(&entry);
++    return ret;
++}
++
++SECURITY_STATUS key_store_delete(const WCHAR *name, BOOL machine)
++{
++    SECURITY_STATUS ret;
++    struct entry entry;
++
++    if ((ret = open_entry(name, machine, &entry))) return ret;
++    if (!(ret = check_folder(&entry)))
++    {
++        delete_temp_files(&entry);
++        if (!DeleteFileW(entry.path)) ret = map_error(GetLastError());
++    }
++    close_entry(&entry);
++    return ret;
++}
+diff --git a/include/ncrypt.h b/include/ncrypt.h
+index 8a8f0f5..efe5a71 100644
+--- a/include/ncrypt.h
++++ b/include/ncrypt.h
+@@ -105,8 +105,16 @@ typedef ULONG_PTR NCRYPT_SECRET_HANDLE;
+ #define NCRYPT_SCHANNEL_SIGNATURE_INTERFACE 0x00010003
+ #define NCRYPT_KEY_PROTECTION_INTERFACE     0x00010004
+ 
++#define NCRYPT_MAX_KEY_NAME_LENGTH  512
++#define NCRYPT_MAX_ALG_ID_LENGTH    512
++#define NCRYPT_MAX_PROPERTY_NAME    64
++#define NCRYPT_MAX_PROPERTY_DATA    0x100000
++
+ #define NCRYPT_MACHINE_KEY_FLAG     0x00000020
+ #define NCRYPT_SILENT_FLAG          0x00000040
++#define NCRYPT_OVERWRITE_KEY_FLAG   0x00000080
++#define NCRYPT_PERSIST_ONLY_FLAG    0x40000000
++#define NCRYPT_PERSIST_FLAG         0x80000000
+ 
+ #define NCRYPT_NO_PADDING_FLAG 0x00000001
+ #define NCRYPT_PAD_PKCS1_FLAG  0x00000002

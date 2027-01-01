@@ -1,0 +1,158 @@
+msvproc: a change of the colour matrix is converted once, not once per thread
+
+Between two YUV formats with different matrices swscale goes through RGB, and
+there every slice thread converts the whole picture. The two steps now have a
+context each and share the work.
+
+--- a/dlls/msvproc/video_processor.c
++++ b/dlls/msvproc/video_processor.c
+@@ -339,6 +339,10 @@
+     MFT_OUTPUT_STREAM_INFO output_info;
+ 
+     SwsContext *context;
++    /* Between YUV formats with different matrices the picture goes through RGB: this converts to rgb_frame
++     * and context converts from there. */
++    SwsContext *rgb_context;
++    AVFrame rgb_frame;
+     AVFrame input_frame;
+     AVFrame output_frame;
+     AVFrame current_frame;
+@@ -364,8 +368,11 @@
+ 
+     TRACE("input %s output %s\n", debugstr_avframe(input_frame), debugstr_avframe(&output_frame));
+ 
+-    if ((ret = sws_scale_frame(impl->context, &output_frame, input_frame)) < 0)
++    if (impl->rgb_context && (ret = sws_scale_frame(impl->rgb_context, &impl->rgb_frame, input_frame)) < 0)
+         ERR("error ret %d (%s)\n", -ret, av_err2str(ret));
++    else if ((ret = sws_scale_frame(impl->context, &output_frame,
++            impl->rgb_context ? &impl->rgb_frame : input_frame)) < 0)
++        ERR("error ret %d (%s)\n", -ret, av_err2str(ret));
+     else if ((ret = size) < 0)
+         ret = video_frame_copy_to_buffer(&output_frame, impl->output_format, buffer, pitch);
+ 
+@@ -481,6 +488,8 @@
+     av_frame_unref(&impl->current_frame);
+     av_frame_unref(&impl->output_frame);
+     av_frame_unref(&impl->input_frame);
++    av_frame_unref(&impl->rgb_frame);
++    sws_free_context(&impl->rgb_context);
+     sws_free_context(&impl->context);
+ }
+ 
+@@ -572,12 +581,12 @@
+     const MFVideoInfo *input = &impl->input_format->videoInfo, *output = &impl->output_format->videoInfo;
+     BOOL yuv_input = is_yuv_format(impl->input_format), yuv_output = is_yuv_format(impl->output_format);
+     MFVideoTransferMatrix input_matrix = input->TransferMatrix, output_matrix = output->TransferMatrix;
+-    int *inv_table, *table, src_range, dst_range, brightness, contrast, saturation;
++    int *inv_table, *table, src_range, dst_range, brightness, contrast, saturation, ret;
+ 
+     if (!yuv_input && !yuv_output)
+         return 0;
+-    if (sws_getColorspaceDetails(impl->context, &inv_table, &src_range, &table, &dst_range,
+-            &brightness, &contrast, &saturation) < 0)
++    if (sws_getColorspaceDetails(impl->rgb_context ? impl->rgb_context : impl->context, &inv_table,
++            &src_range, &table, &dst_range, &brightness, &contrast, &saturation) < 0)
+         return 0;
+ 
+     /* Between two YUV formats one that names nothing takes over what the other has. */
+@@ -603,10 +612,74 @@
+         else if (yuv_input)
+             dst_range = src_range;
+     }
++    if (impl->rgb_context && (ret = sws_setColorspaceDetails(impl->rgb_context, inv_table, src_range,
++            table, dst_range, brightness, contrast, saturation)) < 0)
++        return ret;
+     return sws_setColorspaceDetails(impl->context, inv_table, src_range, table, dst_range,
+             brightness, contrast, saturation);
+ }
+ 
++static int create_sws_context(SwsContext **context, const AVFrame *input, const AVFrame *output)
++{
++    if (!*context && !(*context = sws_alloc_context()))
++        return AVERROR(ENOMEM);
++
++    av_opt_set(*context, "sws_flags", "neighbor", 0);
++    av_opt_set_int(*context, "threads", 0, 0);
++    av_opt_set_int(*context, "srcw", input->width, 0);
++    av_opt_set_int(*context, "srch", input->height, 0);
++    av_opt_set_pixel_fmt(*context, "src_format", input->format, 0);
++    av_opt_set_int(*context, "dstw", output->width, 0);
++    av_opt_set_int(*context, "dsth", output->height, 0);
++    av_opt_set_pixel_fmt(*context, "dst_format", output->format, 0);
++
++    return sws_init_context(*context, NULL, NULL);
++}
++
++/* swscale converts between two matrices in the same way, but then every slice thread converts the whole input. */
++static BOOL video_processor_needs_rgb(struct video_processor *impl)
++{
++    MFVideoTransferMatrix input_matrix = impl->input_format->videoInfo.TransferMatrix;
++    MFVideoTransferMatrix output_matrix = impl->output_format->videoInfo.TransferMatrix;
++
++    return is_yuv_format(impl->input_format) && is_yuv_format(impl->output_format) && input_matrix && output_matrix
++            && sws_colorspace_from_matrix(input_matrix) != sws_colorspace_from_matrix(output_matrix);
++}
++
++static int video_processor_init_contexts(struct video_processor *impl)
++{
++    const AVFrame *smaller = &impl->input_frame;
++    const AVPixFmtDescriptor *input, *output;
++    int src_range, dst_range, ret;
++
++    if (!video_processor_needs_rgb(impl))
++        return create_sws_context(&impl->context, &impl->input_frame, &impl->output_frame);
++
++    input = av_pix_fmt_desc_get(impl->input_frame.format);
++    output = av_pix_fmt_desc_get(impl->output_frame.format);
++    if (input->flags & output->flags & AV_PIX_FMT_FLAG_ALPHA)
++        impl->rgb_frame.format = output->comp[0].depth > 8 ? AV_PIX_FMT_BGRA64 : AV_PIX_FMT_BGRA;
++    else
++        impl->rgb_frame.format = output->comp[0].depth > 8 ? AV_PIX_FMT_BGR48 : AV_PIX_FMT_BGR24;
++    if (impl->input_frame.width * impl->input_frame.height > impl->output_frame.width * impl->output_frame.height)
++        smaller = &impl->output_frame;
++    impl->rgb_frame.width = smaller->width;
++    impl->rgb_frame.height = smaller->height;
++    if ((ret = av_frame_get_buffer(&impl->rgb_frame, 0)) < 0)
++        return ret;
++
++    if ((ret = create_sws_context(&impl->rgb_context, &impl->input_frame, &impl->rgb_frame)) < 0)
++        return ret;
++
++    /* swscale chooses a faster way when the context is made, and that way knows the limited range only. */
++    src_range = impl->input_format->videoInfo.NominalRange == MFNominalRange_0_255;
++    dst_range = impl->output_format->videoInfo.NominalRange ?
++            impl->output_format->videoInfo.NominalRange == MFNominalRange_0_255 : src_range;
++    av_opt_set_int(impl->context, "src_range", src_range, 0);
++    av_opt_set_int(impl->context, "dst_range", dst_range, 0);
++    return create_sws_context(&impl->context, &impl->rgb_frame, &impl->output_frame);
++}
++
+ static HRESULT video_processor_init(struct video_processor *impl)
+ {
+     BOOL bottom_up = !impl->device_manager; /* when not D3D-enabled, the transform outputs bottom up RGB buffers */
+@@ -636,16 +709,7 @@
+         goto failed;
+     video_frame_init_aperture(&impl->output_frame, impl->input_format);
+ 
+-    av_opt_set(impl->context, "sws_flags", "neighbor", 0);
+-    av_opt_set_int(impl->context, "threads", 0, 0);
+-    av_opt_set_int(impl->context, "srcw", impl->input_frame.width, 0);
+-    av_opt_set_int(impl->context, "srch", impl->input_frame.height, 0);
+-    av_opt_set_pixel_fmt(impl->context, "src_format", impl->input_frame.format, 0);
+-    av_opt_set_int(impl->context, "dstw", impl->output_frame.width, 0);
+-    av_opt_set_int(impl->context, "dsth", impl->output_frame.height, 0);
+-    av_opt_set_pixel_fmt(impl->context, "dst_format", impl->output_frame.format, 0);
+-
+-    if ((ret = sws_init_context(impl->context, NULL, NULL)) < 0)
++    if ((ret = video_processor_init_contexts(impl)) < 0)
+         goto failed;
+     if ((ret = video_processor_init_colors(impl)) < 0)
+         goto failed;
+@@ -1323,6 +1387,7 @@
+         IMFAttributes_Release(impl->output_attributes);
+     if (impl->attributes)
+         IMFAttributes_Release(impl->attributes);
++    sws_free_context(&impl->rgb_context);
+     sws_free_context(&impl->context);
+     free(impl);
+     return hr;

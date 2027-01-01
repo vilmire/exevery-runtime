@@ -1,0 +1,1366 @@
+advapi32: security of printers, shares and kernel objects, and access list queries
+
+GetNamedSecurityInfo and SetNamedSecurityInfo answer for shares, printers and
+kernel objects, and refuse the other types instead of returning empty success.
+Explicit entries, effective and audited rights are read from the list itself.
+BuildSecurityDescriptor and LookupSecurityDescriptorParts are implemented.
+
+diff --git a/dlls/advapi32/Makefile.in b/dlls/advapi32/Makefile.in
+--- a/dlls/advapi32/Makefile.in
++++ b/dlls/advapi32/Makefile.in
+@@ -2,7 +2,7 @@ IMPORTS   = kernelbase sechost msvcrt
+ MODULE    = advapi32.dll
+ IMPORTLIB = advapi32
+ IMPORTS   = kernelbase sechost msvcrt
+-DELAYIMPORTS = crypt32 cryptsp rpcrt4 user32 userenv
++DELAYIMPORTS = crypt32 cryptsp netapi32 rpcrt4 user32 userenv winspool
+ 
+ VER_PRODUCTVERSION = 10,0,10240,16384
+ 
+diff --git a/dlls/advapi32/security.c b/dlls/advapi32/security.c
+--- a/dlls/advapi32/security.c
++++ b/dlls/advapi32/security.c
+@@ -39,12 +39,20 @@
+ #include "advapi32_misc.h"
+ #include "lmcons.h"
+ #include "userenv.h"
++#include "winspool.h"
++#include "lmshare.h"
++#include "lmapibuf.h"
++#include "lmerr.h"
+ 
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(advapi);
+ 
+ static DWORD trustee_to_sid(DWORD nDestinationSidLength, PSID pDestinationSid, PTRUSTEEW pTrustee);
++static DWORD trustee_A_to_W( const TRUSTEEA *trustee, TRUSTEEW *ret );
++static void free_trustee_name(TRUSTEE_FORM form, WCHAR *trustee_nameW);
++static DWORD entries_A_to_W( const EXPLICIT_ACCESSA *entries, ULONG count, EXPLICIT_ACCESSW **ret );
++static void free_entriesW( EXPLICIT_ACCESSW *entries, ULONG count );
+ 
+ typedef struct _MAX_SID
+ {
+@@ -169,6 +177,27 @@ const char * debugstr_sid(PSID sid)
+     return "(too-big)";
+ }
+ 
++static DWORD copy_descriptor( PSECURITY_DESCRIPTOR src, PSECURITY_DESCRIPTOR *dst )
++{
++    SECURITY_DESCRIPTOR_CONTROL control;
++    DWORD size = 0, revision;
++
++    if (!IsValidSecurityDescriptor( src )) return ERROR_INVALID_SECURITY_DESCR;
++    GetSecurityDescriptorControl( src, &control, &revision );
++    if (control & SE_SELF_RELATIVE) size = GetSecurityDescriptorLength( src );
++    else MakeSelfRelativeSD( src, NULL, &size );
++    if (!(*dst = LocalAlloc( 0, size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    if (control & SE_SELF_RELATIVE) memcpy( *dst, src, size );
++    else if (!MakeSelfRelativeSD( src, *dst, &size ))
++    {
++        DWORD err = GetLastError();
++        LocalFree( *dst );
++        *dst = NULL;
++        return err;
++    }
++    return ERROR_SUCCESS;
++}
++
+ /* helper function for SE_FILE_OBJECT objects in [Get|Set]NamedSecurityInfo */
+ static inline DWORD get_security_file( LPCWSTR full_file_name, DWORD access, HANDLE *file )
+ {
+@@ -225,9 +254,86 @@ static DWORD get_security_regkey( const WCHAR *full_ke
+         return ERROR_INVALID_PARAMETER;
+     if (type == SE_REGISTRY_WOW64_32KEY) access |= KEY_WOW64_32KEY;
+     return RegOpenKeyExW( hParent, p+1, 0, access, (HKEY *)key );
++}
++
++
++/* a printer keeps its descriptor with the rest of its settings */
++static DWORD get_printer_security( HANDLE printer, PSECURITY_DESCRIPTOR *sd )
++{
++    PRINTER_INFO_3 *info;
++    DWORD size = 0, err;
++
++    if (GetPrinterW( printer, 3, NULL, 0, &size )) return ERROR_NOT_SUPPORTED;
++    if ((err = GetLastError()) != ERROR_INSUFFICIENT_BUFFER) return err;
++    if (!(info = malloc( size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    if (!GetPrinterW( printer, 3, (BYTE *)info, size, &size )) err = GetLastError();
++    else if (!info->pSecurityDescriptor) err = ERROR_NOT_SUPPORTED;
++    else err = copy_descriptor( info->pSecurityDescriptor, sd );
++    free( info );
++    return err;
++}
++
++static DWORD set_printer_security( HANDLE printer, PSECURITY_DESCRIPTOR sd )
++{
++    PRINTER_INFO_3 info = { sd };
++
++    return SetPrinterW( printer, 3, (BYTE *)&info, 0 ) ? ERROR_SUCCESS : GetLastError();
++}
++
++static DWORD open_security_printer( const WCHAR *name, DWORD access, HANDLE *printer )
++{
++    PRINTER_DEFAULTSW defaults = { NULL, NULL, access };
++
++    return OpenPrinterW( (WCHAR *)name, printer, &defaults ) ? ERROR_SUCCESS : GetLastError();
++}
++
++/* name is \\server\share or a share of this machine */
++static DWORD split_share_name( const WCHAR *name, WCHAR **server, const WCHAR **share )
++{
++    const WCHAR *p;
++
++    *server = NULL;
++    *share = name;
++    if (name[0] != '\\' || name[1] != '\\') return ERROR_SUCCESS;
++    if (!(p = wcschr( name + 2, '\\' )) || !p[1]) return ERROR_INVALID_NAME;
++    if (!(*server = malloc( (p - name + 1) * sizeof(WCHAR) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    memcpy( *server, name, (p - name) * sizeof(WCHAR) );
++    (*server)[p - name] = 0;
++    *share = p + 1;
++    return ERROR_SUCCESS;
+ }
+ 
++static DWORD get_share_security( const WCHAR *name, PSECURITY_DESCRIPTOR *sd )
++{
++    SHARE_INFO_502 *info = NULL;
++    const WCHAR *share;
++    WCHAR *server;
++    DWORD err;
+ 
++    if ((err = split_share_name( name, &server, &share ))) return err;
++    if (!(err = NetShareGetInfo( server, (WCHAR *)share, 502, (BYTE **)&info )))
++    {
++        if (!info->shi502_security_descriptor) err = ERROR_NOT_SUPPORTED;
++        else err = copy_descriptor( info->shi502_security_descriptor, sd );
++        NetApiBufferFree( info );
++    }
++    free( server );
++    return err;
++}
++
++static DWORD set_share_security( const WCHAR *name, PSECURITY_DESCRIPTOR sd )
++{
++    SHARE_INFO_1501 info = { 0, sd };
++    const WCHAR *share;
++    WCHAR *server;
++    DWORD err;
++
++    if ((err = split_share_name( name, &server, &share ))) return err;
++    err = NetShareSetInfo( server, (WCHAR *)share, 1501, (BYTE *)&info, NULL );
++    free( server );
++    return err;
++}
++
+ /************************************************************
+  *                ADVAPI_IsLocalComputer
+  *
+@@ -327,195 +433,96 @@ static DWORD find_stored_account( const LSA_UNICODE_ST
+     return rid;
+ }
+ 
+-DWORD WINAPI
+-GetEffectiveRightsFromAclA( PACL pacl, PTRUSTEEA pTrustee, PACCESS_MASK pAccessRights )
+-{
+-    FIXME("%p %p %p - stub\n", pacl, pTrustee, pAccessRights);
+-
+-    *pAccessRights = STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL;
+-    return 0;
+-}
+-
+-DWORD WINAPI
+-GetEffectiveRightsFromAclW( PACL pacl, PTRUSTEEW pTrustee, PACCESS_MASK pAccessRights )
+-{
+-    FIXME("%p %p %p - stub\n", pacl, pTrustee, pAccessRights);
+-
+-    *pAccessRights = STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL;
+-    return 0;
+-}
+-
+ /*	##############################################
+ 	######	SECURITY DESCRIPTOR FUNCTIONS	######
+ 	##############################################
+ */
+ 
+- /****************************************************************************** 
+- * BuildSecurityDescriptorA [ADVAPI32.@]
+- *
+- * Builds a SD from 
+- *
+- * PARAMS
+- *  pOwner                [I]
+- *  pGroup                [I]
+- *  cCountOfAccessEntries [I]
+- *  pListOfAccessEntries  [I]
+- *  cCountOfAuditEntries  [I]
+- *  pListofAuditEntries   [I]
+- *  pOldSD                [I]
+- *  lpdwBufferLength      [I/O]
+- *  pNewSD                [O]
+- *
+- * RETURNS
+- *  Success: ERROR_SUCCESS
+- *  Failure: nonzero error code from Winerror.h
+- */
+-DWORD WINAPI BuildSecurityDescriptorA(
+-    IN PTRUSTEEA pOwner,
+-    IN PTRUSTEEA pGroup,
+-    IN ULONG cCountOfAccessEntries,
+-    IN PEXPLICIT_ACCESSA pListOfAccessEntries,
+-    IN ULONG cCountOfAuditEntries,
+-    IN PEXPLICIT_ACCESSA pListofAuditEntries,
+-    IN PSECURITY_DESCRIPTOR pOldSD,
+-    IN OUT PULONG lpdwBufferLength,
+-    OUT PSECURITY_DESCRIPTOR* pNewSD)
+-{ 
+-    FIXME("(%p,%p,%ld,%p,%ld,%p,%p,%p,%p) stub!\n",pOwner,pGroup,
+-          cCountOfAccessEntries,pListOfAccessEntries,cCountOfAuditEntries,
+-          pListofAuditEntries,pOldSD,lpdwBufferLength,pNewSD);
+- 
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-} 
+- 
+-/******************************************************************************
+- * BuildSecurityDescriptorW [ADVAPI32.@]
+- *
+- * See BuildSecurityDescriptorA.
+- */
+-DWORD WINAPI BuildSecurityDescriptorW(
+-    IN PTRUSTEEW pOwner,
+-    IN PTRUSTEEW pGroup,
+-    IN ULONG cCountOfAccessEntries,
+-    IN PEXPLICIT_ACCESSW pListOfAccessEntries,
+-    IN ULONG cCountOfAuditEntries,
+-    IN PEXPLICIT_ACCESSW pListOfAuditEntries,
+-    IN PSECURITY_DESCRIPTOR pOldSD,
+-    IN OUT PULONG lpdwBufferLength,
+-    OUT PSECURITY_DESCRIPTOR* pNewSD)
+-{ 
+-    SECURITY_DESCRIPTOR desc;
+-    NTSTATUS status;
+-    DWORD ret = ERROR_SUCCESS;
++static DWORD build_descriptor( TRUSTEEW *owner, TRUSTEEW *group, ULONG access_count, EXPLICIT_ACCESSW *access,
++                               ULONG audit_count, EXPLICIT_ACCESSW *audit, PSECURITY_DESCRIPTOR old,
++                               ULONG *length, PSECURITY_DESCRIPTOR *ret )
++{
++    ACL *old_dacl = NULL, *old_sacl = NULL, *dacl = NULL, *sacl = NULL;
++    PSID old_owner = NULL, old_group = NULL;
++    BOOL present, defaulted;
++    MAX_SID owner_sid, group_sid;
++    SECURITY_DESCRIPTOR sd;
++    PSECURITY_DESCRIPTOR new_sd;
++    DWORD err;
+ 
+-    TRACE("(%p,%p,%ld,%p,%ld,%p,%p,%p,%p)\n", pOwner, pGroup,
+-          cCountOfAccessEntries, pListOfAccessEntries, cCountOfAuditEntries,
+-          pListOfAuditEntries, pOldSD, lpdwBufferLength, pNewSD);
+- 
+-    if (pOldSD)
++    if (!length || !ret || (access_count && !access) || (audit_count && !audit)) return ERROR_INVALID_PARAMETER;
++    if (old)
+     {
+         SECURITY_DESCRIPTOR_CONTROL control;
+-        DWORD desc_size, dacl_size = 0, sacl_size = 0, owner_size = 0, group_size = 0;
+-        PACL dacl = NULL, sacl = NULL;
+-        PSID owner = NULL, group = NULL;
+         DWORD revision;
+ 
+-        if ((status = RtlGetControlSecurityDescriptor( pOldSD, &control, &revision )) != STATUS_SUCCESS)
+-            return RtlNtStatusToDosError( status );
+-        if (!(control & SE_SELF_RELATIVE))
+-            return ERROR_INVALID_SECURITY_DESCR;
+-
+-        desc_size = sizeof(desc);
+-        status = RtlSelfRelativeToAbsoluteSD( pOldSD, &desc, &desc_size, dacl, &dacl_size, sacl, &sacl_size,
+-                                              owner, &owner_size, group, &group_size );
+-        if (status == STATUS_BUFFER_TOO_SMALL)
+-        {
+-            if (dacl_size)
+-                dacl = LocalAlloc( LMEM_FIXED, dacl_size );
+-            if (sacl_size)
+-                sacl = LocalAlloc( LMEM_FIXED, sacl_size );
+-            if (owner_size)
+-                owner = LocalAlloc( LMEM_FIXED, owner_size );
+-            if (group_size)
+-                group = LocalAlloc( LMEM_FIXED, group_size );
+-
+-            desc_size = sizeof(desc);
+-            status = RtlSelfRelativeToAbsoluteSD( pOldSD, &desc, &desc_size, dacl, &dacl_size, sacl, &sacl_size,
+-                                                  owner, &owner_size, group, &group_size );
+-        }
+-        if (status != STATUS_SUCCESS)
+-        {
+-            LocalFree( dacl );
+-            LocalFree( sacl );
+-            LocalFree( owner );
+-            LocalFree( group );
+-            return RtlNtStatusToDosError( status );
+-        }
++        if (!IsValidSecurityDescriptor( old ) || !GetSecurityDescriptorControl( old, &control, &revision ) ||
++            !(control & SE_SELF_RELATIVE)) return ERROR_INVALID_SECURITY_DESCR;
++        GetSecurityDescriptorOwner( old, &old_owner, &defaulted );
++        GetSecurityDescriptorGroup( old, &old_group, &defaulted );
++        GetSecurityDescriptorDacl( old, &present, &old_dacl, &defaulted );
++        GetSecurityDescriptorSacl( old, &present, &old_sacl, &defaulted );
+     }
+-    else
+-    {
+-        if ((status = RtlCreateSecurityDescriptor( &desc, SECURITY_DESCRIPTOR_REVISION )) != STATUS_SUCCESS)
+-            return RtlNtStatusToDosError( status );
+-    }
++    if (owner && (err = trustee_to_sid( sizeof(owner_sid), &owner_sid, owner ))) return err;
++    if (group && (err = trustee_to_sid( sizeof(group_sid), &group_sid, group ))) return err;
++    if ((err = SetEntriesInAclW( access_count, access, old_dacl, &dacl ))) return err;
++    if ((err = SetEntriesInAclW( audit_count, audit, old_sacl, &sacl ))) goto done;
+ 
+-    if (pOwner)
++    InitializeSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
++    if (owner || old_owner) SetSecurityDescriptorOwner( &sd, owner ? (PSID)&owner_sid : old_owner, FALSE );
++    if (group || old_group) SetSecurityDescriptorGroup( &sd, group ? (PSID)&group_sid : old_group, FALSE );
++    if (dacl) SetSecurityDescriptorDacl( &sd, TRUE, dacl, FALSE );
++    if (sacl) SetSecurityDescriptorSacl( &sd, TRUE, sacl, FALSE );
++    if (!(err = copy_descriptor( &sd, &new_sd )))
+     {
+-        LocalFree( desc.Owner );
+-        desc.Owner = LocalAlloc( LMEM_FIXED, sizeof(MAX_SID) );
+-        if ((ret = trustee_to_sid( sizeof(MAX_SID), desc.Owner, pOwner )))
+-            goto done;
++        *ret = new_sd;
++        *length = GetSecurityDescriptorLength( new_sd );
+     }
+ 
+-    if (pGroup)
+-    {
+-        LocalFree( desc.Group );
+-        desc.Group = LocalAlloc( LMEM_FIXED, sizeof(MAX_SID) );
+-        if ((ret = trustee_to_sid( sizeof(MAX_SID), desc.Group, pGroup )))
+-            goto done;
+-    }
++done:
++    LocalFree( dacl );
++    LocalFree( sacl );
++    return err;
++}
+ 
+-    if (pListOfAccessEntries)
+-    {
+-        PACL new_dacl;
+-
+-        if ((ret = SetEntriesInAclW( cCountOfAccessEntries, pListOfAccessEntries, desc.Dacl, &new_dacl )))
+-            goto done;
++/******************************************************************************
++ * BuildSecurityDescriptorA [ADVAPI32.@]
++ */
++DWORD WINAPI BuildSecurityDescriptorA( TRUSTEEA *owner, TRUSTEEA *group, ULONG access_count, EXPLICIT_ACCESSA *access,
++                                       ULONG audit_count, EXPLICIT_ACCESSA *audit, PSECURITY_DESCRIPTOR old,
++                                       ULONG *length, PSECURITY_DESCRIPTOR *ret )
++{
++    EXPLICIT_ACCESSW *accessW = NULL, *auditW = NULL;
++    TRUSTEEW ownerW = { .TrusteeForm = TRUSTEE_IS_SID }, groupW = { .TrusteeForm = TRUSTEE_IS_SID };
++    DWORD err;
+ 
+-        LocalFree( desc.Dacl );
+-        desc.Dacl = new_dacl;
+-        desc.Control |= SE_DACL_PRESENT;
+-    }
++    TRACE( "%p %p %lu %p %lu %p %p %p %p\n", owner, group, access_count, access, audit_count, audit, old, length, ret );
+ 
+-    if (pListOfAuditEntries)
+-    {
+-        PACL new_sacl;
++    if ((access_count && !access) || (audit_count && !audit)) return ERROR_INVALID_PARAMETER;
++    if (!(err = entries_A_to_W( access, access_count, &accessW )) &&
++        !(err = entries_A_to_W( audit, audit_count, &auditW )) &&
++        (!owner || !(err = trustee_A_to_W( owner, &ownerW ))) &&
++        (!group || !(err = trustee_A_to_W( group, &groupW ))))
++        err = build_descriptor( owner ? &ownerW : NULL, group ? &groupW : NULL, access_count, accessW,
++                                audit_count, auditW, old, length, ret );
++    if (accessW) free_entriesW( accessW, access_count );
++    if (auditW) free_entriesW( auditW, audit_count );
++    free_trustee_name( ownerW.TrusteeForm, ownerW.ptstrName );
++    free_trustee_name( groupW.TrusteeForm, groupW.ptstrName );
++    return err;
++}
+ 
+-        if ((ret = SetEntriesInAclW( cCountOfAuditEntries, pListOfAuditEntries, desc.Sacl, &new_sacl )))
+-            goto done;
+-
+-        LocalFree( desc.Sacl );
+-        desc.Sacl = new_sacl;
+-        desc.Control |= SE_SACL_PRESENT;
+-    }
++/******************************************************************************
++ * BuildSecurityDescriptorW [ADVAPI32.@]
++ */
++DWORD WINAPI BuildSecurityDescriptorW( TRUSTEEW *owner, TRUSTEEW *group, ULONG access_count, EXPLICIT_ACCESSW *access,
++                                       ULONG audit_count, EXPLICIT_ACCESSW *audit, PSECURITY_DESCRIPTOR old,
++                                       ULONG *length, PSECURITY_DESCRIPTOR *ret )
++{
++    TRACE( "%p %p %lu %p %lu %p %p %p %p\n", owner, group, access_count, access, audit_count, audit, old, length, ret );
+ 
+-    *lpdwBufferLength = RtlLengthSecurityDescriptor( &desc );
+-    *pNewSD = LocalAlloc( LMEM_FIXED, *lpdwBufferLength );
+-
+-    if ((status = RtlMakeSelfRelativeSD( &desc, *pNewSD, lpdwBufferLength )) != STATUS_SUCCESS)
+-    {
+-        ret = RtlNtStatusToDosError( status );
+-        LocalFree( *pNewSD );
+-        *pNewSD = NULL;
+-    }
+-
+-done:
+-    /* free absolute descriptor */
+-    LocalFree( desc.Owner );
+-    LocalFree( desc.Group );
+-    LocalFree( desc.Sacl );
+-    LocalFree( desc.Dacl );
+-    return ret;
+-} 
++    return build_descriptor( owner, group, access_count, access, audit_count, audit, old, length, ret );
++}
+ 
+ static const WCHAR * const WellKnownPrivNames[SE_MAX_WELL_KNOWN_PRIVILEGE + 1] =
+ {
+@@ -1667,6 +1674,36 @@ BOOL WINAPI PrivilegedServiceAuditAlarmA( LPCSTR Subsy
+ #define HKEY_SPECIAL_ROOT_FIRST   HKEY_CLASSES_ROOT
+ #define HKEY_SPECIAL_ROOT_LAST    HKEY_DYN_DATA
+ 
++/* Gives out the requested parts of a descriptor, and the descriptor if it is asked for. Otherwise it
++ * cannot be freed, because native returns the SIDs and ACLs without it, too. */
++static void get_descriptor_parts( PSECURITY_DESCRIPTOR sd, PSID *owner, PSID *group, PACL *dacl, PACL *sacl,
++                                  PSECURITY_DESCRIPTOR *ret )
++{
++    BOOL present, defaulted;
++
++    if (owner)
++    {
++        *owner = NULL;
++        GetSecurityDescriptorOwner( sd, owner, &defaulted );
++    }
++    if (group)
++    {
++        *group = NULL;
++        GetSecurityDescriptorGroup( sd, group, &defaulted );
++    }
++    if (dacl)
++    {
++        *dacl = NULL;
++        GetSecurityDescriptorDacl( sd, &present, dacl, &defaulted );
++    }
++    if (sacl)
++    {
++        *sacl = NULL;
++        GetSecurityDescriptorSacl( sd, &present, sacl, &defaulted );
++    }
++    if (ret) *ret = sd;
++}
++
+ /******************************************************************************
+  * GetSecurityInfo [ADVAPI32.@]
+  *
+@@ -1693,7 +1730,6 @@ DWORD WINAPI GetSecurityInfo( HANDLE handle, SE_OBJECT
+     PSECURITY_DESCRIPTOR sd;
+     NTSTATUS status;
+     ULONG size;
+-    BOOL present, defaulted;
+     HKEY key = NULL;
+ 
+     if (!handle)
+@@ -1783,43 +1819,22 @@ DWORD WINAPI GetSecurityInfo( HANDLE handle, SE_OBJECT
+         break;
+ 
+     case SE_PRINTER:
++    {
++        DWORD ret = get_printer_security( handle, &sd );
++        if (ret) return ret;
++        break;
++    }
++
+     case SE_LMSHARE:
+-        FIXME("unimplemented type %u\n", type);
+-        return ERROR_CALL_NOT_IMPLEMENTED;
++        /* a share has a name only */
++        return ERROR_NOT_SUPPORTED;
+ 
+     default:
+         WARN("invalid type %u\n", type);
+         return ERROR_INVALID_PARAMETER;
+     }
+ 
+-    if (ppsidOwner)
+-    {
+-        *ppsidOwner = NULL;
+-        GetSecurityDescriptorOwner(sd, ppsidOwner, &defaulted);
+-    }
+-    if (ppsidGroup)
+-    {
+-        *ppsidGroup = NULL;
+-        GetSecurityDescriptorGroup(sd, ppsidGroup, &defaulted);
+-    }
+-    if (ppDacl)
+-    {
+-        *ppDacl = NULL;
+-        GetSecurityDescriptorDacl(sd, &present, ppDacl, &defaulted);
+-    }
+-    if (ppSacl)
+-    {
+-        *ppSacl = NULL;
+-        GetSecurityDescriptorSacl(sd, &present, ppSacl, &defaulted);
+-    }
+-    if (ppSecurityDescriptor)
+-        *ppSecurityDescriptor = sd;
+-
+-    /* The security descriptor (sd) cannot be freed if ppSecurityDescriptor is
+-     * NULL, because native happily returns the SIDs and ACLs that are requested
+-     * in this case.
+-     */
+-
++    get_descriptor_parts( sd, ppsidOwner, ppsidGroup, ppDacl, ppSacl, ppSecurityDescriptor );
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -2271,30 +2286,47 @@ static DWORD trustee_to_sid( DWORD nDestinationSidLeng
+         }
+         break;
+     case TRUSTEE_IS_NAME:
++    case TRUSTEE_IS_OBJECTS_AND_NAME:
+     {
+         DWORD sid_size = nDestinationSidLength;
+         DWORD domain_size = MAX_COMPUTERNAME_LENGTH + 1;
+         SID_NAME_USE use;
+-        if (!wcscmp( pTrustee->ptstrName, L"CURRENT_USER" ))
++        WCHAR *name = pTrustee->ptstrName;
++
++        if (pTrustee->TrusteeForm == TRUSTEE_IS_OBJECTS_AND_NAME)
+         {
++            const OBJECTS_AND_NAME_W *objects = (const OBJECTS_AND_NAME_W *)pTrustee->ptstrName;
++
++            /* the names of the objects are those of a directory */
++            if (objects->ObjectsPresent) return ERROR_NOT_SUPPORTED;
++            name = objects->ptstrName;
++        }
++        if (!name) return ERROR_INVALID_PARAMETER;
++        if (!wcscmp( name, L"CURRENT_USER" ))
++        {
+             if (!lookup_user_account_name( pDestinationSid, &sid_size, NULL, &domain_size, &use ))
+             {
+                 return GetLastError();
+             }
+         }
+-        else if (!LookupAccountNameW(NULL, pTrustee->ptstrName, pDestinationSid, &sid_size, NULL, &domain_size, &use))
++        else if (!LookupAccountNameW(NULL, name, pDestinationSid, &sid_size, NULL, &domain_size, &use))
+         {
+-            WARN("bad user name %s\n", debugstr_w(pTrustee->ptstrName));
++            WARN("bad user name %s\n", debugstr_w(name));
+             return ERROR_INVALID_PARAMETER;
+         }
+         break;
+     }
+     case TRUSTEE_IS_OBJECTS_AND_SID:
+-        FIXME("TRUSTEE_IS_OBJECTS_AND_SID unimplemented\n");
++    {
++        const OBJECTS_AND_SID *objects = (const OBJECTS_AND_SID *)pTrustee->ptstrName;
++
++        if (!CopySid(nDestinationSidLength, pDestinationSid, objects->pSid))
++        {
++            WARN("bad sid %p\n", objects->pSid);
++            return ERROR_INVALID_PARAMETER;
++        }
+         break;
+-    case TRUSTEE_IS_OBJECTS_AND_NAME:
+-        FIXME("TRUSTEE_IS_OBJECTS_AND_NAME unimplemented\n");
+-        break;
++    }
+     default:
+         WARN("bad trustee form %d\n", pTrustee->TrusteeForm);
+         return ERROR_INVALID_PARAMETER;
+@@ -2303,15 +2335,53 @@ static DWORD trustee_to_sid( DWORD nDestinationSidLeng
+     return ERROR_SUCCESS;
+ }
+ 
++static void free_entriesW( EXPLICIT_ACCESSW *entries, ULONG count )
++{
++    ULONG i;
++
++    for (i = 0; i < count; i++) free_trustee_name( entries[i].Trustee.TrusteeForm, entries[i].Trustee.ptstrName );
++    free( entries );
++}
++
++static DWORD trustee_A_to_W( const TRUSTEEA *trustee, TRUSTEEW *ret )
++{
++    ret->pMultipleTrustee = NULL; /* currently not supported */
++    ret->MultipleTrusteeOperation = trustee->MultipleTrusteeOperation;
++    ret->TrusteeForm = trustee->TrusteeForm;
++    ret->TrusteeType = trustee->TrusteeType;
++    return trustee_name_A_to_W( trustee->TrusteeForm, trustee->ptstrName, &ret->ptstrName );
++}
++
++static DWORD entries_A_to_W( const EXPLICIT_ACCESSA *entries, ULONG count, EXPLICIT_ACCESSW **ret )
++{
++    DWORD err;
++    ULONG i;
++
++    if (!(*ret = malloc( max( count, 1 ) * sizeof(**ret) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    for (i = 0; i < count; i++)
++    {
++        (*ret)[i].grfAccessPermissions = entries[i].grfAccessPermissions;
++        (*ret)[i].grfAccessMode = entries[i].grfAccessMode;
++        (*ret)[i].grfInheritance = entries[i].grfInheritance;
++        if ((err = trustee_A_to_W( &entries[i].Trustee, &(*ret)[i].Trustee )))
++        {
++            WARN( "bad trustee form %d for trustee %lu\n", entries[i].Trustee.TrusteeForm, i );
++            free_entriesW( *ret, i );
++            *ret = NULL;
++            return err;
++        }
++    }
++    return ERROR_SUCCESS;
++}
++
+ /******************************************************************************
+  * SetEntriesInAclA [ADVAPI32.@]
+  */
+ DWORD WINAPI SetEntriesInAclA( ULONG count, PEXPLICIT_ACCESSA pEntries,
+                                PACL OldAcl, PACL* NewAcl )
+ {
+-    DWORD err = ERROR_SUCCESS;
+-    EXPLICIT_ACCESSW *pEntriesW;
+-    UINT alloc_index, free_index;
++    EXPLICIT_ACCESSW *entriesW;
++    DWORD err;
+ 
+     TRACE("%ld %p %p %p\n", count, pEntries, OldAcl, NewAcl);
+ 
+@@ -2321,44 +2391,59 @@ DWORD WINAPI SetEntriesInAclA( ULONG count, PEXPLICIT_
+     if (!count && !OldAcl)
+         return ERROR_SUCCESS;
+ 
+-    pEntriesW = malloc( count * sizeof(EXPLICIT_ACCESSW) );
+-    if (!pEntriesW)
+-        return ERROR_NOT_ENOUGH_MEMORY;
++    if ((err = entries_A_to_W( pEntries, count, &entriesW ))) return err;
++    err = SetEntriesInAclW( count, entriesW, OldAcl, NewAcl );
++    free_entriesW( entriesW, count );
++    return err;
++}
+ 
+-    for (alloc_index = 0; alloc_index < count; ++alloc_index)
+-    {
+-        pEntriesW[alloc_index].grfAccessPermissions = pEntries[alloc_index].grfAccessPermissions;
+-        pEntriesW[alloc_index].grfAccessMode = pEntries[alloc_index].grfAccessMode;
+-        pEntriesW[alloc_index].grfInheritance = pEntries[alloc_index].grfInheritance;
+-        pEntriesW[alloc_index].Trustee.pMultipleTrustee = NULL; /* currently not supported */
+-        pEntriesW[alloc_index].Trustee.MultipleTrusteeOperation = pEntries[alloc_index].Trustee.MultipleTrusteeOperation;
+-        pEntriesW[alloc_index].Trustee.TrusteeForm = pEntries[alloc_index].Trustee.TrusteeForm;
+-        pEntriesW[alloc_index].Trustee.TrusteeType = pEntries[alloc_index].Trustee.TrusteeType;
++/* the types of object that an entry is meant for */
++static BOOL get_trustee_objects( const TRUSTEEW *trustee, GUID **type, GUID **inherited )
++{
++    OBJECTS_AND_SID *objects = (OBJECTS_AND_SID *)trustee->ptstrName;
+ 
+-        err = trustee_name_A_to_W( pEntries[alloc_index].Trustee.TrusteeForm,
+-                                   pEntries[alloc_index].Trustee.ptstrName,
+-                                   &pEntriesW[alloc_index].Trustee.ptstrName );
+-        if (err != ERROR_SUCCESS)
+-        {
+-            if (err == ERROR_INVALID_PARAMETER)
+-                WARN("bad trustee form %d for trustee %d\n",
+-                     pEntries[alloc_index].Trustee.TrusteeForm, alloc_index);
++    *type = *inherited = NULL;
++    if (trustee->TrusteeForm != TRUSTEE_IS_OBJECTS_AND_SID) return FALSE;
++    if (objects->ObjectsPresent & ACE_OBJECT_TYPE_PRESENT) *type = &objects->ObjectTypeGuid;
++    if (objects->ObjectsPresent & ACE_INHERITED_OBJECT_TYPE_PRESENT) *inherited = &objects->InheritedObjectTypeGuid;
++    return *type || *inherited;
++}
+ 
+-            goto cleanup;
++static NTSTATUS add_explicit_entry( ACL *acl, DWORD revision, const EXPLICIT_ACCESSW *entry, PSID sid )
++{
++    BOOL success = entry->grfAccessMode == SET_AUDIT_SUCCESS;
++    DWORD flags = entry->grfInheritance, mask = entry->grfAccessPermissions;
++    GUID *type, *inherited;
++
++    if (get_trustee_objects( &entry->Trustee, &type, &inherited ))
++    {
++        switch (entry->grfAccessMode)
++        {
++        case DENY_ACCESS:
++            return RtlAddAccessDeniedObjectAce( acl, revision, flags, mask, type, inherited, sid );
++        case GRANT_ACCESS:
++        case SET_ACCESS:
++            return RtlAddAccessAllowedObjectAce( acl, revision, flags, mask, type, inherited, sid );
++        case SET_AUDIT_SUCCESS:
++        case SET_AUDIT_FAILURE:
++            return RtlAddAuditAccessObjectAce( acl, revision, flags, mask, type, inherited, sid, success, !success );
++        default:
++            return STATUS_SUCCESS;
+         }
+     }
+-
+-    err = SetEntriesInAclW( count, pEntriesW, OldAcl, NewAcl );
+-
+-cleanup:
+-    /* Free any previously allocated trustee name buffers, taking into account
+-     * a possible out-of-memory condition while building the EXPLICIT_ACCESSW
+-     * list. */
+-    for (free_index = 0; free_index < alloc_index; ++free_index)
+-        free_trustee_name( pEntriesW[free_index].Trustee.TrusteeForm, pEntriesW[free_index].Trustee.ptstrName );
+-
+-    free( pEntriesW );
+-    return err;
++    switch (entry->grfAccessMode)
++    {
++    case DENY_ACCESS:
++        return RtlAddAccessDeniedAceEx( acl, revision, flags, mask, sid );
++    case GRANT_ACCESS:
++    case SET_ACCESS:
++        return RtlAddAccessAllowedAceEx( acl, revision, flags, mask, sid );
++    case SET_AUDIT_SUCCESS:
++    case SET_AUDIT_FAILURE:
++        return RtlAddAuditAccessAceEx( acl, revision, flags, mask, sid, success, !success );
++    default:  /* nothing to add */
++        return STATUS_SUCCESS;
++    }
+ }
+ 
+ /* whether a new entry takes the place of an old one, or takes it away */
+@@ -2408,6 +2493,7 @@ DWORD WINAPI SetEntriesInAclW( ULONG count, PEXPLICIT_
+     PSID *ppsid;
+     DWORD ret = ERROR_SUCCESS;
+     DWORD acl_size = sizeof(ACL), revision = ACL_REVISION;
++    GUID *type, *inherited;
+     NTSTATUS status;
+ 
+     TRACE("%ld %p %p %p\n", count, pEntries, OldAcl, NewAcl);
+@@ -2439,6 +2525,12 @@ DWORD WINAPI SetEntriesInAclW( ULONG count, PEXPLICIT_
+         if (ret)
+             goto exit;
+ 
++        if (get_trustee_objects( &pEntries[i].Trustee, &type, &inherited ))
++        {
++            acl_size += FIELD_OFFSET(ACCESS_ALLOWED_OBJECT_ACE, SidStart) - FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart);
++            revision = ACL_REVISION4;
++        }
++
+         /* Note: we overestimate the ACL size here as a tradeoff between
+          * instructions (simplicity) and memory */
+         switch (pEntries[i].grfAccessMode)
+@@ -2488,31 +2580,11 @@ DWORD WINAPI SetEntriesInAclW( ULONG count, PEXPLICIT_
+ 
+     /* new entries come before the old ones, and those that deny before those that allow */
+     for (i = 0; i < count && !status; i++)
+-    {
+         if (pEntries[i].grfAccessMode == DENY_ACCESS)
+-            status = RtlAddAccessDeniedAceEx(*NewAcl, revision, pEntries[i].grfInheritance,
+-                                             pEntries[i].grfAccessPermissions, ppsid[i]);
+-    }
++            status = add_explicit_entry( *NewAcl, revision, &pEntries[i], ppsid[i] );
+     for (i = 0; i < count && !status; i++)
+-    {
+-        switch (pEntries[i].grfAccessMode)
+-        {
+-        case GRANT_ACCESS:
+-        case SET_ACCESS:
+-            status = RtlAddAccessAllowedAceEx(*NewAcl, revision, pEntries[i].grfInheritance,
+-                                              pEntries[i].grfAccessPermissions, ppsid[i]);
+-            break;
+-        case SET_AUDIT_SUCCESS:
+-        case SET_AUDIT_FAILURE:
+-            status = RtlAddAuditAccessAceEx(*NewAcl, revision, pEntries[i].grfInheritance,
+-                                            pEntries[i].grfAccessPermissions, ppsid[i],
+-                                            pEntries[i].grfAccessMode == SET_AUDIT_SUCCESS,
+-                                            pEntries[i].grfAccessMode == SET_AUDIT_FAILURE);
+-            break;
+-        default:  /* nothing to add */
+-            break;
+-        }
+-    }
++        if (pEntries[i].grfAccessMode != DENY_ACCESS)
++            status = add_explicit_entry( *NewAcl, revision, &pEntries[i], ppsid[i] );
+ 
+     for (i = 0; OldAcl && !status && i < OldAcl->AceCount; i++)
+     {
+@@ -2631,13 +2703,31 @@ DWORD WINAPI SetNamedSecurityInfoW(LPWSTR pObjectName,
+         }
+         break;
+     case SE_PRINTER:
++        if (!(err = open_security_printer( pObjectName, access, &handle )))
++        {
++            err = SetSecurityInfo( handle, ObjectType, SecurityInfo, psidOwner, psidGroup, pDacl, pSacl );
++            ClosePrinter( handle );
++        }
++        break;
+     case SE_LMSHARE:
++    {
++        SECURITY_DESCRIPTOR sd;
++
++        InitializeSecurityDescriptor( &sd, SECURITY_DESCRIPTOR_REVISION );
++        if (SecurityInfo & OWNER_SECURITY_INFORMATION) SetSecurityDescriptorOwner( &sd, psidOwner, FALSE );
++        if (SecurityInfo & GROUP_SECURITY_INFORMATION) SetSecurityDescriptorGroup( &sd, psidGroup, FALSE );
++        if (SecurityInfo & DACL_SECURITY_INFORMATION) SetSecurityDescriptorDacl( &sd, TRUE, pDacl, FALSE );
++        if (SecurityInfo & SACL_SECURITY_INFORMATION) SetSecurityDescriptorSacl( &sd, TRUE, pSacl, FALSE );
++        err = set_share_security( pObjectName, &sd );
++        break;
++    }
+     case SE_DS_OBJECT:
+     case SE_DS_OBJECT_ALL:
+     case SE_PROVIDER_DEFINED_OBJECT:
+     case SE_WMIGUID_OBJECT:
+-        FIXME( "Object type %d is not currently supported.\n", ObjectType );
+-        return ERROR_CALL_NOT_IMPLEMENTED;
++        /* there is no directory, no provider and no list of the GUIDs */
++        WARN( "type %d not supported\n", ObjectType );
++        return ERROR_NOT_SUPPORTED;
+     default:
+         WARN( "invalid type %d\n", ObjectType );
+         return ERROR_INVALID_PARAMETER;
+@@ -2645,14 +2735,60 @@ DWORD WINAPI SetNamedSecurityInfoW(LPWSTR pObjectName,
+     return err;
+ }
+ 
+-/******************************************************************************
+- * GetExplicitEntriesFromAclA [ADVAPI32.@]
+- */
+-DWORD WINAPI GetExplicitEntriesFromAclA( PACL pacl, PULONG pcCountOfExplicitEntries,
+-        PEXPLICIT_ACCESSA* pListOfExplicitEntries)
++struct ace_info
+ {
+-    FIXME("%p %p %p\n",pacl, pcCountOfExplicitEntries, pListOfExplicitEntries);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    ACCESS_MODE mode;           /* NOT_USED_ACCESS for the types that depend on a condition */
++    BOOL        success;        /* what is audited */
++    BOOL        failure;
++    DWORD       mask;
++    DWORD       objects;
++    const GUID *type;
++    const GUID *inherited;
++    PSID        sid;
++};
++
++static void get_ace_info( ACE_HEADER *ace, struct ace_info *info )
++{
++    const DWORD *data = &((ACCESS_ALLOWED_ACE *)ace)->SidStart;
++
++    memset( info, 0, sizeof(*info) );
++    info->mode = NOT_USED_ACCESS;
++    switch (ace->AceType)
++    {
++    case ACCESS_ALLOWED_ACE_TYPE:
++    case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
++        info->mode = GRANT_ACCESS;
++        break;
++    case ACCESS_DENIED_ACE_TYPE:
++    case ACCESS_DENIED_OBJECT_ACE_TYPE:
++        info->mode = DENY_ACCESS;
++        break;
++    case SYSTEM_AUDIT_ACE_TYPE:
++    case SYSTEM_AUDIT_OBJECT_ACE_TYPE:
++        info->success = !!(ace->AceFlags & SUCCESSFUL_ACCESS_ACE_FLAG);
++        info->failure = !!(ace->AceFlags & FAILED_ACCESS_ACE_FLAG);
++        info->mode = info->failure && !info->success ? SET_AUDIT_FAILURE : SET_AUDIT_SUCCESS;
++        break;
++    default:
++        WARN( "ace type %u is not looked at\n", ace->AceType );
++        return;
++    }
++    info->mask = ((ACCESS_ALLOWED_ACE *)ace)->Mask;
++    if (ace->AceType >= ACCESS_ALLOWED_OBJECT_ACE_TYPE)
++    {
++        info->objects = *data++;
++        if (info->objects & ACE_OBJECT_TYPE_PRESENT)
++        {
++            info->type = (const GUID *)data;
++            data += sizeof(GUID) / sizeof(*data);
++        }
++        if (info->objects & ACE_INHERITED_OBJECT_TYPE_PRESENT)
++        {
++            info->inherited = (const GUID *)data;
++            data += sizeof(GUID) / sizeof(*data);
++        }
++    }
++    info->sid = (PSID)data;
+ }
+ 
+ /******************************************************************************
+@@ -2660,12 +2796,17 @@ DWORD WINAPI GetExplicitEntriesFromAclW( PACL pacl, PU
+  */
+ DWORD WINAPI GetExplicitEntriesFromAclW( PACL pacl, PULONG count, PEXPLICIT_ACCESSW *list )
+ {
++    struct trustee_data
++    {
++        MAX_SID         sid;
++        OBJECTS_AND_SID objects;
++    } *data;
+     ACL_SIZE_INFORMATION sizeinfo;
+     EXPLICIT_ACCESSW *entries;
+-    MAX_SID *sid_entries;
++    struct ace_info info;
+     ACE_HEADER *ace;
+     NTSTATUS status;
+-    int i;
++    ULONG i, pos = 0;
+ 
+     TRACE("%p %p %p\n",pacl, count, list);
+ 
+@@ -2682,88 +2823,228 @@ DWORD WINAPI GetExplicitEntriesFromAclW( PACL pacl, PU
+         return ERROR_SUCCESS;
+     }
+ 
+-    entries = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, (sizeof(EXPLICIT_ACCESSW) + sizeof(MAX_SID)) * sizeinfo.AceCount);
++    /* what audits both success and failure makes two entries */
++    entries = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, (sizeof(*entries) + sizeof(*data)) * sizeinfo.AceCount * 2);
+     if (!entries) return ERROR_OUTOFMEMORY;
+-    sid_entries = (MAX_SID *)(entries + sizeinfo.AceCount);
++    data = (struct trustee_data *)(entries + sizeinfo.AceCount * 2);
+ 
+     for (i = 0; i < sizeinfo.AceCount; i++)
+     {
+-        status = RtlGetAce(pacl, i, (void**)&ace);
+-        if (status) goto error;
+-
+-        switch (ace->AceType)
++        if ((status = RtlGetAce(pacl, i, (void**)&ace)))
+         {
+-            case ACCESS_ALLOWED_ACE_TYPE:
++            LocalFree(entries);
++            return RtlNtStatusToDosError(status);
++        }
++        get_ace_info(ace, &info);
++        entries[pos].grfAccessMode = info.mode;
++        if (info.sid)
++        {
++            entries[pos].grfInheritance = ace->AceFlags & ~(SUCCESSFUL_ACCESS_ACE_FLAG | FAILED_ACCESS_ACE_FLAG);
++            entries[pos].grfAccessPermissions = info.mask;
++            CopySid(sizeof(MAX_SID), &data[pos].sid, info.sid);
++            entries[pos].Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
++            entries[pos].Trustee.TrusteeForm = TRUSTEE_IS_SID;
++            entries[pos].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
++            entries[pos].Trustee.ptstrName = (WCHAR *)&data[pos].sid;
++            if (info.objects)
+             {
+-                ACCESS_ALLOWED_ACE *allow = (ACCESS_ALLOWED_ACE *)ace;
+-                entries[i].grfAccessMode = GRANT_ACCESS;
+-                entries[i].grfInheritance = ace->AceFlags;
+-                entries[i].grfAccessPermissions = allow->Mask;
+-
+-                CopySid(sizeof(MAX_SID), (PSID)&sid_entries[i], (PSID)&allow->SidStart);
+-                entries[i].Trustee.pMultipleTrustee = NULL;
+-                entries[i].Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+-                entries[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+-                entries[i].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+-                entries[i].Trustee.ptstrName = (WCHAR *)&sid_entries[i];
+-                break;
++                data[pos].objects.ObjectsPresent = info.objects;
++                if (info.type) data[pos].objects.ObjectTypeGuid = *info.type;
++                if (info.inherited) data[pos].objects.InheritedObjectTypeGuid = *info.inherited;
++                data[pos].objects.pSid = (SID *)&data[pos].sid;
++                entries[pos].Trustee.TrusteeForm = TRUSTEE_IS_OBJECTS_AND_SID;
++                entries[pos].Trustee.ptstrName = (WCHAR *)&data[pos].objects;
+             }
+-
+-            case ACCESS_DENIED_ACE_TYPE:
++            if (info.success && info.failure)
+             {
+-                ACCESS_DENIED_ACE *deny = (ACCESS_DENIED_ACE *)ace;
+-                entries[i].grfAccessMode = DENY_ACCESS;
+-                entries[i].grfInheritance = ace->AceFlags;
+-                entries[i].grfAccessPermissions = deny->Mask;
+-
+-                CopySid(sizeof(MAX_SID), (PSID)&sid_entries[i], (PSID)&deny->SidStart);
+-                entries[i].Trustee.pMultipleTrustee = NULL;
+-                entries[i].Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+-                entries[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+-                entries[i].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+-                entries[i].Trustee.ptstrName = (WCHAR *)&sid_entries[i];
+-                break;
++                entries[pos + 1] = entries[pos];
++                pos++;
++                entries[pos].grfAccessMode = SET_AUDIT_FAILURE;
+             }
+-
+-            default:
+-                FIXME("Unhandled ace type %d\n", ace->AceType);
+-                entries[i].grfAccessMode = NOT_USED_ACCESS;
+-                continue;
+         }
++        pos++;
+     }
+ 
+-    *count = sizeinfo.AceCount;
++    *count = pos;
+     *list = entries;
+     return ERROR_SUCCESS;
+-
+-error:
+-    LocalFree(entries);
+-    return RtlNtStatusToDosError(status);
+ }
+ 
+ /******************************************************************************
+- * GetAuditedPermissionsFromAclA [ADVAPI32.@]
++ * GetExplicitEntriesFromAclA [ADVAPI32.@]
+  */
+-DWORD WINAPI GetAuditedPermissionsFromAclA( PACL pacl, PTRUSTEEA pTrustee, PACCESS_MASK pSuccessfulAuditedRights,
+-        PACCESS_MASK pFailedAuditRights)
++DWORD WINAPI GetExplicitEntriesFromAclA( PACL pacl, PULONG count, PEXPLICIT_ACCESSA *list )
+ {
+-    FIXME("%p %p %p %p\n",pacl, pTrustee, pSuccessfulAuditedRights, pFailedAuditRights);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    /* the trustees are SIDs, so there is nothing to convert */
++    return GetExplicitEntriesFromAclW( pacl, count, (EXPLICIT_ACCESSW **)list );
++}
+ 
++/* The SIDs whose entries count for a trustee: its own, and those of the groups it is known to be in. */
++static DWORD get_trustee_groups( const TRUSTEEW *trustee, MAX_SID *sid, TOKEN_GROUPS **groups )
++{
++    static SID everyone = { SID_REVISION, 1, { SECURITY_WORLD_SID_AUTHORITY }, { SECURITY_WORLD_RID } };
++    static SID authenticated = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_AUTHENTICATED_USER_RID } };
++    DWORD err, size = 0, name_len = 256, domain_len = 256;
++    WCHAR name[256], domain[256];
++    SID_AND_ATTRIBUTES *entry;
++    TOKEN_GROUPS *ret = NULL;
++    char user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++    SID_NAME_USE use;
++    HANDLE token;
++
++    if ((err = trustee_to_sid( sizeof(*sid), sid, (TRUSTEEW *)trustee ))) return err;
++
++    if (OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token ))
++    {
++        size = sizeof(user);
++        if (GetTokenInformation( token, TokenUser, user, size, &size ) && EqualSid( sid, ((TOKEN_USER *)user)->User.Sid ))
++        {
++            GetTokenInformation( token, TokenGroups, NULL, 0, &size );
++            if ((ret = malloc( size )) && !GetTokenInformation( token, TokenGroups, ret, size, &size ))
++            {
++                free( ret );
++                ret = NULL;
++            }
++        }
++        CloseHandle( token );
++    }
++    if (!ret)
++    {
++        if (!(ret = malloc( sizeof(*ret) + sizeof(*entry)))) return ERROR_NOT_ENOUGH_MEMORY;
++        entry = ret->Groups;
++        ret->GroupCount = 1;
++        entry[0].Sid = &everyone;
++        entry[0].Attributes = SE_GROUP_ENABLED;
++        if (LookupAccountSidW( NULL, sid, name, &name_len, domain, &domain_len, &use ) && use == SidTypeUser)
++        {
++            ret->GroupCount = 2;
++            entry[1].Sid = &authenticated;
++            entry[1].Attributes = SE_GROUP_ENABLED;
++        }
++    }
++    *groups = ret;
++    return ERROR_SUCCESS;
+ }
+ 
++/* a disabled group can still take rights away */
++static BOOL is_trustee_ace( const struct ace_info *info, const MAX_SID *sid, const TOKEN_GROUPS *groups )
++{
++    DWORD i, enabled = SE_GROUP_ENABLED;
++
++    if (EqualSid( info->sid, (PSID)sid )) return TRUE;
++    if (info->mode == DENY_ACCESS) enabled |= SE_GROUP_USE_FOR_DENY_ONLY;
++    for (i = 0; i < groups->GroupCount; i++)
++        if ((groups->Groups[i].Attributes & enabled) && EqualSid( info->sid, groups->Groups[i].Sid )) return TRUE;
++    return FALSE;
++}
++
++static DWORD trustee_call_A( DWORD (WINAPI *func)( ACL *, TRUSTEEW *, ACCESS_MASK *, ACCESS_MASK * ),
++                             ACL *acl, const TRUSTEEA *trustee, ACCESS_MASK *mask1, ACCESS_MASK *mask2 )
++{
++    TRUSTEEW trusteeW;
++    DWORD err;
++
++    if (!trustee) return ERROR_INVALID_PARAMETER;
++    if ((err = trustee_A_to_W( trustee, &trusteeW ))) return err;
++    err = func( acl, &trusteeW, mask1, mask2 );
++    free_trustee_name( trusteeW.TrusteeForm, trusteeW.ptstrName );
++    return err;
++}
++
++static DWORD WINAPI get_effective_rights( ACL *acl, TRUSTEEW *trustee, ACCESS_MASK *rights, ACCESS_MASK *unused )
++{
++    ACCESS_MASK allowed = 0, denied = 0;
++    TOKEN_GROUPS *groups;
++    struct ace_info info;
++    ACE_HEADER *ace;
++    MAX_SID sid;
++    DWORD i, err;
++
++    if (!trustee || !rights) return ERROR_INVALID_PARAMETER;
++    if (acl && !IsValidAcl( acl )) return ERROR_INVALID_ACL;
++    if ((err = get_trustee_groups( trustee, &sid, &groups ))) return err;
++
++    /* without a list everything is allowed */
++    if (!acl) allowed = STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL;
++    else for (i = 0; i < acl->AceCount && !RtlGetAce( acl, i, (void **)&ace ); i++)
++    {
++        if (ace->AceFlags & INHERIT_ONLY_ACE) continue;
++        get_ace_info( ace, &info );
++        /* those for one type of object say nothing about the object as a whole */
++        if ((info.mode != GRANT_ACCESS && info.mode != DENY_ACCESS) || info.objects) continue;
++        if (!is_trustee_ace( &info, &sid, groups )) continue;
++        if (info.mode == GRANT_ACCESS) allowed |= info.mask & ~denied;
++        else denied |= info.mask & ~allowed;
++    }
++    free( groups );
++    *rights = allowed;
++    return ERROR_SUCCESS;
++}
++
+ /******************************************************************************
++ * GetEffectiveRightsFromAclA [ADVAPI32.@]
++ */
++DWORD WINAPI GetEffectiveRightsFromAclA( PACL pacl, PTRUSTEEA pTrustee, PACCESS_MASK pAccessRights )
++{
++    TRACE("%p %p %p\n", pacl, pTrustee, pAccessRights);
++
++    return trustee_call_A( get_effective_rights, pacl, pTrustee, pAccessRights, NULL );
++}
++
++/******************************************************************************
++ * GetEffectiveRightsFromAclW [ADVAPI32.@]
++ */
++DWORD WINAPI GetEffectiveRightsFromAclW( PACL pacl, PTRUSTEEW pTrustee, PACCESS_MASK pAccessRights )
++{
++    TRACE("%p %p %p\n", pacl, pTrustee, pAccessRights);
++
++    return get_effective_rights( pacl, pTrustee, pAccessRights, NULL );
++}
++
++/******************************************************************************
+  * GetAuditedPermissionsFromAclW [ADVAPI32.@]
+  */
+ DWORD WINAPI GetAuditedPermissionsFromAclW( PACL pacl, PTRUSTEEW pTrustee, PACCESS_MASK pSuccessfulAuditedRights,
+         PACCESS_MASK pFailedAuditRights)
+ {
+-    FIXME("%p %p %p %p\n",pacl, pTrustee, pSuccessfulAuditedRights, pFailedAuditRights);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    ACCESS_MASK success = 0, failure = 0;
++    TOKEN_GROUPS *groups;
++    struct ace_info info;
++    ACE_HEADER *ace;
++    MAX_SID sid;
++    DWORD i, err;
+ 
++    TRACE("%p %p %p %p\n",pacl, pTrustee, pSuccessfulAuditedRights, pFailedAuditRights);
++
++    if (!pTrustee || !pSuccessfulAuditedRights || !pFailedAuditRights) return ERROR_INVALID_PARAMETER;
++    if (pacl && !IsValidAcl( pacl )) return ERROR_INVALID_ACL;
++    if ((err = get_trustee_groups( pTrustee, &sid, &groups ))) return err;
++    for (i = 0; pacl && i < pacl->AceCount && !RtlGetAce( pacl, i, (void **)&ace ); i++)
++    {
++        if (ace->AceFlags & INHERIT_ONLY_ACE) continue;
++        get_ace_info( ace, &info );
++        if ((!info.success && !info.failure) || info.objects || !is_trustee_ace( &info, &sid, groups )) continue;
++        if (info.success) success |= info.mask;
++        if (info.failure) failure |= info.mask;
++    }
++    free( groups );
++    *pSuccessfulAuditedRights = success;
++    *pFailedAuditRights = failure;
++    return ERROR_SUCCESS;
+ }
+ 
+ /******************************************************************************
++ * GetAuditedPermissionsFromAclA [ADVAPI32.@]
++ */
++DWORD WINAPI GetAuditedPermissionsFromAclA( PACL pacl, PTRUSTEEA pTrustee, PACCESS_MASK pSuccessfulAuditedRights,
++        PACCESS_MASK pFailedAuditRights)
++{
++    TRACE("%p %p %p %p\n",pacl, pTrustee, pSuccessfulAuditedRights, pFailedAuditRights);
++
++    return trustee_call_A( GetAuditedPermissionsFromAclW, pacl, pTrustee, pSuccessfulAuditedRights, pFailedAuditRights );
++}
++
++/******************************************************************************
+  * ConvertStringSecurityDescriptorToSecurityDescriptorA [ADVAPI32.@]
+  */
+ BOOL WINAPI ConvertStringSecurityDescriptorToSecurityDescriptorA(
+@@ -2910,12 +3191,17 @@ BOOL WINAPI CreateProcessWithTokenW(HANDLE token, DWOR
+         DWORD creation_flags, void *environment, LPCWSTR current_directory, STARTUPINFOW *startup_info,
+         PROCESS_INFORMATION *process_information )
+ {
+-    FIXME("%p 0x%08lx %s %s 0x%08lx %p %s %p %p - semi-stub\n", token,
++    TRACE("%p 0x%08lx %s %s 0x%08lx %p %s %p %p\n", token,
+           logon_flags, debugstr_w(application_name), debugstr_w(command_line),
+           creation_flags, environment, debugstr_w(current_directory),
+           startup_info, process_information);
+ 
+-    /* FIXME: check if handles should be inherited */
++    /* no profile is loaded, as the user's is the only one there is */
++    if (logon_flags & ~(LOGON_WITH_PROFILE | LOGON_NETCREDENTIALS_ONLY))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
+     return CreateProcessAsUserW( token, application_name, command_line, NULL, NULL, FALSE, creation_flags,
+                                  environment, current_directory, startup_info, process_information );
+ }
+@@ -2997,14 +3283,36 @@ DWORD WINAPI GetNamedSecurityInfoW( const WCHAR *name,
+             CloseHandle( handle );
+         }
+         break;
++    case SE_KERNEL_OBJECT:
++        if (!(err = get_security_kernel_object( name, access, &handle )))
++        {
++            err = GetSecurityInfo( handle, type, info, owner, group, dacl, sacl, descriptor );
++            CloseHandle( handle );
++        }
++        break;
++    case SE_PRINTER:
++        if (!(err = open_security_printer( name, access, &handle )))
++        {
++            err = GetSecurityInfo( handle, type, info, owner, group, dacl, sacl, descriptor );
++            ClosePrinter( handle );
++        }
++        break;
++    case SE_LMSHARE:
++    {
++        PSECURITY_DESCRIPTOR sd;
++        if (!(err = get_share_security( name, &sd )))
++            get_descriptor_parts( sd, owner, group, dacl, sacl, descriptor );
++        break;
++    }
++    case SE_DS_OBJECT:
++    case SE_DS_OBJECT_ALL:
++    case SE_PROVIDER_DEFINED_OBJECT:
++    case SE_WMIGUID_OBJECT:
++        WARN( "type %d not supported\n", type );
++        return ERROR_NOT_SUPPORTED;
+     default:
+-        FIXME( "Object type %d is not currently supported.\n", type );
+-        if (owner) *owner = NULL;
+-        if (group) *group = NULL;
+-        if (dacl) *dacl = NULL;
+-        if (sacl) *sacl = NULL;
+-        if (descriptor) *descriptor = NULL;
+-        return ERROR_SUCCESS;
++        WARN( "invalid type %d\n", type );
++        return ERROR_INVALID_PARAMETER;
+     }
+     return err;
+ }
+@@ -3340,9 +3648,11 @@ DWORD WINAPI SetSecurityInfo(HANDLE handle, SE_OBJECT_
+         break;
+ 
+     case SE_PRINTER:
++        err = set_printer_security( handle, &sd );
++        break;
++
+     case SE_LMSHARE:
+-        FIXME("unimplemented type %u\n", ObjectType);
+-        err = ERROR_CALL_NOT_IMPLEMENTED;
++        err = ERROR_NOT_SUPPORTED;
+         break;
+ 
+     default:
+@@ -3851,31 +4161,72 @@ BOOL WINAPI SaferiIsExecutableFileType(const WCHAR *pa
+     return FALSE;
+ }
+ 
+-/******************************************************************************
+- * LookupSecurityDescriptorPartsA   [ADVAPI32.@]
+- */
+-DWORD WINAPI LookupSecurityDescriptorPartsA(TRUSTEEA *owner, TRUSTEEA *group, ULONG *access_count,
+-                                            EXPLICIT_ACCESSA *access_list, ULONG *audit_count,
+-                                            EXPLICIT_ACCESSA *audit_list, SECURITY_DESCRIPTOR *descriptor)
++static DWORD get_sid_trustee( PSID sid, TRUSTEEW **ret )
+ {
+-    FIXME("(%p %p %p %p %p %p %p) stub\n", owner, group, access_count,
+-          access_list, audit_count, audit_list, descriptor);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    DWORD len = sid ? GetLengthSid( sid ) : 0;
++
++    if (!(*ret = LocalAlloc( LMEM_ZEROINIT, sizeof(**ret) + len ))) return ERROR_NOT_ENOUGH_MEMORY;
++    (*ret)->TrusteeForm = TRUSTEE_IS_SID;
++    if (!sid) return ERROR_SUCCESS;
++    (*ret)->ptstrName = (WCHAR *)(*ret + 1);
++    CopySid( len, (*ret)->ptstrName, sid );
++    return ERROR_SUCCESS;
+ }
+ 
+ /******************************************************************************
+  * LookupSecurityDescriptorPartsW   [ADVAPI32.@]
+  */
+-DWORD WINAPI LookupSecurityDescriptorPartsW(TRUSTEEW *owner, TRUSTEEW *group, ULONG *access_count,
+-                                            EXPLICIT_ACCESSW *access_list, ULONG *audit_count,
+-                                            EXPLICIT_ACCESSW *audit_list, SECURITY_DESCRIPTOR *descriptor)
++DWORD WINAPI LookupSecurityDescriptorPartsW( TRUSTEEW **owner, TRUSTEEW **group, ULONG *access_count,
++                                             EXPLICIT_ACCESSW **access_list, ULONG *audit_count,
++                                             EXPLICIT_ACCESSW **audit_list, PSECURITY_DESCRIPTOR descriptor )
+ {
+-    FIXME("(%p %p %p %p %p %p %p) stub\n", owner, group, access_count,
+-          access_list, audit_count, audit_list, descriptor);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    PSID owner_sid = NULL, group_sid = NULL;
++    ACL *dacl = NULL, *sacl = NULL;
++    BOOL present, defaulted;
++    DWORD err = ERROR_SUCCESS;
++
++    TRACE( "%p %p %p %p %p %p %p\n", owner, group, access_count, access_list, audit_count, audit_list, descriptor );
++
++    if (!access_count != !access_list || !audit_count != !audit_list) return ERROR_INVALID_PARAMETER;
++    if (!IsValidSecurityDescriptor( descriptor )) return ERROR_INVALID_SECURITY_DESCR;
++    if (owner) *owner = NULL;
++    if (group) *group = NULL;
++    if (access_list) *access_list = NULL;
++    if (audit_list) *audit_list = NULL;
++    if (access_count) *access_count = 0;
++    if (audit_count) *audit_count = 0;
++    GetSecurityDescriptorOwner( descriptor, &owner_sid, &defaulted );
++    GetSecurityDescriptorGroup( descriptor, &group_sid, &defaulted );
++    GetSecurityDescriptorDacl( descriptor, &present, &dacl, &defaulted );
++    GetSecurityDescriptorSacl( descriptor, &present, &sacl, &defaulted );
++
++    /* the lists are given out in the trustees' form of a SID, for either character set */
++    if (owner) err = get_sid_trustee( owner_sid, owner );
++    if (!err && group) err = get_sid_trustee( group_sid, group );
++    if (!err && access_list && dacl) err = GetExplicitEntriesFromAclW( dacl, access_count, access_list );
++    if (!err && audit_list && sacl) err = GetExplicitEntriesFromAclW( sacl, audit_count, audit_list );
++    if (err)
++    {
++        if (owner) LocalFree( *owner );
++        if (group) LocalFree( *group );
++        if (access_list) LocalFree( *access_list );
++    }
++    return err;
+ }
+ 
+ /******************************************************************************
++ * LookupSecurityDescriptorPartsA   [ADVAPI32.@]
++ */
++DWORD WINAPI LookupSecurityDescriptorPartsA( TRUSTEEA **owner, TRUSTEEA **group, ULONG *access_count,
++                                             EXPLICIT_ACCESSA **access_list, ULONG *audit_count,
++                                             EXPLICIT_ACCESSA **audit_list, PSECURITY_DESCRIPTOR descriptor )
++{
++    return LookupSecurityDescriptorPartsW( (TRUSTEEW **)owner, (TRUSTEEW **)group, access_count,
++                                           (EXPLICIT_ACCESSW **)access_list, audit_count,
++                                           (EXPLICIT_ACCESSW **)audit_list, descriptor );
++}
++
++/******************************************************************************
+  * AddConditionalAce [ADVAPI32.@]
+  */
+ BOOL WINAPI AddConditionalAce(PACL acl, DWORD ace_revision, DWORD ace_flags, UCHAR ace_type,
+diff --git a/include/lmshare.h b/include/lmshare.h
+--- a/include/lmshare.h
++++ b/include/lmshare.h
+@@ -58,6 +58,12 @@ typedef struct _SHARE_INFO_502 {
+     PSECURITY_DESCRIPTOR shi502_security_descriptor;
+ } SHARE_INFO_502, *PSHARE_INFO_502, *LPSHARE_INFO_502;
+ 
++typedef struct _SHARE_INFO_1501
++{
++    DWORD shi1501_reserved;
++    PSECURITY_DESCRIPTOR shi1501_security_descriptor;
++} SHARE_INFO_1501, *PSHARE_INFO_1501, *LPSHARE_INFO_1501;
++
+ NET_API_STATUS WINAPI NetShareAdd(LMSTR,DWORD,LPBYTE,LPDWORD);
+ NET_API_STATUS WINAPI NetShareCheck(LMSTR,LMSTR,LPDWORD);
+ NET_API_STATUS WINAPI NetShareDel(LMSTR,LMSTR,DWORD);

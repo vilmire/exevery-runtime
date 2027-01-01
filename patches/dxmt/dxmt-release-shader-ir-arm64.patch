@@ -1,0 +1,256 @@
+Release a shader's parsed IR once no translation needs it.
+
+DXMT kept the parsed form of every shader for as long as the shader lived. In a
+program with thousands of large shaders that is gigabytes of memory. The IR
+(SM50ShaderInternal) is now freed after translation, and a copy of the DXBC is
+kept to parse again when the shader cache misses. d3d11.releaseShaderIR (on by
+default) controls it.
+
+Ported from NerRobDog/dxmt, commits ad95248..68f423f.
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index 519a87c..ee59646 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -1,5 +1,6 @@
+ #include "d3d11_pipeline_cache.hpp"
+ #include "airconv_public.h"
++#include "config/config.hpp"
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+ #include "d3d11_pipeline.hpp"
+@@ -65,6 +66,9 @@ template <> struct task_trait<ThreadpoolWork *> {
+   void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
+ };
+ 
++static std::atomic<uint64_t> g_ir_released_total{0};
++static std::atomic<uint64_t> g_dxbc_retained_total{0};
++
+ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   class CachedSM50Shader final : public Shader {
+@@ -75,6 +79,15 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+ 
++    /* IR lifetime management (d3d11.releaseShaderIR): a copy of the DXBC
++     * blob outlives the parsed IR so that the IR can be rematerialized on
++     * a late cache miss. Guarded by ir_mutex_. */
++    void *dxbc_ = nullptr;
++    size_t dxbc_length_ = 0;
++    dxmt::mutex ir_mutex_;
++    uint32_t ir_pending_ = 0;
++    bool ir_released_ = false;
++
+   public:
+     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred,
+                      const Sha1Digest &hash, MTL_SHADER_REFLECTION &reflection)
+@@ -99,6 +112,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+           free(arguments_info_buffer);
+         shader = nullptr;
+       }
++      if (dxbc_) {
++        free(dxbc_);
++        dxbc_ = nullptr;
++      }
+     };
+ 
+     CachedSM50Shader(CachedSM50Shader &&moved) = delete;
+@@ -126,6 +143,59 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     }
+     virtual const Sha1Digest &sha1() { return sha1_; };
+ 
++    void store_dxbc(const void *pBytecode, size_t BytecodeLength) {
++      dxbc_ = malloc(BytecodeLength);
++      dxbc_length_ = BytecodeLength;
++      memcpy(dxbc_, pBytecode, BytecodeLength);
++      g_dxbc_retained_total += BytecodeLength;
++    }
++
++    virtual void ir_use_begin() final {
++      std::lock_guard<dxmt::mutex> lock(ir_mutex_);
++      ir_pending_++;
++    }
++    virtual void ir_ensure() final {
++      std::lock_guard<dxmt::mutex> lock(ir_mutex_);
++      if (ir_released_) {
++        sm50_shader_t sm50 = nullptr;
++        MTL_SHADER_REFLECTION reflection;
++        sm50_error_t err = nullptr;
++        if (SM50Initialize(dxbc_, dxbc_length_, &sm50, &reflection, &err)) {
++          ERR("Failed to rematerialize shader IR: ",
++              SM50GetErrorMessageString(err));
++          SM50FreeError(err);
++          return; /* handle()==nullptr -> variant compile fails gracefully */
++        }
++        shader = sm50;
++        ir_released_ = false;
++      }
++    }
++    /* Release immediately when no compile task is in flight; used right
++     * after creation so shaders that never get a variant request do not
++     * retain their IR. */
++    void ir_release_if_idle() {
++      std::lock_guard<dxmt::mutex> lock(ir_mutex_);
++      if (ir_pending_ == 0 && dxbc_ && shader) {
++        SM50Destroy(shader);
++        shader = nullptr;
++        ir_released_ = true;
++        uint64_t n = ++g_ir_released_total;
++        if ((n & 0xfff) == 0)
++          WARN("shader IR released: ", n, " shaders; DXBC retained: ",
++               g_dxbc_retained_total.load() >> 20, " MB");
++      }
++    }
++    virtual void ir_use_end() final {
++      std::lock_guard<dxmt::mutex> lock(ir_mutex_);
++      ir_pending_--;
++      if (ir_pending_ == 0 && cache->release_ir_ && dxbc_ && shader) {
++        SM50Destroy(shader);
++        shader = nullptr;
++        ir_released_ = true;
++        ++g_ir_released_total;
++      }
++    }
++
+ #ifdef DXMT_DEBUG
+     void *bytecode;
+     size_t bytecode_length;
+@@ -190,6 +260,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   ShaderCache& scache_;
+ 
++  bool release_ir_ =
++      Config::getInstance().getOption<bool>("d3d11.releaseShaderIR", true);
++
+   task_scheduler<ThreadpoolWork *> scheduler_;
+ 
+   MTLD3D11Device *device;
+@@ -247,6 +320,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       shader->bytecode_length = BytecodeLength;
+       memcpy(shader->bytecode, pBytecode, BytecodeLength);
+ #endif
++      if (release_ir_) {
++        shader->store_dxbc(pBytecode, BytecodeLength);
++        shader->ir_release_if_idle();
++      }
+       return shaders_.emplace(sha1, std::move(shader)).first->second.get();
+     }
+   }
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 1c5a8db..4e52f43 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -29,13 +29,19 @@ template <typename Proc>
+ class GeneralShaderCompileTask : public CompiledShader {
+ public:
+   GeneralShaderCompileTask(MTLD3D11Device *pDevice, ManagedShader shader,
+-                           Proc &&proc, std::string func_name, const Sha1Digest& variant_digest)
++                           Proc &&proc, std::string func_name, const Sha1Digest& variant_digest,
++                           std::vector<ManagedShader> extra_ir_holders = {})
+       : CompiledShader(), proc(std::forward<Proc>(proc)), func_name(func_name), device_(pDevice),
+         shader_(shader), variant_digest_(variant_digest) {
+     sm50_common.type = SM50_SHADER_COMMON;
+     sm50_common.metal_version = (SM50_SHADER_METAL_VERSION)pDevice->GetDXMTDevice().metalVersion();
+     sm50_common.flags = getGlobalShaderFlag();
+     sm50_common.next = nullptr;
++    ir_holders_.push_back(shader_);
++    for (auto &s : extra_ir_holders)
++      ir_holders_.push_back(s);
++    for (auto &s : ir_holders_)
++      s->ir_use_begin();
+   }
+ 
+   ~GeneralShaderCompileTask() {}
+@@ -50,6 +56,14 @@ public:
+ 
+   ThreadpoolWork *
+   RunThreadpoolWork() {
++    /* Covers every exit path: cache hit, successful compile, compile error. */
++    struct IrUseGuard {
++      std::vector<ManagedShader> &holders;
++      ~IrUseGuard() {
++        for (auto &s : holders)
++          s->ir_use_end();
++      }
++    } ir_guard{ir_holders_};
+     auto pool = WMT::MakeAutoreleasePool();
+     WMT::Reference<WMT::Error> err;
+     WMT::Reference<WMT::DispatchData> lib_data = shader_->find_cached_variant(variant_digest_);
+@@ -74,6 +88,8 @@ public:
+     }
+ 
+     if (!lib_data) {
++      for (auto &s : ir_holders_)
++        s->ir_ensure();
+       SM50_COMPILED_BITCODE bitcode;
+       sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
+ 
+@@ -117,6 +133,7 @@ private:
+   Sha1Digest variant_digest_;
+   std::atomic_bool ready_;
+   WMT::Reference<WMT::Function> function_;
++  std::vector<ManagedShader> ir_holders_;
+ };
+ 
+ template <>
+@@ -276,7 +293,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     return compile_result;
+   };
+   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
+-      pDevice, shader, std::move(proc), func_name, variant_digest);
++      pDevice, shader, std::move(proc), func_name, variant_digest,
++      std::vector<ManagedShader>{variant.vertex_shader_handle});
+ }
+ 
+ template <>
+@@ -315,7 +333,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     return compile_result;
+   };
+   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
+-      pDevice, shader, std::move(proc), func_name, variant_digest);
++      pDevice, shader, std::move(proc), func_name, variant_digest,
++      std::vector<ManagedShader>{variant.hull_shader_handle});
+ }
+ 
+ template <>
+@@ -429,7 +448,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     return compile_result;
+   };
+   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
+-      pDevice, shader, std::move(proc), func_name, variant_digest);
++      pDevice, shader, std::move(proc), func_name, variant_digest,
++      std::vector<ManagedShader>{variant.geometry_shader_handle});
+ }
+ 
+ template <>
+@@ -480,7 +500,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     return compile_result;
+   };
+   return std::make_unique<GeneralShaderCompileTask<decltype(proc)>>(
+-      pDevice, shader, std::move(proc), func_name, variant_digest);
++      pDevice, shader, std::move(proc), func_name, variant_digest,
++      std::vector<ManagedShader>{variant.vertex_shader_handle});
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index 7ba3736..ec59e88 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -232,6 +232,14 @@ public:
+   virtual const Sha1Digest& sha1() = 0;
+   virtual void dump() = 0;
+ 
++  /* IR lifetime management: a compile task that may call handle() of this
++   * shader brackets its use with begin/end; ir_ensure() materializes the IR
++   * (allowed only between begin and end) right before handle() is actually
++   * needed, i.e. on a shader-cache miss. Default: no-op. */
++  virtual void ir_use_begin() {}
++  virtual void ir_use_end() {}
++  virtual void ir_ensure() {}
++
+   virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;
+   virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
+ };

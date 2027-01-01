@@ -1,0 +1,267 @@
+ntoskrnl: Map an attached process's memory when a driver touches it.
+
+Between KeStackAttachProcess and KeUnstackDetachProcess a driver reaches the
+process's memory at its own addresses. The first access to a page now maps that
+page into the driver host at the same address. The mapping is dropped when no
+thread is attached to the process any more.
+
+diff --git a/dlls/ntoskrnl.exe/instr.c b/dlls/ntoskrnl.exe/instr.c
+index 0ea4346..021156b 100644
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -670,6 +670,7 @@ static BYTE *INSTR_GetOperandAddr( CONTEXT *context, BYTE *instr, int addl_instr
+ 
+ /* Windows' system call entry points, as LSTAR and CSTAR name them (ext_ke.c) */
+ extern void KiSystemCall64(void);
++extern BOOL alias_attached_fault( const void *addr );
+ extern void KiSystemCall32(void);
+ 
+ 
+@@ -1531,6 +1532,12 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
+         record = &priv;
+     }
+ 
++    /* an address of the process the thread is attached to: map it and retry */
++    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
++        record->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT &&
++        alias_attached_fault( (const void *)record->ExceptionInformation[1] ))
++        return EXCEPTION_CONTINUE_EXECUTION;
++
+     if (record->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION ||
+         (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+          record->ExceptionInformation[0] == EXCEPTION_READ_FAULT))
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index bbbee0e..be70dcb 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1574,8 +1574,11 @@ static HANDLE real_process_id( PEPROCESS process )
+ C_ASSERT( offsetof(TEB, ReservedForDebuggerInstrumentation[15]) == 0x188 );
+ #endif
+ 
++void note_context_change( PEPROCESS to );
++
+ static void set_current_kthread( struct _KTHREAD *thread )
+ {
++    if (thread) note_context_change( thread->process );
+     NtCurrentTeb()->Instrumentation[1] = thread;
+ #ifdef __x86_64__
+     NtCurrentTeb()->ReservedForDebuggerInstrumentation[15] = thread;
+@@ -8014,6 +8017,8 @@ static PEPROCESS context_process(void)
+     return process;
+ }
+ 
++void note_attach_change( PEPROCESS from, PEPROCESS to );
++
+ static void set_attached_process( PEPROCESS process )
+ {
+     DWORD error = GetLastError();
+@@ -8023,6 +8028,7 @@ static void set_attached_process( PEPROCESS process )
+         ERR( "no TLS slot for attached processes\n" );
+         return;
+     }
++    note_attach_change( TlsGetValue( attach_tls ), process );
+     TlsSetValue( attach_tls, process );
+     SetLastError( error );
+ }
+@@ -8066,6 +8072,7 @@ struct context_alias
+     HANDLE      pid;
+     char       *base;
+     SIZE_T      size;
++    BOOL        on_demand;   /* mapped when an attached thread first touched it */
+ };
+ 
+ static struct list context_aliases = LIST_INIT( context_aliases );
+@@ -8144,6 +8151,7 @@ static NTSTATUS alias_new_range( HANDLE handle, PEPROCESS process, void *base, S
+     alias->pid  = real_process_id( process );
+     alias->base = base;
+     alias->size = size;
++    alias->on_demand = FALSE;
+     EnterCriticalSection( &context_alias_cs );
+     list_add_tail( &context_aliases, &alias->entry );
+     LeaveCriticalSection( &context_alias_cs );
+@@ -8189,6 +8197,142 @@ static void release_alias( PEPROCESS process, const void *addr )
+     free( alias );
+ }
+ 
++/* Attached threads per process, so an on-demand alias is dropped only when no
++ * thread is attached to its process any more. */
++struct attach_count
++{
++    struct list entry;
++    HANDLE      pid;
++    LONG        count;
++};
++static struct list attach_counts = LIST_INIT( attach_counts );
++
++static struct attach_count *find_attach_count( HANDLE pid )
++{
++    struct attach_count *ac;
++    LIST_FOR_EACH_ENTRY( ac, &attach_counts, struct attach_count, entry )
++        if (ac->pid == pid) return ac;
++    return NULL;
++}
++
++/* On-demand aliases of processes other than pid that no thread is attached
++ * to, moved to the list; context_alias_cs is held. */
++static void take_foreign_aliases( HANDLE pid, struct list *dropped )
++{
++    struct context_alias *alias, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( alias, next, &context_aliases, struct context_alias, entry )
++    {
++        if (!alias->on_demand || alias->pid == pid || find_attach_count( alias->pid )) continue;
++        list_remove( &alias->entry );
++        list_add_tail( dropped, &alias->entry );
++    }
++}
++
++static void free_aliases( struct list *dropped )
++{
++    struct context_alias *alias, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( alias, next, dropped, struct context_alias, entry )
++    {
++        void *base = alias->base;
++        SIZE_T size = 0;
++        list_remove( &alias->entry );
++        NtFreeVirtualMemory( NtCurrentProcess(), &base, &size, MEM_RELEASE );
++        free( alias );
++    }
++}
++
++/* A thread changed the process it is attached to. On Windows it would now
++ * see the new process's pages through a new page table; here the new
++ * process's pages are mapped on first touch, so pages another process lent
++ * on demand, which no thread is attached to any more, are dropped. */
++void note_attach_change( PEPROCESS from, PEPROCESS to )
++{
++    struct attach_count *ac;
++    struct list dropped = LIST_INIT( dropped );
++
++    EnterCriticalSection( &context_alias_cs );
++    if (from && from != PsInitialSystemProcess && (ac = find_attach_count( real_process_id( from ) )) && !--ac->count)
++    {
++        list_remove( &ac->entry );
++        free( ac );
++    }
++    if (to && to != PsInitialSystemProcess)
++    {
++        HANDLE pid = real_process_id( to );
++        if ((ac = find_attach_count( pid ))) ac->count++;
++        else if ((ac = malloc( sizeof(*ac) )))
++        {
++            ac->pid = pid;
++            ac->count = 1;
++            list_add_tail( &attach_counts, &ac->entry );
++        }
++        take_foreign_aliases( pid, &dropped );
++    }
++    LeaveCriticalSection( &context_alias_cs );
++    free_aliases( &dropped );
++}
++
++/* A thread now runs a request of a process (set_current_kthread). Its
++ * accesses must see that process's pages, not another's lent on demand. */
++void note_context_change( PEPROCESS to )
++{
++    struct list dropped = LIST_INIT( dropped );
++
++    if (!to || to == PsInitialSystemProcess || list_empty( &context_aliases )) return;
++    EnterCriticalSection( &context_alias_cs );
++    take_foreign_aliases( real_process_id( to ), &dropped );
++    LeaveCriticalSection( &context_alias_cs );
++    free_aliases( &dropped );
++}
++
++/* A thread running in a process's context (attached to it, or dispatching
++ * its request) touched an address the driver host has nothing at. On
++ * Windows that address belongs to that process: map the process's
++ * allocation there and let the access run again. */
++BOOL alias_attached_fault( const void *addr )
++{
++    PEPROCESS process = context_process();
++    MEMORY_BASIC_INFORMATION host, info;
++    struct context_alias *alias;
++    char *base, *end;
++    HANDLE handle;
++    NTSTATUS status;
++
++    if (!process || process == PsInitialSystemProcess) return FALSE;
++    if (NtQueryVirtualMemory( GetCurrentProcess(), (void *)addr, MemoryBasicInformation, &host, sizeof(host), NULL ) ||
++        host.State != MEM_FREE)
++        return FALSE;
++    if (!(handle = context_handle( process ))) return FALSE;
++
++    status = STATUS_INVALID_ADDRESS;
++    if (!NtQueryVirtualMemory( handle, (void *)addr, MemoryBasicInformation, &info, sizeof(info), NULL ) &&
++        info.State != MEM_FREE)
++    {
++        /* the whole allocation, as far as the host has it free */
++        base = info.AllocationBase;
++        end = base;
++        while (!NtQueryVirtualMemory( handle, end, MemoryBasicInformation, &info, sizeof(info), NULL ) &&
++               info.State != MEM_FREE && info.AllocationBase == base)
++            end = (char *)info.BaseAddress + info.RegionSize;
++        if (!NtQueryVirtualMemory( GetCurrentProcess(), base, MemoryBasicInformation, &host, sizeof(host), NULL ) &&
++            host.State == MEM_FREE && (char *)host.BaseAddress + host.RegionSize >= end)
++        {
++            EnterCriticalSection( &context_alias_cs );
++            if (!(status = alias_new_range( handle, process, base, end - base, FALSE )) &&
++                (alias = find_alias( process, base )))
++                alias->on_demand = TRUE;
++            LeaveCriticalSection( &context_alias_cs );
++        }
++        else status = STATUS_CONFLICTING_ADDRESSES;
++        if (status) WARN( "could not map %p-%p of process %p: %#lx\n", base, end, PsGetProcessId( process ), status );
++        else TRACE( "mapped %p-%p of process %p on access to %p\n", base, end, PsGetProcessId( process ), addr );
++    }
++    NtClose( handle );
++    return !status;
++}
++
+ /* A range in the attach window that is free in the driver host, reserved
+  * there for the caller. */
+ static NTSTATUS reserve_window_range( void **base, SIZE_T size )
+@@ -8531,6 +8675,21 @@ ULONG get_host_pci_devices( struct pci_host_device *devices, ULONG capacity )
+ /*****************************************************
+  *           DllMain
+  */
++#if defined(__aarch64__) && !defined(__arm64ec__)
++/* ARM64 has no instructions to emulate (instr.c is x86's), but an attached
++ * thread's access to its process's memory is mapped and retried as there. */
++static LONG CALLBACK alias_fault_handler( EXCEPTION_POINTERS *ptrs )
++{
++    EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
++
++    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
++        record->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT &&
++        alias_attached_fault( (const void *)record->ExceptionInformation[1] ))
++        return EXCEPTION_CONTINUE_EXECUTION;
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++#endif
++
+ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+ {
+     static void *handler;
+@@ -8541,6 +8700,8 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+     case DLL_PROCESS_ATTACH:
+ #if defined(__i386__) || defined(__x86_64__)
+         handler = RtlAddVectoredExceptionHandler( TRUE, vectored_handler );
++#elif defined(__aarch64__)
++        handler = RtlAddVectoredExceptionHandler( TRUE, alias_fault_handler );
+ #endif
+         KeQueryTickCount( &count );  /* initialize the global KeTickCount */
+         NtBuildNumber = 0xf0000000 | (NtCurrentTeb()->Peb->OSBuildNumber & 0xffff);
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index df45ac0..57c7f2b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -123,6 +123,7 @@ struct _ETHREAD
+ 
+ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG ref );
+ void sync_process_layout( PEPROCESS process );
++BOOL alias_attached_fault( const void *addr );
+ void activate_process( PEPROCESS process );
+ DWORD WINAPI activate_running_processes( void *arg );
+ void deactivate_process( PEPROCESS process );

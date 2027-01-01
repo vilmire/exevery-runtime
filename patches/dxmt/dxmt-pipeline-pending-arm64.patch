@@ -1,0 +1,107 @@
+Index pending pipeline records under the queue lock.
+
+Limit duplicate checks to one bucket and keep the full key and record
+kind comparison. Draining and retrying use the same fixed ring slots.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/src/winemetal/unix/pipeline_cache.c
++++ b/src/winemetal/unix/pipeline_cache.c
+@@ -138,7 +138,32 @@
+   return end && !*end ? (unsigned)MIN(parsed, maximum) : fallback;
+ }
+
+-typedef struct { NSString *key; NSData *data; double cost_us, retryAt; BOOL library; unsigned retries; } CacheRecord;
++typedef struct {
++  NSString *key;
++  NSData *data;
++  double cost_us, retryAt;
++  BOOL library;
++  uint16_t bucket;
++  unsigned retries;
++} CacheRecord;
++
++// Each bucket follows ring order. Draining the oldest record therefore
++// removes the first link in its bucket, even after wraparound or retry.
++// Links are one-based, with zero for the empty list.
++typedef struct { uint16_t first[QueueCapacity], last[QueueCapacity], next[QueueCapacity]; } PendingIndex;
++
++_Static_assert(QueueCapacity <= UINT16_MAX, "pending queue links must fit");
++
++static void appendPending(PendingIndex *index, CacheRecord *records, unsigned slot, CacheRecord record) {
++  records[slot] = record;
++  unsigned bucket = record.bucket;
++  unsigned last = index->last[bucket];
++  if (last) index->next[last - 1] = slot + 1;
++  else index->first[bucket] = slot + 1;
++  index->next[slot] = 0;
++  index->last[bucket] = slot + 1;
++}
++
+ typedef struct { atomic_uint state; CacheRecord record; } OverflowRecord;
+ typedef struct { char key[65]; double cost_us, start_us, end_us, observed_us; long long unix_ms, unix_us;
+   BOOL created, known_at_launch; unsigned lookup_reason, archive_result; } RuntimeRecord;
+@@ -187,6 +212,7 @@
+   // The recipe prewarm is restoring right now (under _lock); empty when none.
+   char _prewarmKey[65];
+   CacheRecord _records[QueueCapacity];
++  PendingIndex _pending;
+   unsigned _head, _count, _retiringCount;
+   uint64_t _queuedBytes;
+   CacheRecord _inflight;
+@@ -923,6 +949,7 @@
+   if (atomic_load_explicit(&_startupDone, memory_order_acquire) && !_writeOwner) {
+     atomic_fetch_add(&_readonlyRejects, 1); return NO;
+   }
++  unsigned bucket = key.hash % QueueCapacity;
+   if (!os_unfair_lock_trylock(&_recordLock)) {
+     atomic_fetch_add(&_queueContention, 1); return NO;
+   }
+@@ -936,10 +963,8 @@
+     if (_inflight.data && _inflight.library == library && [_inflight.key isEqualToString:key]) {
+       atomic_fetch_add(&_duplicates, 1); return YES;
+     }
+-    // The bounded scan covers pending records only; no disk, JSON or Metal work
+-    // takes place under this lock. State lookup has an entirely separate lock.
+-    for (unsigned i = 0; i < _count; ++i) {
+-      CacheRecord *pending = &_records[(_head + i) % QueueCapacity];
++    for (unsigned link = _pending.first[bucket]; link; link = _pending.next[link - 1]) {
++      CacheRecord *pending = &_records[link - 1];
+       if (pending->library == library && [pending->key isEqualToString:key]) {
+         pending->cost_us = MAX(pending->cost_us, cost);
+         atomic_fetch_add(&_duplicates, 1); return YES;
+@@ -951,10 +976,10 @@
+     if (_queuedBytes > QueueByteLimit - data.length) {
+       atomic_fetch_add(&_queueBytesFull, 1); return NO;
+     }
+-    CacheRecord record = {.cost_us = cost, .library = library};
++    CacheRecord record = {.cost_us = cost, .library = library, .bucket = bucket};
+     @try { record.key = [key retain]; record.data = [data retain]; }
+     @catch (NSException *exception) { [record.key release]; [record.data release]; @throw; }
+-    _records[(_head + _count) % QueueCapacity] = record;
++    appendPending(&_pending, _records, (_head + _count) % QueueCapacity, record);
+     _queuedBytes += data.length; ++_count;
+     _queueHighWater = MAX(_queueHighWater, _count + (_inflight.data != nil) + _retiringCount);
+     _byteHighWater = MAX(_byteHighWater, _queuedBytes);
+@@ -1050,8 +1075,10 @@
+       } @catch (NSException *exception) { /* Disk success remains valid if memoization fails. */ }
+       retry = retry && !atomic_load(&globallyStopped);
+       if (overflow < 0) {
+-        if (retry) { _records[(_head + _count) % QueueCapacity] = record; ++_count; }
+-        else ++_retiringCount;
++        if (retry) {
++          appendPending(&_pending, _records, (_head + _count) % QueueCapacity, record);
++          ++_count;
++        } else ++_retiringCount;
+         _inflight = (CacheRecord){0};
+       }
+       os_unfair_lock_unlock(&_recordLock);
+@@ -1090,6 +1117,8 @@
+     os_unfair_lock_lock(&_recordLock);
+     if (_count) {
+       record = _records[_head]; _records[_head] = (CacheRecord){0};
++      _pending.first[record.bucket] = _pending.next[_head];
++      if (!_pending.first[record.bucket]) _pending.last[record.bucket] = 0;
+       _head = (_head + 1) % QueueCapacity; --_count; _inflight = record;
+     }
+     os_unfair_lock_unlock(&_recordLock);

@@ -1,0 +1,438 @@
+Cache shader reflections, and key pipeline recipes by a binary hash.
+
+The disk cache keeps each shader's reflection with its translation, so creating
+a cached pipeline no longer reflects the shader. A recipe's key is the SHA-256
+of a fixed-order binary form of its fields, not of its sorted JSON, which is
+made only to store a new recipe. The shader cache database is read through
+mmap.
+
+The cache identity is dxmt-render-cache-v2, so older recipes stay in a folder
+of their own. exevery-dxmt-pipeline, part of the Exevery app, names the folder
+by the same identity and has to change with it.
+
+Unix call 148 is DispatchData_copyBytes. dxgi.dll, winemetal.dll and
+winemetal.so must come from the same tree.
+
+diff --git a/src/d3d12/d3d12_shader_cache.cpp b/src/d3d12/d3d12_shader_cache.cpp
+index d1ad0de..3ce3ef1 100644
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -24,9 +24,10 @@
+  *    every translation input and the function name, with the shader's
+  *    reflection (which depends on the bytecode only) beside it;
+  *  - DXMT's shader cache on disk (shaders_<metal version>.db, the one D3D11
+- *    uses), keyed the same way, which holds the translated bitcode. A disk hit
+- *    still parses the bytecode for its reflection, which the cache cannot give
+- *    back, but skips the translation.
++ *    uses), keyed the same way, which holds the translated bitcode, and the
++ *    shader's reflection under a key of its own (bytecode and translator), so
++ *    a disk hit parses nothing: parsing DXIL bitcode for the reflection alone
++ *    cost about as much as the rest of a warm pipeline creation.
+  */
+ 
+ #include "Metal.hpp"
+@@ -124,18 +125,70 @@ struct DiskKey {
+   Sha1Digest key;
+ };
+ 
++/* A reflection on disk: its own tag, keyed by the bytecode and the translator
++ * (which produces it), checked by size when read. */
++struct ReflectionDiskKey {
++  char tag[16] = "dxmt-d3d12-rf1";
++  Sha1Digest key;
++};
++
++ReflectionDiskKey
++reflection_disk_key(const Sha1Digest &bytecode) {
++  uint32_t version = AIRCONV_VERSION;
++  uint32_t size = sizeof(MTL_SHADER_REFLECTION);
++  static constexpr char kTranslator[] = DXMT_AIRCONV_TREE_HASH;
++  Sha1HashState h;
++  h.update(version);
++  h.update(size);
++  h.update(kTranslator, sizeof(kTranslator) - 1);
++  h.update(bytecode);
++  ReflectionDiskKey key;
++  key.key = h.final();
++  return key;
++}
++
++/* The table, then disk; a disk hit is remembered in the table. */
++bool
++load_reflection(const Sha1Digest &bytecode, MTL_SHADER_REFLECTION &out) {
++  if (table().find_reflection(bytecode, out))
++    return true;
++  auto &disk = ShaderCache::getInstance(WMTMetal310);
++  auto reader = disk.getReader();
++  if (!reader)
++    return false;
++  auto data = reader->get(reflection_disk_key(bytecode));
++  if (!data)
++    return false;
++  MTL_SHADER_REFLECTION reflection;
++  if (data.copyBytes(&reflection, sizeof(reflection)) != sizeof(reflection))
++    return false;
++  table().insert_reflection(bytecode, reflection);
++  out = reflection;
++  return true;
++}
++
++void
++store_reflection(const Sha1Digest &bytecode, const MTL_SHADER_REFLECTION &reflection) {
++  auto &disk = ShaderCache::getInstance(WMTMetal310);
++  if (auto writer = disk.getWriter()) {
++    auto key = reflection_disk_key(bytecode);
++    writer->set(key, WMT::MakeDispatchData(const_cast<MTL_SHADER_REFLECTION *>(&reflection), sizeof(reflection)));
++  }
++}
++
+ } // namespace
+ 
+ HRESULT
+ MTLD3D12PipelineState::ReflectShaderCached(D3D12_SHADER_BYTECODE Bytecode, MTL_SHADER_REFLECTION *pRefl) {
+   Sha1Digest bytecode_digest = Sha1HashState::compute(Bytecode.pShaderBytecode, Bytecode.BytecodeLength);
+-  if (table().find_reflection(bytecode_digest, *pRefl))
++  if (load_reflection(bytecode_digest, *pRefl))
+     return S_OK;
+   SM50Shader shader;
+   HRESULT hr = InitializeShader(Bytecode, &shader, pRefl);
+   if (FAILED(hr))
+     return hr;
+   table().insert_reflection(bytecode_digest, *pRefl);
++  store_reflection(bytecode_digest, *pRefl);
+   return S_OK;
+ }
+ 
+@@ -173,15 +226,18 @@ MTLD3D12PipelineState::CompileShaderCached(
+     cached = reader->get(disk_key);
+ 
+   SM50Shader shader;
+-  bool have_reflection = table().find_reflection(bytecode_digest, entry.reflection);
++  bool have_reflection = false;
+ 
+   if (cached) {
++    have_reflection = load_reflection(bytecode_digest, entry.reflection);
+     if (!have_reflection) {
+       /* Parse only: the reflection; the translation comes from disk. */
+       if (FAILED(InitializeShader(Bytecode, &shader, &entry.reflection)))
+         cached = {};
+-      else
++      else {
+         have_reflection = true;
++        store_reflection(bytecode_digest, entry.reflection);
++      }
+     }
+     if (cached) {
+       auto library = Device.newLibrary(cached, err);
+@@ -218,6 +274,8 @@ MTLD3D12PipelineState::CompileShaderCached(
+     }
+     if (auto writer = disk.getWriter())
+       writer->set(disk_key, data);
++    if (!have_reflection)
++      store_reflection(bytecode_digest, entry.reflection);
+   }
+ 
+   table().insert(key, bytecode_digest, entry);
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index aaa7761..89ec72c 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -171,6 +171,11 @@ public:
+ 
+ class DispatchData : public Object {
+ public:
++  /* Copies up to length bytes into dst; returns the total size. */
++  uint64_t
++  copyBytes(void *dst, uint64_t length) {
++    return DispatchData_copyBytes(handle, dst, length);
++  }
+ };
+ 
+ class Event : public Object {
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index 1b9134e..c996b6f 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -57,6 +57,11 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+       return nil;
+     }
+ 
++    /* Read pages straight from a mapping instead of copying each one in with
++     * pread: a shader lookup walks the overflow pages of its value, which
++     * was most of a lookup's cost. Best effort; SQLite falls back to reads. */
++    sqlite3_exec(_db, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
++
+     NSString *sqlGet = [NSString stringWithFormat:@"SELECT value FROM %@ WHERE key = ?;", tableName];
+     if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+       NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(_db));
+diff --git a/src/winemetal/unix/pipeline_cache.c b/src/winemetal/unix/pipeline_cache.c
+index a340e76..5c1271b 100644
+--- a/src/winemetal/unix/pipeline_cache.c
++++ b/src/winemetal/unix/pipeline_cache.c
+@@ -195,6 +195,7 @@ typedef struct { char key[65]; id<MTLRenderPipelineState> state; double cost_us;
+ - (id<MTLRenderPipelineState>)lookup:(NSString *)key descriptor:(MTLRenderPipelineDescriptor *)descriptor cost:(double *)cost
+     reason:(unsigned *)reason known:(BOOL *)known;
+ - (void)remember:(id<MTLRenderPipelineState>)state key:(NSString *)key cost:(double)cost;
++- (BOOL)stored:(NSString *)key;
+ - (void)unsupported;
+ - (void)recordArchiveLookup:(BOOL)hit;
+ - (void)traceRuntime:(NSString *)key result:(NSString *)result cost:(double)cost;
+@@ -242,7 +243,8 @@ typedef struct { char key[65]; id<MTLRenderPipelineState> state; double cost_us;
+   NSString *build = configured && *configured ? [NSString stringWithUTF8String:configured] : @"local-v1";
+   // Recipes key full AIR content. Namespace additionally isolates schema,
+   // source-stack version, operating system and the exact Metal device.
+-  _identity = [[NSString stringWithFormat:@"dxmt-render-cache-v1|%@|%@|%llu|%@", build,
++  // v2: recipe keys hash a binary form, not the JSON one (pipeline_recipe.c).
++  _identity = [[NSString stringWithFormat:@"dxmt-render-cache-v2|%@|%@|%llu|%@", build,
+       NSProcessInfo.processInfo.operatingSystemVersionString,
+       (unsigned long long)device.registryID, device.name] copy];
+   NSString *ns = digest([_identity dataUsingEncoding:NSUTF8StringEncoding]);
+@@ -1093,6 +1095,15 @@ static NSArray *archivesForPipeline(NSArray *archives, NSArray *archiveKeys, NSS
+   return selected ? (selected.count ? selected : nil) : archives;
+ }
+ 
++// Already on disk from this session: a recipe needs no new encoding to offer
++// it for persistence again. Contention answers NO, which only costs an encode.
++- (BOOL)stored:(NSString *)key {
++  if (!os_unfair_lock_trylock(&_recordLock)) return NO;
++  BOOL saved = _savedRecipeCosts[key] != nil;
++  os_unfair_lock_unlock(&_recordLock);
++  return saved;
++}
++
+ - (id<MTLRenderPipelineState>)lookup:(NSString *)key descriptor:(MTLRenderPipelineDescriptor *)descriptor cost:(double *)cost
+     reason:(unsigned *)reason known:(BOOL *)known {
+   // Startup waiting is bounded from cache initialization, shared by concurrent
+@@ -1315,7 +1326,7 @@ id<MTLRenderPipelineState> dxmt_pipeline_cache_new_render_pipeline(id<MTLDevice>
+       cache = manager(device);
+       if (cache && options == MTLPipelineOptionNone) {
+         recipe = [dxmt_recipe_capture(info, descriptor) retain];
+-        key = recipe ? [dxmt_recipe_key(recipe) copy] : nil;
++        key = recipe ? [dxmt_recipe_captured_key(recipe) copy] : nil;
+         if (key) {
+           double rememberedCost = 0;
+           existing = [cache lookup:key descriptor:descriptor cost:&rememberedCost reason:&lookupReason known:&knownAtLaunch];
+@@ -1323,8 +1334,10 @@ id<MTLRenderPipelineState> dxmt_pipeline_cache_new_render_pipeline(id<MTLDevice>
+           if (existing) {
+             [cache traceRuntime:key result:@"memory_hit" cost:0 started:0 reason:lookupReason known:knownAtLaunch archive:0];
+             // A previous bounded admission may have failed. In-memory reuse
+-            // must offer another persistence opportunity until disk success.
+-            [cache enqueueLibrary:NO key:key data:dxmt_recipe_encode(recipe) cost:rememberedCost];
++            // must offer another persistence opportunity until disk success;
++            // a recipe on disk (at launch or since) needs none.
++            if (!knownAtLaunch && ![cache stored:key])
++              [cache enqueueLibrary:NO key:key data:dxmt_recipe_encode(recipe) cost:rememberedCost];
+           }
+         } else [cache unsupported];
+       }
+@@ -1364,8 +1377,12 @@ id<MTLRenderPipelineState> dxmt_pipeline_cache_new_render_pipeline(id<MTLDevice>
+       @try {
+         double elapsed = (CACurrentMediaTime() - started) * 1000000;
+         [cache remember:state key:key cost:elapsed];
+-        NSData *encoded = dxmt_recipe_encode(recipe);
+-        [cache enqueueLibrary:NO key:key data:encoded cost:elapsed];
++        // A recipe on disk since launch keeps its record: a warm creation
++        // (Metal's cache hit) never costs more than the one recorded.
++        if (!knownAtLaunch) {
++          NSData *encoded = dxmt_recipe_encode(recipe);
++          [cache enqueueLibrary:NO key:key data:encoded cost:elapsed];
++        }
+         [cache traceRuntime:key result:@"created" cost:elapsed started:started reason:lookupReason known:knownAtLaunch archive:archiveResult];
+       } @catch (NSException *exception) {}
+     }
+diff --git a/src/winemetal/unix/pipeline_recipe.c b/src/winemetal/unix/pipeline_recipe.c
+index bdca323..dbca2e9 100644
+--- a/src/winemetal/unix/pipeline_recipe.c
++++ b/src/winemetal/unix/pipeline_recipe.c
+@@ -410,7 +410,69 @@ NSDictionary *dxmt_recipe_decode(NSData *data) {
+   } @catch (NSException *exception) { (void)exception; return nil; }
+ }
+ 
+-NSString *dxmt_recipe_key(NSDictionary *recipe) { return sha256(dxmt_recipe_encode(recipe)); }
++/* The key hashes a fixed-order binary form of a valid recipe. It used to hash
++ * the sorted JSON encoding, which cost more than the rest of a pipeline lookup
++ * on a cache hit; JSON stays the stored form only. Every field valid_recipe
++ * admits is in it, in a fixed order, length-prefixed where it varies. */
++struct recipe_hasher {
++  CC_SHA256_CTX ctx;
++};
++
++static void hash_u64(struct recipe_hasher *h, uint64_t value) { CC_SHA256_Update(&h->ctx, &value, sizeof(value)); }
++
++static void hash_string(struct recipe_hasher *h, NSString *string) {
++  const char *text = string.UTF8String;
++  uint64_t length = text ? strlen(text) : 0;
++  hash_u64(h, length);
++  if (length) CC_SHA256_Update(&h->ctx, text, (CC_LONG)length);
++}
++
++static void hash_function(struct recipe_hasher *h, id object) {
++  if (object == [NSNull null]) { hash_u64(h, 0); return; }
++  NSDictionary *function = object;
++  hash_u64(h, 1);
++  hash_u64(h, [function[@"type"] unsignedLongLongValue]);
++  hash_string(h, function[@"library"]);
++  hash_string(h, function[@"name"]);
++  hash_string(h, function[@"sha256"]);
++}
++
++static NSString *recipe_key_unchecked(NSDictionary *recipe) {
++  struct recipe_hasher h;
++  CC_SHA256_Init(&h.ctx);
++  static const char tag[] = "dxmt-recipe-key-b1";
++  CC_SHA256_Update(&h.ctx, tag, sizeof(tag));
++  for (NSString *key in scalar_keys()) hash_u64(&h, [recipe[key] unsignedLongLongValue]);
++  hash_function(&h, recipe[@"vertex"]);
++  hash_function(&h, recipe[@"fragment"]);
++  NSArray *names = color_keys();
++  for (NSDictionary *color in recipe[@"colors"])
++    for (NSString *key in names) hash_u64(&h, [color[key] unsignedLongLongValue]);
++  for (NSNumber *value in recipe[@"vertex_buffers"]) hash_u64(&h, value.unsignedLongLongValue);
++  for (NSNumber *value in recipe[@"fragment_buffers"]) hash_u64(&h, value.unsignedLongLongValue);
++  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
++  CC_SHA256_Final(digest, &h.ctx);
++  char text[CC_SHA256_DIGEST_LENGTH * 2 + 1];
++  const char *hex = "0123456789abcdef";
++  for (unsigned i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
++    text[2 * i] = hex[digest[i] >> 4];
++    text[2 * i + 1] = hex[digest[i] & 15];
++  }
++  text[sizeof(text) - 1] = 0;
++  return [NSString stringWithUTF8String:text];
++}
++
++NSString *dxmt_recipe_key(NSDictionary *recipe) {
++  @try {
++    return valid_recipe(recipe) ? recipe_key_unchecked(recipe) : nil;
++  } @catch (NSException *exception) { (void)exception; return nil; }
++}
++
++NSString *dxmt_recipe_captured_key(NSDictionary *recipe) {
++  @try {
++    return recipe ? recipe_key_unchecked(recipe) : nil;
++  } @catch (NSException *exception) { (void)exception; return nil; }
++}
+ 
+ static NSError *recipe_error(NSString *message) {
+   return [NSError errorWithDomain:@"DXMTPipelineRecipe" code:1 userInfo:@{NSLocalizedDescriptionKey: message}];
+diff --git a/src/winemetal/unix/pipeline_recipe.h b/src/winemetal/unix/pipeline_recipe.h
+index 1a7893d..23a5e22 100644
+--- a/src/winemetal/unix/pipeline_recipe.h
++++ b/src/winemetal/unix/pipeline_recipe.h
+@@ -35,6 +35,8 @@ NSDictionary *dxmt_recipe_capture(const struct WMTRenderPipelineInfo *info,
+ NSData *dxmt_recipe_encode(NSDictionary *recipe);
+ NSDictionary *dxmt_recipe_decode(NSData *data);
+ NSString *dxmt_recipe_key(NSDictionary *recipe);
++// The key of a recipe dxmt_recipe_capture just returned (already validated).
++NSString *dxmt_recipe_captured_key(NSDictionary *recipe);
+ 
+ MTLRenderPipelineDescriptor *dxmt_recipe_restore(id<MTLDevice> device,
+                                                NSDictionary *recipe,
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index da1287c..e5542b6 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3239,6 +3239,32 @@ _DispatchData_alloc_init(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS
++_DispatchData_copyBytes(void *obj) {
++  struct unixcall_dispatchdata_copybytes *params = obj;
++  dispatch_data_t data = (dispatch_data_t)params->data;
++  params->ret_size = 0;
++  if (!data)
++    return STATUS_SUCCESS;
++  size_t size = dispatch_data_get_size(data);
++  params->ret_size = size;
++  char *dst = params->dst.ptr;
++  __block size_t want = params->length < size ? params->length : size;
++  __block size_t copied = 0;
++  if (!dst || !want)
++    return STATUS_SUCCESS;
++  dispatch_data_apply(data, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t region_size) {
++    (void)region;
++    if (offset >= want)
++      return false;
++    size_t n = region_size < want - offset ? region_size : want - offset;
++    memcpy(dst + offset, buffer, n);
++    copied = offset + n;
++    return copied < want;
++  });
++  return STATUS_SUCCESS;
++}
++
+ @interface MTLSharedTextureHandle ()
+ 
+ - (MTLSharedTextureHandle *)initWithMachPort:(mach_port_t)port;
+@@ -4304,6 +4330,7 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLTexture_getBytes,
+     &_WMTMachPortRelease,
+     &_WMTSparse,
++    &_DispatchData_copyBytes,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -4456,5 +4483,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_MTLTexture_getBytes,
+     &_WMTMachPortRelease,
+     &_WMTSparse,
++    &_DispatchData_copyBytes,
+ };
+ #endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 6b544aa..9c0a880 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2006,6 +2006,10 @@ WINEMETAL_API bool WMTBootstrapLookUp(const char *name, mach_port_t *mach_port);
+ /* Releases a port WMTBootstrapLookUp gave, when nothing was made from it. */
+ WINEMETAL_API void WMTMachPortRelease(mach_port_t mach_port);
+ 
++/* Copies up to `length` bytes of a dispatch data object into `dst`; returns
++ * the object's total size (0 for no object). */
++WINEMETAL_API uint64_t DispatchData_copyBytes(obj_handle_t data, void *dst, uint64_t length);
++
+ WINEMETAL_API mach_port_t MTLSharedEvent_createMachPort(obj_handle_t event);
+ 
+ WINEMETAL_API obj_handle_t MTLDevice_newSharedEventWithMachPort(obj_handle_t device, mach_port_t mach_port);
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 656b429..347ba57 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1003,6 +1003,18 @@ DispatchData_alloc_init(uint64_t native_ptr, uint64_t length) {
+   return params.ret;
+ }
+ 
++WINEMETAL_API uint64_t
++DispatchData_copyBytes(obj_handle_t data, void *dst, uint64_t length) {
++  struct unixcall_dispatchdata_copybytes params;
++  params.data = data;
++  WMT_MEMPTR_SET(params.dst, dst);
++  params.length = length;
++  params.ret_size = 0;
++  /* 148: tiled resources' WMTSparse took 147 first */
++  UNIX_CALL(148, &params);
++  return params.ret_size;
++}
++
+ WINEMETAL_API obj_handle_t
+ CacheReader_alloc_init(const char *path, uint64_t version) {
+   struct unixcall_cache_alloc_init params;
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index 727e14c..83e076a 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -332,6 +332,13 @@ struct unixcall_cache_alloc_init {
+   obj_handle_t ret_cache;
+ };
+ 
++struct unixcall_dispatchdata_copybytes {
++  obj_handle_t data;
++  struct WMTMemoryPointer dst;
++  uint64_t length;
++  uint64_t ret_size;
++};
++
+ struct unixcall_cache_get {
+   obj_handle_t cache;
+   struct WMTConstMemoryPointer key;

@@ -1,0 +1,238 @@
+Report GPU errors and recover from them.
+
+Failed command buffers are sorted by cause and logged. A GPU that macOS has
+revoked from the process is logged once and can end the process, and MetalFX
+starts its temporal history again after an error.
+
+LGPL-2.1-or-later. Written with Recall's GPU error patch in view, with the same
+options (https://github.com/AsherJN/recall).
+
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 3bf0a9c..3e077ef 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -24,7 +24,10 @@
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
+ #include "util_win32_compat.h"
++#include <algorithm>
+ #include <atomic>
++#include <charconv>
++#include <string_view>
+ 
+ #define ASYNC_ENCODING 1
+ 
+@@ -67,6 +70,7 @@ CommandQueue::CommandQueue(WMT::Device device) :
+     chunk.reset();
+   };
+   event = device.newSharedEvent();
++  faults_.configure();
+ 
+   std::string env = env::getEnvVar("DXMT_CAPTURE_FRAME");
+ 
+@@ -211,9 +215,9 @@ CommandQueue::WaitForFinishThread() {
+     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+       chunk.attached_cmdbuf.waitUntilCompleted();
+     }
+-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+-    }
++    const bool failed = chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError;
++    if (unlikely(failed || !faults_.schedule.empty() || faults_.inject_loss))
++      faults_.observe(chunk, failed);
+     if (auto logs = chunk.attached_cmdbuf.logs()) {
+       for (auto &log : logs.elements()) {
+         ERR("Frame ", chunk.frame_, ": ", log.description().getUTF8String());
+@@ -238,6 +242,104 @@ CommandQueue::WaitForFinishThread() {
+   return 0;
+ }
+ 
++namespace {
++bool readNumber(std::string_view field, uint64_t &number) {
++  if (field.empty()) return false;
++  auto last = field.data() + field.size();
++  auto parsed = std::from_chars(field.data(), last, number);
++  return parsed.ec == std::errc{} && parsed.ptr == last;
++}
++
++// The number after a label in an NSError description: the Metal code, and the IOGPU reason under it
++// (3 hang, 2 timeout, 11 page fault, 5 discarded bystander, 1 internal, 4 access revoked).
++uint64_t domainStatus(std::string_view text, std::string_view label, uint64_t fallback) {
++  auto at = text.find(label);
++  if (at == text.npos) return fallback;
++  text.remove_prefix(at + label.size());
++  uint64_t result;
++  return readNumber(text.substr(0, text.find_first_not_of("0123456789")), result) ? result : fallback;
++}
++} // namespace
++
++void CommandQueue::FaultTracker::configure() {
++  const auto target = env::getEnvVar("DXMT_GPU_LOST_EXIT");
++  quit = target == "1" || (!target.empty() && !lstrcmpiA(target.c_str(), env::getExeName().c_str()));
++  const auto plan = env::getEnvVar("DXMT_SIMULATE_GPU_ERROR");
++  std::string_view rest(plan);
++  while (!rest.empty()) {
++    const auto comma = rest.find(',');
++    const auto pair = rest.substr(0, comma);
++    const auto sep = pair.find('@');
++    Injection item{};
++    if (sep != pair.npos && readNumber(pair.substr(0, sep), item.status) &&
++        readNumber(pair.substr(sep + 1), item.frame))
++      schedule.push_back(item);
++    if (comma == rest.npos) break;
++    rest.remove_prefix(comma + 1);
++  }
++  std::stable_sort(schedule.begin(), schedule.end(), [](Injection a, Injection b) {
++    return a.frame > b.frame;
++  });
++  if (!schedule.empty())
++    WARN("DXMT_SIMULATE_GPU_ERROR: ", schedule.size(), " simulated GPU errors");
++}
++
++void CommandQueue::FaultTracker::observe(CommandChunk &chunk, bool failed) {
++  uint64_t metal = ~0ull, driver = 0;
++  std::string message; // logged cut to 512: Wine raises an exception for a debug line over about 1000 bytes
++  if (failed) {
++    auto issue = chunk.attached_cmdbuf.error();
++    if (issue) message = issue.description().getUTF8String();
++    metal = domainStatus(message, "MTLCommandBufferErrorDomain Code=", metal);
++    driver = domainStatus(message, "IOGPUCommandQueueErrorDomain Code=", 0);
++  } else {
++    if (inject_loss) metal = 4;
++    else {
++      if (schedule.empty() || chunk.frame_ < schedule.back().frame) return;
++      metal = schedule.back().status;
++      schedule.pop_back();
++      inject_loss = metal == 4;
++    }
++    if (metal == 2) driver = 3;
++    message = "simulated status " + std::to_string(metal);
++  }
++
++  if (metal == 4 || driver == 4) {
++    if (lost) {
++      if (++discarded == next_report) {
++        ERR("GPU access still revoked at frame ", chunk.frame_, ", discarded ", discarded);
++        if (next_report <= (~0ull / 10)) next_report *= 10;
++      }
++      return;
++    }
++    lost = true;
++    ERR("GPU access revoked at frame ", chunk.frame_, ", prior failures ", failures,
++        ", hangs ", hangs, ": ", message.substr(0, 512));
++    if (quit) {
++      ERR("Ending ", env::getExeName(), " (DXMT_GPU_LOST_EXIT): its picture can't change any more");
++      TerminateProcess(GetCurrentProcess(), 0x887A0006); // DXGI_ERROR_DEVICE_HUNG
++    }
++    return;
++  }
++
++  ++failures;
++  generation.fetch_add(1, std::memory_order_relaxed);
++  const char *reason = "other";
++  switch (driver) {
++    case 3: reason = "hang"; ++hangs; break;
++    case 5: reason = "victim"; break;
++    case 11: reason = "page_fault"; break;
++    case 2: reason = "timeout"; break;
++    case 1: reason = "internal"; break;
++    case 0:
++      if (metal == 1) reason = "internal";
++      if (metal == 2) reason = "timeout";
++      if (metal == 3) reason = "page_fault";
++      break;
++  }
++  ERR("Device error at frame ", chunk.frame_, " (", reason, "): ", message.substr(0, 512));
++}
++
+ void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {
+   auto &chunk = chunks[seq % kCommandChunkCount];
+   auto &tracker = chunk.ref_tracker;
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index d5ccc31..cf11bb9 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -40,6 +40,8 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <span>
++#include <vector>
++#include <string>
+ 
+ namespace dxmt {
+ 
+@@ -175,6 +177,24 @@ private:
+   uint32_t max_latency_limit_ = 16;
+   uint32_t max_latency_ = 3;
+ 
++  // Failed command buffers. The GPU recovers from a hang or fault, but after repeated ones macOS
++  // revokes the process's GPU access and ignores its work until it restarts: that is logged once,
++  // then counted, and DXMT_GPU_LOST_EXIT (1 or the executable's name) ends the process.
++  // DXMT_SIMULATE_GPU_ERROR=code@frame[,...] reports that MTLCommandBufferError code at the first
++  // command buffer finishing at or after the frame (4, access revoked, stays), for tests.
++  // The finish thread owns all of it. Only the generation, bumped by each recovered error, crosses
++  // to the encoding thread, which then starts MetalFX's temporal history again.
++  struct FaultTracker {
++    std::atomic<uint64_t> generation{0};
++    uint64_t failures = 0, hangs = 0, discarded = 0, next_report = 10;
++    bool quit = false, lost = false, inject_loss = false;
++    struct Injection { uint64_t frame, status; };
++    std::vector<Injection> schedule;
++
++    void configure();
++    void observe(CommandChunk &chunk, bool failed);
++  } faults_;
++
+   dxmt::thread encodeThread;
+   dxmt::thread finishThread;
+   WMT::Device device;
+@@ -245,6 +265,10 @@ public:
+     return shared_event_listener;
+   }
+ 
++  uint64_t temporalGeneration() const {
++    return faults_.generation.load(std::memory_order_relaxed);
++  }
++
+   /**
+   This is not thread-safe!
+   CurrentChunk & CommitCurrentChunk should be called on the same thread
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 259bad2..dbb0128 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1650,9 +1650,12 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       begin_scaler.updateFence(data->scaler->fence());
+       begin_scaler.endEncoding();
+ 
++      auto temporal = data->props;
++      if (data->scaler->historyInterrupted(queue_.temporalGeneration()))
++        temporal.reset = true;
+       cmdbuf.encodeTemporalScale(
+           data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure,
+-          data->scaler->fence(), data->props
++          data->scaler->fence(), temporal
+       );
+ 
+       auto end_scaler = cmdbuf.blitCommandEncoder();
+diff --git a/src/dxmt/dxmt_scaler.hpp b/src/dxmt/dxmt_scaler.hpp
+index 6bc68d1..350ee9e 100644
+--- a/src/dxmt/dxmt_scaler.hpp
++++ b/src/dxmt/dxmt_scaler.hpp
+@@ -41,7 +41,16 @@ public:
+     return fence_;
+   }
+ 
++  bool historyInterrupted(uint64_t current) {
++    const bool invalidate = initialized_ && last_generation_ != current;
++    initialized_ = true;
++    last_generation_ = current;
++    return invalidate;
++  }
++
+ private:
++  bool initialized_ = false;
++  uint64_t last_generation_ = 0;
+   WMT::Reference<WMT::FXTemporalScaler> scaler_;
+   WMT::Reference<WMT::Fence> fence_;
+   std::atomic<uint32_t> refcount_;

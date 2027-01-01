@@ -1,0 +1,186 @@
+Share overlapping D3D12 translations and retain the result until all requesters have it.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/src/d3d12/d3d12_shader_cache.cpp
++++ b/src/d3d12/d3d12_shader_cache.cpp
+@@ -35,6 +35,7 @@
+ #include "d3d12_pipeline.hpp"
+ #include "d3d12_profile.hpp"
+ #include "dxmt_shader_cache.hpp"
++#include "dxmt_inflight.hpp"
+ #include "log/log.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include "thread.hpp"
+@@ -261,78 +262,100 @@
+     return S_OK;
+   }
+
+-  auto &disk = ShaderCache::getInstance(WMTMetal310);
+-  DiskKey disk_key;
+-  disk_key.key = key;
+-  WMT::Reference<WMT::Error> err;
+-  WMT::Reference<WMT::DispatchData> cached;
+-  if (auto reader = disk.getReader())
+-    cached = reader->get(disk_key);
+-
+-  SM50Shader local;
+-  auto &shader = Preparation ? Preparation->shader : local;
+-  bool have_reflection = Preparation != nullptr;
+-  if (Preparation)
+-    entry.reflection = *pRefl;
+-
+-  if (cached) {
+-    if (!have_reflection)
+-      have_reflection = load_reflection(bytecode_digest, entry.reflection);
+-    if (!have_reflection) {
+-      /* Parse only: the reflection; the translation comes from disk. */
+-      if (FAILED(InitializeShader(Bytecode, &shader, &entry.reflection)))
+-        cached = {};
+-      else {
+-        have_reflection = true;
++  auto compile = [&](CachedFunction &entry) -> HRESULT {
++    if (table().find(key, entry)) {
++      profile::count(profile::Counter::ShadersFromCache);
++      return S_OK;
++    }
++
++    auto &disk = ShaderCache::getInstance(WMTMetal310);
++    DiskKey disk_key;
++    disk_key.key = key;
++    WMT::Reference<WMT::Error> err;
++    WMT::Reference<WMT::DispatchData> cached;
++    if (auto reader = disk.getReader())
++      cached = reader->get(disk_key);
++
++    SM50Shader local;
++    auto &shader = Preparation ? Preparation->shader : local;
++    bool have_reflection = Preparation != nullptr;
++    if (Preparation)
++      entry.reflection = *pRefl;
++
++    if (cached) {
++      if (!have_reflection)
++        have_reflection = load_reflection(bytecode_digest, entry.reflection);
++      if (!have_reflection) {
++        /* Parse only: the reflection; the translation comes from disk. */
++        if (FAILED(InitializeShader(Bytecode, &shader, &entry.reflection)))
++          cached = {};
++        else {
++          have_reflection = true;
++          store_reflection(bytecode_digest, entry.reflection);
++        }
++      }
++      if (cached) {
++        auto library = Device.newLibrary(cached, err);
++        if (library)
++          entry.function = library.newFunction(FunctionName);
++        if (!entry.function)
++          WARN("D3D12 shader cache: unusable entry for ", FunctionName, ", translating again");
++      }
++    }
++
++    if (entry.function)
++      profile::count(profile::Counter::ShadersFromCache);
++    if (!entry.function) {
++      if (!shader) {
++        HRESULT hr = InitializeShader(Bytecode, &shader, &entry.reflection);
++        if (FAILED(hr))
++          return hr;
++      }
++      SM50ShaderBitcode bitcode;
++      SM50Error sm50_err;
++      if (SM50Compile(shader, pArgs, FunctionName, &bitcode, &sm50_err)) {
++        DumpFailedShader(Bytecode, pArgs, FunctionName);
++        return SM50CompileFailure(FunctionName, sm50_err);
++      }
++      SM50_COMPILED_BITCODE compiled;
++      SM50GetCompiledBitcode(bitcode, &compiled);
++      auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
++      auto library = Device.newLibrary(data, err);
++      if (!library) {
++        ERR("Failed to create library for ", FunctionName, ": ", err.description().getUTF8String());
++        return E_FAIL;
++      }
++      entry.function = library.newFunction(FunctionName);
++      if (!entry.function) {
++        ERR("Failed to find function ", FunctionName);
++        return E_FAIL;
++      }
++      if (auto writer = disk.getWriter())
++        writer->set(disk_key, data);
++      if (!have_reflection)
+         store_reflection(bytecode_digest, entry.reflection);
+-      }
+-    }
+-    if (cached) {
+-      auto library = Device.newLibrary(cached, err);
+-      if (library)
+-        entry.function = library.newFunction(FunctionName);
+-      if (!entry.function)
+-        WARN("D3D12 shader cache: unusable entry for ", FunctionName, ", translating again");
+-    }
+-  }
+-
+-  if (entry.function)
+-    profile::count(profile::Counter::ShadersFromCache);
+-  if (!entry.function) {
+-    if (!shader) {
+-      HRESULT hr = InitializeShader(Bytecode, &shader, &entry.reflection);
+-      if (FAILED(hr))
+-        return hr;
+-    }
+-    SM50ShaderBitcode bitcode;
+-    SM50Error sm50_err;
+-    if (SM50Compile(shader, pArgs, FunctionName, &bitcode, &sm50_err)) {
+-      DumpFailedShader(Bytecode, pArgs, FunctionName);
+-      return SM50CompileFailure(FunctionName, sm50_err);
+-    }
+-    SM50_COMPILED_BITCODE compiled;
+-    SM50GetCompiledBitcode(bitcode, &compiled);
+-    auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+-    auto library = Device.newLibrary(data, err);
+-    if (!library) {
+-      ERR("Failed to create library for ", FunctionName, ": ", err.description().getUTF8String());
+-      return E_FAIL;
+-    }
+-    entry.function = library.newFunction(FunctionName);
+-    if (!entry.function) {
+-      ERR("Failed to find function ", FunctionName);
+-      return E_FAIL;
+-    }
+-    if (auto writer = disk.getWriter())
+-      writer->set(disk_key, data);
+-    if (!have_reflection)
+-      store_reflection(bytecode_digest, entry.reflection);
+-  }
+-
+-  table().insert(key, bytecode_digest, entry);
+-  *pRefl = entry.reflection;
+-  Function = entry.function;
+-  return S_OK;
++    }
++
++    table().insert(key, bytecode_digest, entry);
++    return S_OK;
++  };
++
++  // Keep the function alive for waiters even if it leaves the bounded cache.
++  struct Compilation {
++    HRESULT status = E_FAIL;
++    CachedFunction entry{};
++  };
++  static ShaderFlights<Sha1Digest, Compilation, DigestHash> flights;
++  auto result = flights.run(key, [&] {
++    Compilation output;
++    output.status = compile(output.entry);
++    return output;
++  });
++  if (SUCCEEDED(result.status)) {
++    *pRefl = result.entry.reflection;
++    Function = std::move(result.entry.function);
++  }
++  return result.status;
+ }
+
+ } // namespace dxmt

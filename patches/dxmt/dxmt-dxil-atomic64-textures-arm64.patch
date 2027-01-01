@@ -1,0 +1,279 @@
+airconv, d3d12: Convert 64-bit InterlockedMin and InterlockedMax on textures.
+
+Metal has these two for unsigned values on textures of RG32Uint, from Apple8 on, when
+the original value is not used. Convert them for textures, arrays, volumes and typed
+buffers. The other operations stay refused.
+
+The capability answers now follow the GPU family, and 64-bit atomics on groupshared
+memory are no longer reported: Metal has none.
+
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -207,6 +207,41 @@
+   return builder.CreateCall(Fn, Ops);
+ }
+ 
++void
++AIRBuilder::CreateAtomicMinMax64(
++    const Texture &Texture, Value *Handle, bool Max, Value *Pos, Value *Val, Value *ArrayIndex
++) {
++  auto &TexInfo = GetTextureInfo(Texture.kind);
++  auto *TyValue = FixedVectorType::get(Type::getInt64Ty(getContext()), 4);
++
++  SmallVector<Value *> Ops = {Handle, Pos};
++  if (TexInfo.is_array)
++    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
++  // AIR 2.8 has an offset here. In the older versions we write, Metal's compiler crashes on it.
++  Ops.push_back(builder.CreateInsertElement(Constant::getNullValue(TyValue), Val, (uint64_t)0));
++  Ops.push_back(getInt(0)); // memory order relaxed
++  Ops.push_back(getInt(Texture::acesss_readwrite));
++
++  SmallVector<Type *> Tys;
++  for (auto *Op : Ops)
++    Tys.push_back(Op->getType());
++
++  auto &Context = getContext();
++  auto Attrs = AttributeList::get(
++      Context,
++      {
++          {1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
++          {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
++          {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
++      }
++  );
++  std::string FnName = Max ? "air.atomic_max_explicit_" : "air.atomic_min_explicit_";
++  FnName += TexInfo.air_symbol_suffix;
++  FnName += getTypeOverloadSuffix(TyValue, Signedness::Unsigned);
++  auto Fn = getModule()->getOrInsertFunction(FnName, FunctionType::get(builder.getVoidTy(), Tys, false), Attrs);
++  builder.CreateCall(Fn, Ops);
++}
++
+ std::pair<Value *, Value *>
+ AIRBuilder::CreateAtomicCmpXchg(
+     const Texture &Texture, Value *Handle, Value *Pos, Value *CmpVec4, Value *NewVec4, Value *ArrayIndex
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -241,6 +241,12 @@
+   CallInst *CreateWrite(
+       const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *CubeFace, Value *Level,
+       Value *ValVec4, bool DeviceCoherent = false
++  );
++
++  /* An unsigned 64-bit minimum or maximum on a texel of RG32Uint: the one
++     64-bit operation Metal has on textures, without the original value */
++  void CreateAtomicMinMax64(
++      const Texture &Texture, Value *Handle, bool Max, Value *Pos, Value *Val, Value *ArrayIndex = nullptr
+   );
+ 
+   std::pair<Value *, Value *> CreateAtomicCmpXchg(
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -2792,6 +2792,41 @@
+   }
+ }
+ 
++/* The texel of a texture or typed buffer that an atomic operation is on */
++llvm::Expected<Converter::AtomicTexel>
++Converter::GetAtomicTexel(const HandleInfo &Handle, llvm::Value *C0, llvm::Value *C1, llvm::Value *C2) {
++  auto Texture = GetTextureDescriptor(Handle);
++  if (!Texture)
++    return unsupported("dxil: no descriptor for atomic operation");
++
++  auto X = Get(C0);
++  if (!X)
++    return X.takeError();
++  auto Y = Get(C1);
++  if (!Y)
++    return Y.takeError();
++  auto Z = Get(C2);
++  if (!Z)
++    return Z.takeError();
++
++  auto WSlice = *Z;
++  if (Texture->ResourceKindLogical == llvm::air::Texture::texture3d) {
++    auto *OOB = ir.CreateICmpUGE(WSlice, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
++    WSlice = ir.CreateAdd(WSlice, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
++    WSlice = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(WSlice->getType()), WSlice);
++  }
++  auto Address = BuildRwAddress(Texture->ResourceKindLogical, *X, *Y, WSlice, ir.getInt32(0), 0, 0, 0);
++  if (!Address)
++    return Address.takeError();
++  auto [Position, Slice, Unused] = *Address;
++  if (Texture->ResourceKindLogical == Texture::texture_buffer) {
++    auto *OOB = ir.CreateICmpUGE(Position, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
++    Position = ir.CreateAdd(Position, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
++    Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
++  }
++  return AtomicTexel{*Texture, Position, Slice};
++}
++
+ llvm::Expected<llvm::Value *>
+ Converter::EmitAtomicRMW(const CallInst &Call) {
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+@@ -2859,38 +2894,13 @@
+     return Value;
+   }
+ 
+-  auto Texture = GetTextureDescriptor(*Handle);
+-  if (!Texture)
+-    return unsupported("dxil: no descriptor for atomic operation");
+-
+-  auto X = Get(Call.getArgOperand(3));
+-  if (!X)
+-    return X.takeError();
+-  auto Y = Get(Call.getArgOperand(4));
+-  if (!Y)
+-    return Y.takeError();
+-  auto Z = Get(Call.getArgOperand(5));
+-  if (!Z)
+-    return Z.takeError();
+-
+-  auto WSlice = *Z;
+-  if (Texture->ResourceKindLogical == llvm::air::Texture::texture3d) {
+-    auto *OOB = ir.CreateICmpUGE(WSlice, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+-    WSlice = ir.CreateAdd(WSlice, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+-    WSlice = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(WSlice->getType()), WSlice);
+-  }
+-  auto Address = BuildRwAddress(Texture->ResourceKindLogical, *X, *Y, WSlice, ir.getInt32(0), 0, 0, 0);
+-  if (!Address)
+-    return Address.takeError();
+-  auto [Position, Slice, Unused] = *Address;
+-  if (Texture->ResourceKindLogical == Texture::texture_buffer) {
+-    auto *OOB = ir.CreateICmpUGE(Position, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+-    Position = ir.CreateAdd(Position, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+-    Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
+-  }
+-  auto *TyVector = FixedVectorType::get(GetTextureSampleType(Texture->SampleType), 4);
++  auto Place = GetAtomicTexel(*Handle, Call.getArgOperand(3), Call.getArgOperand(4), Call.getArgOperand(5));
++  if (!Place)
++    return Place.takeError();
++  auto &[Texture, Position, Slice] = *Place;
++  auto *TyVector = FixedVectorType::get(GetTextureSampleType(Texture.SampleType), 4);
+   auto *Value = ir.CreateInsertElement(PoisonValue::get(TyVector), *NewValue, 0ull);
+-  auto Result = air.CreateAtomicRMW(MakeTexture(*Texture), Texture->ResourceHandle, BinOp, Position, Value, Slice);
++  auto Result = air.CreateAtomicRMW(MakeTexture(Texture), Texture.ResourceHandle, BinOp, Position, Value, Slice);
+   if (!Result)
+     return unsupported("dxil: atomic operation failed");
+   return ir.CreateExtractElement(Result, 0ull);
+@@ -2930,41 +2940,16 @@
+     return ir.CreateExtractValue(Result, 0);
+   }
+ 
+-  auto Texture = GetTextureDescriptor(*Handle);
+-  if (!Texture)
+-    return unsupported("dxil: no descriptor for atomic operation");
+-
+-  auto X = Get(Call.getArgOperand(2));
+-  if (!X)
+-    return X.takeError();
+-  auto Y = Get(Call.getArgOperand(3));
+-  if (!Y)
+-    return Y.takeError();
+-  auto Z = Get(Call.getArgOperand(4));
+-  if (!Z)
+-    return Z.takeError();
+-
+-  auto WSlice = *Z;
+-  if (Texture->ResourceKindLogical == llvm::air::Texture::texture3d) {
+-    auto *OOB = ir.CreateICmpUGE(WSlice, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+-    WSlice = ir.CreateAdd(WSlice, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+-    WSlice = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(WSlice->getType()), WSlice);
+-  }
+-  auto Address = BuildRwAddress(Texture->ResourceKindLogical, *X, *Y, WSlice, ir.getInt32(0), 0, 0, 0);
+-  if (!Address)
+-    return Address.takeError();
+-  auto [Position, Slice, Unused] = *Address;
+-  if (Texture->ResourceKindLogical == Texture::texture_buffer) {
+-    auto *OOB = ir.CreateICmpUGE(Position, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+-    Position = ir.CreateAdd(Position, ir.CreateTrunc(Texture->Metadata, air.getIntTy()));
+-    Position = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Position->getType()), Position);
+-  }
+-  auto *TyElement = GetTextureSampleType(Texture->SampleType);
++  auto Place = GetAtomicTexel(*Handle, Call.getArgOperand(2), Call.getArgOperand(3), Call.getArgOperand(4));
++  if (!Place)
++    return Place.takeError();
++  auto &[Texture, Position, Slice] = *Place;
++  auto *TyElement = GetTextureSampleType(Texture.SampleType);
+   auto *TyVector = FixedVectorType::get(TyElement, 4);
+   auto *Cmp = ir.CreateInsertElement(PoisonValue::get(TyVector), *Compare, 0ull);
+   auto *Value = ir.CreateInsertElement(PoisonValue::get(TyVector), *NewValue, 0ull);
+   auto [Result, Flag_DISCARDED] =
+-      air.CreateAtomicCmpXchg(MakeTexture(*Texture), Texture->ResourceHandle, Position, Cmp, Value, Slice);
++      air.CreateAtomicCmpXchg(MakeTexture(Texture), Texture.ResourceHandle, Position, Cmp, Value, Slice);
+   if (!Result)
+     return unsupported("dxil: atomic operation failed");
+   return ir.CreateExtractElement(Result, 0ull);
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -125,6 +125,12 @@
+       llvm::air::Texture::ResourceKind LogicalKind, llvm::Value *C0, llvm::Value *C1, llvm::Value *C2,
+       llvm::Value *MipOrSampleIndex, int32_t Off0, int32_t Off1, int32_t Off2
+   );
++  struct AtomicTexel {
++    dxmt::dxbc::TextureDescirptor Texture;
++    llvm::Value *Position, *Slice;
++  };
++  llvm::Expected<AtomicTexel>
++  GetAtomicTexel(const HandleInfo &Handle, llvm::Value *C0, llvm::Value *C1, llvm::Value *C2);
+   llvm::Type *GetTextureSampleType(llvm::air::Texture::SampleType SampleType);
+   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
+   llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index);
+--- a/src/airconv/nt/dxil_converter_sm6.cpp
++++ b/src/airconv/nt/dxil_converter_sm6.cpp
+@@ -867,7 +867,7 @@
+   return llvm::Error::success();
+ }
+ 
+-/* 64-bit unsigned InterlockedMin/Max on a raw or structured buffer. */
++/* 64-bit unsigned InterlockedMin/Max. */
+ std::optional<llvm::Expected<llvm::Value *>>
+ Converter::EmitAtomic64MinMax(llvm::CallInst &Call) {
+   auto NewValue = Get(Call.getArgOperand(6));
+@@ -882,8 +882,16 @@
+   if (!Op || (*Op != kAtomicOpUMin && *Op != kAtomicOpUMax))
+     return unsupported("dxil: unsupported 64-bit atomic operation");
+   auto Buffer = GetBufferDescriptor(*Handle);
+-  if (!Buffer)
+-    return unsupported("dxil: 64-bit atomics on typed resources are not supported on Apple GPUs");
++  if (!Buffer) {
++    auto Place = GetAtomicTexel(*Handle, Call.getArgOperand(3), Call.getArgOperand(4), Call.getArgOperand(5));
++    if (!Place)
++      return Place.takeError();
++    air.CreateAtomicMinMax64(
++        MakeTexture(Place->Texture), Place->Texture.ResourceHandle, *Op == kAtomicOpUMax, Place->Position, *NewValue,
++        Place->Slice
++    );
++    return llvm::UndefValue::get(ir.getInt64Ty()); // unused: checked by check_64bit_atomics
++  }
+   auto Offset0 = Get(Call.getArgOperand(3));
+   if (!Offset0)
+     return Offset0.takeError();
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -714,11 +714,12 @@
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
+       out->MeshShaderPipelineStatsSupported = FALSE;
+       out->MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
+-      // Over the spec: Apple GPUs have 64-bit unsigned
+-      // atomic min/max on buffers only. Typed-resource and groupshared 64-bit
+-      // atomics fail PSO creation (E_INVALIDARG, logged) rather than run wrong.
+-      out->AtomicInt64OnTypedResourceSupported = TRUE;
+-      out->AtomicInt64OnGroupSharedSupported = TRUE;
++      // Over the spec: Metal has unsigned 64-bit min/max without a result, on
++      // buffers and, from Apple8 on, RG32Uint textures. Every other 64-bit
++      // atomic fails PSO creation (E_INVALIDARG, logged) rather than run wrong.
++      out->AtomicInt64OnTypedResourceSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple8);
++      // Metal has none on threadgroup memory.
++      out->AtomicInt64OnGroupSharedSupported = FALSE;
+       out->DerivativesInMeshAndAmplificationShadersSupported = FALSE;
+       out->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
+       return S_OK;
+@@ -728,7 +729,7 @@
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData);
+       // Over the spec, as above: unsigned min/max only.
+-      out->AtomicInt64OnDescriptorHeapResourceSupported = TRUE;
++      out->AtomicInt64OnDescriptorHeapResourceSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple8);
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS1: {

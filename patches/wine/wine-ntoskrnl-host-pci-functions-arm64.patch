@@ -1,0 +1,411 @@
+ntoskrnl: Read PCI configuration space from the host.
+
+CONFIG_DATA (0xcfc-0xcff) returned all-ones for every function. It now returns
+the header fields the host reports for the functions of its PCI segment 0.
+
+diff --git a/dlls/ntoskrnl.exe/Makefile.in b/dlls/ntoskrnl.exe/Makefile.in
+index 158ae03..36344d3 100644
+--- a/dlls/ntoskrnl.exe/Makefile.in
++++ b/dlls/ntoskrnl.exe/Makefile.in
+@@ -1,7 +1,9 @@
+ MODULE    = ntoskrnl.exe
+ IMPORTLIB = ntoskrnl
++UNIXLIB   = ntoskrnl.so
+ IMPORTS   = advapi32 hal msvcrt
+ DELAYIMPORTS = rpcrt4 setupapi
++UNIX_LIBS = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS)
+ 
+ VER_PRODUCTVERSION = 6,1,7601,21863
+ 
+@@ -12,4 +14,5 @@ SOURCES = \
+ 	ntoskrnl.c \
+ 	plugplay.idl \
+ 	pnp.c \
+-	sync.c
++	sync.c \
++	unixlib.c
+diff --git a/dlls/ntoskrnl.exe/instr.c b/dlls/ntoskrnl.exe/instr.c
+index 2761992..16672fa 100644
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -29,6 +29,7 @@
+ #include "ddk/wdm.h"
+ #include "excpt.h"
+ #include "wine/debug.h"
++#include "unixlib.h"
+ 
+ #define KSHARED_USER_DATA_PAGE_SIZE 0x1000
+ 
+@@ -874,16 +875,45 @@ static void vcpu_store_reg( BYTE *reg, ULONG64 value, unsigned int size )
+ 
+ /* Port I/O.
+  *
+- * The one register decoded is PCI configuration mechanism 1's
+- * CONFIG_ADDRESS (0xcf8): a 32-bit register that reads back what was written
+- * to it, bits 30-24 and 1-0 reading as zero. That is how software finds the
+- * mechanism. No device sits on the bus, so a read of CONFIG_DATA
+- * (0xcfc-0xcff) returns all-ones, as a configuration read no device claims
+- * does. Any other port, and any access to 0xcf8 that is not 32 bits wide, is
+- * not decoded: a read returns the all-ones value of a floating bus and a
+- * write goes nowhere. */
++ * Decoded is PCI configuration mechanism 1. CONFIG_ADDRESS (0xcf8) is a
++ * 32-bit register that reads back what was written to it, bits 30-24 and 1-0
++ * reading as zero; that is how software finds the mechanism. CONFIG_DATA
++ * (0xcfc-0xcff) reads the configuration space of the function CONFIG_ADDRESS
++ * selects. The functions are the host's own, those of its PCI segment 0 (the
++ * Unix side reads them from the host), with the header fields the host
++ * reports; registers it does not report read as zero. A read no function
++ * claims returns all-ones, as on hardware. Configuration writes are not
++ * passed to the host and change nothing that is read. Any other port, and any
++ * access to 0xcf8 that is not 32 bits wide, is not decoded: a read returns
++ * the all-ones value of a floating bus and a write goes nowhere. */
+ #define PCI_CONFIG_ADDRESS      0xcf8
++#define PCI_CONFIG_DATA         0xcfc
+ #define PCI_CONFIG_ADDRESS_MASK 0x80fffffc
++#define PCI_CONFIG_ENABLE       0x80000000
++
++static struct pci_host_device pci_devices[PCI_HOST_MAX_DEVICES];
++static ULONG pci_device_count = ~0u;  /* not yet read */
++
++/* Caller holds vcpu.lock exclusively. */
++static ULONG pci_config_read_locked( ULONG address, unsigned int offset, unsigned int size )
++{
++    unsigned int bus = (address >> 16) & 0xff, device = (address >> 11) & 0x1f;
++    unsigned int function = (address >> 8) & 7, reg = (address & 0xfc) + offset, i, b;
++    ULONG value = 0;
++
++    if (!(address & PCI_CONFIG_ENABLE)) return 0xffffffff;
++    if (pci_device_count == ~0u) pci_device_count = get_host_pci_devices( pci_devices, PCI_HOST_MAX_DEVICES );
++    for (i = 0; i < pci_device_count; i++)
++    {
++        const struct pci_host_device *dev = &pci_devices[i];
++
++        if (dev->bus != bus || dev->device != device || dev->function != function) continue;
++        for (b = 0; b < size; b++)
++            if (reg + b < PCI_HOST_CONFIG_SIZE) value |= (ULONG)dev->config[reg + b] << (8 * b);
++        return value;
++    }
++    return 0xffffffff;
++}
+ 
+ static void vcpu_port_in( CONTEXT *context, WORD port, unsigned int size )
+ {
+@@ -895,6 +925,12 @@ static void vcpu_port_in( CONTEXT *context, WORD port, unsigned int size )
+         value = vcpu.pci_address;
+         vcpu_unlock();
+     }
++    else if (port >= PCI_CONFIG_DATA && port + size <= PCI_CONFIG_DATA + 4)
++    {
++        vcpu_lock();
++        value = pci_config_read_locked( vcpu.pci_address, port - PCI_CONFIG_DATA, size );
++        vcpu_unlock();
++    }
+     switch (size)
+     {
+     case 1: context->Rax = (context->Rax & ~(DWORD64)0xff) | (value & 0xff); break;
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index e70378b..e579e5b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -24,6 +24,8 @@
+ #include <assert.h>
+ 
+ #include "ntoskrnl_private.h"
++#include "wine/unixlib.h"
++#include "unixlib.h"
+ #include "excpt.h"
+ #include "winreg.h"
+ #include "ntsecapi.h"
+@@ -6794,6 +6796,16 @@ PEPROCESS WINAPI IoThreadToProcess(PETHREAD thread)
+     return thread->kthread.process;
+ }
+ 
++/* The host's PCI functions on segment 0, as configuration mechanism 1
++ * reaches them; see instr.c. */
++ULONG get_host_pci_devices( struct pci_host_device *devices, ULONG capacity )
++{
++    struct pci_get_host_devices_params params = { (ULONG_PTR)devices, capacity, 0 };
++
++    if (WINE_UNIX_CALL( unix_pci_get_host_devices, &params )) return 0;
++    return min( params.count, capacity );
++}
++
+ /*****************************************************
+  *           DllMain
+  */
+@@ -6833,6 +6845,9 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+             }
+         }
+         ntoskrnl_module = inst;
++        /* without the Unix side the host's PCI functions are not visible: the
++         * bus reads as empty, which is what it did before */
++        if (__wine_init_unix_call()) WARN( "no Unix library: the host's PCI functions are not visible\n" );
+         ntoskrnl_heap = create_kernel_pool();
+         dpc_call_tls_index = TlsAlloc();
+         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
+diff --git a/dlls/ntoskrnl.exe/unixlib.c b/dlls/ntoskrnl.exe/unixlib.c
+new file mode 100644
+index 0000000..d94cefe
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/unixlib.c
+@@ -0,0 +1,200 @@
++/*
++ * ntoskrnl.exe Unix side: the host's PCI functions
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#ifdef __APPLE__
++# include <CoreFoundation/CoreFoundation.h>
++# include <IOKit/IOKitLib.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++#include "unixlib.h"
++
++#ifdef __APPLE__
++
++/* The functions configuration mechanism 1 reaches are those of PCI segment 0.
++ * On Apple silicon that is the SoC's internal PCIe complex, the one attached
++ * to the "apcie" node; the Thunderbolt complexes and any others are further
++ * segments, which on Windows are reached only through ECAM, never 0xcf8. */
++static BOOL in_segment0( io_registry_entry_t entry )
++{
++    io_registry_entry_t parent;
++    io_name_t name;
++    BOOL found = FALSE;
++
++    IOObjectRetain( entry );
++    while (!found && !IORegistryEntryGetParentEntry( entry, kIOServicePlane, &parent ))
++    {
++        IOObjectRelease( entry );
++        entry = parent;
++        if (!IORegistryEntryGetName( entry, name ) && !strcmp( name, "apcie" )) found = TRUE;
++    }
++    IOObjectRelease( entry );
++    return found;
++}
++
++/* IOKit keeps these registers as 32-bit little-endian data. */
++static BOOL get_reg( io_registry_entry_t entry, CFStringRef key, UINT *value )
++{
++    CFTypeRef data = IORegistryEntryCreateCFProperty( entry, key, kCFAllocatorDefault, 0 );
++    BOOL ret = FALSE;
++
++    if (!data) return FALSE;
++    if (CFGetTypeID( data ) == CFDataGetTypeID() && CFDataGetLength( data ) >= 4)
++    {
++        const UInt8 *p = CFDataGetBytePtr( data );
++        *value = p[0] | (p[1] << 8) | (p[2] << 16) | ((UINT)p[3] << 24);
++        ret = TRUE;
++    }
++    CFRelease( data );
++    return ret;
++}
++
++static void put16( BYTE *config, unsigned int offset, UINT value )
++{
++    config[offset] = value;
++    config[offset + 1] = value >> 8;
++}
++
++static BOOL read_device( io_registry_entry_t entry, struct pci_host_device *dev )
++{
++    UINT vendor, device, class_code, revision = 0, value;
++    unsigned int bus, slot, function, secondary, subordinate;
++    char location[64];
++    CFTypeRef str;
++    int fields;
++
++    if (!get_reg( entry, CFSTR("vendor-id"), &vendor ) || !get_reg( entry, CFSTR("device-id"), &device ) ||
++        !get_reg( entry, CFSTR("class-code"), &class_code ))
++        return FALSE;
++    get_reg( entry, CFSTR("revision-id"), &revision );
++
++    /* "bus:device:function", with "(secondary:subordinate)" on a bridge */
++    if (!(str = IORegistryEntryCreateCFProperty( entry, CFSTR("pcidebug"), kCFAllocatorDefault, 0 ))) return FALSE;
++    location[0] = 0;
++    if (CFGetTypeID( str ) == CFStringGetTypeID())
++        CFStringGetCString( str, location, sizeof(location), kCFStringEncodingASCII );
++    CFRelease( str );
++    fields = sscanf( location, "%u:%u:%u(%u:%u)", &bus, &slot, &function, &secondary, &subordinate );
++    if (fields < 3 || bus > 255 || slot > 31 || function > 7) return FALSE;
++
++    memset( dev, 0, sizeof(*dev) );
++    dev->bus = bus;
++    dev->device = slot;
++    dev->function = function;
++    put16( dev->config, 0x00, vendor );
++    put16( dev->config, 0x02, device );
++    dev->config[0x08] = revision;
++    dev->config[0x09] = class_code;        /* programming interface */
++    dev->config[0x0a] = class_code >> 8;   /* subclass */
++    dev->config[0x0b] = class_code >> 16;  /* base class */
++    if ((class_code >> 8) == 0x0604)       /* PCI-to-PCI bridge: header type 1 */
++    {
++        dev->config[0x0e] = 1;
++        dev->config[0x18] = bus;
++        if (fields == 5)
++        {
++            dev->config[0x19] = secondary;
++            dev->config[0x1a] = subordinate;
++        }
++    }
++    else
++    {
++        if (get_reg( entry, CFSTR("subsystem-vendor-id"), &value )) put16( dev->config, 0x2c, value );
++        if (get_reg( entry, CFSTR("subsystem-id"), &value )) put16( dev->config, 0x2e, value );
++    }
++    return TRUE;
++}
++
++static NTSTATUS pci_get_host_devices( void *args )
++{
++    struct pci_get_host_devices_params *params = args;
++    struct pci_host_device *out = (struct pci_host_device *)(ULONG_PTR)params->devices;
++    struct pci_host_device dev;
++    io_iterator_t iter;
++    io_registry_entry_t entry;
++    ULONG count = 0, i, j, stored;
++
++    params->count = 0;
++    if (IOServiceGetMatchingServices( 0, IOServiceMatching( "IOPCIDevice" ), &iter )) return STATUS_SUCCESS;
++    while ((entry = IOIteratorNext( iter )))
++    {
++        if (in_segment0( entry ) && read_device( entry, &dev ))
++        {
++            if (count < params->capacity) out[count] = dev;
++            count++;
++        }
++        IOObjectRelease( entry );
++    }
++    IOObjectRelease( iter );
++
++    /* function 0 of a device with other functions says so in its header type */
++    stored = min( count, params->capacity );
++    for (i = 0; i < stored; i++)
++    {
++        if (out[i].function) continue;
++        for (j = 0; j < stored; j++)
++            if (out[j].function && out[j].bus == out[i].bus && out[j].device == out[i].device)
++                out[i].config[0x0e] |= 0x80;
++    }
++    params->count = count;
++    return STATUS_SUCCESS;
++}
++
++#else  /* __APPLE__ */
++
++static NTSTATUS pci_get_host_devices( void *args )
++{
++    struct pci_get_host_devices_params *params = args;
++
++    params->count = 0;
++    return STATUS_SUCCESS;
++}
++
++#endif  /* __APPLE__ */
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    pci_get_host_devices,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++
++/* the parameters hold no pointers, so 32-bit callers use the same entries */
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    pci_get_host_devices,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
++
++#endif  /* _WIN64 */
+diff --git a/dlls/ntoskrnl.exe/unixlib.h b/dlls/ntoskrnl.exe/unixlib.h
+new file mode 100644
+index 0000000..6649ad9
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/unixlib.h
+@@ -0,0 +1,54 @@
++/*
++ * ntoskrnl.exe Unix interface
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_NTOSKRNL_UNIXLIB_H
++#define __WINE_NTOSKRNL_UNIXLIB_H
++
++/* A PCI function of the host as configuration mechanism 1 reaches it:
++ * segment 0, its bus/device/function, and the header fields the host
++ * reports. Registers the host does not report read as zero. */
++#define PCI_HOST_CONFIG_SIZE 64
++#define PCI_HOST_MAX_DEVICES 64
++
++struct pci_host_device
++{
++    BYTE bus;
++    BYTE device;
++    BYTE function;
++    BYTE reserved;
++    BYTE config[PCI_HOST_CONFIG_SIZE];
++};
++
++/* Pointer-free, so the same layout serves 32- and 64-bit callers. */
++struct pci_get_host_devices_params
++{
++    ULONG64 devices;   /* struct pci_host_device array */
++    ULONG   capacity;
++    ULONG   count;     /* out: devices found, may exceed capacity */
++};
++
++enum ntoskrnl_unix_funcs
++{
++    unix_pci_get_host_devices,
++    unix_funcs_count
++};
++
++/* ntoskrnl.c: the host's PCI functions on segment 0, at most capacity of them. */
++ULONG get_host_pci_devices( struct pci_host_device *devices, ULONG capacity );
++
++#endif /* __WINE_NTOSKRNL_UNIXLIB_H */

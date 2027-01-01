@@ -1,0 +1,151 @@
+Compress the DXBC that is kept after translation.
+
+The compression is Exevery's codec (exevery_dxbc.dll), which is built
+separately. Without it the bytecode is kept as it is.
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -19,6 +19,37 @@
+
+ namespace dxmt {
+
++namespace {
++
++/* The runtime owns the codec. Cache its exports once per process, so shader
++ * creation and re-parsing never search for the DLL on each call. */
++struct DXBCCodec {
++  using Writer = bool (__cdecl *)(void *, const void *, size_t);
++  using Pack = bool (__cdecl *)(const void *, size_t, Writer, void *);
++  using Unpack = bool (__cdecl *)(const uint8_t *, size_t, void *, size_t);
++  Pack pack;
++  Unpack unpack;
++};
++
++const DXBCCodec &dxbc_codec() {
++  static const DXBCCodec codec = [] {
++    HMODULE module = LoadLibraryExW(L"exevery_dxbc.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (!module)
++      return DXBCCodec{};
++    const auto pack = reinterpret_cast<DXBCCodec::Pack>(GetProcAddress(module, "exevery_dxbc_pack_v1"));
++    const auto unpack = reinterpret_cast<DXBCCodec::Unpack>(GetProcAddress(module, "exevery_dxbc_unpack_v1"));
++    if (!pack || !unpack) {
++      FreeLibrary(module);
++      return DXBCCodec{};
++    }
++    return DXBCCodec{pack, unpack};
++  }();
++  return codec;
++}
++
++} // namespace
++
++
+ class MTLD3D11InputLayout final
+     : public MTLD3D11DeviceChild<IMTLD3D11InputLayout> {
+ public:
+@@ -71,7 +102,8 @@
+ };
+
+ static std::atomic<uint64_t> g_ir_released_total{0};
+-static std::atomic<uint64_t> g_dxbc_retained_total{0};
++static std::atomic<uint64_t> g_dxbc_retained_total{0}; /* as kept, compressed */
++static std::atomic<uint64_t> g_dxbc_raw_total{0};      /* as the game gave it */
+
+ class PipelineCache : public MTLD3D11PipelineCacheBase {
+
+@@ -87,9 +119,17 @@
+
+     /* IR lifetime management (d3d11.releaseShaderIR): a copy of the DXBC
+      * blob outlives the parsed IR so that the IR can be rematerialized on
+-     * a late cache miss. Guarded by ir_mutex_. */
++     * a late cache miss. Guarded by ir_mutex_. The copy is kept compressed
++     * through the runtime codec when that makes it smaller: it is read back only on such
++     * a miss, and a game with tens of thousands of shaders kept over a
++     * gigabyte of it. dxbc_packed_ is its size as kept; equal to
++     * dxbc_length_ when it is kept as is. */
+     void *dxbc_ = nullptr;
+     size_t dxbc_length_ = 0;
++    size_t dxbc_packed_ = 0;
++    /* The unpacked copy while rematerialized IR is alive: kept for as long
++       as the IR, in case anything parsed from it points into it. */
++    std::vector<uint8_t> dxbc_unpacked_;
+     dxmt::mutex ir_mutex_;
+     uint32_t ir_pending_ = 0;
+     bool ir_released_ = false;
+@@ -121,6 +161,8 @@
+       if (dxbc_) {
+         free(dxbc_);
+         dxbc_ = nullptr;
++        g_dxbc_retained_total -= dxbc_packed_;
++        g_dxbc_raw_total -= dxbc_length_;
+       }
+     };
+
+@@ -180,10 +222,23 @@
+     }
+
+     void store_dxbc(const void *pBytecode, size_t BytecodeLength) {
+-      dxbc_ = malloc(BytecodeLength);
++      const auto store = [](void *context, const void *bytes, size_t length) {
++        auto *shader = static_cast<CachedSM50Shader *>(context);
++        void *buffer = malloc(length);
++        if (!buffer)
++          return false;
++        memcpy(buffer, bytes, length);
++        shader->dxbc_ = buffer;
++        shader->dxbc_packed_ = length;
++        return true;
++      };
++      const auto &codec = dxbc_codec();
++      if ((!codec.pack || !codec.pack(pBytecode, BytecodeLength, store, this)) &&
++          !store(this, pBytecode, BytecodeLength))
++        return;
+       dxbc_length_ = BytecodeLength;
+-      memcpy(dxbc_, pBytecode, BytecodeLength);
+-      g_dxbc_retained_total += BytecodeLength;
++      g_dxbc_retained_total += dxbc_packed_;
++      g_dxbc_raw_total += dxbc_length_;
+     }
+
+     virtual void ir_use_begin() final {
+@@ -196,7 +251,17 @@
+         sm50_shader_t sm50 = nullptr;
+         MTL_SHADER_REFLECTION reflection;
+         sm50_error_t err = nullptr;
+-        if (SM50Initialize(dxbc_, dxbc_length_, &sm50, &reflection, &err)) {
++        const void *bytecode = dxbc_;
++        if (dxbc_packed_ != dxbc_length_) {
++          dxbc_unpacked_.resize(dxbc_length_);
++          if (!dxbc_codec().unpack((const uint8_t *)dxbc_, dxbc_packed_, dxbc_unpacked_.data(), dxbc_unpacked_.size())) {
++            ERR("Failed to unpack the retained shader bytecode");
++            std::vector<uint8_t>().swap(dxbc_unpacked_);
++            return; /* handle()==nullptr -> variant compile fails gracefully */
++          }
++          bytecode = dxbc_unpacked_.data();
++        }
++        if (SM50Initialize(bytecode, dxbc_length_, &sm50, &reflection, &err)) {
+           ERR("Failed to rematerialize shader IR: ",
+               SM50GetErrorMessageString(err));
+           SM50FreeError(err);
+@@ -215,10 +280,11 @@
+         SM50Destroy(shader);
+         shader = nullptr;
+         ir_released_ = true;
++        std::vector<uint8_t>().swap(dxbc_unpacked_);
+         uint64_t n = ++g_ir_released_total;
+         if ((n & 0xfff) == 0)
+           WARN("shader IR released: ", n, " shaders; DXBC retained: ",
+-               g_dxbc_retained_total.load() >> 20, " MB");
++               g_dxbc_retained_total.load() >> 20, " MB (", g_dxbc_raw_total.load() >> 20, " MB unpacked)");
+       }
+     }
+     virtual void ir_use_end() final {
+@@ -228,6 +294,7 @@
+         SM50Destroy(shader);
+         shader = nullptr;
+         ir_released_ = true;
++        std::vector<uint8_t>().swap(dxbc_unpacked_);
+         ++g_ir_released_total;
+       }
+     }

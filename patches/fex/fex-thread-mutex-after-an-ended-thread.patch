@@ -1,0 +1,192 @@
+The mutex of thread starts doesn't stay with an ended thread.
+
+A thread that another process ends while it starts, or in any other place that
+holds this mutex, left it locked. No thread could start after that, and the
+process could not end, as both take it. Whoever waits looks ten times a second
+now whether the owner still lives, and goes on without it if not.
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -38,6 +38,7 @@
+ #include "Common/Config.h"
+ #include "Common/Exception.h"
+ #include "Common/SplitAtomic.h"
++#include "Common/ThreadMutex.h"
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
+ #include "Common/Threads.h"
+@@ -173,7 +174,7 @@
+ // Set before ProcessInit by a Wine that calls __wine_fix_memory_info after each query of the guest
+ bool WineFixesMemoryInfo {};
+ 
+-std::recursive_mutex ThreadCreationMutex;
++FEX::Windows::ThreadMutex ThreadCreationMutex;
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+ 
+@@ -1614,6 +1615,7 @@
+ 
+ NTSTATUS ThreadInit() {
+   FEX::Windows::SplitAtomic::InitThread();
++  ThreadCreationMutex.InitThread();
+ 
+   // Wine calls this in a syscall callback, where it suspends a thread cooperatively, but only once the thread has a
+   // suspend doorbell, which is set up at the end. A thread suspended at once here could hold ThreadCreationMutex, which
+--- /dev/null
++++ b/Source/Windows/Common/ThreadMutex.h
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "Threads.h"
++
++#include <atomic>
++#include <cstdint>
++
++#include <ntstatus.h>
++#include <winternl.h>
++
++namespace FEX::Windows {
++// A recursive mutex that a thread ended from outside doesn't keep: another process can end one anywhere, and nothing gives
++// it a chance to let go. Whoever waits looks now and then whether the owner still lives, and takes the mutex over if not.
++// What the thread was changing stays half done, but others can go on and the process can end.
++class ThreadMutex final {
++public:
++  void lock() {
++    const auto Self = GetCurrentThreadId();
++    if (Owner.load(std::memory_order_relaxed) == Self) {
++      ++Depth;
++      return;
++    }
++
++    DWORD Current = 0;
++    if (!Owner.compare_exchange_strong(Current, Self, std::memory_order_acquire, std::memory_order_relaxed)) {
++      LockSlow(Self);
++    }
++    Depth = 1;
++  }
++
++  bool try_lock() {
++    const auto Self = GetCurrentThreadId();
++    DWORD Current = 0;
++    if (Owner.compare_exchange_strong(Current, Self, std::memory_order_acquire, std::memory_order_relaxed)) {
++      Depth = 1;
++      return true;
++    }
++    if (Current != Self) {
++      return false;
++    }
++    ++Depth;
++    return true;
++  }
++
++  void unlock() {
++    if (--Depth) {
++      return;
++    }
++    // Sequentially consistent, as a thread that starts to wait counts itself before it looks at the owner again
++    Owner.store(0);
++    if (Waiters.load()) {
++      RtlWakeAddressSingle(&Owner);
++    }
++  }
++
++  bool IsOwner() const {
++    return Owner.load(std::memory_order_relaxed) == GetCurrentThreadId();
++  }
++
++  // Called by a new thread before it uses the mutex: a former thread with the same id may have left it locked
++  void InitThread() {
++    if (IsOwner()) {
++      Depth = 1;
++      unlock();
++    }
++  }
++
++private:
++  void LockSlow(DWORD Self) {
++    // A thread ended while it waits stays counted, which costs a wake for each unlock and no more
++    Waiters.fetch_add(1);
++    while (true) {
++      DWORD Current = 0;
++      if (Owner.compare_exchange_strong(Current, Self)) {
++        break;
++      }
++      LARGE_INTEGER Timeout {.QuadPart = -1'000'000}; // 100ms
++      if (RtlWaitOnAddress(&Owner, &Current, sizeof(Current), &Timeout) == STATUS_TIMEOUT && IsThreadGone(Current) &&
++          Owner.compare_exchange_strong(Current, Self)) {
++        break;
++      }
++    }
++    Waiters.fetch_sub(1);
++  }
++
++  std::atomic<DWORD> Owner {};
++  std::atomic<uint32_t> Waiters {};
++  // Only used by the owner
++  uint32_t Depth {};
++};
++} // namespace FEX::Windows
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -39,6 +39,7 @@
+ #include "Common/Config.h"
+ #include "Common/Exception.h"
+ #include "Common/SplitAtomic.h"
++#include "Common/ThreadMutex.h"
+ #include "Common/TSOHandlerConfig.h"
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
+@@ -215,19 +216,15 @@
+ class ThreadCreationMutexType final {
+ public:
+   void lock() {
+-    const auto Self = GetCurrentThreadId();
+-    if (Owner.load(std::memory_order_relaxed) == Self) {
++    if (Mutex.IsOwner()) {
+       Mutex.lock();
+-      ++Depth;
+       return;
+     }
+ 
+     while (true) {
+       Mutex.lock();
+       const auto Terminating = TerminatingThread.load(std::memory_order_acquire);
+-      if (!Terminating || Terminating == Self || IsSuspendCooperative()) {
+-        Owner.store(Self, std::memory_order_relaxed);
+-        Depth = 1;
++      if (!Terminating || Terminating == GetCurrentThreadId() || IsSuspendCooperative()) {
+         return;
+       }
+       Mutex.unlock();
+@@ -236,17 +233,15 @@
+   }
+ 
+   void unlock() {
+-    if (--Depth == 0) {
+-      Owner.store(0, std::memory_order_relaxed);
+-    }
+     Mutex.unlock();
+   }
+ 
++  void InitThread() {
++    Mutex.InitThread();
++  }
++
+ private:
+-  std::recursive_mutex Mutex;
+-  // The thread holding the mutex and how often, only changed by that thread
+-  std::atomic<DWORD> Owner {};
+-  uint32_t Depth {};
++  FEX::Windows::ThreadMutex Mutex;
+ };
+ 
+ ThreadCreationMutexType ThreadCreationMutex;
+@@ -1134,6 +1129,7 @@
+ 
+ void BTCpuThreadInit() {
+   FEX::Windows::SplitAtomic::InitThread();
++  ThreadCreationMutex.InitThread();
+ 
+   // Wine suspends a thread without a CPU area at once, which could leave ThreadCreationMutex held by a suspended thread.
+   // So until FrontendThreadData sets up the thread's own area, the thread uses one on the stack and enters the syscall

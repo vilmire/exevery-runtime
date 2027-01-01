@@ -1,0 +1,151 @@
+Turn MetalFX spatial upscaling off while the program runs.
+
+The swap chain still hands over a frame of the program's size and a larger
+output texture. When MetalFX is off in the overlay's settings card, the frame
+is scaled into the output with a plain bilinear pass, ordered by the fence the
+scaler would have used.
+
+diff --git a/src/winemetal/unix/stats_overlay.h b/src/winemetal/unix/stats_overlay.h
+--- a/src/winemetal/unix/stats_overlay.h
++++ b/src/winemetal/unix/stats_overlay.h
+@@ -39,4 +39,8 @@
+ /* Frame generation's state: what the user asked for and what runs now. */
+ DXMT_OVERLAY_HIDDEN void dxmt_overlay_note_frame_generation(int requested, int current);
+ 
++/* True while the user has turned MetalFX spatial upscaling off in the
++   settings card: the swapchain's frame is then scaled up plainly instead. */
++DXMT_OVERLAY_HIDDEN bool dxmt_overlay_metalfx_off(void);
++
+ #endif
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1522,11 +1522,128 @@
+   return STATUS_SUCCESS;
+ }
+ 
++/* MetalFX turned off in the stats overlay's settings card while the game runs
++   (Exevery): the swapchain still hands a game-sized frame and a larger output
++   texture, so the frame is scaled into it with a plain bilinear pass instead,
++   ordered by the same fence the scaler would have used. */
++static const char plain_scale_src[] =
++    "#include <metal_stdlib>\n"
++    "using namespace metal;\n"
++    "struct V { float4 pos [[position]]; float2 uv; };\n"
++    "vertex V exevery_scale_vs(uint vid [[vertex_id]]) {\n"
++    "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
++    "  V o; o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = p; return o;\n"
++    "}\n"
++    "fragment float4 exevery_scale_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
++    "  constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
++    "  return src.sample(s, in.uv);\n"
++    "}\n"
++    "kernel void exevery_scale_cs(texture2d<float> src [[texture(0)]],\n"
++    "                             texture2d<float, access::write> dst [[texture(1)]],\n"
++    "                             uint2 gid [[thread_position_in_grid]]) {\n"
++    "  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
++    "  constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
++    "  float2 uv = (float2(gid) + 0.5) / float2(dst.get_width(), dst.get_height());\n"
++    "  dst.write(src.sample(s, uv), gid);\n"
++    "}\n";
++
++static bool
++encode_plain_scale(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> src, id<MTLTexture> dst, id<MTLFence> fence) {
++  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++  static id<MTLDevice> device;
++  static id<MTLLibrary> library;
++  static id<MTLComputePipelineState> compute;
++  static NSMutableDictionary *render; /* by output pixel format */
++  id<MTLRenderPipelineState> rps = nil;
++  id<MTLComputePipelineState> cps = nil;
++  bool use_render = (dst.usage & MTLTextureUsageRenderTarget) != 0;
++  if (!use_render && !(dst.usage & MTLTextureUsageShaderWrite))
++    return false;
++  pthread_mutex_lock(&lock);
++  if (device != cmdbuf.device) {
++    [library release];
++    [compute release];
++    [render release];
++    library = nil;
++    compute = nil;
++    render = [[NSMutableDictionary alloc] init];
++    device = cmdbuf.device;
++    NSError *err = nil;
++    library = [device newLibraryWithSource:[NSString stringWithUTF8String:plain_scale_src] options:nil error:&err];
++    if (!library)
++      fprintf(stderr, "winemetal: plain scale shaders: %s\n", err ? err.description.UTF8String : "failed");
++  }
++  if (library && use_render) {
++    NSNumber *key = @(dst.pixelFormat);
++    rps = render[key];
++    if (!rps) {
++      MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
++      id<MTLFunction> vs = [library newFunctionWithName:@"exevery_scale_vs"];
++      id<MTLFunction> fs = [library newFunctionWithName:@"exevery_scale_fs"];
++      d.vertexFunction = vs;
++      d.fragmentFunction = fs;
++      d.colorAttachments[0].pixelFormat = dst.pixelFormat;
++      rps = [device newRenderPipelineStateWithDescriptor:d error:nil];
++      [vs release];
++      [fs release];
++      [d release];
++      if (rps) {
++        render[key] = rps;
++        [rps release];
++      }
++    }
++  } else if (library && !compute) {
++    id<MTLFunction> cs = [library newFunctionWithName:@"exevery_scale_cs"];
++    compute = cs ? [device newComputePipelineStateWithFunction:cs error:nil] : nil;
++    [cs release];
++  }
++  cps = compute;
++  [rps retain];
++  [cps retain];
++  pthread_mutex_unlock(&lock);
++  bool done = false;
++  if (use_render && rps) {
++    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++    pass.colorAttachments[0].texture = dst;
++    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> enc = [cmdbuf renderCommandEncoderWithDescriptor:pass];
++    if (fence)
++      [enc waitForFence:fence beforeStages:MTLRenderStageFragment];
++    [enc setRenderPipelineState:rps];
++    [enc setFragmentTexture:src atIndex:0];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    if (fence)
++      [enc updateFence:fence afterStages:MTLRenderStageFragment];
++    [enc endEncoding];
++    done = true;
++  } else if (!use_render && cps) {
++    id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
++    if (fence)
++      [enc waitForFence:fence];
++    [enc setComputePipelineState:cps];
++    [enc setTexture:src atIndex:0];
++    [enc setTexture:dst atIndex:1];
++    [enc dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++    if (fence)
++      [enc updateFence:fence];
++    [enc endEncoding];
++    done = true;
++  }
++  [rps release];
++  [cps release];
++  return done;
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
+   struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
+   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
+   id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
++  if (dxmt_overlay_metalfx_off() &&
++      encode_plain_scale(cmdbuf, (id<MTLTexture>)params->color, (id<MTLTexture>)params->output,
++                         (id<MTLFence>)params->fence))
++    return STATUS_SUCCESS;
+   scaler.colorTexture = (id<MTLTexture>)params->color;
+   scaler.outputTexture = (id<MTLTexture>)params->output;
+   scaler.fence = (id<MTLFence>)params->fence;

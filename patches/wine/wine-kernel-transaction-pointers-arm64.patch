@@ -1,0 +1,1649 @@
+server, ntoskrnl.exe: Transaction objects by pointer, checked and fail-safe
+
+A pointer to a transaction, a resource manager or an enlistment was not known
+to the server, so nothing could be done with it. An enlistment and a resource
+manager now last until the last pointer is gone as well as the last handle.
+
+A transaction is rolled back when somebody could not be asked to prepare for
+it, instead of taken as agreed to. Once somebody else decides, the resource
+manager of a single phase or a superior enlistment, nobody can roll it back,
+and it is in doubt if that one goes away. A superior enlistment is asked for
+the commit once, and is told of a rollback by others.
+
+The virtual clock moves with each commit that begins. An action that fails
+leaves it, and it does not run over. A driver's callback can raise it, and ask
+for an outcome, by __wine_control_enlistment.
+
+Who delivers notifications to a driver's callback takes them through a
+listener. That does not keep the resource manager from being closed, wakes up
+when it is, and hands out the enlistment with each notification. The listener
+goes when the driver does: __wine_set_driver_gone_routine tells of that before
+the image is freed.
+
+An outcome can be asked for by who has agreed to the commit. While others
+still prepare that is a rollback; later the superior is asked, if it takes
+such requests. Who recovers an enlistment in doubt is told so.
+
+The objects have the default descriptor of their creator's token, and finding
+them by id takes the right to query the manager. A list of ids goes on
+when the last one known has gone.
+
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -32,6 +32,7 @@
+ #include "ntsecapi.h"
+ #include "evntprov.h"
+ #include "ddk/csq.h"
++#include "ktmtypes.h"
+ #include "wine/server.h"
+ #include "wine/lifecycle.h"
+ #include "wine/exception.h"
+@@ -745,6 +746,8 @@ extern POBJECT_TYPE MmSectionObjectType;
+ 
+ extern POBJECT_TYPE CmKeyObjectType;
+ 
++extern POBJECT_TYPE TmEnlistmentObjectType, TmResourceManagerObjectType, TmTransactionManagerObjectType, TmTransactionObjectType;
++
+ static const POBJECT_TYPE *known_types[] =
+ {
+     &ObpDirectoryObjectType,
+@@ -757,7 +760,11 @@ static const POBJECT_TYPE *known_types[] =
+     &PsThreadType,
+     &SeTokenObjectType,
+     &MmSectionObjectType,
+-    &CmKeyObjectType
++    &CmKeyObjectType,
++    &TmEnlistmentObjectType,
++    &TmResourceManagerObjectType,
++    &TmTransactionManagerObjectType,
++    &TmTransactionObjectType
+ };
+ 
+ DECLARE_CRITICAL_SECTION(handle_map_cs);
+@@ -3232,6 +3239,19 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+ }
+ 
+ 
++static void (WINAPI *driver_gone_routine)( void *image, ULONG size );
++
++/***********************************************************************
++ *           __wine_set_driver_gone_routine   (NTOSKRNL.EXE.@)
++ *
++ * The routine is called for each driver that ends, before its image is freed.
++ */
++void WINAPI __wine_set_driver_gone_routine( void (WINAPI *routine)( void *image, ULONG size ) )
++{
++    TRACE( "%p\n", routine );
++    driver_gone_routine = routine;
++}
++
+ /***********************************************************************
+  *           IoDeleteDriver   (NTOSKRNL.EXE.@)
+  */
+@@ -3239,6 +3259,8 @@ void WINAPI IoDeleteDriver( DRIVER_OBJECT *driver_object )
+ {
+     TRACE( "(%p)\n", driver_object );
+ 
++    if (driver_gone_routine && driver_object->DriverStart)
++        driver_gone_routine( driver_object->DriverStart, driver_object->DriverSize );
+     pnp_notify_driver_gone( driver_object );
+ 
+     EnterCriticalSection( &drivers_cs );
+@@ -8728,13 +8750,33 @@ static struct _OBJECT_TYPE key_type = { L"Key", create_key_object };
+ POBJECT_TYPE CmKeyObjectType = &key_type;
+ static struct _OBJECT_TYPE io_completion_type = { L"IoCompletion" };
+ POBJECT_TYPE IoCompletionObjectType = &io_completion_type;
+-static struct _OBJECT_TYPE tm_enlistment_type = { L"TmEn" };
++static void *create_enlistment_object( HANDLE handle )
++{
++    return alloc_kernel_object( TmEnlistmentObjectType, handle, 0, 0 );
++}
++
++static void *create_resource_manager_object( HANDLE handle )
++{
++    return alloc_kernel_object( TmResourceManagerObjectType, handle, 0, 0 );
++}
++
++static void *create_transaction_manager_object( HANDLE handle )
++{
++    return alloc_kernel_object( TmTransactionManagerObjectType, handle, 0, 0 );
++}
++
++static void *create_transaction_object( HANDLE handle )
++{
++    return alloc_kernel_object( TmTransactionObjectType, handle, 0, 0 );
++}
++
++static struct _OBJECT_TYPE tm_enlistment_type = { L"TmEn", create_enlistment_object };
+ POBJECT_TYPE TmEnlistmentObjectType = &tm_enlistment_type;
+-static struct _OBJECT_TYPE tm_resource_manager_type = { L"TmRm" };
++static struct _OBJECT_TYPE tm_resource_manager_type = { L"TmRm", create_resource_manager_object };
+ POBJECT_TYPE TmResourceManagerObjectType = &tm_resource_manager_type;
+-static struct _OBJECT_TYPE tm_transaction_manager_type = { L"TmTm" };
++static struct _OBJECT_TYPE tm_transaction_manager_type = { L"TmTm", create_transaction_manager_object };
+ POBJECT_TYPE TmTransactionManagerObjectType = &tm_transaction_manager_type;
+-static struct _OBJECT_TYPE tm_transaction_type = { L"TmTx" };
++static struct _OBJECT_TYPE tm_transaction_type = { L"TmTx", create_transaction_object };
+ POBJECT_TYPE TmTransactionObjectType = &tm_transaction_type;
+ 
+ /*************************************************************************
+@@ -8784,6 +8826,81 @@ ULONG WINAPI ExSetTimerResolution(ULONG time, BOOLEAN set_resolution)
+     return ke_time_increment;
+ }
+ 
++/***********************************************************************
++ *           __wine_control_enlistment   (NTOSKRNL.EXE.@)
++ *
++ * What the native API has no call for: 0 raises the virtual clock to what a
++ * callback left, 1 asks for the outcome of the transaction.
++ */
++NTSTATUS WINAPI __wine_control_enlistment( HANDLE handle, ULONG action, const LARGE_INTEGER *clock )
++{
++    static const unsigned int actions[] = { KTM_RAISE_CLOCK, KTM_REQUEST_OUTCOME };
++    NTSTATUS status;
++
++    TRACE( "%p, %lu, %p\n", handle, action, clock );
++
++    if (action >= ARRAY_SIZE(actions)) return STATUS_INVALID_PARAMETER;
++    SERVER_START_REQ( control_enlistment )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        req->action = actions[action];
++        req->clock  = clock ? clock->QuadPart : 0;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/***********************************************************************
++ *           __wine_listen_resource_manager   (NTOSKRNL.EXE.@)
++ *
++ * A handle by which the notifications of a resource manager are taken. It does
++ * not keep the resource manager from being closed. It is signaled while there
++ * are notifications, and when the resource manager has gone.
++ */
++NTSTATUS WINAPI __wine_listen_resource_manager( HANDLE manager, HANDLE *listener )
++{
++    NTSTATUS status;
++
++    TRACE( "%p, %p\n", manager, listener );
++
++    SERVER_START_REQ( listen_resource_manager )
++    {
++        req->manager = wine_server_obj_handle( manager );
++        status = wine_server_call( req );
++        *listener = wine_server_ptr_handle( reply->handle );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/***********************************************************************
++ *           __wine_get_enlistment_notification   (NTOSKRNL.EXE.@)
++ *
++ * The next one, or STATUS_PENDING if there is none now. The handle to the
++ * enlistment is the caller's to close.
++ */
++NTSTATUS WINAPI __wine_get_enlistment_notification( HANDLE listener, TRANSACTION_NOTIFICATION *notification,
++                                                    HANDLE *enlistment )
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ( get_enlistment_notification )
++    {
++        req->handle = wine_server_obj_handle( listener );
++        if (!(status = wine_server_call( req )))
++        {
++            notification->TransactionKey          = wine_server_get_ptr( reply->key );
++            notification->TransactionNotification = reply->notification;
++            notification->TmVirtualClock.QuadPart = reply->clock;
++            notification->ArgumentLength          = 0;
++            *enlistment = wine_server_ptr_handle( reply->enlistment );
++        }
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
+ /***********************************************************************
+  *           IoGetRequestorProcess   (NTOSKRNL.EXE.@)
+  */
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -2241,6 +2241,10 @@
+ @ stdcall __wine_put_net_classify(long long)
+ @ stdcall __wine_put_net_redirect(long ptr)
+ @ stdcall __wine_put_net_stream(long long long long long long long ptr)
++@ stdcall __wine_control_enlistment(long long ptr)
++@ stdcall __wine_get_enlistment_notification(long ptr ptr)
++@ stdcall __wine_listen_resource_manager(long ptr)
++@ stdcall __wine_set_driver_gone_routine(ptr)
+ @ stdcall __wine_set_file_filter(ptr long)
+ @ stdcall __wine_set_input_route(long ptr long long)
+ @ stdcall __wine_set_net_filter(long)
+--- a/include/ktmtypes.h
++++ b/include/ktmtypes.h
+@@ -48,9 +48,12 @@ typedef ULONG NOTIFICATION_MASK;
+ #define TRANSACTION_NOTIFY_ROLLBACK_COMPLETE      0x00000080
+ #define TRANSACTION_NOTIFY_RECOVER                0x00000100
+ #define TRANSACTION_NOTIFY_SINGLE_PHASE_COMMIT    0x00000200
++#define TRANSACTION_NOTIFY_RECOVER_QUERY          0x00000800
+ #define TRANSACTION_NOTIFY_LAST_RECOVER           0x00002000
+ #define TRANSACTION_NOTIFY_INDOUBT                0x00004000
++#define TRANSACTION_NOTIFY_RM_DISCONNECTED        0x01000000
+ #define TRANSACTION_NOTIFY_COMMIT_REQUEST         0x04000000
++#define TRANSACTION_NOTIFY_REQUEST_OUTCOME        0x20000000
+ 
+ typedef struct _TRANSACTION_NOTIFICATION
+ {
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -7292,7 +7292,9 @@ enum enlistment_action
+     KTM_RECOVER,
+     KTM_PREPREPARE,
+     KTM_PREPARE,
+-    KTM_COMMIT
++    KTM_COMMIT,
++    KTM_REQUEST_OUTCOME,
++    KTM_RAISE_CLOCK
+ };
+ 
+ 
+@@ -8231,6 +8233,36 @@ struct get_window_placement_reply
+ };
+ 
+ 
++
++struct listen_resource_manager_request
++{
++    struct request_header __header;
++    obj_handle_t    manager;
++};
++struct listen_resource_manager_reply
++{
++    struct reply_header __header;
++    obj_handle_t    handle;
++    char __pad_12[4];
++};
++
++
++
++struct get_enlistment_notification_request
++{
++    struct request_header __header;
++    obj_handle_t    handle;
++};
++struct get_enlistment_notification_reply
++{
++    struct reply_header __header;
++    obj_handle_t    enlistment;
++    unsigned int    notification;
++    client_ptr_t    key;
++    unsigned __int64 clock;
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -8655,6 +8687,8 @@ enum request
+     REQ_watch_device_manager,
+     REQ_set_window_placement,
+     REQ_get_window_placement,
++    REQ_listen_resource_manager,
++    REQ_get_enlistment_notification,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -9084,6 +9118,8 @@ union generic_request
+     struct watch_device_manager_request watch_device_manager_request;
+     struct set_window_placement_request set_window_placement_request;
+     struct get_window_placement_request get_window_placement_request;
++    struct listen_resource_manager_request listen_resource_manager_request;
++    struct get_enlistment_notification_request get_enlistment_notification_request;
+ };
+ union generic_reply
+ {
+@@ -9511,8 +9547,10 @@ union generic_reply
+     struct watch_device_manager_reply watch_device_manager_reply;
+     struct set_window_placement_reply set_window_placement_reply;
+     struct get_window_placement_reply get_window_placement_reply;
++    struct listen_resource_manager_reply listen_resource_manager_reply;
++    struct get_enlistment_notification_reply get_enlistment_notification_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 1009
++#define SERVER_PROTOCOL_VERSION 1010
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4977,7 +4977,9 @@ enum enlistment_action
+     KTM_RECOVER,
+     KTM_PREPREPARE,          /* from here on for the superior one */
+     KTM_PREPARE,
+-    KTM_COMMIT
++    KTM_COMMIT,
++    KTM_REQUEST_OUTCOME,     /* and by any other again */
++    KTM_RAISE_CLOCK
+ };
+ 
+ 
+@@ -5592,3 +5594,22 @@ enum device_manager_state
+     int              max_y;
+     struct rectangle normal;      /* rectangle when neither minimized nor maximized, in window DPI */
+ @END
++
++
++/* Let somebody take the notifications of a resource manager who does not keep it from being closed */
++@REQ(listen_resource_manager)
++    obj_handle_t    manager;
++@REPLY
++    obj_handle_t    handle;         /* signaled while there are some, and when it has been closed */
++@END
++
++
++/* Get the next of these notifications, with a handle to the enlistment it is for */
++@REQ(get_enlistment_notification)
++    obj_handle_t    handle;
++@REPLY
++    obj_handle_t    enlistment;
++    unsigned int    notification;
++    client_ptr_t    key;
++    unsigned __int64 clock;
++@END
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -429,6 +429,8 @@ DECL_HANDLER(delete_private_namespace);
+ DECL_HANDLER(watch_device_manager);
+ DECL_HANDLER(set_window_placement);
+ DECL_HANDLER(get_window_placement);
++DECL_HANDLER(listen_resource_manager);
++DECL_HANDLER(get_enlistment_notification);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -855,6 +857,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_watch_device_manager,
+     (req_handler)req_set_window_placement,
+     (req_handler)req_get_window_placement,
++    (req_handler)req_listen_resource_manager,
++    (req_handler)req_get_enlistment_notification,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -3201,3 +3205,14 @@ C_ASSERT( offsetof(struct get_window_placement_reply, max_x) == 20 );
+ C_ASSERT( offsetof(struct get_window_placement_reply, max_y) == 24 );
+ C_ASSERT( offsetof(struct get_window_placement_reply, normal) == 28 );
+ C_ASSERT( sizeof(struct get_window_placement_reply) == 48 );
++C_ASSERT( offsetof(struct listen_resource_manager_request, manager) == 12 );
++C_ASSERT( sizeof(struct listen_resource_manager_request) == 16 );
++C_ASSERT( offsetof(struct listen_resource_manager_reply, handle) == 8 );
++C_ASSERT( sizeof(struct listen_resource_manager_reply) == 16 );
++C_ASSERT( offsetof(struct get_enlistment_notification_request, handle) == 12 );
++C_ASSERT( sizeof(struct get_enlistment_notification_request) == 16 );
++C_ASSERT( offsetof(struct get_enlistment_notification_reply, enlistment) == 8 );
++C_ASSERT( offsetof(struct get_enlistment_notification_reply, notification) == 12 );
++C_ASSERT( offsetof(struct get_enlistment_notification_reply, key) == 16 );
++C_ASSERT( offsetof(struct get_enlistment_notification_reply, clock) == 24 );
++C_ASSERT( sizeof(struct get_enlistment_notification_reply) == 32 );
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -4752,6 +4752,29 @@ static void dump_get_window_placement_reply( const struct get_window_placement_r
+     dump_rectangle( ", normal=", &req->normal );
+ }
+ 
++static void dump_listen_resource_manager_request( const struct listen_resource_manager_request *req )
++{
++    fprintf( stderr, " manager=%04x", req->manager );
++}
++
++static void dump_listen_resource_manager_reply( const struct listen_resource_manager_reply *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++}
++
++static void dump_get_enlistment_notification_request( const struct get_enlistment_notification_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++}
++
++static void dump_get_enlistment_notification_reply( const struct get_enlistment_notification_reply *req )
++{
++    fprintf( stderr, " enlistment=%04x", req->enlistment );
++    fprintf( stderr, ", notification=%08x", req->notification );
++    dump_uint64( ", key=", &req->key );
++    dump_uint64( ", clock=", &req->clock );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -5178,6 +5201,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_watch_device_manager_request,
+     (dump_func)dump_set_window_placement_request,
+     (dump_func)dump_get_window_placement_request,
++    (dump_func)dump_listen_resource_manager_request,
++    (dump_func)dump_get_enlistment_notification_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -5604,6 +5629,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_watch_device_manager_reply,
+     NULL,
+     (dump_func)dump_get_window_placement_reply,
++    (dump_func)dump_listen_resource_manager_reply,
++    (dump_func)dump_get_enlistment_notification_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -6030,6 +6057,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "watch_device_manager",
+     "set_window_placement",
+     "get_window_placement",
++    "listen_resource_manager",
++    "get_enlistment_notification",
+ };
+ 
+ static const struct
+--- a/server/transaction.c
++++ b/server/transaction.c
+@@ -101,14 +101,16 @@ struct type_descr enlistment_type =
+ struct ktm_manager
+ {
+     struct object    obj;
++    struct list      kernel_object;     /* list of kernel object pointers */
+     struct list      entry;             /* entry in the list of all of them */
+     struct ktm_guid  id;
+-    unsigned __int64 clock;             /* counts the notifications */
++    unsigned __int64 clock;             /* counts the commits that were begun */
+ };
+ 
+ enum transaction_phase
+ {
+     PHASE_ACTIVE,
++    PHASE_COMMIT_REQUESTED,             /* the superior enlistment is to begin */
+     PHASE_PREPREPARE,                   /* the enlistments are to answer */
+     PHASE_PREPREPARED,                  /* the superior enlistment is to go on */
+     PHASE_PREPARE,
+@@ -116,12 +118,14 @@ enum transaction_phase
+     PHASE_SINGLE,                       /* the only enlistment decides */
+     PHASE_COMMIT,
+     PHASE_ROLLBACK,
+-    PHASE_DONE
++    PHASE_DONE,
++    PHASE_INDOUBT                       /* the one that decided went without a word */
+ };
+ 
+ struct transaction
+ {
+     struct object          obj;
++    struct list            kernel_object; /* list of kernel object pointers */
+     struct object         *sync;        /* signaled once it is over */
+     struct list            entry;       /* entry in the list of all of them */
+     struct ktm_guid        id;
+@@ -134,6 +138,7 @@ struct transaction
+     struct timeout_user   *timeout_user;
+     struct list            enlistments;
+     struct enlistment     *superior;    /* the one that drives the commit */
++    unsigned int           pending;     /* enlistments that are to answer in this phase */
+     WCHAR                 *description;
+     data_size_t            desc_len;
+ };
+@@ -141,35 +146,49 @@ struct transaction
+ struct resource_manager
+ {
+     struct object          obj;
++    struct list            kernel_object; /* list of kernel object pointers */
+     struct object         *sync;        /* signaled while there are notifications */
+     struct list            entry;       /* entry in the list of all of them */
+     struct ktm_guid        id;
+     struct ktm_manager    *manager;
+-    int                    closed;      /* nobody will get the notifications */
+     struct list            enlistments;
+     struct list            notifications;
++    struct rm_listener    *listener;
+     WCHAR                 *description;
+     data_size_t            desc_len;
+ };
+ 
++/* Takes the notifications of a resource manager, and does not count as one that uses it. */
++struct rm_listener
++{
++    struct object            obj;
++    struct object           *sync;      /* the resource manager's; signaled once that has gone */
++    struct resource_manager *manager;   /* NULL then */
++};
++
+ struct enlistment
+ {
+     struct object            obj;
++    struct list              kernel_object; /* list of kernel object pointers */
+     struct ktm_guid          id;
++    struct ktm_guid          manager_id;
+     struct transaction      *transaction;
+-    struct resource_manager *manager;
++    struct resource_manager *manager;   /* while linked; it is not kept from being closed */
+     struct list              transaction_entry;
+     struct list              manager_entry;
+     int                      linked;    /* it is in both lists */
+     int                      pending;   /* it is to answer in this phase */
+     int                      finished;  /* it needs no more notifications */
++    int                      prepared;  /* it has agreed, and cannot go back */
++    struct list              notifications;
+     unsigned int             mask;      /* notifications it wants */
+     client_ptr_t             key;
+ };
+ 
+ struct ktm_notification
+ {
+-    struct list        entry;
++    struct list        entry;           /* entry in the resource manager's list */
++    struct list        enlistment_entry;
+     struct enlistment *enlistment;      /* sender; it takes them along when it goes */
+     client_ptr_t       key;
+     unsigned int       notification;
+@@ -188,12 +207,33 @@ static void manager_dump( struct object *obj, int verbose );
+ static void manager_destroy( struct object *obj );
+ static void resource_manager_dump( struct object *obj, int verbose );
+ static struct object *resource_manager_get_sync( struct object *obj );
+-static int resource_manager_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
+ static void resource_manager_destroy( struct object *obj );
++static void rm_listener_dump( struct object *obj, int verbose );
++static struct object *rm_listener_get_sync( struct object *obj );
++static void rm_listener_destroy( struct object *obj );
+ static void enlistment_dump( struct object *obj, int verbose );
+-static int enlistment_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
+ static void enlistment_destroy( struct object *obj );
+ 
++static struct list *transaction_get_kernel_obj_list( struct object *obj )
++{
++    return &((struct transaction *)obj)->kernel_object;
++}
++
++static struct list *manager_get_kernel_obj_list( struct object *obj )
++{
++    return &((struct ktm_manager *)obj)->kernel_object;
++}
++
++static struct list *resource_manager_get_kernel_obj_list( struct object *obj )
++{
++    return &((struct resource_manager *)obj)->kernel_object;
++}
++
++static struct list *enlistment_get_kernel_obj_list( struct object *obj )
++{
++    return &((struct enlistment *)obj)->kernel_object;
++}
++
+ struct ktm_init_data
+ {
+     struct ktm_guid        id;
+@@ -214,6 +254,7 @@ static const struct object_ops transaction_ops =
+     .dump         = transaction_dump,
+     .init         = transaction_init,
+     .get_sync     = transaction_get_sync,
++    .get_kernel_obj_list = transaction_get_kernel_obj_list,
+     .close_handle = transaction_close_handle,
+     .destroy      = transaction_destroy
+ };
+@@ -224,6 +265,7 @@ static const struct object_ops manager_ops =
+     .type         = &transaction_manager_type,
+     .dump         = manager_dump,
+     .init         = manager_init,
++    .get_kernel_obj_list = manager_get_kernel_obj_list,
+     .destroy      = manager_destroy
+ };
+ 
+@@ -234,17 +276,26 @@ static const struct object_ops resource_manager_ops =
+     .dump         = resource_manager_dump,
+     .init         = resource_manager_init,
+     .get_sync     = resource_manager_get_sync,
+-    .close_handle = resource_manager_close_handle,
++    .get_kernel_obj_list = resource_manager_get_kernel_obj_list,
+     .destroy      = resource_manager_destroy
+ };
+ 
++static const struct object_ops rm_listener_ops =
++{
++    .size         = sizeof(struct rm_listener),
++    .type         = &no_type,
++    .dump         = rm_listener_dump,
++    .get_sync     = rm_listener_get_sync,
++    .destroy      = rm_listener_destroy
++};
++
+ static const struct object_ops enlistment_ops =
+ {
+     .size         = sizeof(struct enlistment),
+     .type         = &enlistment_type,
+     .dump         = enlistment_dump,
+     .init         = enlistment_init,
+-    .close_handle = enlistment_close_handle,
++    .get_kernel_obj_list = enlistment_get_kernel_obj_list,
+     .destroy      = enlistment_destroy
+ };
+ 
+@@ -255,7 +306,21 @@ static bool same_guid( const struct ktm_guid *a, const struct ktm_guid *b )
+ 
+ /* notifications */
+ 
+-static void queue_notification( struct enlistment *enlistment, unsigned int notification )
++/* Virtual clocks are signed 64-bit numbers. One at its end stays there. */
++#define CLOCK_MAX (~0ull >> 1)
++
++static void advance_clock( struct transaction *transaction )
++{
++    if (transaction->manager && transaction->manager->clock < CLOCK_MAX) transaction->manager->clock++;
++}
++
++static void set_pending( struct enlistment *enlistment, int pending )
++{
++    enlistment->transaction->pending += pending - enlistment->pending;
++    enlistment->pending = pending;
++}
++
++static bool queue_notification( struct enlistment *enlistment, unsigned int notification )
+ {
+     struct resource_manager *manager = enlistment->manager;
+     struct ktm_notification *entry;
+@@ -263,15 +328,23 @@ static void queue_notification( struct enlistment *enlistment, unsigned int noti
+     if (!(entry = mem_alloc( sizeof(*entry) )))
+     {
+         clear_error();
+-        enlistment->pending = 0;  /* it cannot answer what it does not get */
+-        return;
++        return false;
+     }
+     entry->enlistment   = enlistment;
+     entry->key          = enlistment->key;
+     entry->notification = notification;
+-    entry->clock        = ++manager->manager->clock;
++    entry->clock        = manager->manager->clock;
+     list_add_tail( &manager->notifications, &entry->entry );
++    list_add_tail( &enlistment->notifications, &entry->enlistment_entry );
+     signal_sync( manager->sync );
++    return true;
++}
++
++static void free_notification( struct ktm_notification *entry )
++{
++    list_remove( &entry->entry );
++    list_remove( &entry->enlistment_entry );
++    free( entry );
+ }
+ 
+ static void drop_notifications( struct enlistment *enlistment )
+@@ -279,25 +352,22 @@ static void drop_notifications( struct enlistment *enlistment )
+     struct resource_manager *manager = enlistment->manager;
+     struct ktm_notification *entry, *next;
+ 
+-    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &manager->notifications, struct ktm_notification, entry )
+-    {
+-        if (entry->enlistment != enlistment) continue;
+-        list_remove( &entry->entry );
+-        free( entry );
+-    }
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &enlistment->notifications, struct ktm_notification, enlistment_entry )
++        free_notification( entry );
+     if (list_empty( &manager->notifications )) reset_sync( manager->sync );
+ }
+ 
+ /* the course of a transaction */
+ 
+-static void notify_superior( struct transaction *transaction, unsigned int notification )
++static bool notify_superior( struct transaction *transaction, unsigned int notification )
+ {
+     struct enlistment *superior = transaction->superior;
+ 
+-    if (superior && (superior->mask & notification)) queue_notification( superior, notification );
++    return !superior || !(superior->mask & notification) || queue_notification( superior, notification );
+ }
+ 
+ static void start_phase( struct transaction *transaction, enum transaction_phase phase );
++static void roll_back( struct transaction *transaction, struct enlistment *decided );
+ 
+ static void finish_transaction( struct transaction *transaction, unsigned int notification )
+ {
+@@ -306,35 +376,59 @@ static void finish_transaction( struct transaction *transaction, unsigned int no
+     signal_sync( transaction->sync );
+ }
+ 
+-/* go on once everybody has answered */
+-static void check_phase( struct transaction *transaction )
++/* The one that was to decide has gone without telling the outcome, which nobody can know now.
++ * The others hear of it if that was a single-phase commit, else when they recover. */
++static void leave_in_doubt( struct transaction *transaction )
+ {
++    unsigned int notification = transaction->phase == PHASE_SINGLE ? TRANSACTION_NOTIFY_RM_DISCONNECTED : 0;
+     struct enlistment *enlistment;
+ 
++    transaction->phase = PHASE_INDOUBT;
+     LIST_FOR_EACH_ENTRY( enlistment, &transaction->enlistments, struct enlistment, transaction_entry )
+-        if (enlistment->pending) return;
++    {
++        set_pending( enlistment, 0 );
++        if (enlistment->mask & notification) queue_notification( enlistment, notification );
++    }
++    signal_sync( transaction->sync );
++}
++
++/* go on once everybody has answered */
++static void check_phase( struct transaction *transaction )
++{
++    bool told = true;
++
++    if (transaction->phase == PHASE_ROLLBACK && transaction->superior && transaction->superior->pending &&
++        transaction->pending == 1)
++    {
++        /* the others have rolled back; the superior may do so knowing that */
++        if (!transaction->superior->finished) notify_superior( transaction, TRANSACTION_NOTIFY_ROLLBACK_COMPLETE );
++        transaction->superior->finished = 1;
++    }
++    if (transaction->pending) return;
+ 
+     switch (transaction->phase)
+     {
+     case PHASE_PREPREPARE:
+         transaction->phase = PHASE_PREPREPARED;
+-        if (transaction->superior) notify_superior( transaction, TRANSACTION_NOTIFY_PREPREPARE_COMPLETE );
++        if (transaction->superior) told = notify_superior( transaction, TRANSACTION_NOTIFY_PREPREPARE_COMPLETE );
+         else start_phase( transaction, PHASE_PREPARE );
+         break;
+     case PHASE_PREPARE:
+         transaction->phase = PHASE_PREPARED;
+-        if (transaction->superior) notify_superior( transaction, TRANSACTION_NOTIFY_PREPARE_COMPLETE );
++        if (transaction->superior) told = notify_superior( transaction, TRANSACTION_NOTIFY_PREPARE_COMPLETE );
+         else start_phase( transaction, PHASE_COMMIT );
+         break;
+     case PHASE_COMMIT:
+         finish_transaction( transaction, TRANSACTION_NOTIFY_COMMIT_COMPLETE );
+         break;
+     case PHASE_ROLLBACK:
+-        finish_transaction( transaction, TRANSACTION_NOTIFY_ROLLBACK_COMPLETE );
++        finish_transaction( transaction, transaction->superior && !transaction->superior->finished ?
++                                         TRANSACTION_NOTIFY_ROLLBACK_COMPLETE : 0 );
+         break;
+     default:
+         break;
+     }
++    if (!told) roll_back( transaction, NULL );  /* it would never go on */
+ }
+ 
+ static void remove_timeout( struct transaction *transaction )
+@@ -343,10 +437,11 @@ static void remove_timeout( struct transaction *transaction )
+     transaction->timeout_user = NULL;
+ }
+ 
+-static void start_phase( struct transaction *transaction, enum transaction_phase phase )
++static void notify_phase( struct transaction *transaction, enum transaction_phase phase, struct enlistment *decided )
+ {
+     struct enlistment *enlistment;
+     unsigned int notification = 0;
++    bool told = true;
+ 
+     switch (phase)
+     {
+@@ -368,13 +463,27 @@ static void start_phase( struct transaction *transaction, enum transaction_phase
+ 
+     LIST_FOR_EACH_ENTRY( enlistment, &transaction->enlistments, struct enlistment, transaction_entry )
+     {
+-        enlistment->pending = 0;
+-        if (enlistment == transaction->superior || enlistment->finished) continue;
+-        if (!(enlistment->mask & notification)) continue;
+-        enlistment->pending = 1;
+-        queue_notification( enlistment, notification );
++        set_pending( enlistment, 0 );
++        if (enlistment == transaction->superior && (phase != PHASE_ROLLBACK || enlistment == decided)) continue;
++        if (enlistment->finished || !(enlistment->mask & notification)) continue;
++        /* it cannot answer what it does not get */
++        if (queue_notification( enlistment, notification )) set_pending( enlistment, 1 );
++        else told = false;
+     }
+-    check_phase( transaction );
++    /* nobody is taken to agree who was not asked; an outcome holds even if not all learn of it */
++    if (!told && transaction->outcome == TransactionOutcomeUndetermined) roll_back( transaction, NULL );
++    else check_phase( transaction );
++}
++
++static void start_phase( struct transaction *transaction, enum transaction_phase phase )
++{
++    notify_phase( transaction, phase, NULL );
++}
++
++/* A superior enlistment is told as the others are, unless it was the one to decide. */
++static void roll_back( struct transaction *transaction, struct enlistment *decided )
++{
++    notify_phase( transaction, PHASE_ROLLBACK, decided );
+ }
+ 
+ static bool is_undetermined( const struct transaction *transaction )
+@@ -388,6 +497,28 @@ static void set_outcome_error( const struct transaction *transaction )
+                                                                   : STATUS_TRANSACTION_ALREADY_ABORTED );
+ }
+ 
++/* Whether somebody else may be committing: what was handed the decision has it until it answers. */
++static bool is_decided_by( const struct transaction *transaction, const struct enlistment *enlistment )
++{
++    switch (transaction->phase)
++    {
++    case PHASE_SINGLE:   return enlistment->pending;
++    case PHASE_PREPARED: return transaction->superior == enlistment;
++    default:             return false;
++    }
++}
++
++static bool is_decided_elsewhere( const struct transaction *transaction, const struct enlistment *enlistment )
++{
++    switch (transaction->phase)
++    {
++    case PHASE_SINGLE:
++    case PHASE_PREPARED: return !enlistment || !is_decided_by( transaction, enlistment );
++    case PHASE_INDOUBT:  return true;
++    default:             return false;
++    }
++}
++
+ static void commit_transaction( struct transaction *transaction )
+ {
+     struct enlistment *enlistment, *only = NULL;
+@@ -395,9 +526,16 @@ static void commit_transaction( struct transaction *transaction )
+ 
+     if (transaction->superior)
+     {
+-        notify_superior( transaction, TRANSACTION_NOTIFY_COMMIT_REQUEST );
++        /* only that one commits; it can be asked to, once, if it takes requests */
++        if (!(transaction->superior->mask & TRANSACTION_NOTIFY_COMMIT_REQUEST))
++            set_error( STATUS_TRANSACTION_SUPERIOR_EXISTS );
++        else if (!notify_superior( transaction, TRANSACTION_NOTIFY_COMMIT_REQUEST ))
++            set_error( STATUS_NO_MEMORY );
++        else
++            transaction->phase = PHASE_COMMIT_REQUESTED;
+         return;
+     }
++    advance_clock( transaction );
+     LIST_FOR_EACH_ENTRY( enlistment, &transaction->enlistments, struct enlistment, transaction_entry )
+     {
+         if (enlistment->finished) continue;
+@@ -416,7 +554,7 @@ static void transaction_timeout( void *private )
+ 
+     transaction->timeout_user = NULL;
+     grab_object( transaction );
+-    if (is_undetermined( transaction )) start_phase( transaction, PHASE_ROLLBACK );
++    if (is_undetermined( transaction ) && !is_decided_elsewhere( transaction, NULL )) roll_back( transaction, NULL );
+     release_object( transaction );
+ }
+ 
+@@ -429,25 +567,26 @@ static void set_transaction_timeout( struct transaction *transaction, timeout_t
+ }
+ 
+ /* An enlistment or its resource manager is gone. A transaction that is not decided cannot be
+- * committed without it; one that is does not wait for it. */
++ * committed without it, unless all have agreed already; one that is does not wait for it. */
+ static void leave_transaction( struct enlistment *enlistment )
+ {
+     struct transaction *transaction = enlistment->transaction;
+-    int finished = enlistment->finished;
++    int finished = enlistment->finished, decides;
+ 
+     if (!enlistment->linked) return;
+     grab_object( transaction );
+-    enlistment->linked  = 0;
+-    enlistment->pending = 0;
++    decides = is_decided_by( transaction, enlistment );
++    set_pending( enlistment, 0 );
++    enlistment->linked = 0;
+     list_remove( &enlistment->transaction_entry );
+     list_remove( &enlistment->manager_entry );
+     drop_notifications( enlistment );
++    enlistment->manager = NULL;
+     if (transaction->superior == enlistment) transaction->superior = NULL;
+-    if (transaction->phase != PHASE_DONE)
+-    {
+-        if (is_undetermined( transaction ) && !finished) start_phase( transaction, PHASE_ROLLBACK );
+-        else check_phase( transaction );
+-    }
++    if (decides) leave_in_doubt( transaction );
++    else if (is_undetermined( transaction ) && !finished && !is_decided_elsewhere( transaction, NULL ))
++        roll_back( transaction, NULL );
++    else check_phase( transaction );
+     release_object( transaction );
+ }
+ 
+@@ -482,6 +621,8 @@ static bool transaction_init( struct object *obj, const void *init_data )
+     transaction->timeout         = 0;
+     transaction->timeout_user    = NULL;
+     transaction->superior        = NULL;
++    transaction->pending         = 0;
++    list_init( &transaction->kernel_object );
+     list_init( &transaction->enlistments );
+     if (!copy_description( data, &transaction->description, &transaction->desc_len )) return false;
+     if (!(transaction->sync = create_internal_sync( 1, 0 )))
+@@ -516,7 +657,7 @@ static int transaction_close_handle( struct object *obj, struct process *process
+ 
+     /* nobody can commit it any more */
+     if (obj->handle_count == 1 && transaction->phase == PHASE_ACTIVE && !transaction->superior)
+-        start_phase( transaction, PHASE_ROLLBACK );
++        roll_back( transaction, NULL );
+     return 1;
+ }
+ 
+@@ -538,7 +679,8 @@ static bool manager_init( struct object *obj, const void *init_data )
+     const struct ktm_init_data *data = init_data;
+ 
+     manager->id    = data->id;
+-    manager->clock = 0;
++    manager->clock = 1;
++    list_init( &manager->kernel_object );
+     list_add_tail( &managers, &manager->entry );
+     return true;
+ }
+@@ -563,10 +705,11 @@ static bool resource_manager_init( struct object *obj, const void *init_data )
+     struct resource_manager *manager = (struct resource_manager *)obj;
+     const struct ktm_init_data *data = init_data;
+ 
+-    manager->id     = data->id;
+-    manager->closed = 0;
++    manager->id = data->id;
++    list_init( &manager->kernel_object );
+     list_init( &manager->enlistments );
+     list_init( &manager->notifications );
++    manager->listener = NULL;
+     if (!copy_description( data, &manager->description, &manager->desc_len )) return false;
+     if (!(manager->sync = create_internal_sync( 1, 0 )))
+     {
+@@ -593,33 +736,55 @@ static struct object *resource_manager_get_sync( struct object *obj )
+     return grab_object( manager->sync );
+ }
+ 
+-static int resource_manager_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
++static void resource_manager_destroy( struct object *obj )
+ {
+     struct resource_manager *manager = (struct resource_manager *)obj;
+     struct list *ptr;
+-
+     assert( obj->ops == &resource_manager_ops );
+-    if (obj->handle_count != 1) return 1;
+-    manager->closed = 1;
+-    grab_object( manager );
++    list_remove( &manager->entry );
+     while ((ptr = list_head( &manager->enlistments )))
+         leave_transaction( LIST_ENTRY( ptr, struct enlistment, manager_entry ));
+-    release_object( manager );
+-    return 1;
+-}
+-
+-static void resource_manager_destroy( struct object *obj )
+-{
+-    struct resource_manager *manager = (struct resource_manager *)obj;
+-    assert( obj->ops == &resource_manager_ops );
+-    assert( list_empty( &manager->enlistments ));
+     assert( list_empty( &manager->notifications ));
+-    list_remove( &manager->entry );
++    if (manager->listener)
++    {
++        manager->listener->manager = NULL;
++        signal_sync( manager->sync );
++    }
+     free( manager->description );
+     release_object( manager->sync );
+     release_object( manager->manager );
+ }
+ 
++static void rm_listener_dump( struct object *obj, int verbose )
++{
++    struct rm_listener *listener = (struct rm_listener *)obj;
++    assert( obj->ops == &rm_listener_ops );
++    fprintf( stderr, "Resource manager listener manager=%p\n", listener->manager );
++}
++
++static struct object *rm_listener_get_sync( struct object *obj )
++{
++    struct rm_listener *listener = (struct rm_listener *)obj;
++    assert( obj->ops == &rm_listener_ops );
++    return grab_object( listener->sync );
++}
++
++/* Nobody answers for the resource manager any more, which is as if it had been closed. */
++static void rm_listener_destroy( struct object *obj )
++{
++    struct rm_listener *listener = (struct rm_listener *)obj;
++    struct resource_manager *manager = listener->manager;
++    struct list *ptr;
++    assert( obj->ops == &rm_listener_ops );
++    if (manager)
++    {
++        manager->listener = NULL;
++        while ((ptr = list_head( &manager->enlistments )))
++            leave_transaction( LIST_ENTRY( ptr, struct enlistment, manager_entry ));
++    }
++    release_object( listener->sync );
++}
++
+ static bool enlistment_init( struct object *obj, const void *init_data )
+ {
+     struct enlistment *enlistment = (struct enlistment *)obj;
+@@ -631,8 +796,11 @@ static bool enlistment_init( struct object *obj, const void *init_data )
+     enlistment->linked      = 0;
+     enlistment->pending     = 0;
+     enlistment->finished    = 0;
++    enlistment->prepared    = 0;
+     enlistment->mask        = 0;
+     enlistment->key         = 0;
++    list_init( &enlistment->kernel_object );
++    list_init( &enlistment->notifications );
+     return true;
+ }
+ 
+@@ -644,21 +812,12 @@ static void enlistment_dump( struct object *obj, int verbose )
+     fprintf( stderr, " mask=%x pending=%d\n", enlistment->mask, enlistment->pending );
+ }
+ 
+-static int enlistment_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
+-{
+-    struct enlistment *enlistment = (struct enlistment *)obj;
+-    assert( obj->ops == &enlistment_ops );
+-    if (obj->handle_count == 1) leave_transaction( enlistment );
+-    return 1;
+-}
+-
+ static void enlistment_destroy( struct object *obj )
+ {
+     struct enlistment *enlistment = (struct enlistment *)obj;
+     assert( obj->ops == &enlistment_ops );
+     leave_transaction( enlistment );
+     if (enlistment->transaction) release_object( enlistment->transaction );
+-    if (enlistment->manager) release_object( enlistment->manager );
+ }
+ 
+ static const struct object_ops *get_ktm_ops( unsigned int type )
+@@ -692,6 +851,31 @@ static bool get_init_data( const struct object_params *params, struct ktm_init_d
+     return true;
+ }
+ 
++/* Objects can be found by their ids, so each has a descriptor: that of its creator's token, if
++ * none was given. The first handle of a new object has the access that was asked for. */
++static obj_handle_t alloc_ktm_handle( struct object *obj, unsigned int access, unsigned int attr )
++{
++    static const struct security_descriptor none;
++    struct token *token = current->token ? current->token : current->process->token;
++    unsigned int status = get_error();
++    obj_handle_t handle;
++
++    clear_error();
++    if (status == STATUS_OBJECT_NAME_EXISTS) handle = alloc_handle( current->process, obj, access, attr );
++    else
++    {
++        if (!obj->sd && token_get_default_dacl( token ))
++        {
++            if (!set_sd_defaults_from_token( obj, &none, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
++                                             DACL_SECURITY_INFORMATION, token )) return 0;
++            set_low_object_label( obj );
++        }
++        handle = alloc_handle_no_access_check( current->process, obj, access, attr );
++    }
++    if (handle) set_error( status );
++    return handle;
++}
++
+ static bool is_valid_mask( unsigned int mask )
+ {
+     return mask && !(mask & ~(TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE |
+@@ -700,7 +884,8 @@ static bool is_valid_mask( unsigned int mask )
+                               TRANSACTION_NOTIFY_COMMIT_COMPLETE | TRANSACTION_NOTIFY_ROLLBACK_COMPLETE |
+                               TRANSACTION_NOTIFY_SINGLE_PHASE_COMMIT | TRANSACTION_NOTIFY_COMMIT_REQUEST |
+                               TRANSACTION_NOTIFY_RECOVER | TRANSACTION_NOTIFY_LAST_RECOVER |
+-                              TRANSACTION_NOTIFY_INDOUBT));
++                              TRANSACTION_NOTIFY_RECOVER_QUERY | TRANSACTION_NOTIFY_INDOUBT |
++                              TRANSACTION_NOTIFY_RM_DISCONNECTED | TRANSACTION_NOTIFY_REQUEST_OUTCOME));
+ }
+ 
+ /* Create a transaction */
+@@ -724,19 +909,13 @@ DECL_HANDLER(create_transaction)
+     data.manager = manager;
+     if ((transaction = create_named_object( &params )))
+     {
+-        if (get_error() == STATUS_OBJECT_NAME_EXISTS)
+-        {
+-            clear_error();
+-            reply->handle = alloc_handle( current->process, transaction, req->access, params.attr );
+-            if (reply->handle) set_error( STATUS_OBJECT_NAME_EXISTS );
+-        }
+-        else
++        if (get_error() != STATUS_OBJECT_NAME_EXISTS)
+         {
+             transaction->isolation_level = req->isolation_level;
+             transaction->isolation_flags = req->isolation_flags;
+             set_transaction_timeout( transaction, req->timeout );
+-            reply->handle = alloc_handle_no_access_check( current->process, transaction, req->access, params.attr );
+         }
++        reply->handle = alloc_ktm_handle( &transaction->obj, req->access, params.attr );
+         release_object( transaction );
+     }
+ 
+@@ -758,11 +937,7 @@ DECL_HANDLER(create_transaction_manager)
+ 
+         if (manager)
+         {
+-            unsigned int status = get_error();
+-
+-            clear_error();
+-            reply->handle = alloc_handle( current->process, manager, req->access, params.attr );
+-            if (reply->handle) set_error( status );
++            reply->handle = alloc_ktm_handle( &manager->obj, req->access, params.attr );
+             release_object( manager );
+         }
+     }
+@@ -783,18 +958,14 @@ DECL_HANDLER(create_resource_manager)
+                                                         TRANSACTIONMANAGER_CREATE_RM, &manager_ops ))) goto done;
+     LIST_FOR_EACH_ENTRY( other, &resource_managers, struct resource_manager, entry )
+     {
+-        if (other->manager != parent || other->closed || !same_guid( &other->id, &data.id )) continue;
++        if (other->manager != parent || !same_guid( &other->id, &data.id )) continue;
+         set_error( STATUS_OBJECT_NAME_COLLISION );
+         goto done;
+     }
+     data.manager = parent;
+     if ((manager = create_named_object( &params )))
+     {
+-        unsigned int status = get_error();
+-
+-        clear_error();
+-        reply->handle = alloc_handle( current->process, manager, req->access, params.attr );
+-        if (reply->handle) set_error( status );
++        reply->handle = alloc_ktm_handle( &manager->obj, req->access, params.attr );
+         release_object( manager );
+     }
+ 
+@@ -825,7 +996,8 @@ DECL_HANDLER(create_enlistment)
+     if (!(transaction = (struct transaction *)get_handle_obj( current->process, req->transaction,
+                                                               TRANSACTION_ENLIST, &transaction_ops )))
+         goto done;
+-    if (transaction->phase != PHASE_ACTIVE)
++    /* the commit begins when the superior enlistment says so, not when it is asked to */
++    if (transaction->phase != PHASE_ACTIVE && transaction->phase != PHASE_COMMIT_REQUESTED)
+     {
+         set_error( STATUS_TRANSACTION_NOT_ACTIVE );
+         goto done;
+@@ -844,10 +1016,11 @@ DECL_HANDLER(create_enlistment)
+     params.attr &= ~OBJ_OPENIF;
+     if (!(enlistment = create_named_object( &params ))) goto done;
+     enlistment->transaction = (struct transaction *)grab_object( transaction );
+-    enlistment->manager     = (struct resource_manager *)grab_object( manager );
++    enlistment->manager     = manager;
++    enlistment->manager_id  = manager->id;
+     enlistment->mask        = req->mask;
+     enlistment->key         = req->key;
+-    if (!(reply->handle = alloc_handle( current->process, enlistment, req->access, params.attr ))) goto done;
++    if (!(reply->handle = alloc_ktm_handle( &enlistment->obj, req->access, params.attr ))) goto done;
+ 
+     if (!transaction->manager) transaction->manager = (struct ktm_manager *)grab_object( manager->manager );
+     if (req->superior) transaction->superior = enlistment;
+@@ -884,7 +1057,7 @@ static struct object *find_ktm_object( unsigned int type, const struct ktm_guid
+         break;
+     case KTM_RESOURCE_MANAGER:
+         LIST_FOR_EACH_ENTRY( resource_manager, &resource_managers, struct resource_manager, entry )
+-            if (same_guid( &resource_manager->id, id ) && !resource_manager->closed &&
++            if (same_guid( &resource_manager->id, id ) &&
+                 (!root || &resource_manager->manager->obj == root))
+                 return grab_object( resource_manager );
+         set_error( STATUS_RESOURCEMANAGER_NOT_FOUND );
+@@ -914,8 +1087,9 @@ DECL_HANDLER(open_ktm_object)
+     if (!get_req_object_attributes( &params )) return;
+     ptr = get_req_data_after_objattr( &params, &len );
+ 
+-    if (req->manager && !(root = get_handle_obj( current->process, req->manager, 0,
+-                                                 req->type == KTM_ENLISTMENT ? &resource_manager_ops : &manager_ops )))
++    if (req->manager && !(root = req->type == KTM_ENLISTMENT ?
++                          get_handle_obj( current->process, req->manager, RESOURCEMANAGER_QUERY_INFORMATION, &resource_manager_ops ) :
++                          get_handle_obj( current->process, req->manager, TRANSACTIONMANAGER_QUERY_INFORMATION, &manager_ops )))
+         goto done;
+     if (params.name.len) obj = open_named_object( &params );
+     else if (len == sizeof(id))
+@@ -949,11 +1123,19 @@ DECL_HANDLER(end_transaction)
+                                                               &transaction_ops ))) return;
+ 
+     if (!is_undetermined( transaction )) set_outcome_error( transaction );
+-    else if (!req->commit) start_phase( transaction, PHASE_ROLLBACK );
++    else if (!req->commit)
++    {
++        if (is_decided_elsewhere( transaction, NULL )) set_error( STATUS_TRANSACTION_REQUEST_NOT_VALID );
++        else roll_back( transaction, NULL );
++    }
+     else if (transaction->phase == PHASE_ACTIVE) commit_transaction( transaction );
+     else set_error( STATUS_TRANSACTION_REQUEST_NOT_VALID );
+ 
+-    if (!get_error() && transaction->phase != PHASE_DONE)
++    if (!get_error() && transaction->phase == PHASE_DONE)
++    {
++        if (req->commit && transaction->outcome != TransactionOutcomeCommitted) set_error( STATUS_TRANSACTION_ABORTED );
++    }
++    else if (!get_error())
+     {
+         if (!req->wait || (reply->wait = alloc_handle_no_access_check( current->process, transaction, SYNCHRONIZE, 0 )))
+             set_error( STATUS_PENDING );
+@@ -968,7 +1150,8 @@ DECL_HANDLER(get_transaction_result)
+ 
+     if (!(transaction = (struct transaction *)get_handle_obj( current->process, req->handle, 0, &transaction_ops )))
+         return;
+-    if (transaction->phase != PHASE_DONE) set_error( STATUS_PENDING );
++    if (transaction->phase == PHASE_INDOUBT) set_error( STATUS_RM_DISCONNECTED );
++    else if (transaction->phase != PHASE_DONE) set_error( STATUS_PENDING );
+     else if (transaction->outcome != TransactionOutcomeCommitted) set_error( STATUS_TRANSACTION_ABORTED );
+     release_object( transaction );
+ }
+@@ -977,7 +1160,7 @@ DECL_HANDLER(get_transaction_result)
+ static bool take_answer( struct enlistment *enlistment, enum transaction_phase phase )
+ {
+     if (!enlistment->pending || enlistment->transaction->phase != phase) return false;
+-    enlistment->pending = 0;
++    set_pending( enlistment, 0 );
+     return true;
+ }
+ 
+@@ -987,11 +1170,18 @@ DECL_HANDLER(control_enlistment)
+     struct enlistment *enlistment;
+     struct transaction *transaction;
+     struct ktm_manager *manager;
++    unsigned __int64 clock;
+     unsigned int access;
+ 
++    if (req->clock > CLOCK_MAX)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
+     switch (req->action)
+     {
+-    case KTM_ROLLBACK:   access = 0; break;
++    case KTM_ROLLBACK:
++    case KTM_RAISE_CLOCK: access = 0; break;
+     case KTM_RECOVER:    access = ENLISTMENT_RECOVER; break;
+     case KTM_PREPREPARE:
+     case KTM_PREPARE:
+@@ -1000,7 +1190,7 @@ DECL_HANDLER(control_enlistment)
+     }
+     if (!(enlistment = (struct enlistment *)get_handle_obj( current->process, req->handle, access, &enlistment_ops )))
+         return;
+-    if (req->action == KTM_ROLLBACK &&
++    if (!access &&
+         !(get_handle_access( current->process, req->handle ) & (ENLISTMENT_SUPERIOR_RIGHTS | ENLISTMENT_SUBORDINATE_RIGHTS)))
+     {
+         set_error( STATUS_ACCESS_DENIED );
+@@ -1008,10 +1198,12 @@ DECL_HANDLER(control_enlistment)
+         return;
+     }
+     transaction = (struct transaction *)grab_object( enlistment->transaction );
+-    manager = enlistment->manager->manager;
+-    if (req->clock > manager->clock) manager->clock = req->clock;
++    manager = transaction->manager;
++    clock = manager->clock;
++    if (req->clock > clock) manager->clock = req->clock;  /* what follows is later than that */
+ 
+-    if (!enlistment->linked) set_error( STATUS_RM_DISCONNECTED );
++    if (req->action == KTM_RAISE_CLOCK) /* done */;
++    else if (!enlistment->linked) set_error( STATUS_RM_DISCONNECTED );
+     else switch (req->action)
+     {
+     case KTM_PREPREPARE_COMPLETE:
+@@ -1019,7 +1211,11 @@ DECL_HANDLER(control_enlistment)
+         else set_error( STATUS_TRANSACTION_NOT_REQUESTED );
+         break;
+     case KTM_PREPARE_COMPLETE:
+-        if (take_answer( enlistment, PHASE_PREPARE )) check_phase( transaction );
++        if (take_answer( enlistment, PHASE_PREPARE ))
++        {
++            enlistment->prepared = 1;
++            check_phase( transaction );
++        }
+         else set_error( STATUS_TRANSACTION_NOT_REQUESTED );
+         break;
+     case KTM_COMMIT_COMPLETE:
+@@ -1036,39 +1232,74 @@ DECL_HANDLER(control_enlistment)
+         else set_error( STATUS_TRANSACTION_NOT_REQUESTED );
+         break;
+     case KTM_READ_ONLY:
+-        if (take_answer( enlistment, PHASE_PREPREPARE ) || take_answer( enlistment, PHASE_PREPARE ))
+-        {
+-            enlistment->finished = 1;
+-            check_phase( transaction );
+-        }
+-        else if (take_answer( enlistment, PHASE_SINGLE ))
++        /* at any time before it has agreed; it takes no part in the rest */
++        if (!is_undetermined( transaction ) || enlistment == transaction->superior || enlistment->finished ||
++            enlistment->prepared || is_decided_elsewhere( transaction, enlistment ))
++            set_error( STATUS_TRANSACTION_NOT_REQUESTED );
++        else
+         {
+             enlistment->finished = 1;
+-            start_phase( transaction, PHASE_COMMIT );
++            if (take_answer( enlistment, PHASE_SINGLE )) start_phase( transaction, PHASE_COMMIT );
++            else if (enlistment->pending)
++            {
++                set_pending( enlistment, 0 );
++                check_phase( transaction );
++            }
+         }
+-        else set_error( STATUS_TRANSACTION_NOT_REQUESTED );
+         break;
+     case KTM_REJECT_SINGLE_PHASE:
+         if (take_answer( enlistment, PHASE_SINGLE )) start_phase( transaction, PHASE_PREPREPARE );
+         else set_error( STATUS_TRANSACTION_NOT_REQUESTED );
+         break;
+     case KTM_ROLLBACK:
+-        if (is_undetermined( transaction )) start_phase( transaction, PHASE_ROLLBACK );
+-        else set_outcome_error( transaction );
++        if (!is_undetermined( transaction )) set_outcome_error( transaction );
++        else if (enlistment->finished || enlistment->prepared || is_decided_elsewhere( transaction, enlistment ))
++            set_error( STATUS_TRANSACTION_REQUEST_NOT_VALID );
++        else roll_back( transaction, enlistment );
++        break;
++    case KTM_REQUEST_OUTCOME:
++        if (!is_undetermined( transaction )) set_outcome_error( transaction );
++        else if (enlistment == transaction->superior || enlistment->finished)
++            set_error( STATUS_TRANSACTION_REQUEST_NOT_VALID );
++        else if (transaction->phase == PHASE_PREPARED)
++        {
++            if (!(transaction->superior->mask & TRANSACTION_NOTIFY_REQUEST_OUTCOME))
++                set_error( STATUS_TRANSACTION_REQUEST_NOT_VALID );
++            else if (!notify_superior( transaction, TRANSACTION_NOTIFY_REQUEST_OUTCOME ))
++                set_error( STATUS_NO_MEMORY );
++        }
++        /* It cannot wait although it has agreed. While others prepare, that is a rollback. */
++        else if (transaction->phase == PHASE_PREPARE && enlistment->prepared) roll_back( transaction, NULL );
++        else set_error( STATUS_TRANSACTION_REQUEST_NOT_VALID );
+         break;
+     case KTM_RECOVER:
+-        enlistment->key = req->key;
++        if (transaction->phase == PHASE_INDOUBT && !enlistment->finished &&
++            (enlistment->mask & TRANSACTION_NOTIFY_INDOUBT))
++        {
++            client_ptr_t key = enlistment->key;
++
++            enlistment->key = req->key;
++            if (!queue_notification( enlistment, TRANSACTION_NOTIFY_INDOUBT ))
++            {
++                enlistment->key = key;
++                set_error( STATUS_NO_MEMORY );
++            }
++        }
++        else enlistment->key = req->key;
+         break;
+     case KTM_PREPREPARE:
+     case KTM_PREPARE:
+     case KTM_COMMIT:
+         if (transaction->superior != enlistment) set_error( STATUS_ENLISTMENT_NOT_SUPERIOR );
+         else if (!is_undetermined( transaction )) set_outcome_error( transaction );
+-        else if (req->action == KTM_PREPREPARE && transaction->phase == PHASE_ACTIVE)
+-            start_phase( transaction, PHASE_PREPREPARE );
+-        else if (req->action == KTM_PREPARE &&
+-                 (transaction->phase == PHASE_ACTIVE || transaction->phase == PHASE_PREPREPARED))
++        else if (req->action == KTM_PREPARE && transaction->phase == PHASE_PREPREPARED)
+             start_phase( transaction, PHASE_PREPARE );
++        else if (req->action != KTM_COMMIT &&
++                 (transaction->phase == PHASE_ACTIVE || transaction->phase == PHASE_COMMIT_REQUESTED))
++        {
++            advance_clock( transaction );
++            start_phase( transaction, req->action == KTM_PREPARE ? PHASE_PREPARE : PHASE_PREPREPARE );
++        }
+         else if (req->action == KTM_COMMIT && transaction->phase == PHASE_PREPARED)
+             start_phase( transaction, PHASE_COMMIT );
+         else
+@@ -1078,6 +1309,7 @@ DECL_HANDLER(control_enlistment)
+         set_error( STATUS_INVALID_PARAMETER );
+         break;
+     }
++    if (get_error()) manager->clock = clock;  /* nothing followed */
+     release_object( transaction );
+     release_object( enlistment );
+ }
+@@ -1098,14 +1330,65 @@ DECL_HANDLER(get_transaction_notification)
+         reply->key          = entry->key;
+         reply->clock        = entry->clock;
+         reply->notification = entry->notification;
+-        list_remove( &entry->entry );
+-        free( entry );
++        free_notification( entry );
+         if (list_empty( &manager->notifications )) reset_sync( manager->sync );
+     }
+     else set_error( STATUS_PENDING );
+     release_object( manager );
+ }
+ 
++/* Get a listener for a resource manager, which has one at most */
++DECL_HANDLER(listen_resource_manager)
++{
++    struct resource_manager *manager;
++    struct rm_listener *listener;
++
++    if (!(manager = (struct resource_manager *)get_handle_obj( current->process, req->manager,
++                                                               RESOURCEMANAGER_GET_NOTIFICATION,
++                                                               &resource_manager_ops ))) return;
++    if (manager->listener) set_error( STATUS_UNSUCCESSFUL );
++    else if ((listener = alloc_object( &rm_listener_ops )))
++    {
++        listener->sync    = grab_object( manager->sync );
++        listener->manager = NULL;
++        /* linked last: without a handle it goes again, and the enlistments must stay */
++        if ((reply->handle = alloc_handle_no_access_check( current->process, listener, SYNCHRONIZE, 0 )))
++        {
++            listener->manager = manager;
++            manager->listener = listener;
++        }
++        release_object( listener );
++    }
++    release_object( manager );
++}
++
++/* Get the next notification for a listener */
++DECL_HANDLER(get_enlistment_notification)
++{
++    struct rm_listener *listener;
++    struct ktm_notification *entry;
++    struct resource_manager *manager;
++    struct list *ptr;
++
++    if (!(listener = (struct rm_listener *)get_handle_obj( current->process, req->handle, 0, &rm_listener_ops ))) return;
++    if (!(manager = listener->manager)) set_error( STATUS_RESOURCEMANAGER_NOT_FOUND );
++    else if (!(ptr = list_head( &manager->notifications ))) set_error( STATUS_PENDING );
++    else
++    {
++        entry = LIST_ENTRY( ptr, struct ktm_notification, entry );
++        /* without a handle nobody could answer, so it stays for the next time */
++        if ((reply->enlistment = alloc_handle_no_access_check( current->process, entry->enlistment, ENLISTMENT_ALL_ACCESS, 0 )))
++        {
++            reply->key          = entry->key;
++            reply->clock        = entry->clock;
++            reply->notification = entry->notification;
++            free_notification( entry );
++            if (list_empty( &manager->notifications )) reset_sync( manager->sync );
++        }
++    }
++    release_object( listener );
++}
++
+ /* Get information about an object of the transaction manager */
+ DECL_HANDLER(get_ktm_info)
+ {
+@@ -1134,8 +1417,8 @@ DECL_HANDLER(get_ktm_info)
+     case KTM_TRANSACTION:
+         transaction = (struct transaction *)obj;
+         info.id              = transaction->id;
+-        info.state           = transaction->phase == PHASE_COMMIT ? TransactionStateCommittedNotify
+-                                                                  : TransactionStateNormal;
++        info.state           = transaction->phase == PHASE_COMMIT ? TransactionStateCommittedNotify :
++                               transaction->phase == PHASE_INDOUBT ? TransactionStateIndoubt : TransactionStateNormal;
+         info.outcome         = transaction->outcome;
+         info.isolation_level = transaction->isolation_level;
+         info.isolation_flags = transaction->isolation_flags;
+@@ -1158,7 +1441,7 @@ DECL_HANDLER(get_ktm_info)
+         enlistment = (struct enlistment *)obj;
+         info.id          = enlistment->id;
+         info.transaction = enlistment->transaction->id;
+-        info.manager     = enlistment->manager->id;
++        info.manager     = enlistment->manager_id;
+         break;
+     }
+ 
+@@ -1173,7 +1456,7 @@ DECL_HANDLER(get_ktm_info)
+             LIST_FOR_EACH_ENTRY( enlistment, &transaction->enlistments, struct enlistment, transaction_entry )
+             {
+                 ptr = mem_append( ptr, &enlistment->id, sizeof(enlistment->id) );
+-                ptr = mem_append( ptr, &enlistment->manager->id, sizeof(enlistment->manager->id) );
++                ptr = mem_append( ptr, &enlistment->manager_id, sizeof(enlistment->manager_id) );
+             }
+         }
+     }
+@@ -1222,35 +1505,55 @@ DECL_HANDLER(recover_ktm_object)
+ 
+ struct id_list
+ {
+-    struct ktm_guid *ids;
++    struct ktm_guid *ids;       /* a heap of the smallest, the largest of them first */
+     unsigned int     count;
+     unsigned int     max;
+-    struct ktm_guid  last;
+-    int              skip;      /* until after the last one that the caller knows */
++    struct ktm_guid  last;      /* the last one that the caller knows */
+ };
+ 
+-static bool add_id( struct id_list *list, const struct ktm_guid *id )
++static int compare_ids( const void *a, const void *b )
++{
++    return memcmp( a, b, sizeof(struct ktm_guid) );
++}
++
++static void add_id( struct id_list *list, const struct ktm_guid *id )
+ {
+-    if (list->skip)
++    unsigned int pos, next;
++
++    if (compare_ids( id, &list->last ) <= 0) return;
++    if (list->count < list->max)
++    {
++        for (pos = list->count++; pos; pos = next)
++        {
++            next = (pos - 1) / 2;
++            if (compare_ids( id, &list->ids[next] ) <= 0) break;
++            list->ids[pos] = list->ids[next];
++        }
++    }
++    else
+     {
+-        if (same_guid( &list->last, id )) list->skip = 0;
+-        return true;
++        if (compare_ids( id, &list->ids[0] ) >= 0) return;
++        for (pos = 0; (next = 2 * pos + 1) < list->count; pos = next)
++        {
++            if (next + 1 < list->count && compare_ids( &list->ids[next + 1], &list->ids[next] ) > 0) next++;
++            if (compare_ids( id, &list->ids[next] ) >= 0) break;
++            list->ids[pos] = list->ids[next];
++        }
+     }
+-    if (list->count == list->max) return false;
+-    list->ids[list->count++] = *id;
+-    return true;
++    list->ids[pos] = *id;
+ }
+ 
+-/* List objects of the transaction manager */
++/* List objects of the transaction manager, in the order of their ids: a list goes on after the
++ * last one even if that has gone meanwhile */
+ DECL_HANDLER(enum_ktm_objects)
+ {
+-    static const struct ktm_guid null_guid;
+     struct id_list list = { 0 };
+     struct resource_manager *manager;
+     struct transaction *transaction;
+     struct enlistment *enlistment;
+     struct ktm_manager *tm;
+     struct object *root = NULL;
++    struct list *objects;
+ 
+     if (get_req_data_size() != sizeof(list.last))
+     {
+@@ -1258,43 +1561,62 @@ DECL_HANDLER(enum_ktm_objects)
+         return;
+     }
+     memcpy( &list.last, get_req_data(), sizeof(list.last) );
+-    list.skip = !same_guid( &list.last, &null_guid );
+     if (!(list.max = get_reply_max_size() / sizeof(*list.ids)))
+     {
+         set_error( STATUS_BUFFER_TOO_SMALL );
+         return;
+     }
+-    if (req->root && !(root = get_handle_obj( current->process, req->root, 0, NULL ))) return;
+-    if (!(list.ids = mem_alloc( list.max * sizeof(*list.ids) ))) goto done;
+-
+-    if (req->type == KTM_TRANSACTION && (!root || root->ops == &manager_ops))
++    if (req->type == KTM_ENLISTMENT ? !req->root : req->type == KTM_TRANSACTION_MANAGER ? !!req->root :
++        req->type == KTM_RESOURCE_MANAGER ? !req->root : req->type != KTM_TRANSACTION)
+     {
+-        LIST_FOR_EACH_ENTRY( transaction, &transactions, struct transaction, entry )
+-            if ((!root || &transaction->manager->obj == root) && !add_id( &list, &transaction->id )) break;
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
+     }
+-    else if (req->type == KTM_TRANSACTION_MANAGER && !root)
++    if (req->root)
+     {
+-        LIST_FOR_EACH_ENTRY( tm, &managers, struct ktm_manager, entry )
+-            if (!add_id( &list, &tm->id )) break;
++        if (req->type == KTM_ENLISTMENT)
++            root = get_handle_obj( current->process, req->root, RESOURCEMANAGER_QUERY_INFORMATION, &resource_manager_ops );
++        else
++            root = get_handle_obj( current->process, req->root, TRANSACTIONMANAGER_QUERY_INFORMATION, &manager_ops );
++        if (!root) return;
+     }
+-    else if (req->type == KTM_RESOURCE_MANAGER && root && root->ops == &manager_ops)
++
++    switch (req->type)
+     {
+-        LIST_FOR_EACH_ENTRY( manager, &resource_managers, struct resource_manager, entry )
+-            if (&manager->manager->obj == root && !manager->closed && !add_id( &list, &manager->id )) break;
++    case KTM_TRANSACTION:         objects = &transactions; break;
++    case KTM_TRANSACTION_MANAGER: objects = &managers; break;
++    case KTM_RESOURCE_MANAGER:    objects = &resource_managers; break;
++    default:                      objects = &((struct resource_manager *)root)->enlistments; break;
+     }
+-    else if (req->type == KTM_ENLISTMENT && root && root->ops == &resource_manager_ops)
++    list.max = min( list.max, list_count( objects ));
++    if (list.max && !(list.ids = mem_alloc( list.max * sizeof(*list.ids) ))) goto done;
++
++    switch (req->type)
+     {
+-        LIST_FOR_EACH_ENTRY( enlistment, &((struct resource_manager *)root)->enlistments,
+-                             struct enlistment, manager_entry )
+-            if (!add_id( &list, &enlistment->id )) break;
++    case KTM_TRANSACTION:
++        LIST_FOR_EACH_ENTRY( transaction, objects, struct transaction, entry )
++            if (!root || (struct object *)transaction->manager == root) add_id( &list, &transaction->id );
++        break;
++    case KTM_TRANSACTION_MANAGER:
++        LIST_FOR_EACH_ENTRY( tm, objects, struct ktm_manager, entry )
++            add_id( &list, &tm->id );
++        break;
++    case KTM_RESOURCE_MANAGER:
++        LIST_FOR_EACH_ENTRY( manager, objects, struct resource_manager, entry )
++            if (&manager->manager->obj == root) add_id( &list, &manager->id );
++        break;
++    default:
++        LIST_FOR_EACH_ENTRY( enlistment, objects, struct enlistment, manager_entry )
++            add_id( &list, &enlistment->id );
++        break;
+     }
+-    else set_error( STATUS_INVALID_PARAMETER );
+ 
+-    if (!get_error())
++    if (list.count)
+     {
+-        if (list.count) set_reply_data( list.ids, list.count * sizeof(*list.ids) );
+-        else set_error( STATUS_NO_MORE_ENTRIES );
++        qsort( list.ids, list.count, sizeof(*list.ids), compare_ids );
++        set_reply_data( list.ids, list.count * sizeof(*list.ids) );
+     }
++    else set_error( STATUS_NO_MORE_ENTRIES );
+     free( list.ids );
+ 
+ done:

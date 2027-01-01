@@ -1,0 +1,882 @@
+ws2_32: time-outs and cancelling of name queries, and more control codes
+
+GetAddrInfoEx honours its time-out, and GetAddrInfoExCancel ends a query.
+WSAConnectByName honours its time-out and also waits on a non-blocking socket.
+Control codes: broadcast address, multicast loopback, scope and interface,
+IPv6 routes, handles of base providers and WSAPoll as an extension.
+Name space and layered providers are listed as they are, and installing one
+fails instead of reporting success for nothing.
+
+diff --git a/dlls/ws2_32/protocol.c b/dlls/ws2_32/protocol.c
+--- a/dlls/ws2_32/protocol.c
++++ b/dlls/ws2_32/protocol.c
+@@ -398,45 +398,102 @@ static struct addrinfo *addrinfo_WtoA( const struct ad
+     return ret;
+ }
+ 
++static const GUID dns_namespace = { 0x22059d40, 0x7e9e, 0x11cf, {0xae,0x5a,0x00,0xaa,0x00,0xa7,0x11,0x2b} };
++
++/* A query in the thread pool. The C library cannot give up on a query, so when it is
++ * cancelled or takes too long the caller is told and what comes later is thrown away. */
+ struct getaddrinfo_args
+ {
++    struct list entry;       /* in pending_queries until somebody has told the caller */
++    HANDLE handle;           /* a number, so that an old one is not taken for a new one */
++    TP_TIMER *timer;
+     OVERLAPPED *overlapped;
+     LPLOOKUPSERVICE_COMPLETION_ROUTINE completion_routine;
+     ADDRINFOEXW **result;
+     char *nodename;
+     char *servname;
+     struct addrinfo *hints;
++};
++
++static struct list pending_queries = LIST_INIT( pending_queries );
++static ULONG_PTR last_query;
++
++static CRITICAL_SECTION query_section;
++static CRITICAL_SECTION_DEBUG query_section_debug =
++{
++    0, 0, &query_section,
++    { &query_section_debug.ProcessLocksList, &query_section_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": query_section") }
+ };
++static CRITICAL_SECTION query_section = { &query_section_debug, -1, 0, 0, 0, 0 };
++
++/* The first one to come here tells the caller: the query itself, the time-out or a cancellation.
++ * The query is found by its address or its handle. */
++static BOOL finish_query( struct getaddrinfo_args *args, HANDLE handle, int ret, struct addrinfo *res )
++{
++    LPLOOKUPSERVICE_COMPLETION_ROUTINE completion_routine;
++    struct getaddrinfo_args *query;
++    OVERLAPPED *overlapped;
++    ADDRINFOEXW **result;
++    HANDLE event;
++    BOOL found = FALSE;
++
++    EnterCriticalSection( &query_section );
++    LIST_FOR_EACH_ENTRY( query, &pending_queries, struct getaddrinfo_args, entry )
++    {
++        if (args ? query != args : query->handle != handle) continue;
++        list_remove( &query->entry );
++        overlapped = query->overlapped;
++        completion_routine = query->completion_routine;
++        result = query->result;
++        found = TRUE;
++        break;
++    }
++    LeaveCriticalSection( &query_section );
++    if (!found) return FALSE;
++
++    event = overlapped->hEvent;
++    if (res)
++    {
++        *result = addrinfo_list_AtoW( res );
++        overlapped->Pointer = result;
++    }
++    overlapped->Internal = ret;
++    if (completion_routine) completion_routine( ret, 0, overlapped );
++    if (event) SetEvent( event );
++    return TRUE;
++}
+ 
++static void WINAPI getaddrinfo_timeout( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer )
++{
++    finish_query( context, NULL, WSAETIMEDOUT, NULL );
++}
++
+ static void WINAPI getaddrinfo_callback(TP_CALLBACK_INSTANCE *instance, void *context)
+ {
+     struct getaddrinfo_args *args = context;
+-    OVERLAPPED *overlapped = args->overlapped;
+-    HANDLE event = overlapped->hEvent;
+-    LPLOOKUPSERVICE_COMPLETION_ROUTINE completion_routine = args->completion_routine;
+-    struct addrinfo *res;
++    struct addrinfo *res = NULL;
+     int ret;
+ 
+     ret = getaddrinfo( args->nodename, args->servname, args->hints, &res );
+-    if (res)
++    finish_query( args, NULL, ret, res );
++    freeaddrinfo( res );
++
++    if (args->timer)
+     {
+-        *args->result = addrinfo_list_AtoW(res);
+-        overlapped->Pointer = args->result;
+-        freeaddrinfo(res);
++        SetThreadpoolTimer( args->timer, NULL, 0, 0 );
++        WaitForThreadpoolTimerCallbacks( args->timer, TRUE );
++        CloseThreadpoolTimer( args->timer );
+     }
+-
+     free( args->nodename );
+     free( args->servname );
+     free( args );
+-
+-    overlapped->Internal = ret;
+-    if (completion_routine) completion_routine( ret, 0, overlapped );
+-    if (event) SetEvent( event );
+ }
+ 
+ static int getaddrinfoW( const WCHAR *nodename, const WCHAR *servname,
+                             const struct addrinfo *hints, ADDRINFOEXW **res, OVERLAPPED *overlapped,
+-                            LPLOOKUPSERVICE_COMPLETION_ROUTINE completion_routine )
++                            LPLOOKUPSERVICE_COMPLETION_ROUTINE completion_routine,
++                            const struct timeval *timeout, HANDLE *handle )
+ {
+     int ret = EAI_MEMORY, len, i;
+     char *nodenameA = NULL, *servnameA = NULL;
+@@ -490,7 +547,7 @@ static int getaddrinfoW( const WCHAR *nodename, const 
+ 
+     if (overlapped)
+     {
+-        struct getaddrinfo_args *args;
++        struct getaddrinfo_args *args, *query;
+ 
+         if (overlapped->hEvent && completion_routine)
+         {
+@@ -514,11 +571,48 @@ static int getaddrinfoW( const WCHAR *nodename, const 
+         }
+         else args->hints = NULL;
+ 
++        args->timer = NULL;
++        if (timeout && !(args->timer = CreateThreadpoolTimer( getaddrinfo_timeout, args, NULL )))
++        {
++            free( args );
++            goto end;
++        }
++
+         overlapped->Internal = WSAEINPROGRESS;
++        EnterCriticalSection( &query_section );
++        args->handle = (HANDLE)++last_query;
++        if (handle) *handle = args->handle;
++        list_add_tail( &pending_queries, &args->entry );
++        LeaveCriticalSection( &query_section );
++        if (args->timer)
++        {
++            LARGE_INTEGER due;
++            FILETIME ft;
++
++            due.QuadPart = -(timeout->tv_sec * (LONGLONG)10000000 + timeout->tv_usec * 10);
++            ft.dwLowDateTime = due.u.LowPart;
++            ft.dwHighDateTime = due.u.HighPart;
++            SetThreadpoolTimer( args->timer, &ft, 0, 0 );
++        }
++
+         if (!TrySubmitThreadpoolCallback( getaddrinfo_callback, args, NULL ))
+         {
+-            free( args );
+             ret = GetLastError();
++            EnterCriticalSection( &query_section );
++            LIST_FOR_EACH_ENTRY( query, &pending_queries, struct getaddrinfo_args, entry )
++            {
++                if (query != args) continue;
++                list_remove( &query->entry );
++                break;
++            }
++            LeaveCriticalSection( &query_section );
++            if (args->timer)
++            {
++                SetThreadpoolTimer( args->timer, NULL, 0, 0 );
++                WaitForThreadpoolTimerCallbacks( args->timer, TRUE );
++                CloseThreadpoolTimer( args->timer );
++            }
++            free( args );
+             goto end;
+         }
+ 
+@@ -552,24 +646,37 @@ int WINAPI GetAddrInfoExW( const WCHAR *name, const WC
+                            struct timeval *timeout, OVERLAPPED *overlapped,
+                            LPLOOKUPSERVICE_COMPLETION_ROUTINE completion_routine, HANDLE *handle )
+ {
++    OVERLAPPED wait = {0};
+     int ret;
+ 
+     TRACE( "name %s, servname %s, namespace %lu, namespace_id %s)\n",
+            debugstr_w(name), debugstr_w(servname), namespace, debugstr_guid(namespace_id) );
+ 
+-    if (namespace != NS_DNS)
+-        FIXME( "Unsupported namespace %lu\n", namespace );
+-    if (namespace_id)
+-        FIXME( "Unsupported namespace_id %s\n", debugstr_guid(namespace_id) );
+-    if (timeout)
+-        FIXME( "Unsupported timeout\n" );
+-    if (handle)
+-        FIXME( "Unsupported cancel handle\n" );
++    if (handle) *handle = NULL;
++    if ((namespace != NS_DNS && namespace != NS_ALL) ||
++        (namespace_id && !IsEqualGUID( namespace_id, &dns_namespace )))
++    {
++        WARN( "namespace %lu, %s is not there\n", namespace, debugstr_guid(namespace_id) );
++        if (result) *result = NULL;
++        SetLastError( WSASERVICE_NOT_FOUND );
++        return WSASERVICE_NOT_FOUND;
++    }
++    /* nobody can want no time at all */
++    if (timeout && !timeout->tv_sec && !timeout->tv_usec) timeout = NULL;
+ 
+-    ret = getaddrinfoW( name, servname, (struct addrinfo *)hints, result, overlapped, completion_routine );
+-    if (ret) return ret;
+-    if (handle) *handle = (HANDLE)0xdeadbeef;
+-    return 0;
++    if (overlapped || !timeout)
++        return getaddrinfoW( name, servname, (struct addrinfo *)hints, result, overlapped, completion_routine, timeout, handle );
++
++    if (!(wait.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL ))) return WSA_NOT_ENOUGH_MEMORY;
++    ret = getaddrinfoW( name, servname, (struct addrinfo *)hints, result, &wait, NULL, timeout, NULL );
++    if (ret == ERROR_IO_PENDING)
++    {
++        WaitForSingleObject( wait.hEvent, INFINITE );
++        ret = wait.Internal;
++    }
++    CloseHandle( wait.hEvent );
++    SetLastError( ret );
++    return ret;
+ }
+ 
+ 
+@@ -592,8 +699,10 @@ int WINAPI GetAddrInfoExCancel( HANDLE *handle )
+  */
+ int WINAPI GetAddrInfoExCancel( HANDLE *handle )
+ {
+-    FIXME( "(%p)\n", handle );
+-    return WSA_INVALID_HANDLE;
++    TRACE( "(%p)\n", handle );
++
++    if (!handle || !*handle || !finish_query( NULL, *handle, WSA_E_CANCELLED, NULL )) return WSA_INVALID_HANDLE;
++    return NO_ERROR;
+ }
+ 
+ 
+@@ -611,7 +720,7 @@ int WINAPI GetAddrInfoW(const WCHAR *nodename, const W
+ 
+     *res = NULL;
+     if (hints) hintsA = addrinfo_WtoA( hints );
+-    ret = getaddrinfoW( nodename, servname, hintsA, &resex, NULL, NULL );
++    ret = getaddrinfoW( nodename, servname, hintsA, &resex, NULL, NULL, NULL, NULL );
+     freeaddrinfo( hintsA );
+     if (ret) return ret;
+ 
+@@ -2086,7 +2195,7 @@ int WINAPI WSAInstallServiceClassA( WSASERVICECLASSINF
+  */
+ int WINAPI WSAInstallServiceClassA( WSASERVICECLASSINFOA *info )
+ {
+-    FIXME( "Request to install service %s\n", debugstr_a(info->lpszServiceClassName) );
++    WARN( "%s: service classes cannot be added\n", debugstr_a(info->lpszServiceClassName) );
+     SetLastError( WSAEACCES );
+     return -1;
+ }
+@@ -2097,7 +2206,7 @@ int WINAPI WSAInstallServiceClassW( WSASERVICECLASSINF
+  */
+ int WINAPI WSAInstallServiceClassW( WSASERVICECLASSINFOW *info )
+ {
+-    FIXME( "Request to install service %s\n", debugstr_w(info->lpszServiceClassName) );
++    WARN( "%s: service classes cannot be added\n", debugstr_w(info->lpszServiceClassName) );
+     SetLastError( WSAEACCES );
+     return -1;
+ }
+@@ -2108,7 +2217,7 @@ int WINAPI WSARemoveServiceClass( GUID *info )
+  */
+ int WINAPI WSARemoveServiceClass( GUID *info )
+ {
+-    FIXME( "Request to remove service %s\n", debugstr_guid(info) );
++    WARN( "%s: not known\n", debugstr_guid(info) );
+     SetLastError( WSATYPE_NOT_FOUND );
+     return -1;
+ }
+@@ -2120,8 +2229,8 @@ int WINAPI WSAGetServiceClassInfoA( GUID *provider, GU
+ int WINAPI WSAGetServiceClassInfoA( GUID *provider, GUID *service, DWORD *len,
+                                     WSASERVICECLASSINFOA *info )
+ {
+-    FIXME( "(%s %s %p %p) Stub!\n", debugstr_guid(provider), debugstr_guid(service), len, info );
+-    SetLastError( WSA_NOT_ENOUGH_MEMORY );
++    WARN( "%s %s: not known\n", debugstr_guid(provider), debugstr_guid(service) );
++    SetLastError( provider && service && len ? WSATYPE_NOT_FOUND : WSAEFAULT );
+     return -1;
+ }
+ 
+@@ -2132,8 +2241,8 @@ int WINAPI WSAGetServiceClassInfoW( GUID *provider, GU
+ int WINAPI WSAGetServiceClassInfoW( GUID *provider, GUID *service, DWORD *len,
+                                     WSASERVICECLASSINFOW *info )
+ {
+-    FIXME( "(%s %s %p %p) Stub!\n", debugstr_guid(provider), debugstr_guid(service), len, info );
+-    SetLastError( WSA_NOT_ENOUGH_MEMORY );
++    WARN( "%s %s: not known\n", debugstr_guid(provider), debugstr_guid(service) );
++    SetLastError( provider && service && len ? WSATYPE_NOT_FOUND : WSAEFAULT );
+     return -1;
+ }
+ 
+@@ -2143,8 +2252,8 @@ int WINAPI WSAGetServiceClassNameByClassIdA( GUID *cla
+  */
+ int WINAPI WSAGetServiceClassNameByClassIdA( GUID *class, char *service, DWORD *len )
+ {
+-    FIXME( "(%s %p %p) Stub!\n", debugstr_guid(class), service, len );
+-    SetLastError( WSA_NOT_ENOUGH_MEMORY );
++    WARN( "%s: not known\n", debugstr_guid(class) );
++    SetLastError( class && len ? WSATYPE_NOT_FOUND : WSAEFAULT );
+     return -1;
+ }
+ 
+@@ -2154,8 +2263,8 @@ int WINAPI WSAGetServiceClassNameByClassIdW( GUID *cla
+  */
+ int WINAPI WSAGetServiceClassNameByClassIdW( GUID *class, WCHAR *service, DWORD *len )
+ {
+-    FIXME( "(%s %p %p) Stub!\n", debugstr_guid(class), service, len );
+-    SetLastError( WSA_NOT_ENOUGH_MEMORY );
++    WARN( "%s: not known\n", debugstr_guid(class) );
++    SetLastError( class && len ? WSATYPE_NOT_FOUND : WSAEFAULT );
+     return -1;
+ }
+ 
+@@ -2394,8 +2503,10 @@ int WINAPI WSASetServiceA( WSAQUERYSETA *query, WSAESE
+  */
+ int WINAPI WSASetServiceA( WSAQUERYSETA *query, WSAESETSERVICEOP operation, DWORD flags )
+ {
+-    FIXME( "(%p %#x %#lx) Stub!\n", query, operation, flags );
+-    return 0;
++    /* none of the name spaces takes services of programs */
++    FIXME( "name space %lu, operation %u, flags %#lx: not supported\n", query ? query->dwNameSpace : 0, operation, flags );
++    SetLastError( query ? WSASERVICE_NOT_FOUND : WSAEFAULT );
++    return -1;
+ }
+ 
+ 
+@@ -2404,18 +2515,60 @@ int WINAPI WSASetServiceW( WSAQUERYSETW *query, WSAESE
+  */
+ int WINAPI WSASetServiceW( WSAQUERYSETW *query, WSAESETSERVICEOP operation, DWORD flags )
+ {
+-    FIXME( "(%p %#x %#lx) Stub!\n", query, operation, flags );
+-    return 0;
++    /* none of the name spaces takes services of programs */
++    FIXME( "name space %lu, operation %u, flags %#lx: not supported\n", query ? query->dwNameSpace : 0, operation, flags );
++    SetLastError( query ? WSASERVICE_NOT_FOUND : WSAEFAULT );
++    return -1;
+ }
+ 
++
++/* the name spaces that can be asked, with the names they have in Windows */
++static const struct
++{
++    const GUID *id;
++    DWORD       namespace;
++    const char *name;
++} namespace_providers[] =
++{
++    { &nla_namespace, NS_NLA, "Network Location Awareness Legacy (NLAv1) Namespace" },
++    { &dns_namespace, NS_DNS, "Tcpip" },
++};
+ 
+ /***********************************************************************
+  *      WSAEnumNameSpaceProvidersA   (ws2_32.@)
+  */
+ int WINAPI WSAEnumNameSpaceProvidersA( DWORD *len, WSANAMESPACE_INFOA *buffer )
+ {
+-    FIXME( "(%p %p) Stub!\n", len, buffer );
+-    return 0;
++    DWORD i, length, size = sizeof(*buffer) * ARRAY_SIZE(namespace_providers);
++    char *str;
++
++    TRACE( "(%p %p)\n", len, buffer );
++
++    if (!len)
++    {
++        SetLastError( WSAEFAULT );
++        return -1;
++    }
++    for (i = 0; i < ARRAY_SIZE(namespace_providers); i++) size += (strlen( namespace_providers[i].name ) + 1) * sizeof(*str);
++    if (!buffer || *len < size)
++    {
++        *len = size;
++        SetLastError( WSAEFAULT );
++        return -1;
++    }
++    str = (char *)(buffer + ARRAY_SIZE(namespace_providers));
++    for (i = 0; i < ARRAY_SIZE(namespace_providers); i++)
++    {
++        length = strlen( namespace_providers[i].name ) + 1;
++        buffer[i].NSProviderId = *namespace_providers[i].id;
++        buffer[i].dwNameSpace = namespace_providers[i].namespace;
++        buffer[i].fActive = TRUE;
++        buffer[i].dwVersion = 0;
++        buffer[i].lpszIdentifier = str;
++        strcpy( str, namespace_providers[i].name );
++        str += length;
++    }
++    return ARRAY_SIZE(namespace_providers);
+ }
+ 
+ 
+@@ -2424,8 +2577,36 @@ int WINAPI WSAEnumNameSpaceProvidersW( DWORD *len, WSA
+  */
+ int WINAPI WSAEnumNameSpaceProvidersW( DWORD *len, WSANAMESPACE_INFOW *buffer )
+ {
+-    FIXME( "(%p %p) Stub!\n", len, buffer );
+-    return 0;
++    DWORD i, length, size = sizeof(*buffer) * ARRAY_SIZE(namespace_providers);
++    WCHAR *str;
++
++    TRACE( "(%p %p)\n", len, buffer );
++
++    if (!len)
++    {
++        SetLastError( WSAEFAULT );
++        return -1;
++    }
++    for (i = 0; i < ARRAY_SIZE(namespace_providers); i++) size += (strlen( namespace_providers[i].name ) + 1) * sizeof(*str);
++    if (!buffer || *len < size)
++    {
++        *len = size;
++        SetLastError( WSAEFAULT );
++        return -1;
++    }
++    str = (WCHAR *)(buffer + ARRAY_SIZE(namespace_providers));
++    for (i = 0; i < ARRAY_SIZE(namespace_providers); i++)
++    {
++        length = strlen( namespace_providers[i].name ) + 1;
++        buffer[i].NSProviderId = *namespace_providers[i].id;
++        buffer[i].dwNameSpace = namespace_providers[i].namespace;
++        buffer[i].fActive = TRUE;
++        buffer[i].dwVersion = 0;
++        buffer[i].lpszIdentifier = str;
++        MultiByteToWideChar( CP_ACP, 0, namespace_providers[i].name, -1, str, length );
++        str += length;
++    }
++    return ARRAY_SIZE(namespace_providers);
+ }
+ 
+ 
+@@ -2465,9 +2646,9 @@ int WINAPI WSANSPIoctl( HANDLE lookup, DWORD code, voi
+                         DWORD in_size, void *out_buffer, DWORD out_size,
+                         DWORD *ret_size, WSACOMPLETION *completion )
+ {
+-    FIXME( "(%p, %#lx, %p, %#lx, %p, %#lx, %p, %p) Stub!\n", lookup, code,
+-           in_buffer, in_size, out_buffer, out_size, ret_size, completion );
+-    SetLastError( WSA_NOT_ENOUGH_MEMORY );
++    /* the one control code tells about changes, which a lookup here does not follow */
++    WARN( "(%p, %#lx): not supported\n", lookup, code );
++    SetLastError( WSAEOPNOTSUPP );
+     return -1;
+ }
+ 
+@@ -2477,8 +2658,20 @@ int WINAPI WSCEnableNSProvider( GUID *provider, BOOL e
+  */
+ int WINAPI WSCEnableNSProvider( GUID *provider, BOOL enable )
+ {
+-    FIXME( "(%s %d) Stub!\n", debugstr_guid(provider), enable );
+-    return 0;
++    DWORD i;
++
++    TRACE( "(%s %d)\n", debugstr_guid(provider), enable );
++
++    for (i = 0; provider && i < ARRAY_SIZE(namespace_providers); i++)
++    {
++        if (!IsEqualGUID( provider, namespace_providers[i].id )) continue;
++        if (enable) return 0;
++        FIXME( "cannot switch %s off\n", debugstr_a(namespace_providers[i].name) );
++        SetLastError( WSASYSCALLFAILURE );
++        return -1;
++    }
++    SetLastError( provider ? WSAEINVAL : WSAEFAULT );
++    return -1;
+ }
+ 
+ 
+@@ -2530,8 +2723,13 @@ int WINAPI WSCGetProviderPath( GUID *provider, WCHAR *
+  */
+ int WINAPI WSCGetProviderPath( GUID *provider, WCHAR *path, int *len, int *errcode )
+ {
+-    FIXME( "(%s %p %p %p) Stub!\n", debugstr_guid(provider), path, len, errcode );
++    static const WCHAR dll[] = L"%SystemRoot%\\system32\\mswsock.dll";
++    WSAPROTOCOL_INFOW *info;
++    DWORD i, count, size = 0;
++    int error = WSAEINVAL;
+ 
++    TRACE( "(%s %p %p %p)\n", debugstr_guid(provider), path, len, errcode );
++
+     if (!provider || !len)
+     {
+         if (errcode)
+@@ -2546,7 +2744,23 @@ int WINAPI WSCGetProviderPath( GUID *provider, WCHAR *
+         return -1;
+     }
+ 
+-    return 0;
++    WSAEnumProtocolsW( NULL, NULL, &size );
++    if (!(info = malloc( size ))) error = WSAENOBUFS;
++    else
++    {
++        count = WSAEnumProtocolsW( NULL, info, &size );
++        for (i = 0; count != SOCKET_ERROR && i < count; i++)
++        {
++            if (!IsEqualGUID( &info[i].ProviderId, provider )) continue;
++            error = path && *len >= ARRAY_SIZE(dll) ? 0 : WSAEFAULT;
++            if (!error) memcpy( path, dll, sizeof(dll) );
++            *len = ARRAY_SIZE(dll);
++            break;
++        }
++        free( info );
++    }
++    if (errcode) *errcode = error;
++    return error ? -1 : 0;
+ }
+ 
+ 
+@@ -2556,9 +2770,9 @@ int WINAPI WSCInstallNameSpace( WCHAR *identifier, WCH
+ int WINAPI WSCInstallNameSpace( WCHAR *identifier, WCHAR *path, DWORD namespace,
+                                 DWORD version, GUID *provider )
+ {
+-    FIXME( "(%s %s %#lx %#lx %s) Stub!\n", debugstr_w(identifier), debugstr_w(path),
+-           namespace, version, debugstr_guid(provider) );
+-    return 0;
++    FIXME( "%s, %s: name space providers are not supported\n", debugstr_w(identifier), debugstr_w(path) );
++    SetLastError( WSASYSCALLFAILURE );
++    return -1;
+ }
+ 
+ 
+@@ -2567,8 +2781,9 @@ int WINAPI WSCUnInstallNameSpace( GUID *provider )
+  */
+ int WINAPI WSCUnInstallNameSpace( GUID *provider )
+ {
+-    FIXME( "(%s) Stub!\n", debugstr_guid(provider) );
+-    return NO_ERROR;
++    WARN( "%s: not installed\n", debugstr_guid(provider) );
++    SetLastError( WSAEINVAL );
++    return -1;
+ }
+ 
+ 
+@@ -2577,8 +2792,8 @@ int WINAPI WSCWriteProviderOrder( DWORD *entry, DWORD 
+  */
+ int WINAPI WSCWriteProviderOrder( DWORD *entry, DWORD number )
+ {
+-    FIXME( "(%p %#lx) Stub!\n", entry, number );
+-    return 0;
++    FIXME( "(%p %#lx): the order is fixed\n", entry, number );
++    return WSASYSCALLFAILURE;
+ }
+ 
+ 
+@@ -2588,10 +2803,9 @@ int WINAPI WSCInstallProvider( GUID *provider, const W
+ int WINAPI WSCInstallProvider( GUID *provider, const WCHAR *path,
+                                WSAPROTOCOL_INFOW *protocol_info, DWORD count, int *err )
+ {
+-    FIXME( "(%s, %s, %p, %lu, %p): stub !\n", debugstr_guid(provider),
+-           debugstr_w(path), protocol_info, count, err );
+-    *err = 0;
+-    return 0;
++    FIXME( "%s, %s: layered providers are not supported\n", debugstr_guid(provider), debugstr_w(path) );
++    if (err) *err = WSANO_RECOVERY;
++    return -1;
+ }
+ 
+ /***********************************************************************
+@@ -2600,10 +2814,9 @@ int WINAPI WSCInstallProvider64_32( GUID *provider, co
+ int WINAPI WSCInstallProvider64_32( GUID *provider, const WCHAR *path,
+                                     WSAPROTOCOL_INFOW *protocol_info, DWORD count, int *err )
+ {
+-    FIXME( "(%s, %s, %p, %lu, %p): stub !\n", debugstr_guid(provider),
+-           debugstr_w(path), protocol_info, count, err );
+-    *err = 0;
+-    return 0;
++    FIXME( "%s, %s: layered providers are not supported\n", debugstr_guid(provider), debugstr_w(path) );
++    if (err) *err = WSANO_RECOVERY;
++    return -1;
+ }
+ 
+ 
+@@ -2612,9 +2825,9 @@ int WINAPI WSCDeinstallProvider( GUID *provider, int *
+  */
+ int WINAPI WSCDeinstallProvider( GUID *provider, int *err )
+ {
+-    FIXME( "(%s, %p): stub !\n", debugstr_guid(provider), err );
+-    *err = 0;
+-    return 0;
++    WARN( "%s: not installed\n", debugstr_guid(provider) );
++    if (err) *err = WSAEINVAL;
++    return -1;
+ }
+ 
+ 
+@@ -2624,9 +2837,9 @@ int WINAPI WSCSetApplicationCategory( const WCHAR *pat
+ int WINAPI WSCSetApplicationCategory( const WCHAR *path, DWORD len, const WCHAR *extra, DWORD extralen,
+                                       DWORD lspcat, DWORD *prev_lspcat, int *err )
+ {
+-    FIXME( "(%s %lu %s %lu %#lx %p) Stub!\n", debugstr_w(path), len, debugstr_w(extra),
+-           extralen, lspcat, prev_lspcat );
+-    return 0;
++    FIXME( "%s, %#lx: there are no layered providers\n", debugstr_w(path), lspcat );
++    if (err) *err = WSANO_RECOVERY;
++    return -1;
+ }
+ 
+ 
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -1469,9 +1469,10 @@ BOOL WINAPI WSAConnectByNameA(SOCKET s, const char *no
+                               const struct timeval *timeout, WSAOVERLAPPED *reserved)
+ {
+     WSAPROTOCOL_INFOA proto_info;
+-    WSAPOLLFD pollout;
+     struct addrinfo *service, hints;
+-    int ret, proto_len, sockaddr_size, sockname_size, sock_err, int_len;
++    SOCKADDR_STORAGE any;
++    WSAOVERLAPPED overlapped;
++    int ret, err, proto_len, sockaddr_size, sockname_size;
+ 
+     TRACE("socket %#Ix, node_name %s, service_name %s, local_addr_len %p, local_addr %p, \
+           remote_addr_len %p, remote_addr %p, timeout %p, reserved %p\n",
+@@ -1490,9 +1491,6 @@ BOOL WINAPI WSAConnectByNameA(SOCKET s, const char *no
+         return FALSE;
+     }
+ 
+-    if (timeout)
+-        FIXME("WSAConnectByName timeout stub\n");
+-
+     proto_len = sizeof(WSAPROTOCOL_INFOA);
+     ret = getsockopt(s, SOL_SOCKET, SO_PROTOCOL_INFOA, (char *)&proto_info, &proto_len);
+     if (ret)
+@@ -1527,31 +1525,46 @@ BOOL WINAPI WSAConnectByNameA(SOCKET s, const char *no
+         return FALSE;
+     }
+ 
+-    ret = connect(s, service->ai_addr, sockaddr_size);
+-    if (ret)
++    /* this waits in every mode of the socket; ConnectEx() wants the socket to be bound */
++    memset( &any, 0, sizeof(any) );
++    any.ss_family = proto_info.iAddressFamily;
++    if (bind( s, (struct sockaddr *)&any, sockaddr_size ) && WSAGetLastError() != WSAEINVAL)
+     {
+-        freeaddrinfo(service);
++        freeaddrinfo( service );
+         return FALSE;
+     }
+-
+-    pollout.fd = s;
+-    pollout.events = POLLWRNORM;
+-    ret = WSAPoll(&pollout, 1, -1);
+-    if (ret == SOCKET_ERROR)
++    memset( &overlapped, 0, sizeof(overlapped) );
++    if (!(overlapped.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL )))
+     {
+-        freeaddrinfo(service);
++        freeaddrinfo( service );
++        SetLastError( WSAENOBUFS );
+         return FALSE;
+     }
+-    if (pollout.revents & (POLLERR | POLLHUP | POLLNVAL))
++    err = 0;
++    if (!WS2_ConnectEx( s, service->ai_addr, sockaddr_size, NULL, 0, NULL, &overlapped ) &&
++        (err = WSAGetLastError()) == ERROR_IO_PENDING)
+     {
+-        freeaddrinfo(service);
+-        int_len = sizeof(int);
+-        ret = getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&sock_err, &int_len);
+-        if (ret == SOCKET_ERROR)
+-            return FALSE;
+-        SetLastError(sock_err);
++        DWORD ms = INFINITE, size, flags;
++
++        if (timeout) ms = min( timeout->tv_sec * (ULONGLONG)1000 + (timeout->tv_usec + 999) / 1000, INFINITE - 1 );
++        err = 0;
++        if (WaitForSingleObject( overlapped.hEvent, ms ) == WAIT_TIMEOUT)
++        {
++            err = WSAETIMEDOUT;
++            CancelIoEx( (HANDLE)s, (OVERLAPPED *)&overlapped );
++        }
++        /* it may still have been done in the last moment */
++        if (WSAGetOverlappedResult( s, &overlapped, &size, TRUE, &flags )) err = 0;
++        else if (!err) err = WSAGetLastError();
++    }
++    CloseHandle( overlapped.hEvent );
++    if (err)
++    {
++        freeaddrinfo( service );
++        SetLastError( err );
+         return FALSE;
+     }
++    setsockopt( s, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0 );
+ 
+     if (remote_addr_len && remote_addr)
+     {
+@@ -2327,12 +2340,14 @@ static const char *debugstr_wsaioctl(DWORD code)
+         IOCTL_NAME(SIO_ADDRESS_LIST_QUERY);
+         IOCTL_NAME(SIO_ADDRESS_LIST_SORT);
+         IOCTL_NAME(SIO_ASSOCIATE_HANDLE);
+-        /* IOCTL_NAME(SIO_ASSOCIATE_PORT_RESERVATION);
++        /* IOCTL_NAME(SIO_ASSOCIATE_PORT_RESERVATION); */
+         IOCTL_NAME(SIO_BASE_HANDLE);
+         IOCTL_NAME(SIO_BSP_HANDLE);
+         IOCTL_NAME(SIO_BSP_HANDLE_SELECT);
+         IOCTL_NAME(SIO_BSP_HANDLE_POLL);
+-        IOCTL_NAME(SIO_CHK_QOS); */
++        IOCTL_NAME(SIO_UCAST_IF);
++        IOCTL_NAME(SIO_INDEX_MCASTIF);
++        /* IOCTL_NAME(SIO_CHK_QOS); */
+         IOCTL_NAME(SIO_ENABLE_CIRCULAR_QUEUEING);
+         IOCTL_NAME(SIO_FIND_ROUTE);
+         IOCTL_NAME(SIO_FLUSH);
+@@ -2948,6 +2963,7 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_bu
+             /* EXTENSION_FUNCTION(WSAID_TRANSMITPACKETS, WS2_TransmitPackets) */
+             EXTENSION_FUNCTION(WSAID_WSARECVMSG, WS2_WSARecvMsg)
+             EXTENSION_FUNCTION(WSAID_WSASENDMSG, WSASendMsg)
++            EXTENSION_FUNCTION(WSAID_WSAPOLL, WSAPoll)
+         };
+ #undef EXTENSION_FUNCTION
+         unsigned int i;
+@@ -3001,10 +3017,33 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_bu
+         {
+             SetLastError( WSAEFAULT );
+             return -1;
++        }
++        if (daddr->sa_family == AF_INET6)
++        {
++            SOCKADDR_INET source;
++            MIB_IPFORWARD_ROW2 route;
++
++            if (in_size < sizeof(SOCKADDR_IN6) || out_size < sizeof(SOCKADDR_IN6))
++            {
++                SetLastError( WSAEFAULT );
++                return -1;
++            }
++            if (GetBestRoute2( NULL, 0, NULL, (const SOCKADDR_INET *)daddr, 0, &route, &source ))
++            {
++                SetLastError( WSAENETUNREACH );
++                return -1;
++            }
++            *(SOCKADDR_IN6 *)out_buff = source.Ipv6;
++            ((SOCKADDR_IN6 *)out_buff)->sin6_port = 0;
++            ret = server_ioctl_sock( s, IOCTL_AFD_WINE_COMPLETE_ASYNC, &status, sizeof(status),
++                                     NULL, 0, ret_size, overlapped, completion );
++            if (!ret) *ret_size = sizeof(SOCKADDR_IN6);
++            SetLastError( ret );
++            return ret ? -1 : 0;
+         }
+         if (daddr->sa_family != AF_INET)
+         {
+-            FIXME("unsupported address family %d\n", daddr->sa_family);
++            WARN("unsupported address family %d\n", daddr->sa_family);
+             SetLastError( WSAEAFNOSUPPORT );
+             return -1;
+         }
+@@ -3082,17 +3121,80 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_bu
+         DWORD ret;
+ 
+         FIXME( "SIO_ENABLE_CIRCULAR_QUEUEING stub\n" );
++        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_COMPLETE_ASYNC, &status, sizeof(status),
++                                 NULL, 0, ret_size, overlapped, completion );
++        SetLastError( ret );
++        return ret ? -1 : 0;
++    }
++
++    case SIO_GET_BROADCAST_ADDRESS:
++    {
++        NTSTATUS status = STATUS_SUCCESS;
++        SOCKADDR_IN *addr = out_buff;
++        DWORD ret;
++
++        if (!addr || out_size < sizeof(*addr))
++        {
++            SetLastError( WSAEFAULT );
++            return -1;
++        }
++        memset( addr, 0, sizeof(*addr) );
++        addr->sin_family = AF_INET;
++        addr->sin_addr.s_addr = INADDR_BROADCAST;
++        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_COMPLETE_ASYNC, &status, sizeof(status),
++                                 NULL, 0, ret_size, overlapped, completion );
++        if (!ret) *ret_size = sizeof(*addr);
++        SetLastError( ret );
++        return ret ? -1 : 0;
++    }
++
++    case SIO_MULTIPOINT_LOOPBACK:
++    case SIO_MULTICAST_SCOPE:
++    case SIO_UCAST_IF:
++    case SIO_INDEX_MCASTIF:
++    {
++        /* the same as these options */
++        NTSTATUS status = STATUS_SUCCESS;
++        int len = sizeof(WSAPROTOCOL_INFOW), option;
++        WSAPROTOCOL_INFOW info;
++        BOOL ipv6;
++        DWORD ret;
++
++        if (!in_buff || in_size < sizeof(DWORD))
++        {
++            SetLastError( WSAEFAULT );
++            return -1;
++        }
++        if (getsockopt( s, SOL_SOCKET, SO_PROTOCOL_INFOW, (char *)&info, &len )) return -1;
++        ipv6 = info.iAddressFamily == AF_INET6;
++        switch (code)
++        {
++        case SIO_MULTIPOINT_LOOPBACK: option = ipv6 ? IPV6_MULTICAST_LOOP : IP_MULTICAST_LOOP; break;
++        case SIO_MULTICAST_SCOPE:     option = ipv6 ? IPV6_MULTICAST_HOPS : IP_MULTICAST_TTL; break;
++        case SIO_UCAST_IF:            option = ipv6 ? IPV6_UNICAST_IF : IP_UNICAST_IF; break;
++        default:                      option = ipv6 ? IPV6_MULTICAST_IF : IP_MULTICAST_IF; break;
++        }
++        if (setsockopt( s, ipv6 ? IPPROTO_IPV6 : IPPROTO_IP, option, in_buff, sizeof(DWORD) )) return -1;
+         ret = server_ioctl_sock( s, IOCTL_AFD_WINE_COMPLETE_ASYNC, &status, sizeof(status),
+                                  NULL, 0, ret_size, overlapped, completion );
+         SetLastError( ret );
+         return ret ? -1 : 0;
+     }
+ 
++    /* there are no layers, so all of these are the socket itself */
++    case SIO_BSP_HANDLE:
++    case SIO_BSP_HANDLE_SELECT:
++    case SIO_BSP_HANDLE_POLL:
+     case SIO_BASE_HANDLE:
+     {
+         NTSTATUS status;
+         DWORD ret;
+ 
++        if (!overlapped && (!out_buff || out_size < sizeof(SOCKET)))
++        {
++            SetLastError( WSAEFAULT );
++            return -1;
++        }
+         if (overlapped)
+         {
+             status = STATUS_NOT_SUPPORTED;
+diff --git a/dlls/ws2_32/ws2_32_private.h b/dlls/ws2_32/ws2_32_private.h
+--- a/dlls/ws2_32/ws2_32_private.h
++++ b/dlls/ws2_32/ws2_32_private.h
+@@ -48,10 +48,12 @@
+ #include "winnt.h"
+ #define USE_WC_PREFIX   /* For CMSG_DATA */
+ #include "iphlpapi.h"
++#include "netioapi.h"
+ #include "ip2string.h"
+ #include "windns.h"
+ #include "wine/afd.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ #include "wine/unixlib.h"
+ 
+ #define DECLARE_CRITICAL_SECTION(cs) \
+diff --git a/include/mswsock.h b/include/mswsock.h
+--- a/include/mswsock.h
++++ b/include/mswsock.h
+@@ -86,6 +86,9 @@ extern "C" {
+ #define SIO_UDP_CONNRESET               _WSAIOW(IOC_VENDOR, 12)
+ #define SIO_UDP_NETRESET                _WSAIOW(IOC_VENDOR, 15)
+ #define SIO_SET_COMPATIBILITY_MODE      _WSAIOW(IOC_VENDOR, 300)
++#define SIO_BSP_HANDLE                  _WSAIOR(IOC_WS2, 27)
++#define SIO_BSP_HANDLE_SELECT           _WSAIOR(IOC_WS2, 28)
++#define SIO_BSP_HANDLE_POLL             _WSAIOR(IOC_WS2, 29)
+ #define SIO_BASE_HANDLE                 _WSAIOR(IOC_WS2, 34)
+ #else
+ #define WS_SIO_UDP_CONNRESET            _WSAIOW(WS_IOC_VENDOR, 12)
+@@ -141,6 +144,8 @@ extern "C" {
+ 	{0xf689d7c8,0x6f1f,0x436b,{0x8a,0x53,0xe5,0x4f,0xe3,0x51,0xc3,0x22}}
+ #define WSAID_WSASENDMSG \
+ 	{0xa441e712,0x754f,0x43ca,{0x84,0xa7,0x0d,0xee,0x44,0xcf,0x60,0x6d}}
++#define WSAID_WSAPOLL \
++        {0x18C76F85,0xDC66,0x4964,{0x97,0x2E,0x23,0xC2,0x72,0x38,0x31,0x2B}}
+ 
+ typedef struct _TRANSMIT_FILE_BUFFERS {
+     LPVOID  Head;

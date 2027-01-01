@@ -1,0 +1,580 @@
+Present through Exevery's present interface when it is there.
+
+winemetal.so, in the same Wine, holds DXMT's performance overlay, live
+settings, frame generation and captures and offers them to other renderers
+(exevery_present.h, dxmt-present-interface-arm64.patch). mtld3d.so finds it
+with dlopen and dlsym when a window is first attached, and gives it every
+drawable request and every present. Without it, or without the overlay's
+environment, mtld3d presents as before. Turning MetalFX off in the live
+settings applies from the next frame.
+
+Frame generation shows frames on its own schedule and holds the program to its
+present's minimum duration itself (fg_hold_to_limit in DXMT's
+frame_generation.c), so nothing is held here.
+
+diff --git a/unix/unix/src/handlers.rs b/unix/unix/src/handlers.rs
+index 9ab248f..e88bc1b 100644
+--- a/unix/unix/src/handlers.rs
++++ b/unix/unix/src/handlers.rs
+@@ -347,6 +347,8 @@ pub extern "C" fn attach_metal_layer_handler(args: *mut c_void) -> i32 {
+             caps.panel,
+             caps.backing,
+         );
++        // Here, on the game's own thread, with the layer set up.
++        metal::attach_overlay(layer);
+         crate::hud_state::report_attached();
+         STATUS_SUCCESS
+     } else {
+diff --git a/unix/unix/src/metal.rs b/unix/unix/src/metal.rs
+index 8dac2e9..50e5748 100644
+--- a/unix/unix/src/metal.rs
++++ b/unix/unix/src/metal.rs
+@@ -31,7 +31,9 @@ mod texture;
+ mod transient;
+ mod upload_quad;
+ mod upscale;
++mod winemetal;
+ 
++pub use winemetal::attach as attach_overlay;
+ pub use blit::ensure_blit_pipeline;
+ pub use bounded_cast::f64_to_u32_saturating;
+ pub use buffer::{create_buffers, destroy_buffer};
+diff --git a/unix/unix/src/metal/command.rs b/unix/unix/src/metal/command.rs
+index 367f2a2..7beee05 100644
+--- a/unix/unix/src/metal/command.rs
++++ b/unix/unix/src/metal/command.rs
+@@ -33,7 +33,7 @@ use objc2_metal::{
+     MTLTriangleFillMode, MTLViewport, MTLVisibilityResultMode,
+ };
+ use objc2_metal_fx::MTLFXSpatialScalerColorProcessingMode;
+-use objc2_quartz_core::CAMetalDrawable;
++use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+ 
+ use crate::{
+     LOG_TARGET,
+@@ -48,6 +48,7 @@ use crate::{
+         texture::mtl_pixel_format,
+         transient::{SubmitStamp, UploadRing},
+         upscale::UpscaleCache,
++        winemetal::PresentFrame,
+     },
+ };
+ 
+@@ -815,11 +816,28 @@ pub struct PresentEncode<'a> {
+     pub record: &'a Arc<DeviceRecord>,
+     pub attachment: Option<&'a Arc<attachment::Attachment>>,
+     pub source: &'a ProtocolObject<dyn MTLTexture>,
++    /// The layer the drawable is for, where the present goes straight to it.
++    pub layer: Option<&'a CAMetalLayer>,
+     pub seq: u64,
+     /// The `nextDrawable` wait of this present, for the cadence probe.
+     pub drawable_wait_ns: u64,
+ }
+ 
++/// What a present pass drew: the frame's own size, the size it fills and how it got there.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PresentedFrame {
++    pub geometry: PresentGeometry,
++    /// `MetalFX` enlarged it.
++    pub scaled: bool,
++}
++
++impl PresentedFrame {
++    /// The frame as the overlay and frame generation are told of it.
++    pub fn told(&self, after: f64) -> PresentFrame {
++        PresentFrame::new(self.geometry.src, self.geometry.dst, self.scaled, after)
++    }
++}
++
+ /// Encode the present of `args.source` into `drawable` and queue its presentation.
+ ///
+ /// The present pass ([`encode_present_into`]), then the throttled
+@@ -834,7 +852,7 @@ pub fn encode_present(
+ ) -> bool {
+     let attachment = args.attachment;
+     let drawable_texture = drawable.texture();
+-    encode_present_into(cmd_buf, &drawable_texture, args);
++    let shown = encode_present_into(cmd_buf, &drawable_texture, args);
+     mtld3d_shared::crumb!("submit:present", args.drawable_wait_ns);
+     // Throttle presents to `1/panel_max_hz` when the guest asked
+     // for vsync (PE-side `D3DPRESENT_INTERVAL_*` mapping), or to the
+@@ -847,6 +865,11 @@ pub fn encode_present(
+     // throttle.
+     let drawable_obj = ProtocolObject::from_ref(drawable);
+     let min_duration = attachment.map_or(0.0, |att| att.min_present_duration_sec());
++    if super::winemetal::present(cmd_buf, args.layer, drawable, &shown.told(min_duration)) {
++        // Frame generation shows it on its own schedule, and held the caller to
++        // `min_duration`: this frame is finished once the GPU has drawn it.
++        return false;
++    }
+     if min_duration > 0.0 {
+         cmd_buf.presentDrawable_afterMinimumDuration(drawable_obj, min_duration);
+     } else {
+@@ -894,7 +917,8 @@ pub fn note_drawable(
+ ///
+ /// One of two routes (`present_route`) with their fallbacks. Every route
+ /// writes the target through a render pass, so a framebuffer-only drawable
+-/// takes it, and a frame no pass could encode leaves a cleared target. The
++/// takes it, and a frame no pass could encode leaves a cleared target.
++/// Returns what it drew, for the overlay. The
+ /// target is the drawable, or for a window under a present clock a texture
+ /// of the drawable's size and format that the show thread copies onto the
+ /// drawable at the frame's time.
+@@ -902,7 +926,7 @@ pub fn encode_present_into(
+     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+     drawable_texture: &ProtocolObject<dyn MTLTexture>,
+     args: &PresentEncode<'_>,
+-) {
++) -> PresentedFrame {
+     let attachment = args.attachment;
+ 
+     // HDR present: when the layer is configured for EDR
+@@ -951,7 +975,7 @@ pub fn encode_present_into(
+     let route = match present_route(
+         geometry.src,
+         geometry.dst,
+-        super::upscale::is_available(&device),
++        super::upscale::is_available(&device) && !super::winemetal::metalfx_off(),
+     ) {
+         PresentRoute::Upscale if !settled => PresentRoute::Shader,
+         route => route,
+@@ -1037,6 +1061,10 @@ pub fn encode_present_into(
+         );
+         clear_drawable(cmd_buf, drawable_texture);
+     }
++    PresentedFrame {
++        geometry,
++        scaled: presented && route == PresentRoute::Upscale,
++    }
+ }
+ 
+ /// The rect of `drawable` the frame fills between `att`'s letterbox bars, `None` for all of it.
+@@ -1279,7 +1307,7 @@ enum PresentRoute {
+ ///
+ /// Only ever compared, never measured against, so the axes stay in the
+ /// tuples the Metal texture accessors hand back.
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct PresentGeometry {
+     pub src: (usize, usize),
+     pub dst: (usize, usize),
+diff --git a/unix/unix/src/metal/presenter.rs b/unix/unix/src/metal/presenter.rs
+index f12aecc..5f6d141 100644
+--- a/unix/unix/src/metal/presenter.rs
++++ b/unix/unix/src/metal/presenter.rs
+@@ -63,7 +63,7 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+ use wake_timer::WakeTimer;
+ 
+ use super::{
+-    command::{self, PresentEncode, diagnostics},
++    command::{self, PresentEncode, PresentedFrame, diagnostics},
+     frame_signal::{FrameSignal, PacedMark},
+     handle::{IntoRetained, IntoRetainedLayer, ReleaseRetain},
+     layer::{DrawableSizes, PresentClock, ScreenPixels},
+@@ -1006,7 +1006,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+     let mut drawable_wait_ns: u64 = 0;
+     let drawable = {
+         let _wait = NanosSetTimer::start(&raw mut drawable_wait_ns);
+-        layer.nextDrawable()
++        super::winemetal::next_drawable(&layer).or_else(|| layer.nextDrawable())
+     };
+     // A nil drawable means `nextDrawable` exhausted its timeout; self-dump
+     // the ring on the onset and on recovery so an intermittent stall is
+@@ -1033,6 +1033,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+             record,
+             attachment: attachment.as_ref(),
+             source: &source,
++            layer: Some(&layer),
+             seq,
+             drawable_wait_ns,
+         },
+@@ -1223,16 +1224,15 @@ fn present_clocked(
+             &queue.device(),
+         )?;
+         let inner = state.lock();
+-        if let Err(outcome) = pass_into_slot(record, queue, &inner, att, &target, seq) {
+-            drop(inner);
+-            clock::free_slot(&state.clock, att, slot);
+-            return Err(outcome);
+-        }
++        let shown = match pass_into_slot(record, queue, &inner, att, &target, seq) {
++            Ok(shown) => shown,
++            Err(outcome) => {
++                drop(inner);
++                clock::free_slot(&state.clock, att, slot);
++                return Err(outcome);
++            }
++        };
+         drop(inner);
+-        let source = (
+-            usize::try_from(source_size.0).expect("a u32 fits usize"),
+-            usize::try_from(source_size.1).expect("a u32 fits usize"),
+-        );
+         // Queued before `release_at_tick` takes the packet out, so an idle
+         // wait, which waits for the presenter's queue to empty, finds the
+         // frame in one queue or the other.
+@@ -1245,7 +1245,7 @@ fn present_clocked(
+                 slot,
+                 tick,
+                 present_clock,
+-                source,
++                shown,
+             ),
+         );
+         Ok(())
+@@ -1261,7 +1261,7 @@ fn present_clocked(
+ ///
+ /// Under the caller's lock, as a direct present encodes and commits; the
+ /// slot is claimed before it, so its texture is made with no lock held.
+-/// `Err` names why there is no pass.
++/// `Ok` is what the pass drew, `Err` names why there is no pass.
+ fn pass_into_slot(
+     record: &Arc<DeviceRecord>,
+     queue: &ProtocolObject<dyn MTLCommandQueue>,
+@@ -1269,22 +1269,23 @@ fn pass_into_slot(
+     att: &Arc<attachment::Attachment>,
+     target: &ProtocolObject<dyn MTLTexture>,
+     seq: u64,
+-) -> Result<(), &'static str> {
++) -> Result<PresentedFrame, &'static str> {
+     let (source, cb) = present_inputs(inner, queue, seq)?;
+-    command::encode_present_into(
++    let shown = command::encode_present_into(
+         &cb,
+         target,
+         &PresentEncode {
+             record,
+             attachment: Some(att),
+             source: &source,
++            layer: None,
+             seq,
+             drawable_wait_ns: 0,
+         },
+     );
+     super::upscale::retire_evicted(&cb, record.upscale());
+     commit_present(record, &cb, seq);
+-    Ok(())
++    Ok(shown)
+ }
+ 
+ /// End a clocked frame: take its packet out, hold to its tick, then resolve its mark.
+diff --git a/unix/unix/src/metal/presenter/clock.rs b/unix/unix/src/metal/presenter/clock.rs
+index 5e39afd..6ea7ac1 100644
+--- a/unix/unix/src/metal/presenter/clock.rs
++++ b/unix/unix/src/metal/presenter/clock.rs
+@@ -45,7 +45,7 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+ use crate::{
+     LOG_TARGET,
+     metal::{
+-        command::{self, diagnostics},
++        command::{self, PresentedFrame, diagnostics},
+         handle::{IntoRetained, IntoRetainedLayer, ReleaseRetain},
+         layer::{
+             PresentClock, apply_drawable_size, host_clock_now, host_seconds_at, host_seconds_to_ns,
+@@ -56,6 +56,7 @@ use crate::{
+             clock_ring::{ClockRing, SlotTexture, SlotUse},
+         },
+         record::DeviceRecord,
++        winemetal,
+     },
+     scheduling::ThreadClass,
+ };
+@@ -97,8 +98,8 @@ pub struct ClockFrame {
+     slot: usize,
+     tick: Instant,
+     clock: PresentClock,
+-    /// The width and height of the frame's source, for the drawable's log line.
+-    source: (usize, usize),
++    /// What the present pass drew, for the overlay and the drawable's log line.
++    shown: PresentedFrame,
+ }
+ 
+ struct ClockInner {
+@@ -158,7 +159,7 @@ impl ClockFrame {
+         slot: usize,
+         tick: Instant,
+         clock: PresentClock,
+-        source: (usize, usize),
++        shown: PresentedFrame,
+     ) -> Self {
+         // SAFETY: `Retained::into_raw` transfers the retain into the raw
+         // address; the handle carries it until `Drop` releases it.
+@@ -171,7 +172,7 @@ impl ClockFrame {
+             slot,
+             tick,
+             clock,
+-            source,
++            shown,
+         }
+     }
+ }
+@@ -665,6 +666,9 @@ fn show(
+     let (now, host_now) = host_clock_now();
+     let show_target = frame.clock.show_target(frame.tick, now);
+     let show_at = host_seconds_at(show_target, now, host_now);
++    // The overlay only: what `next_drawable` stands in for is not taken here,
++    // so the present stays this thread's.
++    winemetal::present(&cb, None, &drawable, &frame.shown.told(0.0));
+     cb.presentDrawable_atTime(ProtocolObject::from_ref(&*drawable), show_at);
+     frame
+         .att
+@@ -676,7 +680,7 @@ fn show(
+         record,
+         frame.att.hwnd(),
+         frame.seq,
+-        frame.source,
++        frame.shown.geometry.src,
+         drawable_wait_ns,
+     );
+     let owner = Arc::clone(record);
+diff --git a/unix/unix/src/metal/winemetal.rs b/unix/unix/src/metal/winemetal.rs
+new file mode 100644
+index 0000000..57063e9
+--- /dev/null
++++ b/unix/unix/src/metal/winemetal.rs
+@@ -0,0 +1,245 @@
++//! Exevery's stats overlay, frame generation and live `MetalFX` switch, from `winemetal.so`.
++//!
++//! The Direct3D 9 renderer sits in the same Wine as DXMT, whose unix half
++//! holds these for Direct3D 11 and gives them to other renderers through one
++//! interface (`exevery_present.h`). It is found with
++//! `dlsym` when a layer is attached, in a program that has the overlay or
++//! frame generation in its environment, which a launcher does not. Without
++//! them, in another Wine or an older `winemetal.so`, every call here answers
++//! as if the feature were off and presents stay as they were.
++
++use core::ffi::{CStr, c_char, c_int, c_void};
++use std::{
++    env, fs,
++    os::unix::ffi::OsStrExt,
++    path::{Path, PathBuf},
++    sync::OnceLock,
++};
++
++use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
++use mtld3d_shared::{MetalHandle, mtl_handle::CAMetalLayerKind};
++use objc2::{rc::Retained, runtime::ProtocolObject};
++use objc2_metal::MTLCommandBuffer;
++use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
++
++use crate::LOG_TARGET;
++
++/// How this renderer is named in the overlay's engine line.
++const RENDERER: &CStr = c"mtld3d";
++
++/// `winemetal.so` from the directory of `mtld3d.so`, `lib/wine/d3d9/mtld3d/aarch64-unix`.
++const WINEMETAL_FROM_HERE: &str = "../../../aarch64-unix/winemetal.so";
++
++/// `EXEVERY_FRAME_METALFX_SPATIAL`: `MetalFX` enlarged the frame.
++const FRAME_METALFX_SPATIAL: u32 = 1;
++
++/// What the frame's present pass did, `struct exevery_present_frame`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct PresentFrame {
++    size: u32,
++    flags: u32,
++    /// The frame as the game drew it.
++    source_width: u32,
++    source_height: u32,
++    /// Where it is in the drawable; the sizes alone are told.
++    output_x: u32,
++    output_y: u32,
++    output_width: u32,
++    output_height: u32,
++    /// The present's minimum duration in seconds, 0 for none.
++    min_duration: f64,
++}
++
++impl PresentFrame {
++    /// A `source` frame drawn over `output` pixels, `scaled` by `MetalFX` or not.
++    pub fn new(source: (usize, usize), output: (usize, usize), scaled: bool, after: f64) -> Self {
++        let pixels = |value: usize| u32::try_from(value).unwrap_or(0);
++        Self {
++            size: struct_size::<Self>(),
++            flags: if scaled { FRAME_METALFX_SPATIAL } else { 0 },
++            source_width: pixels(source.0),
++            source_height: pixels(source.1),
++            output_width: pixels(output.0),
++            output_height: pixels(output.1),
++            min_duration: after,
++            ..Self::default()
++        }
++    }
++}
++
++/// `struct exevery_present_settings`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++struct Settings {
++    size: u32,
++    metalfx: u32,
++    min_frame_duration: f64,
++    frame_generation: u32,
++}
++
++/// The first entries of `struct exevery_present_api`, version 1.
++#[repr(C)]
++struct Api {
++    version: u32,
++    size: u32,
++    attach: unsafe extern "C" fn(*mut c_void, *const c_char),
++    next_drawable: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
++    present:
++        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const PresentFrame) -> c_int,
++    /// For a renderer without a Metal present; not called here.
++    _submit: *const c_void,
++    settings: unsafe extern "C" fn(*mut Settings),
++}
++
++// SAFETY: a constant table of functions that any thread may call.
++unsafe impl Sync for Api {}
++
++type ApiFn = unsafe extern "C" fn() -> *const Api;
++
++/// A C struct's own size, as its `size` field carries it.
++fn struct_size<T>() -> u32 {
++    u32::try_from(size_of::<T>()).expect("an interface struct is small")
++}
++
++/// The bridge, looked for once by the first [`attach`]; unset until then.
++static BRIDGE: OnceLock<Option<&'static Api>> = OnceLock::new();
++
++/// Whether an environment with these values asks for anything the bridge gives.
++///
++/// The app sets the overlay for every game, hidden included, and empties it
++/// for a launcher.
++fn wanted(overlay: Option<&[u8]>, frame_generation: Option<&[u8]>) -> bool {
++    let set = |value: Option<&[u8]>| value.is_some_and(|value| !value.is_empty());
++    set(overlay) || set(frame_generation)
++}
++
++/// The `winemetal.so` of the Wine that `mtld3d.so`, at `ours`, belongs to.
++///
++/// The real path, which is the one Wine opens it by for Direct3D 11, so a
++/// program that draws with both has one copy of it.
++fn winemetal_beside(ours: &Path) -> Option<PathBuf> {
++    let ours = fs::canonicalize(ours).ok()?;
++    fs::canonicalize(ours.parent()?.join(WINEMETAL_FROM_HERE)).ok()
++}
++
++/// The path this library was loaded from.
++fn own_path() -> Option<PathBuf> {
++    // SAFETY: an all-zero `Dl_info` is a valid value, four null pointers.
++    let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
++    // SAFETY: `dladdr` reads the address only and writes into `info`.
++    let found = unsafe { libc::dladdr((&raw const BRIDGE).cast(), &raw mut info) };
++    if found == 0 || info.dli_fname.is_null() {
++        return None;
++    }
++    // SAFETY: `dladdr` succeeded, so this is the image's path, a C string that
++    // lives as long as the image.
++    let path = unsafe { CStr::from_ptr(info.dli_fname) };
++    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
++}
++
++fn load() -> Option<&'static Api> {
++    let value = |name| env::var_os(name);
++    let (overlay, generation) = (value("DXMT_OVERLAY"), value("DXMT_FRAME_GENERATION"));
++    if !wanted(
++        overlay.as_deref().map(OsStrExt::as_bytes),
++        generation.as_deref().map(OsStrExt::as_bytes),
++    ) {
++        return None;
++    }
++    let path = winemetal_beside(&own_path()?)?;
++    // SAFETY: the library is part of this Wine and its initialisers only set
++    // up its own state, as when Wine opens it for Direct3D 11.
++    let library = match unsafe { Library::open(Some(&path), RTLD_NOW | RTLD_LOCAL) } {
++        Ok(library) => library,
++        Err(err) => {
++            log::warn!(target: LOG_TARGET, "present: {} did not load: {err}", path.display());
++            return None;
++        }
++    };
++    // SAFETY: the entry point takes nothing and answers a constant table or null.
++    let api = unsafe {
++        let get = *library.get::<ApiFn>(b"exevery_present_api_v1\0").ok()?;
++        get().as_ref()
++    }
++    .filter(|api| api.version == 1 && api.size >= struct_size::<Api>())?;
++    // Its threads and timers run for as long as the process does.
++    core::mem::forget(library);
++    log::info!(
++        target: LOG_TARGET,
++        "present: overlay and frame generation from {}",
++        path.display(),
++    );
++    Some(api)
++}
++
++fn bridge() -> Option<&'static Api> {
++    BRIDGE.get().copied().flatten()
++}
++
++/// Tell the bridge of the layer at `layer`, configured and live.
++///
++/// On the thread that attaches it, a Wine thread, by which the overlay knows
++/// the program's name. Finds the bridge the first time.
++pub fn attach(layer: MetalHandle<CAMetalLayerKind>) {
++    if let Some(bridge) = BRIDGE.get_or_init(load) {
++        // SAFETY: `layer` is the live `CAMetalLayer` the caller has just
++        // attached; the bridge retains it for what it queues.
++        unsafe { (bridge.attach)(layer.raw() as *mut c_void, RENDERER.as_ptr()) };
++    }
++}
++
++/// Frame generation's stand-in for `layer`'s next drawable, `None` to take the layer's own.
++///
++/// It answers to `texture` alone, and only [`present`] shows it.
++pub fn next_drawable(
++    layer: &CAMetalLayer,
++) -> Option<Retained<ProtocolObject<dyn CAMetalDrawable>>> {
++    let bridge = bridge()?;
++    // SAFETY: `layer` is live for the call.
++    let drawable = unsafe { (bridge.next_drawable)(core::ptr::from_ref(layer).cast_mut().cast()) };
++    // SAFETY: null, or an object the bridge retained for us that has the
++    // drawable's `texture`; nothing else is sent to it (see `present`).
++    unsafe { Retained::from_raw(drawable.cast()) }
++}
++
++/// Finish the frame in `drawable` on `cmd_buf`; whether the frame generator presents it.
++///
++/// Draws the overlay over it. `false`: the caller presents the drawable.
++pub fn present(
++    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
++    layer: Option<&CAMetalLayer>,
++    drawable: &ProtocolObject<dyn CAMetalDrawable>,
++    frame: &PresentFrame,
++) -> bool {
++    let Some(bridge) = bridge() else {
++        return false;
++    };
++    let layer = layer.map_or(core::ptr::null_mut(), |layer| {
++        core::ptr::from_ref(layer).cast_mut().cast()
++    });
++    // SAFETY: all three are live for the call, no encoder is open on the
++    // command buffer, and `frame` is the struct the entry point reads.
++    unsafe {
++        (bridge.present)(
++            core::ptr::from_ref(cmd_buf).cast_mut().cast(),
++            layer,
++            core::ptr::from_ref(drawable).cast_mut().cast(),
++            frame,
++        ) != 0
++    }
++}
++
++/// Whether the user has `MetalFX` upscaling off, so an enlarged frame takes the plain filter.
++pub fn metalfx_off() -> bool {
++    bridge().is_some_and(|bridge| {
++        let mut settings = Settings {
++            size: struct_size::<Settings>(),
++            metalfx: 1,
++            ..Settings::default()
++        };
++        // SAFETY: `settings` is live, writable and says its size.
++        unsafe { (bridge.settings)(&raw mut settings) };
++        settings.metalfx == 0
++    })
++}

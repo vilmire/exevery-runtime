@@ -1,0 +1,1624 @@
+ntoskrnl.exe: Take over the requests while a driver waits.
+
+All drivers of a host get their requests from one thread for each of the two
+queues, Wine's drivers and the others. On Windows a request runs in the thread
+that made it, so a driver may ask any device, also one of its own, and wait for
+the answer. Here nobody took the request it waited for, and the host stood
+still, and with it every program that asks a driver. Until now this was avoided
+only for five routines, by handing the queue to another thread before each
+call; GetIfTable2(), an event set by a work item that opens a device, a lock
+held by a thread that asks one, or an Nt* name of the same routines still hung.
+
+A thread that is in a driver can now be replaced at any time. It keeps the
+request, its client thread and all other state, which are per thread, and
+another one takes the next request. This happens only while the first waits:
+
+- The server knows for which request to a device a thread waits, however it was
+  made. If the queue of that thread has requests meanwhile, it sets an event.
+- KeWait*, KeDelayExecutionThread and Zw/NtWaitFor* called by a driver that is
+  not Wine's also wait for the queue, and hand it over if a request comes.
+- If requests have waited for some 40 ms and the thread neither runs nor uses
+  processor time for another 50, it waits for something else: a lock, a pipe,
+  another process. For Wine's own drivers this counts only if the host itself
+  made one of the requests, as they expect one request at a time.
+
+A driver that does not wait still gets one request at a time, in order. One
+thread for each queue stands by for this; at most 64 per queue wait in drivers,
+and those not needed end after ten seconds.
+
+A synchronous request whose driver has been left behind ends when the driver
+has returned, as on Windows, and a file is closed after that.
+
+New server request watch_device_manager; the protocol version is 1008.
+
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -127,22 +127,21 @@
+ struct request_queue
+ {
+     HANDLE                   manager;   /* device manager in the server */
+-    DWORD                    thread;    /* tid of the thread running client request */
+-    DWORD                    client;    /* tid of the client thread */
++    HANDLE                   stuck;     /* event: requests wait for a thread that waits itself */
++    HANDLE                   turn;      /* event: nobody takes the requests */
+     struct dispatch_context *serving;   /* of the thread that takes the requests */
+-    struct irp_data         *handed;    /* handed over, not yet reported */
+-    unsigned int             waiting;   /* threads that wait to take them */
++    struct irp_data         *handed;    /* what the last one still handles, not yet reported */
++    HANDLE                   handed_handle;
++    BOOL                     standby;   /* a thread watches these events */
++    unsigned int             spare;     /* threads that begin or stand by */
++    unsigned int             threads;   /* all of the queue */
++    BOOL                     stopped;   /* the end: nobody takes requests any more */
+ };
+ static struct request_queue own_queue, foreign_queue;
+ 
+-/* the queue whose request this thread runs */
+-static struct request_queue *get_current_queue(void)
++static struct dispatch_context *get_dispatch_context(void)
+ {
+-    DWORD tid = GetCurrentThreadId();
+-
+-    if (own_queue.thread == tid) return &own_queue;
+-    if (foreign_queue.thread == tid) return &foreign_queue;
+-    return NULL;
++    return NtCurrentTeb()->Instrumentation[4];
+ }
+ 
+ static HANDLE ntoskrnl_heap;
+@@ -349,6 +348,8 @@
+     BOOL async;
+     BOOL complete;
+     BOOL cancelling;    /* the cancel routine runs, dispatch_cancel() frees the IRP */
++    BOOL held;          /* a thread that has handed over the requests has not come back from the driver yet */
++    BOOL reported;      /* the server has the result */
+     struct list entry;  /* in dispatched_irps once async, until it is complete */
+     struct create_security *security;  /* kept until the create IRP completes */
+ };
+@@ -1008,6 +1009,8 @@
+     BOOL local;             /* opened by the kernel in this host, with no server handle behind it */
+     BOOL cleaned_up;        /* IRP_MJ_CLEANUP already sent, or never to be (a lite stream file) */
+     BOOL close_later;       /* IRP_MJ_CLOSE follows the last request, see dispatch_close() */
++    BOOL synchronous;       /* the opener waits for each request */
++    BOOL requests_too;      /* also those that are pending, not only those a thread still handles */
+ };
+ 
+ static const WCHAR file_type_name[] = {'F','i','l','e',0};
+@@ -1064,6 +1067,7 @@
+ 
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
+ static struct list dispatched_irps = LIST_INIT( dispatched_irps );
++static struct list handed_contexts = LIST_INIT( handed_contexts );
+ 
+ static NTSTATUS send_local_file_irp( FILE_OBJECT *file, UCHAR major, ACCESS_MASK access, ULONG options );
+ 
+@@ -1073,6 +1077,10 @@
+     ObDereferenceObject( file );
+ }
+ 
++/* With irp_completion_cs held: whether a thread that has handed over the taking
++ * of requests is still in a driver with a request of the file. */
++static BOOL file_in_driver( FILE_OBJECT *file );
++
+ /* with irp_completion_cs held */
+ static BOOL file_has_requests( FILE_OBJECT *file )
+ {
+@@ -1083,6 +1091,17 @@
+     return FALSE;
+ }
+ 
++/* with irp_completion_cs held, after a request of the file has ended */
++static void check_close_later( FILE_OBJECT *file_obj )
++{
++    struct wine_file_object *file = (struct wine_file_object *)file_obj;
++
++    if (!file || !file->close_later || file_in_driver( file_obj )) return;
++    if (file->requests_too && file_has_requests( file_obj )) return;
++    file->close_later = FALSE;
++    TrySubmitThreadpoolCallback( close_file_later, file, NULL );
++}
++
+ static void free_create_security( struct create_security *security )
+ {
+     if (!security) return;
+@@ -1136,31 +1155,17 @@
+     return irp->IoStatus.Information;
+ }
+ 
+-/* transfer result of IRP back to wineserver */
+-static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp, void *context )
++/* With irp_completion_cs held: transfer the result of an IRP that was reported
++ * as pending back to wineserver. */
++static NTSTATUS report_irp( struct irp_data *irp_data )
+ {
+-    struct irp_data *irp_data = context;
+-    struct wine_file_object *file;
++    IRP *irp = irp_data->irp;
+     NTSTATUS status;
+     ULONG out_size;
+ 
+-    EnterCriticalSection( &irp_completion_cs );
+-
+-    irp_data->complete = TRUE;
+-    if (!irp_data->async)
+-    {
+-        /* main loop will report completion via get_next_device_request */
+-        LeaveCriticalSection( &irp_completion_cs );
+-        return STATUS_MORE_PROCESSING_REQUIRED;
+-    }
+-
+     list_remove( &irp_data->entry );
+-    file = (struct wine_file_object *)irp->Tail.Overlay.OriginalFileObject;
+-    if (file && file->close_later && !file_has_requests( &file->file ))
+-    {
+-        file->close_later = FALSE;
+-        TrySubmitThreadpoolCallback( close_file_later, file, NULL );
+-    }
++    irp_data->reported = TRUE;
++    check_close_later( irp->Tail.Overlay.OriginalFileObject );
+     out_size = get_irp_output_size( irp );
+ 
+     SERVER_START_REQ( set_irp_result )
+@@ -1172,14 +1177,39 @@
+         status = wine_server_call( req );
+     }
+     SERVER_END_REQ;
++    return status;
++}
+ 
+-    if (irp_data->cancelling) status = STATUS_MORE_PROCESSING_REQUIRED;
+-    else free_dispatch_irp( irp_data );
++static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp, void *context )
++{
++    struct irp_data *irp_data = context;
++    NTSTATUS status = STATUS_MORE_PROCESSING_REQUIRED;
+ 
++    EnterCriticalSection( &irp_completion_cs );
++
++    /* The main loop reports a completion before its next request, and a thread
++     * that is still in the driver does when it returns. The caller of a
++     * synchronous request does not go on before that on Windows. */
++    irp_data->complete = TRUE;
++    if (irp_data->async && !irp_data->held)
++    {
++        status = report_irp( irp_data );
++        if (irp_data->cancelling) status = STATUS_MORE_PROCESSING_REQUIRED;
++        else free_dispatch_irp( irp_data );
++    }
++
+     LeaveCriticalSection( &irp_completion_cs );
+     return status;
+ }
+ 
++/* What a thread that takes requests is doing. While it is in a driver, another
++ * thread may take over the requests; the one that changes the state decides. */
++#define DISPATCH_IDLE      0
++#define DISPATCH_IN_DRIVER 1
++#define DISPATCH_HANDED    2
++#define DISPATCH_STATE     3
++#define DISPATCH_NEXT      4   /* counts the requests above the state */
++
+ struct dispatch_context
+ {
+     union irp_params params;
+@@ -1192,14 +1222,81 @@
+      * for which we do not actually allocate an IRP structure nor irp_data. */
+     void *out_buff;
+     ULONG_PTR out_size;
+-    BOOL handed_over;   /* another thread takes the requests, and reports this one */
++    struct request_queue *queue;
++    LONG state;               /* DISPATCH_* */
++    DWORD client;             /* tid of the client thread */
++    ULONG64 unix_thread;
++    BOOL main;                /* of the main loop's own thread, which does not end */
++    FILE_OBJECT *file;        /* of the request, once handed over */
++    struct irp_data *held;    /* the request itself, if its caller waits for this thread */
++    struct list entry;        /* in handed_contexts */
+ };
+ 
++static BOOL file_in_driver( FILE_OBJECT *file )
++{
++    struct dispatch_context *context;
++
++    LIST_FOR_EACH_ENTRY( context, &handed_contexts, struct dispatch_context, entry )
++        if (context->file == file) return TRUE;
++    return FALSE;
++}
++
++static void begin_driver_call( struct dispatch_context *context, FILE_OBJECT *file )
++{
++    context->file = file;
++    InterlockedExchange( &context->state, (context->state & ~DISPATCH_STATE) + DISPATCH_NEXT + DISPATCH_IN_DRIVER );
++}
++
++/* Whether the thread still takes the requests. If not, another one reports
++ * what this one handled, and its IRP may be gone. */
++static BOOL end_driver_call( struct dispatch_context *context )
++{
++    LONG state = context->state;
++    struct irp_data *irp_data;
++    FILE_OBJECT *file;
++    IRP *irp = NULL;
++
++    if ((state & DISPATCH_STATE) == DISPATCH_IN_DRIVER &&
++        InterlockedCompareExchange( &context->state, state & ~DISPATCH_STATE, state ) == state) return TRUE;
++
++    EnterCriticalSection( &irp_completion_cs );
++    if ((irp_data = context->held))
++    {
++        context->held = NULL;
++        irp_data->held = FALSE;
++        if (irp_data->complete && irp_data->async)
++        {
++            report_irp( irp_data );
++            if (!irp_data->cancelling)
++            {
++                irp = irp_data->irp;
++                free_dispatch_irp( irp_data );
++            }
++        }
++    }
++    if ((file = context->file))
++    {
++        list_remove( &context->entry );
++        context->file = NULL;
++        check_close_later( file );
++    }
++    LeaveCriticalSection( &irp_completion_cs );
++    if (irp) IoCompleteRequest( irp, IO_NO_INCREMENT );
++    if (file) ObDereferenceObject( file );
++    return FALSE;
++}
++
++static BOOL is_handed_over( const struct dispatch_context *context )
++{
++    return (context->state & DISPATCH_STATE) == DISPATCH_HANDED;
++}
++
+ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_context *context )
+ {
+     struct irp_data *irp_data;
+     LARGE_INTEGER count;
+     NTSTATUS status;
++    BOOL serving;
+ 
+     if (!(irp_data = malloc( sizeof(*irp_data) )))
+     {
+@@ -1212,6 +1309,8 @@
+     irp_data->irp = irp;
+     irp_data->async = FALSE;
+     irp_data->complete = FALSE;
++    irp_data->held = FALSE;
++    irp_data->reported = FALSE;
+     irp_data->security = context->security;
+     context->security = NULL;
+ 
+@@ -1223,11 +1322,14 @@
+ 
+     device->CurrentIrp = irp;
+     KeEnterCriticalRegion();
++    /* the end of a close frees the file */
++    begin_driver_call( context, (irp->Flags & IRP_CLOSE_OPERATION) ? NULL : irp->Tail.Overlay.OriginalFileObject );
+     status = IoCallDriver( device, irp );
++    serving = end_driver_call( context );
+     KeLeaveCriticalRegion();
++    if (!serving) return STATUS_PENDING;
+     device->CurrentIrp = NULL;
+ 
+-    if (context->handed_over) return STATUS_PENDING;  /* and irp_data may be gone */
+     if (status != STATUS_PENDING && !irp_data->complete)
+         ERR( "dispatch routine returned %#lx but didn't complete the IRP\n", status );
+ 
+@@ -1282,6 +1384,8 @@
+     /* every file object counts in the device's ReferenceCount, which keeps
+      * IRP_MN_REMOVE_DEVICE back until the last of them is gone */
+     ((struct wine_file_object *)file)->device = device;
++    ((struct wine_file_object *)file)->synchronous =
++        !!(context->params.create.options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
+     ObReferenceObject( device );
+     InterlockedIncrement( &device->ReferenceCount );
+ 
+@@ -1334,20 +1438,35 @@
+      * closed, for which it ends the requests it still has, and once the last of
+      * them has ended that the file is. */
+     if (cleanup) ((struct wine_file_object *)file)->cleaned_up = TRUE;
+-    else if (GetModuleHandleW( L"exevery_ntoskrnl.dll" ) && is_foreign_stack( device ))
++    else
+     {
+-        BOOL later;
++        struct wine_file_object *wine_file = (struct wine_file_object *)file;
++        BOOL foreign = GetModuleHandleW( L"exevery_ntoskrnl.dll" ) && is_foreign_stack( device ), later;
+ 
+-        if (!((struct wine_file_object *)file)->cleaned_up)
++        if (foreign && !wine_file->cleaned_up)
+         {
+-            ((struct wine_file_object *)file)->cleaned_up = TRUE;
++            wine_file->cleaned_up = TRUE;
++            ObReferenceObject( file );
++            begin_driver_call( context, NULL );
+             send_local_file_irp( file, IRP_MJ_CLEANUP, 0, 0 );
++            if (!end_driver_call( context ))
++            {
++                /* the server has had its answer, so this is no longer its request */
++                EnterCriticalSection( &irp_completion_cs );
++                wine_file->requests_too = TRUE;
++                wine_file->close_later = TRUE;  /* takes over the reference */
++                check_close_later( file );
++                LeaveCriticalSection( &irp_completion_cs );
++                return STATUS_SUCCESS;
++            }
++            ObDereferenceObject( file );
+         }
+         EnterCriticalSection( &irp_completion_cs );
+-        if ((later = file_has_requests( file )))
++        if ((later = file_in_driver( file ) || (foreign && file_has_requests( file ))))
+         {
+             ObReferenceObject( file );
+-            ((struct wine_file_object *)file)->close_later = TRUE;
++            wine_file->requests_too = foreign;
++            wine_file->close_later = TRUE;
+         }
+         LeaveCriticalSection( &irp_completion_cs );
+         if (later) return STATUS_SUCCESS;
+@@ -1678,7 +1797,7 @@
+ {
+     IRP *irp = wine_server_get_ptr( context->params.cancel.irp );
+     struct irp_data *irp_data;
+-    BOOL found = FALSE, complete;
++    BOOL found = FALSE, reported;
+ 
+     TRACE( "%p\n", irp );
+ 
+@@ -1691,13 +1810,15 @@
+     if (!found) return STATUS_SUCCESS;
+ 
+     /* without the lock: the driver's routine may wait for a thread that completes another IRP */
++    begin_driver_call( context, NULL );
+     IoCancelIrp( irp );
++    end_driver_call( context );
+ 
+     EnterCriticalSection( &irp_completion_cs );
+     irp_data->cancelling = FALSE;
+-    if ((complete = irp_data->complete)) free_dispatch_irp( irp_data );
++    if ((reported = irp_data->reported)) free_dispatch_irp( irp_data );
+     LeaveCriticalSection( &irp_completion_cs );
+-    if (complete) IoCompleteRequest( irp, IO_NO_INCREMENT );
++    if (reported) IoCompleteRequest( irp, IO_NO_INCREMENT );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1850,42 +1971,36 @@
+     return ret;
+ }
+ 
+-/* One thread at a time takes the requests of a queue. When a driver that
+- * handles one waits for another device of this host, that thread hands the
+- * taking over to another one, and what it handles is pending. */
++/* One thread at a time takes the requests of a queue, as Wine's drivers and
++ * many others expect. On Windows a request runs in the thread that made it, so
++ * a driver may ask any other, or its own, and wait. Here nobody would take what
++ * it asks for. While a driver waits, another thread therefore takes over the
++ * requests, and what the first one handles is pending. That happens
++ *  - when the thread waits for a request of its own to a device and there are
++ *    requests to take. The server knows this, whichever way the request was made.
++ *  - when a driver that is not Wine's waits for an object or a while in one of
++ *    the kernel's routines and there are requests to take.
++ *  - when requests have waited for a while and the thread does nothing: it
++ *    waits for a lock, a pipe, another process. This takes about 80 ms.
++ * For the first and the last, one more thread stands by. */
+ DECLARE_CRITICAL_SECTION(serve_cs);
+ static CONDITION_VARIABLE serve_cv = CONDITION_VARIABLE_INIT;
+ static unsigned int serve_threads;
+-static BOOL serve_stopped;
++static unsigned int waiting_threads;   /* that have handed over the requests and are still in a driver */
+ static HANDLE serve_stop_event;
+ 
+-static BOOL start_serving( struct request_queue *queue, struct dispatch_context *context )
+-{
+-    BOOL ret;
++#define MAX_QUEUE_THREADS  64      /* that wait in drivers at the same time */
++#define SPARE_THREAD_TIME  10000   /* ms */
+ 
+-    EnterCriticalSection( &serve_cs );
+-    queue->waiting++;
+-    while (queue->serving && !serve_stopped) SleepConditionVariableCS( &serve_cv, &serve_cs, INFINITE );
+-    queue->waiting--;
+-    if ((ret = !serve_stopped))
+-    {
+-        queue->serving = context;
+-        context->irp_data = queue->handed;
+-        context->handle = 0;
+-        context->handed_over = FALSE;
+-        queue->handed = NULL;
+-        queue->thread = GetCurrentThreadId();
+-    }
+-    LeaveCriticalSection( &serve_cs );
+-    return ret;
+-}
++static void serve_requests( struct request_queue *queue, BOOL spare );
+ 
+-static void serve_requests( struct request_queue *queue );
+-
+ static DWORD CALLBACK serve_thread( void *arg )
+ {
+-    serve_requests( arg );
++    struct request_queue *queue = arg;
++
++    serve_requests( queue, TRUE );
+     EnterCriticalSection( &serve_cs );
++    queue->threads--;
+     serve_threads--;
+     LeaveCriticalSection( &serve_cs );
+     WakeAllConditionVariable( &serve_cv );
+@@ -1895,15 +2010,165 @@
+ /* serve_cs is held */
+ static BOOL add_serve_thread( struct request_queue *queue )
+ {
+-    HANDLE thread = CreateThread( NULL, 0, serve_thread, queue, 0, NULL );
++    HANDLE thread;
+ 
+-    if (!thread)
++    if (queue->threads >= MAX_QUEUE_THREADS)
+     {
++        WARN( "%u threads of a queue are in drivers that wait\n", queue->threads );
++        return FALSE;
++    }
++    if (!(thread = CreateThread( NULL, 0, serve_thread, queue, 0, NULL )))
++    {
+         ERR( "no thread to take requests, error %lu\n", GetLastError() );
+         return FALSE;
+     }
+     CloseHandle( thread );
++    queue->threads++;
++    queue->spare++;
+     serve_threads++;
++    return TRUE;
++}
++
++/* serve_cs is held; the state is the one a request had when it was looked at */
++static BOOL take_over_requests( struct request_queue *queue, struct dispatch_context *context, LONG state )
++{
++    if (!context || queue->serving != context || (state & DISPATCH_STATE) != DISPATCH_IN_DRIVER) return FALSE;
++
++    EnterCriticalSection( &irp_completion_cs );
++    if (InterlockedCompareExchange( &context->state, state ^ DISPATCH_IN_DRIVER ^ DISPATCH_HANDED, state ) != state)
++    {
++        LeaveCriticalSection( &irp_completion_cs );
++        return FALSE;
++    }
++    if (context->file)
++    {
++        /* there still, as what the thread handles has not been reported */
++        ObReferenceObject( context->file );
++        list_add_tail( &handed_contexts, &context->entry );
++        if (context->irp_data && ((context->irp_data->irp->Flags & IRP_CREATE_OPERATION) ||
++                                  ((struct wine_file_object *)context->file)->synchronous))
++        {
++            context->held = context->irp_data;
++            context->held->held = TRUE;
++        }
++    }
++    LeaveCriticalSection( &irp_completion_cs );
++
++    TRACE( "a request goes on beside others\n" );
++    queue->handed = context->irp_data;
++    queue->handed_handle = context->handle;
++    context->irp_data = NULL;
++    context->handle = 0;
++    queue->serving = NULL;
++    waiting_threads++;
++    return TRUE;
++}
++
++static int get_queue_state( struct request_queue *queue, HANDLE event )
++{
++    int state = DEVICE_MANAGER_SERVED;
++
++    SERVER_START_REQ( watch_device_manager )
++    {
++        req->manager = wine_server_obj_handle( queue->manager );
++        req->event   = wine_server_obj_handle( event );
++        if (!wine_server_call( req )) state = reply->state;
++    }
++    SERVER_END_REQ;
++    return state;
++}
++
++/* whether a thread does nothing for a while */
++static BOOL is_thread_idle( ULONG64 thread )
++{
++    struct thread_activity_params before, now;
++    unsigned int i;
++
++    before.thread = now.thread = thread;
++    if (!thread || WINE_UNIX_CALL( unix_thread_activity, &before ) || !before.waits) return FALSE;
++    for (i = 0; i < 5; i++)
++    {
++        Sleep( 10 );
++        if (WINE_UNIX_CALL( unix_thread_activity, &now ) || !now.waits) return FALSE;
++    }
++    return now.time - before.time < 500;  /* us */
++}
++
++/* serve_cs is held, and left meanwhile. Returns when nobody takes the requests, or at the end. */
++static void stand_by( struct request_queue *queue )
++{
++    HANDLE handles[2] = { queue->turn, queue->stuck };
++    struct dispatch_context *context;
++    ULONG64 unix_thread;
++    BOOL idle = TRUE;
++    LONG state;
++    int reason;
++
++    while ((context = queue->serving) && !queue->stopped)
++    {
++        LeaveCriticalSection( &serve_cs );
++        if (!idle) Sleep( 20 );
++        WaitForMultipleObjects( 2, handles, FALSE, INFINITE );
++        EnterCriticalSection( &serve_cs );
++        if (!(context = queue->serving) || queue->stopped) return;
++        state = InterlockedCompareExchange( &context->state, 0, 0 );
++        unix_thread = context->unix_thread;
++        LeaveCriticalSection( &serve_cs );
++
++        /* the state counts requests: if it is the same below, the answer is about this one */
++        reason = get_queue_state( queue, 0 );
++        idle = reason != DEVICE_MANAGER_STALLED || is_thread_idle( unix_thread );
++
++        EnterCriticalSection( &serve_cs );
++        if (reason != DEVICE_MANAGER_SERVED && idle && take_over_requests( queue, context, state )) return;
++    }
++}
++
++/* Wait until it is this thread's turn. FALSE if it is not needed. */
++static BOOL start_serving( struct request_queue *queue, struct dispatch_context *context, BOOL spare )
++{
++    ULONGLONG now, end = GetTickCount64() + SPARE_THREAD_TIME;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &serve_cs );
++    if (!spare) queue->spare++;
++    while (!queue->stopped)
++    {
++        if (!queue->serving)
++        {
++            queue->serving = context;
++            context->irp_data = queue->handed;
++            context->handle = queue->handed_handle;
++            queue->handed = NULL;
++            queue->handed_handle = 0;
++            ret = TRUE;
++            break;
++        }
++        if (!queue->standby)
++        {
++            queue->standby = TRUE;
++            stand_by( queue );
++            queue->standby = FALSE;
++        }
++        else if (context->main) SleepConditionVariableCS( &serve_cv, &serve_cs, INFINITE );
++        else if ((now = GetTickCount64()) >= end) break;
++        else SleepConditionVariableCS( &serve_cv, &serve_cs, end - now );
++    }
++    queue->spare--;
++    if (ret && !queue->spare) add_serve_thread( queue );
++    LeaveCriticalSection( &serve_cs );
++    WakeAllConditionVariable( &serve_cv );
++    return ret;
++}
++
++static BOOL prepare_queue( struct request_queue *queue )
++{
++    if (!(queue->stuck = CreateEventW( NULL, TRUE, FALSE, NULL )) || !(queue->turn = CreateEventW( NULL, FALSE, FALSE, NULL )))
++    {
++        ERR( "failed to create events, error %lu\n", GetLastError() );
++        return FALSE;
++    }
++    get_queue_state( queue, queue->stuck );
+     return TRUE;
+ }
+ 
+@@ -1915,7 +2180,8 @@
+     EnterCriticalSection( &serve_cs );
+     /* the first driver may come before the main loop has begun */
+     while (!serve_stop_event && SleepConditionVariableCS( &serve_cv, &serve_cs, 10000 )) ;
+-    if (!started && !serve_stopped && serve_stop_event && get_device_manager() && get_queue_manager( &foreign_queue ))
++    if (!started && !own_queue.stopped && serve_stop_event && get_device_manager() && get_queue_manager( &foreign_queue ) &&
++        prepare_queue( &foreign_queue ))
+         started = add_serve_thread( &foreign_queue );
+     LeaveCriticalSection( &serve_cs );
+     if (!started) WARN( "drivers share one queue of requests\n" );
+@@ -1932,142 +2198,143 @@
+     return get_device_manager();
+ }
+ 
+-/* before a driver waits for a device of this host */
+-static void hand_over_requests(void)
++/* the calling thread is about to wait in a driver, and there are requests */
++static void hand_over_requests( struct dispatch_context *context )
+ {
+-    struct request_queue *queue = get_current_queue();
++    struct request_queue *queue = context->queue;
++    BOOL handed;
+ 
+-    if (!queue) return;
+     KeGetCurrentThread();  /* stays the one of the request */
+-
+     EnterCriticalSection( &serve_cs );
+-    if (queue->serving && queue->serving->irp_data)
+-    {
+-        if (!queue->waiting && !add_serve_thread( queue ))
+-        {
+-            LeaveCriticalSection( &serve_cs );
+-            return;
+-        }
+-        TRACE( "irp %p goes on beside others\n", queue->serving->irp_data->irp );
+-        queue->handed = queue->serving->irp_data;
+-        queue->serving->irp_data = NULL;
+-        queue->serving->handed_over = TRUE;
+-        queue->serving = NULL;
+-        queue->thread = 0;
+-    }
++    handed = queue->spare && take_over_requests( queue, context, context->state );
+     LeaveCriticalSection( &serve_cs );
+-    WakeAllConditionVariable( &serve_cv );
++    if (handed) SetEvent( queue->turn );
+ }
+ 
+-/* Whether the driver that waits may have its requests handed over. Wine's own
+- * expect one at a time, so among their requests only a driver attached to one
+- * of their devices may. */
+-static BOOL may_hand_over( void *caller )
++/* The context if the calling thread takes requests and may hand them over
++ * while the driver at the address waits. */
++static struct dispatch_context *get_waiting_context( const LARGE_INTEGER *timeout, void *caller )
+ {
+-    struct request_queue *queue = get_current_queue();
++    struct dispatch_context *context = get_dispatch_context();
+ 
+-    if (!queue || !GetModuleHandleW( L"exevery_ntoskrnl.dll" )) return FALSE;
+-    return queue == &foreign_queue || is_foreign_code( caller );
++    if (!context || (context->state & DISPATCH_STATE) != DISPATCH_IN_DRIVER) return NULL;
++    if (timeout && !timeout->QuadPart) return NULL;
++    if (context->queue != &foreign_queue && !is_foreign_code( caller )) return NULL;
++    return context;
+ }
+ 
+-static void before_open( const OBJECT_ATTRIBUTES *attr, void *caller )
++static LARGE_INTEGER *get_deadline( const LARGE_INTEGER *timeout, LARGE_INTEGER *deadline )
+ {
+-    static const WCHAR *const prefixes[] = { L"\\??\\", L"\\DosDevices\\", L"\\GLOBAL??\\", L"\\Device\\" };
+-    static const WCHAR volume[] = L"HarddiskVolume";
+-    const WCHAR *name;
+-    unsigned int i, len, skip;
++    LARGE_INTEGER now;
+ 
+-    if (!may_hand_over( caller )) return;
+-    if (!attr || !attr->ObjectName || attr->RootDirectory) return;
+-    name = attr->ObjectName->Buffer;
+-    len = attr->ObjectName->Length / sizeof(WCHAR);
+-    for (i = 0; i < ARRAY_SIZE(prefixes); i++)
++    if (!timeout) return NULL;
++    *deadline = *timeout;
++    if (timeout->QuadPart < 0)  /* counted by a clock nobody sets */
+     {
+-        skip = wcslen( prefixes[i] );
+-        if (len > skip && !wcsnicmp( name, prefixes[i], skip )) break;
++        NtQueryPerformanceCounter( &now, NULL );
++        deadline->QuadPart = timeout->QuadPart == MINLONGLONG ? MINLONGLONG : timeout->QuadPart - now.QuadPart;
+     }
+-    if (i == ARRAY_SIZE(prefixes)) return;
+-    /* no driver is asked for a file on a drive */
+-    if (len > skip + 2 && name[skip + 1] == ':') return;
+-    if (len - skip >= ARRAY_SIZE(volume) - 1 && !wcsnicmp( name + skip, volume, ARRAY_SIZE(volume) - 1 ))
+-        for (i = skip; i < len; i++) if (name[i] == '\\') return;
+-    hand_over_requests();
++    return deadline;
+ }
+ 
+-static void before_io( HANDLE handle, void *caller )
++/* what is left of a timeout, if it was relative */
++static void update_timeout( const LARGE_INTEGER *timeout, LARGE_INTEGER *deadline )
+ {
+-    struct wine_file_object *file = NULL;
++    LARGE_INTEGER now;
+ 
+-    if (!may_hand_over( caller )) return;
+-    SERVER_START_REQ( get_kernel_object_ptr )
+-    {
+-        req->manager = wine_server_obj_handle( get_device_manager() );
+-        req->handle  = wine_server_obj_handle( handle );
+-        if (!wine_server_call( req )) file = wine_server_get_ptr( reply->user_ptr );
+-    }
+-    SERVER_END_REQ;
+-    if (file && ObGetObjectType( file ) == IoFileObjectType && file->device) hand_over_requests();
++    if (!timeout || timeout->QuadPart >= 0 || timeout->QuadPart == MINLONGLONG) return;
++    NtQueryPerformanceCounter( &now, NULL );
++    deadline->QuadPart = min( deadline->QuadPart + now.QuadPart, 0 );
+ }
+ 
+-/***********************************************************************
+- *           ZwCreateFile   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI NTOSKRNL_ZwCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+-                                       IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes,
+-                                       ULONG sharing, ULONG disposition, ULONG options, void *ea, ULONG ea_size )
+-{
+-    before_open( attr, __builtin_return_address(0) );
+-    return NtCreateFile( handle, access, attr, io, alloc_size, attributes, sharing, disposition, options, ea, ea_size );
++/* NtWaitForMultipleObjects() for a driver */
++NTSTATUS wait_in_driver( ULONG count, const HANDLE *handles, WAIT_TYPE type, BOOLEAN alertable,
++                         const LARGE_INTEGER *timeout, void *caller )
++{
++    struct dispatch_context *context = get_waiting_context( timeout, caller );
++    HANDLE all[MAXIMUM_WAIT_OBJECTS];
++    LARGE_INTEGER deadline, zero = {{0}};
++    NTSTATUS status;
++
++    if (!context) return NtWaitForMultipleObjects( count, handles, type, alertable, timeout );
++    if (type == WaitAny && count < ARRAY_SIZE(all))
++    {
++        memcpy( all, handles, count * sizeof(*handles) );
++        all[count] = context->queue->manager;
++        get_deadline( timeout, &deadline );
++        status = NtWaitForMultipleObjects( count + 1, all, type, alertable, timeout );
++        if (status != STATUS_WAIT_0 + count) return status;
++        update_timeout( timeout, &deadline );
++        if (timeout) timeout = &deadline;
++    }
++    else if ((status = NtWaitForMultipleObjects( count, handles, type, alertable, &zero )) != STATUS_TIMEOUT) return status;
++
++    hand_over_requests( context );
++    return NtWaitForMultipleObjects( count, handles, type, alertable, timeout );
+ }
+ 
+-/***********************************************************************
+- *           ZwOpenFile   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI NTOSKRNL_ZwOpenFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+-                                     IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
++/* NtDelayExecution() for a driver */
++NTSTATUS delay_in_driver( BOOLEAN alertable, const LARGE_INTEGER *timeout, void *caller )
+ {
+-    before_open( attr, __builtin_return_address(0) );
+-    return NtOpenFile( handle, access, attr, io, sharing, options );
++    struct dispatch_context *context = timeout ? get_waiting_context( timeout, caller ) : NULL;
++    LARGE_INTEGER deadline;
++    NTSTATUS status;
++
++    if (!context) return NtDelayExecution( alertable, timeout );
++    get_deadline( timeout, &deadline );
++    status = NtWaitForSingleObject( context->queue->manager, alertable, timeout );
++    if (status == STATUS_TIMEOUT) return STATUS_SUCCESS;
++    if (status != STATUS_WAIT_0) return status;
++    hand_over_requests( context );
++    update_timeout( timeout, &deadline );
++    return NtDelayExecution( alertable, &deadline );
+ }
+ 
+ /***********************************************************************
+- *           ZwReadFile   (NTOSKRNL.EXE.@)
++ *           NtWaitForSingleObject   (NTOSKRNL.EXE.@)
++ *           ZwWaitForSingleObject   (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI NTOSKRNL_ZwReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+-                                     IO_STATUS_BLOCK *io, void *buffer, ULONG size, LARGE_INTEGER *offset, ULONG *key )
++NTSTATUS WINAPI kernel_NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+-    before_io( handle, __builtin_return_address(0) );
+-    return NtReadFile( handle, event, apc, apc_context, io, buffer, size, offset, key );
++    if (!get_dispatch_context()) return NtWaitForSingleObject( handle, alertable, timeout );
++    return wait_in_driver( 1, &handle, WaitAny, alertable, timeout, __builtin_return_address(0) );
+ }
+ 
+ /***********************************************************************
+- *           ZwWriteFile   (NTOSKRNL.EXE.@)
++ *           ZwWaitForMultipleObjects   (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI NTOSKRNL_ZwWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+-                                      IO_STATUS_BLOCK *io, const void *buffer, ULONG size, LARGE_INTEGER *offset, ULONG *key )
++NTSTATUS WINAPI kernel_NtWaitForMultipleObjects( ULONG count, const HANDLE *handles, WAIT_TYPE type,
++                                                 BOOLEAN alertable, const LARGE_INTEGER *timeout )
+ {
+-    before_io( handle, __builtin_return_address(0) );
+-    return NtWriteFile( handle, event, apc, apc_context, io, buffer, size, offset, key );
++    if (!get_dispatch_context()) return NtWaitForMultipleObjects( count, handles, type, alertable, timeout );
++    return wait_in_driver( count, handles, type, alertable, timeout, __builtin_return_address(0) );
+ }
+ 
+-/***********************************************************************
+- *           ZwDeviceIoControlFile   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI NTOSKRNL_ZwDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+-                                                IO_STATUS_BLOCK *io, ULONG code, void *in, ULONG in_size,
+-                                                void *out, ULONG out_size )
++/* At the end: whether a thread is still in a driver, which may ask a device. Not for more than ten seconds. */
++static BOOL is_device_needed( struct request_queue *queue, ULONGLONG *stop_time )
+ {
+-    before_io( handle, __builtin_return_address(0) );
+-    return NtDeviceIoControlFile( handle, event, apc, apc_context, io, code, in, in_size, out, out_size );
++    struct request_queue *other = queue == &own_queue ? &foreign_queue : &own_queue;
++    BOOL ret;
++
++    if (!*stop_time) *stop_time = GetTickCount64();
++    if (GetTickCount64() - *stop_time > 10000) return FALSE;
++    EnterCriticalSection( &serve_cs );
++    ret = waiting_threads || (other->serving && (other->serving->state & DISPATCH_STATE) == DISPATCH_IN_DRIVER);
++    LeaveCriticalSection( &serve_cs );
++    return ret;
+ }
+ 
+-static void serve_requests( struct request_queue *queue )
++static void serve_requests( struct request_queue *queue, BOOL spare )
+ {
+     HANDLE handles[2] = { serve_stop_event, queue->manager };
+-    struct dispatch_context context = {.in_size = 4096};
++    struct dispatch_context context = {.in_size = 4096, .queue = queue, .main = !spare};
++    struct thread_activity_params activity = {0};
+     NTSTATUS status = STATUS_SUCCESS;
++    ULONGLONG stop_time = 0;
+ 
+-    if (!start_serving( queue, &context )) return;
++    if (!WINE_UNIX_CALL( unix_thread_activity, &activity )) context.unix_thread = activity.thread;
++    if (!start_serving( queue, &context, spare )) return;
++    NtCurrentTeb()->Instrumentation[4] = &context;
+     if (context.irp_data) status = STATUS_PENDING;
+ 
+     for (;;)
+@@ -2093,7 +2360,7 @@
+                 req->user_ptr = wine_server_client_ptr( irp );
+                 req->status   = status;
+ 
+-                if (context.irp_data->complete)
++                if (context.irp_data->complete && !context.irp_data->held)
+                 {
+                     /* IRP completed even before we got here; we can report completion now */
+                     unsigned int out_size = get_irp_output_size( irp );
+@@ -2125,7 +2392,7 @@
+                 context.handle  = wine_server_ptr_handle( reply->next );
+                 context.params  = reply->params;
+                 context.in_size = reply->in_size;
+-                queue->client = reply->client_tid;
++                context.client = reply->client_tid;
+                 set_current_kthread( wine_server_get_ptr( reply->client_thread ) );
+             }
+             else
+@@ -2139,7 +2406,7 @@
+ 
+         if (context.irp_data)
+         {
+-            if (context.irp_data->complete)
++            if (context.irp_data->complete && !context.irp_data->held)
+             {
+                 IRP *irp = context.irp_data->irp;
+                 free_dispatch_irp( context.irp_data );
+@@ -2168,11 +2435,16 @@
+             assert( context.params.type != IRP_CALL_NONE && context.params.type < ARRAY_SIZE(dispatch_funcs) );
+             status = dispatch_funcs[context.params.type]( &context );
+             if (!context.in_buff) context.in_size = 4096;
+-            if (context.handed_over)
++            if (is_handed_over( &context ))
+             {
++                EnterCriticalSection( &serve_cs );
++                waiting_threads--;
++                LeaveCriticalSection( &serve_cs );
+                 set_current_kthread( NULL );
+-                if (!start_serving( queue, &context ))
++                context.state &= ~DISPATCH_STATE;
++                if (!start_serving( queue, &context, FALSE ))
+                 {
++                    NtCurrentTeb()->Instrumentation[4] = NULL;
+                     kernel_free( context.in_buff );
+                     return;
+                 }
+@@ -2190,6 +2462,11 @@
+                 DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
+                 if (ret == WAIT_OBJECT_0)
+                 {
++                    if (is_device_needed( queue, &stop_time ))
++                    {
++                        WaitForSingleObject( queue->manager, 50 );
++                        break;
++                    }
+                     kernel_free( context.in_buff );
+                     goto done;
+                 }
+@@ -2200,10 +2477,12 @@
+     }
+ 
+ done:
++    NtCurrentTeb()->Instrumentation[4] = NULL;
+     EnterCriticalSection( &serve_cs );
+-    serve_stopped = TRUE;
++    queue->stopped = TRUE;
+     queue->serving = NULL;
+     LeaveCriticalSection( &serve_cs );
++    SetEvent( queue->turn );
+     WakeAllConditionVariable( &serve_cv );
+ }
+ 
+@@ -2213,8 +2492,7 @@
+ 
+     /* Set the system process global before setting up the request thread trickery  */
+     PsInitialSystemProcess = IoGetCurrentProcess();
+-    own_queue.thread = GetCurrentThreadId();
+-    if (!get_device_manager()) return STATUS_UNSUCCESSFUL;
++    if (!get_device_manager() || !prepare_queue( &own_queue )) return STATUS_UNSUCCESSFUL;
+     EnterCriticalSection( &serve_cs );
+     serve_stop_event = stop_event;
+     LeaveCriticalSection( &serve_cs );
+@@ -2225,7 +2503,7 @@
+ 
+     pnp_manager_start();
+ 
+-    serve_requests( &own_queue );
++    serve_requests( &own_queue, FALSE );
+ 
+     /* the thread that saw the stop event, and those still in a driver */
+     EnterCriticalSection( &serve_cs );
+@@ -2236,7 +2514,6 @@
+         break;
+     }
+     LeaveCriticalSection( &serve_cs );
+-    own_queue.thread = foreign_queue.thread = 0;  /* what follows is done for no client */
+ 
+     io_shutdown_system();  /* IRP_MJ_SHUTDOWN to the devices registered for it, as at a Windows shutdown */
+     /* Native PnP drivers expect that all of their devices will be removed when
+@@ -4693,10 +4970,10 @@
+     if (!thread)
+     {
+         HANDLE handle = GetCurrentThread();
+-        struct request_queue *queue;
++        struct dispatch_context *context;
+ 
+         /* FIXME: we shouldn't need it, GetCurrentThread() should be client thread already */
+-        if ((queue = get_current_queue()) && !(handle = OpenThread( MAXIMUM_ALLOWED, FALSE, queue->client )))
++        if ((context = get_dispatch_context()) && !(handle = OpenThread( MAXIMUM_ALLOWED, FALSE, context->client )))
+             handle = GetCurrentThread();  /* the client's has ended */
+ 
+         kernel_object_from_handle( handle, PsThreadType, (void**)&thread );
+@@ -7823,7 +8100,6 @@
+     if (context && context->Size < FIELD_OFFSET( IO_DRIVER_CREATE_CONTEXT, TxnParameters )) return STATUS_INVALID_PARAMETER;
+     if (context && context->ExtraCreateParameter) WARN( "extra create parameters are not passed on\n" );
+     if (context && context->DeviceObjectHint) WARN( "the whole stack sees the request, not only from %p on\n", context->DeviceObjectHint );
+-    before_open( attr, __builtin_return_address(0) );
+     if (file_type == CreateFileTypeNamedPipe)
+     {
+         const NAMED_PIPE_CREATE_PARAMETERS *pipe = parameters;
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1275,7 +1275,7 @@
+ @ stdcall NtUnlockFile(long ptr ptr ptr ptr)
+ @ stdcall NtVdmControl(long ptr) ntoskrnl_NtVdmControl
+ 
+-@ stdcall NtWaitForSingleObject(long long ptr)
++@ stdcall NtWaitForSingleObject(long long ptr) kernel_NtWaitForSingleObject
+ @ stdcall NtWriteFile(long long ptr ptr ptr ptr long ptr ptr)
+ @ stdcall ObAssignSecurity(ptr ptr ptr ptr) __exevery_ObAssignSecurity
+ 
+@@ -1927,7 +1927,7 @@
+ @ stdcall -private ZwConnectPort(ptr ptr ptr ptr ptr ptr ptr ptr) NtConnectPort
+ @ stdcall ZwCreateDirectoryObject(ptr long ptr) NtCreateDirectoryObject
+ @ stdcall ZwCreateEvent(ptr long ptr long long) NtCreateEvent
+-@ stdcall ZwCreateFile(ptr long ptr ptr ptr long long long long ptr long) NTOSKRNL_ZwCreateFile
++@ stdcall ZwCreateFile(ptr long ptr ptr ptr long long long long ptr long) NtCreateFile
+ @ stdcall -private ZwCreateIoCompletion(ptr long ptr long) NtCreateIoCompletion
+ @ stdcall -private ZwCreateJobObject(ptr long ptr) NtCreateJobObject
+ @ stdcall -private ZwCreateKey(ptr long ptr long ptr long ptr) NtCreateKey
+@@ -1939,7 +1939,7 @@
+ @ stdcall -private ZwDeleteFile(ptr) NtDeleteFile
+ @ stdcall -private ZwDeleteKey(long) NtDeleteKey
+ @ stdcall -private ZwDeleteValueKey(long ptr) NtDeleteValueKey
+-@ stdcall -private ZwDeviceIoControlFile(long long ptr ptr ptr long ptr long ptr long) NTOSKRNL_ZwDeviceIoControlFile
++@ stdcall -private ZwDeviceIoControlFile(long long ptr ptr ptr long ptr long ptr long) NtDeviceIoControlFile
+ @ stdcall -private ZwDisplayString(ptr) NtDisplayString
+ @ stdcall ZwDuplicateObject(long long long ptr long long long) NtDuplicateObject
+ @ stdcall -private ZwDuplicateToken(long long ptr long long ptr) NtDuplicateToken
+@@ -1967,7 +1967,7 @@
+ @ stdcall -private ZwNotifyChangeKey(long long ptr ptr ptr long long ptr long long) NtNotifyChangeKey
+ @ stdcall ZwOpenDirectoryObject(ptr long ptr) NtOpenDirectoryObject
+ @ stdcall -private ZwOpenEvent(ptr long ptr) NtOpenEvent
+-@ stdcall ZwOpenFile(ptr long ptr ptr long long) NTOSKRNL_ZwOpenFile
++@ stdcall ZwOpenFile(ptr long ptr ptr long long) NtOpenFile
+ @ stdcall -private ZwOpenJobObject(ptr long ptr) NtOpenJobObject
+ @ stdcall ZwOpenKey(ptr long ptr) NtOpenKey
+ @ stdcall -private ZwOpenKeyEx(ptr long ptr long) NtOpenKeyEx
+@@ -2012,7 +2012,7 @@
+ @ stdcall ZwQueryValueKey(long ptr long ptr long ptr) NtQueryValueKey
+ @ stdcall -private ZwQueryVirtualMemory(long ptr long ptr long ptr) kernel_NtQueryVirtualMemory
+ @ stdcall -private ZwQueryVolumeInformationFile(long ptr ptr long long) NtQueryVolumeInformationFile
+-@ stdcall -private ZwReadFile(long long ptr ptr ptr ptr long ptr ptr) NTOSKRNL_ZwReadFile
++@ stdcall -private ZwReadFile(long long ptr ptr ptr ptr long ptr ptr) NtReadFile
+ @ stdcall -private ZwRemoveIoCompletion(ptr ptr ptr ptr ptr) NtRemoveIoCompletion
+ @ stdcall -private ZwRemoveIoCompletionEx(ptr ptr long ptr ptr long) NtRemoveIoCompletionEx
+ @ stdcall -private ZwRenameKey(long ptr) NtRenameKey
+@@ -2056,9 +2056,9 @@
+ @ stdcall -private ZwUnlockFile(long ptr ptr ptr ptr) NtUnlockFile
+ @ stdcall -private ZwUnlockVirtualMemory(long ptr ptr long) NtUnlockVirtualMemory
+ @ stdcall ZwUnmapViewOfSection(long ptr) kernel_NtUnmapViewOfSection
+-@ stdcall -private ZwWaitForMultipleObjects(long ptr long long ptr) NtWaitForMultipleObjects
+-@ stdcall ZwWaitForSingleObject(long long ptr) NtWaitForSingleObject
+-@ stdcall ZwWriteFile(long long ptr ptr ptr ptr long ptr ptr) NTOSKRNL_ZwWriteFile
++@ stdcall -private ZwWaitForMultipleObjects(long ptr long long ptr) kernel_NtWaitForMultipleObjects
++@ stdcall ZwWaitForSingleObject(long long ptr) kernel_NtWaitForSingleObject
++@ stdcall ZwWriteFile(long long ptr ptr ptr ptr long ptr ptr) NtWriteFile
+ @ stdcall -private ZwYieldExecution() NtYieldExecution
+ @ stdcall -arch=!i386,!arm64ec __C_specific_handler(ptr long ptr ptr)
+ @ stdcall -arch=arm64ec -norelay __C_specific_handler(ptr long ptr ptr)
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -252,6 +252,9 @@
+ 
+ void fsrtl_driver_freed( DRIVER_OBJECT *driver );
+ void fsrtl_teardown_file_contexts( FILE_OBJECT *file );
++NTSTATUS wait_in_driver( ULONG count, const HANDLE *handles, WAIT_TYPE type, BOOLEAN alertable,
++                         const LARGE_INTEGER *timeout, void *caller );
++NTSTATUS delay_in_driver( BOOLEAN alertable, const LARGE_INTEGER *timeout, void *caller );
+ BOOL ke_queue_associated(void);
+ void ke_queue_wait_begin( BOOL *counted );
+ void ke_queue_wait_end( BOOL counted );
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -39,12 +39,9 @@
+ 
+ DECLARE_CRITICAL_SECTION(sync_cs);
+ 
+-/***********************************************************************
+- *           KeWaitForMultipleObjects   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
++static NTSTATUS wait_for_objects(ULONG count, void *pobjs[],
+     WAIT_TYPE wait_type, KWAIT_REASON reason, KPROCESSOR_MODE mode,
+-    BOOLEAN alertable, LARGE_INTEGER *timeout, KWAIT_BLOCK *wait_blocks)
++    BOOLEAN alertable, LARGE_INTEGER *timeout, KWAIT_BLOCK *wait_blocks, void *caller)
+ {
+     DISPATCHER_HEADER **objs = (DISPATCHER_HEADER **)pobjs;
+     HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+@@ -100,7 +97,7 @@
+     /* a thread associated with a queue stops counting in its CurrentCount
+      * while it blocks, so only a wait that does not end at once counts */
+     if ((timeout && !timeout->QuadPart) || !ke_queue_associated())
+-        ret = NtWaitForMultipleObjects( count, handles, wait_type, alertable, timeout );
++        ret = wait_in_driver( count, handles, wait_type, alertable, timeout, caller );
+     else
+     {
+         LARGE_INTEGER zero = {{0}};
+@@ -110,7 +107,7 @@
+         if (ret == STATUS_TIMEOUT)
+         {
+             ke_queue_wait_begin( &counted );
+-            ret = NtWaitForMultipleObjects( count, handles, wait_type, alertable, timeout );
++            ret = wait_in_driver( count, handles, wait_type, alertable, timeout, caller );
+             ke_queue_wait_end( counted );
+         }
+     }
+@@ -167,12 +164,22 @@
+ }
+ 
+ /***********************************************************************
++ *           KeWaitForMultipleObjects   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
++    WAIT_TYPE wait_type, KWAIT_REASON reason, KPROCESSOR_MODE mode,
++    BOOLEAN alertable, LARGE_INTEGER *timeout, KWAIT_BLOCK *wait_blocks)
++{
++    return wait_for_objects( count, pobjs, wait_type, reason, mode, alertable, timeout, wait_blocks, __builtin_return_address(0) );
++}
++
++/***********************************************************************
+  *           KeWaitForSingleObject   (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI KeWaitForSingleObject( void *obj, KWAIT_REASON reason,
+     KPROCESSOR_MODE mode, BOOLEAN alertable, LARGE_INTEGER *timeout )
+ {
+-    return KeWaitForMultipleObjects( 1, &obj, WaitAny, reason, mode, alertable, timeout, NULL );
++    return wait_for_objects( 1, &obj, WaitAny, reason, mode, alertable, timeout, NULL, __builtin_return_address(0) );
+ }
+ 
+ /***********************************************************************
+@@ -181,7 +188,9 @@
+ NTSTATUS WINAPI KeWaitForMutexObject( PRKMUTEX mutex, KWAIT_REASON reason,
+     KPROCESSOR_MODE mode, BOOLEAN alertable, LARGE_INTEGER *timeout)
+ {
+-    return KeWaitForSingleObject( mutex, reason, mode, alertable, timeout );
++    void *obj = mutex;
++
++    return wait_for_objects( 1, &obj, WaitAny, reason, mode, alertable, timeout, NULL, __builtin_return_address(0) );
+ }
+ 
+ 
+@@ -682,7 +691,7 @@
+ 
+     /* a thread associated with a queue stops counting while it sleeps */
+     if (!timeout || timeout->QuadPart) ke_queue_wait_begin( &counted );
+-    ret = NtDelayExecution( alertable, timeout );
++    ret = delay_in_driver( alertable, timeout, __builtin_return_address(0) );
+     ke_queue_wait_end( counted );
+     return ret;
+ }
+--- a/dlls/ntoskrnl.exe/unixlib.c
++++ b/dlls/ntoskrnl.exe/unixlib.c
+@@ -30,6 +30,7 @@
+ # include <IOKit/IOKitLib.h>
+ # include <mach/mach.h>
+ # include <mach/mach_vm.h>
++# include <pthread.h>
+ #endif
+ 
+ #include "ntstatus.h"
+@@ -208,10 +209,29 @@
+ #endif
+ }
+ 
++static NTSTATUS thread_activity( void *args )
++{
++#ifdef __APPLE__
++    struct thread_activity_params *params = args;
++    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++    thread_basic_info_data_t info;
++
++    if (!params->thread) params->thread = pthread_mach_thread_np( pthread_self() );
++    if (thread_info( params->thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count )) return STATUS_INVALID_HANDLE;
++    params->time = (info.user_time.seconds + info.system_time.seconds) * (ULONG64)1000000 +
++                   info.user_time.microseconds + info.system_time.microseconds;
++    params->waits = info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE;
++    return STATUS_SUCCESS;
++#else
++    return STATUS_NOT_SUPPORTED;
++#endif
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     pci_get_host_devices,
+     remap_pages,
++    thread_activity,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -223,6 +243,7 @@
+ {
+     pci_get_host_devices,
+     remap_pages,
++    thread_activity,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+--- a/dlls/ntoskrnl.exe/unixlib.h
++++ b/dlls/ntoskrnl.exe/unixlib.h
+@@ -51,10 +51,19 @@
+     ULONG64 size;
+ };
+ 
++/* What a thread of this process does. */
++struct thread_activity_params
++{
++    ULONG64 thread;    /* 0 for the calling thread, whose name is returned */
++    ULONG64 time;      /* out: processor time, in microseconds */
++    ULONG   waits;     /* out: whether it waits in the kernel */
++};
++
+ enum ntoskrnl_unix_funcs
+ {
+     unix_pci_get_host_devices,
+     unix_remap_pages,
++    unix_thread_activity,
+     unix_funcs_count
+ };
+ 
+--- a/server/device.c
++++ b/server/device.c
+@@ -57,6 +57,7 @@
+     struct iosb           *iosb;          /* I/O status block */
+     int                    canceled;      /* the call was canceled */
+     client_ptr_t           user_ptr;      /* client side pointer */
++    struct device_manager *held;          /* manager whose requests wait until this irp lets its thread go on */
+ };
+ 
+ static void irp_call_dump( struct object *obj, int verbose );
+@@ -80,6 +81,12 @@
+     struct list            devices;        /* list of devices */
+     struct list            requests;       /* list of pending irps across all devices */
+     struct irp_call       *current_call;   /* call currently executed on client side */
++    struct thread         *thread;         /* thread that executes it */
++    struct irp_call       *waits_for;      /* irp of its own that this thread waits for (not referenced) */
++    struct event          *stuck;          /* client event, set while requests wait for a thread that waits */
++    int                    is_stuck;       /* whether it is set */
++    unsigned int           stall_ticks;    /* of the timer, while requests wait for the current call */
++    struct timeout_user   *stall_timer;
+     struct wine_rb_tree    kernel_objects; /* map of objects that have client side pointer associated */
+     struct process        *process;        /* process that created it (not referenced) */
+     struct list            entry;          /* entry in list of first managers */
+@@ -265,6 +272,104 @@
+     return manager->first ? manager->first : manager;
+ }
+ 
++/* A manager has one thread at a time that takes its requests. That thread may
++ * wait, inside a driver, for a request that only it could take: one of its own
++ * to a device of the same host, or one of a thread it waits for. The client
++ * keeps another thread ready for this and is told when to use it: at once if
++ * the serving thread waits for a request of its own, and to have a look when
++ * requests have waited for a while. Wine's own drivers are used to one
++ * request at a time, so with the first manager only a request of the host
++ * itself counts for the latter. */
++#define STALL_TICK   (-20 * (timeout_t)10000)
++#define STALL_TICKS  2
++
++static int has_stalled_requests( struct device_manager *manager )
++{
++    struct irp_call *irp;
++
++    if (manager->first) return !list_empty( &manager->requests );
++    LIST_FOR_EACH_ENTRY( irp, &manager->requests, struct irp_call, mgr_entry )
++        if (irp->thread && irp->thread->process == manager->process) return 1;
++    return 0;
++}
++
++static void update_stuck_event( struct device_manager *manager )
++{
++    int stuck = manager->current_call && !list_empty( &manager->requests ) &&
++                (manager->waits_for || manager->stall_ticks >= STALL_TICKS);
++
++    if (!manager->stuck || stuck == manager->is_stuck) return;
++    if ((manager->is_stuck = stuck)) set_event( manager->stuck );
++    else reset_event( manager->stuck );
++}
++
++static void set_waits_for( struct device_manager *manager, struct irp_call *irp )
++{
++    if (manager->waits_for) manager->waits_for->held = NULL;
++    if ((manager->waits_for = irp)) irp->held = manager;
++}
++
++/* the thread that queued the irp no longer waits for it */
++static void irp_wait_done( struct irp_call *irp )
++{
++    struct device_manager *manager = irp->held;
++
++    if (!manager) return;
++    set_waits_for( manager, NULL );
++    update_stuck_event( manager );
++}
++
++static void stall_tick( void *private );
++
++static void start_stall_timer( struct device_manager *manager )
++{
++    if (manager->stuck && !manager->stall_timer && manager->stall_ticks < STALL_TICKS && has_stalled_requests( manager ))
++        manager->stall_timer = add_timeout_user( STALL_TICK, stall_tick, manager );
++}
++
++static void stall_tick( void *private )
++{
++    struct device_manager *manager = private;
++
++    manager->stall_timer = NULL;
++    if (!manager->current_call || !has_stalled_requests( manager )) return;
++    manager->stall_ticks++;  /* it is still the same call, see set_current_call() */
++    update_stuck_event( manager );
++    start_stall_timer( manager );
++}
++
++static void set_current_call( struct device_manager *manager, struct irp_call *irp )
++{
++    manager->current_call = irp;
++    manager->stall_ticks = 0;
++    set_waits_for( manager, NULL );
++    if (irp && manager->thread != current)
++    {
++        if (manager->thread) release_object( manager->thread );
++        manager->thread = (struct thread *)grab_object( current );
++    }
++    if (irp && !list_empty( &manager->requests )) start_stall_timer( manager );
++    update_stuck_event( manager );
++}
++
++/* the current thread waits until the irp has a result, or is known to be
++ * pending. Note it if the thread serves a manager. */
++static void irp_wait_begin( struct irp_call *irp )
++{
++    struct device_manager *manager;
++
++    if (!current->process->is_driver_host) return;
++    LIST_FOR_EACH_ENTRY( manager, &first_managers, struct device_manager, entry )
++    {
++        if (manager->process != current->process) continue;
++        if (!manager->current_call || manager->thread != current) manager = manager->second;
++        if (!manager || !manager->current_call || manager->thread != current) return;
++        set_waits_for( manager, irp );
++        update_stuck_event( manager );
++        return;
++    }
++}
++
+ static int compare_kernel_object( const void *k, const struct wine_rb_entry *entry )
+ {
+     struct kernel_object *ptr = WINE_RB_ENTRY_VALUE( entry, struct kernel_object, rb_entry );
+@@ -356,6 +461,7 @@
+     struct irp_call *irp = (struct irp_call *)obj;
+ 
+     irp_release_io_thread( irp );
++    irp_wait_done( irp );
+ 
+     if (irp->async)
+     {
+@@ -390,6 +496,7 @@
+         irp->iosb     = NULL;
+         irp->canceled = 0;
+         irp->user_ptr = 0;
++        irp->held     = NULL;
+ 
+         if (async) irp->iosb = async_get_iosb( async );
+     }
+@@ -403,6 +510,7 @@
+ 
+     if (!file) return;  /* already finished */
+ 
++    irp_wait_done( irp );
+     file_filter_irp_completed(&irp->obj,status,result);
+ 
+     /* remove it from the device queue */
+@@ -463,6 +571,11 @@
+     if (irp->file) list_add_tail( &irp->file->requests, &irp->dev_entry );
+     list_add_tail( &manager->requests, &irp->mgr_entry );
+     if (list_head( &manager->requests ) == &irp->mgr_entry) signal_sync( manager->sync );
++    if (manager->current_call)
++    {
++        start_stall_timer( manager );
++        update_stuck_event( manager );
++    }
+ }
+ 
+ static struct object *device_open_file( struct object *obj, unsigned int access,
+@@ -669,6 +782,7 @@
+         thread_irp_queued( irp->io_thread );
+     }
+     add_irp_to_queue( file->device->manager, irp, current );
++    irp_wait_begin( irp );
+     release_object( irp );
+     async_set_unknown_status( async );
+ }
+@@ -829,6 +943,7 @@
+     }
+ 
+     if (list_empty( &manager->requests )) reset_sync( manager->sync );
++    update_stuck_event( manager );
+     release_object( file );
+ }
+ 
+@@ -866,6 +981,13 @@
+     struct kernel_object *kernel_object;
+     struct list *ptr;
+ 
++    if (manager->stall_timer) remove_timeout_user( manager->stall_timer );
++    if (manager->stuck) release_object( manager->stuck );
++    manager->stall_timer = NULL;
++    manager->stuck = NULL;
++    set_waits_for( manager, NULL );
++    if (manager->thread) release_object( manager->thread );
++
+     if (manager->current_call)
+     {
+         release_object( manager->current_call );
+@@ -914,6 +1036,12 @@
+     {
+         manager->sync         = NULL;
+         manager->current_call = NULL;
++        manager->thread       = NULL;
++        manager->waits_for    = NULL;
++        manager->stuck        = NULL;
++        manager->is_stuck     = 0;
++        manager->stall_ticks  = 0;
++        manager->stall_timer  = NULL;
+         manager->process      = current->process;
+         manager->first        = NULL;
+         manager->second       = NULL;
+@@ -1124,6 +1252,7 @@
+             else
+             {
+                 async_wake_obj( irp->async );
++                if (!async_is_blocking( irp->async )) irp_wait_done( irp );
+                 if (irp->canceled)
+                 {
+                     /* if it was canceled during dispatch, we couldn't queue cancel
+@@ -1142,7 +1271,7 @@
+ 
+         free_irp_params( irp );
+         release_object( irp );
+-        manager->current_call = NULL;
++        set_current_call( manager, NULL );
+     }
+ 
+     clear_error();
+@@ -1179,7 +1308,7 @@
+ 
+                 /* we already own the object if it's only on manager queue */
+                 if (irp->file) grab_object( irp );
+-                manager->current_call = irp;
++                set_current_call( manager, irp );
+             }
+             else close_handle( current->process, reply->next );
+         }
+@@ -1190,6 +1319,32 @@
+ }
+ 
+ 
++/* find out whether requests wait for a thread that waits itself */
++DECL_HANDLER(watch_device_manager)
++{
++    struct device_manager *manager;
++    struct event *event;
++
++    if (!(manager = (struct device_manager *)get_handle_obj( current->process, req->manager,
++                                                             0, &device_manager_ops )))
++        return;
++
++    if (req->event && (event = get_event_obj( current->process, req->event, EVENT_MODIFY_STATE )))
++    {
++        if (manager->stuck) release_object( manager->stuck );
++        manager->stuck = event;
++        manager->is_stuck = 0;
++        reset_event( event );
++    }
++    update_stuck_event( manager );
++    if (!manager->is_stuck) reply->state = DEVICE_MANAGER_SERVED;
++    else if (manager->waits_for) reply->state = DEVICE_MANAGER_WAITS;
++    else reply->state = DEVICE_MANAGER_STALLED;
++
++    release_object( manager );
++}
++
++
+ /* store results of an async irp */
+ DECL_HANDLER(set_irp_result)
+ {
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -5577,3 +5577,18 @@
+ @REQ(delete_private_namespace)
+     obj_handle_t   handle;        /* handle to the namespace */
+ @END
++
++
++/* Watch for requests that wait for a thread which waits itself */
++@REQ(watch_device_manager)
++    obj_handle_t manager;         /* handle to the device manager */
++    obj_handle_t event;           /* event to keep set while there are such, or 0 for the same as before */
++@REPLY
++    int          state;           /* see below */
++@END
++enum device_manager_state
++{
++    DEVICE_MANAGER_SERVED,        /* no requests, or the thread that takes them runs */
++    DEVICE_MANAGER_WAITS,         /* that thread waits for a request of its own */
++    DEVICE_MANAGER_STALLED        /* requests have waited long for it */
++};
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -8209,6 +8209,28 @@
+ };
+ 
+ 
++
++struct watch_device_manager_request
++{
++    struct request_header __header;
++    obj_handle_t manager;
++    obj_handle_t event;
++    char __pad_20[4];
++};
++struct watch_device_manager_reply
++{
++    struct reply_header __header;
++    int          state;
++    char __pad_12[4];
++};
++enum device_manager_state
++{
++    DEVICE_MANAGER_SERVED,
++    DEVICE_MANAGER_WAITS,
++    DEVICE_MANAGER_STALLED
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -8632,6 +8654,7 @@
+     REQ_create_private_namespace,
+     REQ_open_private_namespace,
+     REQ_delete_private_namespace,
++    REQ_watch_device_manager,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -9060,6 +9083,7 @@
+     struct create_private_namespace_request create_private_namespace_request;
+     struct open_private_namespace_request open_private_namespace_request;
+     struct delete_private_namespace_request delete_private_namespace_request;
++    struct watch_device_manager_request watch_device_manager_request;
+ };
+ union generic_reply
+ {
+@@ -9486,8 +9510,9 @@
+     struct create_private_namespace_reply create_private_namespace_reply;
+     struct open_private_namespace_reply open_private_namespace_reply;
+     struct delete_private_namespace_reply delete_private_namespace_reply;
++    struct watch_device_manager_reply watch_device_manager_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 1007
++#define SERVER_PROTOCOL_VERSION 1008
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -428,6 +428,7 @@
+ DECL_HANDLER(create_private_namespace);
+ DECL_HANDLER(open_private_namespace);
+ DECL_HANDLER(delete_private_namespace);
++DECL_HANDLER(watch_device_manager);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -853,6 +854,7 @@
+     (req_handler)req_create_private_namespace,
+     (req_handler)req_open_private_namespace,
+     (req_handler)req_delete_private_namespace,
++    (req_handler)req_watch_device_manager,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -3194,3 +3196,8 @@
+ C_ASSERT( sizeof(struct open_private_namespace_reply) == 16 );
+ C_ASSERT( offsetof(struct delete_private_namespace_request, handle) == 12 );
+ C_ASSERT( sizeof(struct delete_private_namespace_request) == 16 );
++C_ASSERT( offsetof(struct watch_device_manager_request, manager) == 12 );
++C_ASSERT( offsetof(struct watch_device_manager_request, event) == 16 );
++C_ASSERT( sizeof(struct watch_device_manager_request) == 24 );
++C_ASSERT( offsetof(struct watch_device_manager_reply, state) == 8 );
++C_ASSERT( sizeof(struct watch_device_manager_reply) == 16 );
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -4739,6 +4739,17 @@
+ static void dump_delete_private_namespace_request( const struct delete_private_namespace_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
++}
++
++static void dump_watch_device_manager_request( const struct watch_device_manager_request *req )
++{
++    fprintf( stderr, " manager=%04x", req->manager );
++    fprintf( stderr, ", event=%04x", req->event );
++}
++
++static void dump_watch_device_manager_reply( const struct watch_device_manager_reply *req )
++{
++    fprintf( stderr, " state=%d", req->state );
+ }
+ 
+ typedef void (*dump_func)( const void *req );
+@@ -5166,6 +5177,7 @@
+     (dump_func)dump_create_private_namespace_request,
+     (dump_func)dump_open_private_namespace_request,
+     (dump_func)dump_delete_private_namespace_request,
++    (dump_func)dump_watch_device_manager_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -5591,6 +5603,7 @@
+     (dump_func)dump_create_private_namespace_reply,
+     (dump_func)dump_open_private_namespace_reply,
+     NULL,
++    (dump_func)dump_watch_device_manager_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -6016,6 +6029,7 @@
+     "create_private_namespace",
+     "open_private_namespace",
+     "delete_private_namespace",
++    "watch_device_manager",
+ };
+ 
+ static const struct

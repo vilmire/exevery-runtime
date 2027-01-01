@@ -1,0 +1,459 @@
+winemac.drv: Apply the user's key layout.
+
+The layout uses QMK's terms. winemac reads it from the Mac Driver registry key
+and, per program, from AppDefaults\<exe>\Mac Driver, which comes first:
+
+- "KeyMap" (layer 0) and "KeyMap1".."KeyMap3": comma-separated MAC=ACTION in
+  hex, ACTION being VKEY:SCAN (another Windows key; scan with 0x100 when
+  extended), none, trns (the layer below decides), MO:n (layer on while held),
+  TG:n (toggled), TO:n (only that layer), LT:n:VKEY:SCAN (tapped a key, held a
+  layer), MT:HOLDVKEY:HOLDSCAN:VKEY:SCAN (tapped a key, held a modifier) or M:n
+  (macro). A key a layer leaves unset falls through to the layer below; the
+  base's unset key is the Mac key's own Windows key.
+- "KeyMacro0".."KeyMacro15": steps D:VKEY:SCAN, U:VKEY:SCAN, T:VKEY:SCAN and
+  W:MS (hex ms; a macro waits at most 2 s in all, as it holds up the window's
+  input).
+- "KeyTappingTerm": hex ms (50-2000, default 200) that tells a tap from a hold.
+
+A tap-or-hold key is decided when another key goes down (held: QMK's "hold on
+other key press") or when it is released (tapped if within the term). winemac
+has no timer for this, so a hold alone takes effect only then. What a key did
+when it went down is remembered, so its release undoes exactly that whatever the
+layers are by then; macOS's repeats repeat only a plain key. The layout table
+(keyc2vkey) is left alone, so the character typed is the one of the Windows key
+sent.
+
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -981,6 +981,179 @@
+ }
+ 
+ 
++/* The key layout's state for this process: layers toggled on (bit 0, the
++   base, always), how many keys hold each layer on, what each held Mac key
++   did when it went down (so its release undoes that, whatever the layers
++   are by then), and a tap-or-hold key not yet decided. */
++static unsigned int layers_toggled = 1;
++static unsigned int layer_holds[MACDRV_KEY_LAYERS];
++static struct { BOOL down; struct macdrv_key_action act; } held_keys[128];
++static struct { BOOL active; WORD keycode; struct macdrv_key_action act; DWORD time; } pending_tap;
++
++static void send_key(HWND hwnd, WORD vkey, WORD scan, BOOL up, DWORD time)
++{
++    DWORD flags = (up ? KEYEVENTF_KEYUP : 0) | ((scan & 0x100) ? KEYEVENTF_EXTENDEDKEY : 0);
++    if (vkey) macdrv_send_keyboard_input(hwnd, vkey, scan & 0xff, flags, time);
++}
++
++static unsigned int layers_on(void)
++{
++    unsigned int on = layers_toggled | 1, i;
++    for (i = 1; i < MACDRV_KEY_LAYERS; i++) if (layer_holds[i]) on |= 1u << i;
++    return on;
++}
++
++/* What a Mac key does now: the highest layer on that sets it; unset or
++   transparent falls through, and the base's unset is the key itself. */
++static struct macdrv_key_action key_action(WORD keycode)
++{
++    struct macdrv_key_action none = { MACDRV_KA_DEFAULT };
++    unsigned int on = layers_on();
++    int i;
++
++    for (i = MACDRV_KEY_LAYERS - 1; i >= 0; i--)
++    {
++        const struct macdrv_key_action *a = &key_layers[i][keycode];
++        if (!(on & (1u << i)) || a->type == MACDRV_KA_DEFAULT || a->type == MACDRV_KA_TRNS) continue;
++        return *a;
++    }
++    return none;
++}
++
++static void play_macro(HWND hwnd, unsigned int n, DWORD time)
++{
++    unsigned int i, waited = 0;
++
++    for (i = 0; i < MACDRV_MACRO_STEPS && key_macros[n][i].kind; i++)
++    {
++        const struct macdrv_macro_step *s = &key_macros[n][i];
++        switch (s->kind)
++        {
++        case 'D': send_key(hwnd, s->vkey, s->scan, FALSE, time); break;
++        case 'U': send_key(hwnd, s->vkey, s->scan, TRUE, time); break;
++        case 'T': send_key(hwnd, s->vkey, s->scan, FALSE, time); send_key(hwnd, s->vkey, s->scan, TRUE, time); break;
++        case 'W':
++            /* A macro holds up this window's input while it waits: keep it short. */
++            if (waited + s->ms > 2000) break;
++            waited += s->ms;
++            usleep(s->ms * 1000);
++            break;
++        }
++    }
++}
++
++/* The undecided tap-or-hold key turns into its hold: its layer on, or its
++   modifier down. Its release then undoes that. */
++static void pending_becomes_hold(HWND hwnd, DWORD time)
++{
++    WORD keycode = pending_tap.keycode;
++
++    pending_tap.active = FALSE;
++    held_keys[keycode].down = TRUE;
++    held_keys[keycode].act = pending_tap.act;
++    if (pending_tap.act.type == MACDRV_KA_LT)
++    {
++        held_keys[keycode].act.type = MACDRV_KA_MO;
++        layer_holds[pending_tap.act.arg]++;
++    }
++    else
++    {
++        held_keys[keycode].act.type = MACDRV_KA_KEY;
++        held_keys[keycode].act.vkey = pending_tap.act.hold_vkey;
++        held_keys[keycode].act.scan = pending_tap.act.hold_scan;
++        send_key(hwnd, pending_tap.act.hold_vkey, pending_tap.act.hold_scan, FALSE, time);
++    }
++}
++
++/* A Mac key going down or up, through the key layout. Returns FALSE when
++   the layout has nothing to say about it (no layout, or a key code past the
++   table) and the key is sent the usual way. */
++static BOOL key_layout_event(HWND hwnd, WORD keycode, BOOL press, WORD own_vkey, WORD own_scan, DWORD time)
++{
++    struct macdrv_key_action a;
++
++    if (keycode >= 128) return FALSE;
++    if (press)
++    {
++        if (held_keys[keycode].down)
++        {
++            /* macOS repeats a held key: repeat what it sent, nothing else. */
++            if (held_keys[keycode].act.type == MACDRV_KA_KEY)
++                send_key(hwnd, held_keys[keycode].act.vkey, held_keys[keycode].act.scan, FALSE, time);
++            return TRUE;
++        }
++        if (pending_tap.active && pending_tap.keycode == keycode) return TRUE;
++        /* Another key while one is undecided: that one is held (QMK's
++           "hold on other key press"). */
++        if (pending_tap.active) pending_becomes_hold(hwnd, time);
++
++        a = key_action(keycode);
++        switch (a.type)
++        {
++        case MACDRV_KA_DEFAULT:
++            a.type = MACDRV_KA_KEY;
++            a.vkey = own_vkey;
++            a.scan = own_scan;
++            /* fall through */
++        case MACDRV_KA_KEY:
++            send_key(hwnd, a.vkey, a.scan, FALSE, time);
++            break;
++        case MACDRV_KA_MO:
++            layer_holds[a.arg]++;
++            break;
++        case MACDRV_KA_TG:
++            layers_toggled ^= 1u << a.arg;
++            break;
++        case MACDRV_KA_TO:
++            layers_toggled = 1u | (1u << a.arg);
++            break;
++        case MACDRV_KA_LT:
++        case MACDRV_KA_MT:
++            pending_tap.active = TRUE;
++            pending_tap.keycode = keycode;
++            pending_tap.act = a;
++            pending_tap.time = time;
++            return TRUE;
++        case MACDRV_KA_MACRO:
++            play_macro(hwnd, a.arg, time);
++            break;
++        }
++        held_keys[keycode].down = TRUE;
++        held_keys[keycode].act = a;
++        TRACE_(key)("keycode %hu: action %u arg %u vkey 0x%X\n", keycode, a.type, a.arg, a.vkey);
++        return TRUE;
++    }
++
++    if (pending_tap.active && pending_tap.keycode == keycode)
++    {
++        pending_tap.active = FALSE;
++        if (time - pending_tap.time < key_tapping_term_ms)
++        {
++            send_key(hwnd, pending_tap.act.vkey, pending_tap.act.scan, FALSE, time);
++            send_key(hwnd, pending_tap.act.vkey, pending_tap.act.scan, TRUE, time);
++        }
++        else if (pending_tap.act.type == MACDRV_KA_MT)
++        {
++            /* Held long and let go alone: the modifier, pressed and released. */
++            send_key(hwnd, pending_tap.act.hold_vkey, pending_tap.act.hold_scan, FALSE, time);
++            send_key(hwnd, pending_tap.act.hold_vkey, pending_tap.act.hold_scan, TRUE, time);
++        }
++        return TRUE;
++    }
++    if (!held_keys[keycode].down)
++    {
++        /* Down before the layout knew it (or released twice): the key itself. */
++        send_key(hwnd, own_vkey, own_scan, TRUE, time);
++        return TRUE;
++    }
++    a = held_keys[keycode].act;
++    held_keys[keycode].down = FALSE;
++    if (a.type == MACDRV_KA_KEY) send_key(hwnd, a.vkey, a.scan, TRUE, time);
++    else if (a.type == MACDRV_KA_MO && layer_holds[a.arg]) layer_holds[a.arg]--;
++    return TRUE;
++}
++
++
+ /***********************************************************************
+  *              macdrv_key_event
+  *
+@@ -1008,6 +1181,10 @@
+ 
+     TRACE_(key)("keycode %hu converted to vkey 0x%X scan 0x%02x\n",
+                 event->key.keycode, vkey, scan);
++
++    /* The user's key layout: layers, tap-or-hold keys, macros, other keys. */
++    if (key_layout_event(hwnd, event->key.keycode, event->type == KEY_PRESS, vkey, scan, event->key.time_ms))
++        return;
+ 
+     if (!vkey) return;
+ 
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -79,6 +79,40 @@
+ 
+ 
+ extern bool allow_vsync;
++
++/* The user's key layout (Mac Driver "KeyMap" and the values beside it):
++   what each Mac key does, on up to four layers, in QMK's terms. */
++enum
++{
++    MACDRV_KA_DEFAULT,  /* nothing set: the Mac key's own Windows key (layer 0), transparent above */
++    MACDRV_KA_KEY,      /* another Windows key */
++    MACDRV_KA_NONE,     /* sends nothing */
++    MACDRV_KA_TRNS,     /* the layer below decides */
++    MACDRV_KA_MO,       /* layer on while held */
++    MACDRV_KA_TG,       /* layer toggled on press */
++    MACDRV_KA_TO,       /* only that layer (and the base) on */
++    MACDRV_KA_LT,       /* tapped: a key; held: a layer */
++    MACDRV_KA_MT,       /* tapped: a key; held: a modifier */
++    MACDRV_KA_MACRO,    /* plays a macro */
++};
++#define MACDRV_KEY_LAYERS 4
++#define MACDRV_KEY_MACROS 16
++#define MACDRV_MACRO_STEPS 32
++struct macdrv_key_action
++{
++    unsigned char type;
++    unsigned char arg;      /* layer, or macro number */
++    WORD vkey, scan;        /* the key (tap key for LT/MT); scan with 0x100 when extended */
++    WORD hold_vkey, hold_scan;  /* MT's modifier */
++};
++struct macdrv_macro_step
++{
++    char kind;              /* 'D' down, 'U' up, 'T' tap, 'W' wait */
++    WORD vkey, scan, ms;
++};
++extern struct macdrv_key_action key_layers[MACDRV_KEY_LAYERS][128];
++extern struct macdrv_macro_step key_macros[MACDRV_KEY_MACROS][MACDRV_MACRO_STEPS];
++extern unsigned int key_tapping_term_ms;
+ extern bool allow_set_gamma;
+ extern bool allow_software_rendering;
+ 
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -45,6 +45,9 @@
+ bool right_option_is_alt = false;
+ bool left_command_is_ctrl = false;
+ bool right_command_is_ctrl = false;
++struct macdrv_key_action key_layers[MACDRV_KEY_LAYERS][128];
++struct macdrv_macro_step key_macros[MACDRV_KEY_MACROS][MACDRV_MACRO_STEPS];
++unsigned int key_tapping_term_ms = 200;
+ int left_option_key = MACDRV_KEY_AS_OPTION;
+ int right_option_key = MACDRV_KEY_AS_OPTION;
+ int left_command_key = MACDRV_KEY_AS_ALT;
+@@ -306,6 +309,146 @@
+  *
+  * Set up the Mac driver options.
+  */
++static WCHAR ascii_upper(WCHAR c)
++{
++    return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
++}
++
++static int hex_digit(WCHAR c)
++{
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++/* Reads a hex number at *p, moving past it; -1 when there is none. */
++static long read_hex(const WCHAR **p)
++{
++    long value = -1;
++    int d;
++
++    if ((*p)[0] == '0' && ((*p)[1] == 'x' || (*p)[1] == 'X')) *p += 2;
++    while ((d = hex_digit(**p)) >= 0)
++    {
++        value = (value < 0 ? 0 : value) * 16 + d;
++        if (value > 0xffff) return -1;
++        (*p)++;
++    }
++    return value;
++}
++
++/* Reads ":HEX" at *p; -1 when it is not there. */
++static long read_colon_hex(const WCHAR **p)
++{
++    if (**p != ':') return -1;
++    (*p)++;
++    return read_hex(p);
++}
++
++/* VKEY:SCAN at *p into *vkey / *scan. */
++static BOOL read_key(const WCHAR **p, WORD *vkey, WORD *scan)
++{
++    long v = read_hex(p), s;
++
++    if (v <= 0 || v >= 0x100 || (s = read_colon_hex(p)) < 0) return FALSE;
++    *vkey = v;
++    *scan = s;
++    return TRUE;
++}
++
++static BOOL starts(const WCHAR **p, const char *word)
++{
++    unsigned int i;
++
++    for (i = 0; word[i]; i++)
++        if (ascii_upper((*p)[i]) != word[i]) return FALSE;
++    *p += i;
++    return TRUE;
++}
++
++/* One layer of the key layout ("KeyMap", "KeyMap1".."KeyMap3"): comma-
++   separated MAC=ACTION in hex, ACTION being VKEY:SCAN, none, trns, MO:n,
++   TG:n, TO:n, LT:n:VKEY:SCAN, MT:HOLDVKEY:HOLDSCAN:VKEY:SCAN or M:n. Scan
++   codes have 0x100 for an extended key. Entries that do not parse are
++   skipped. */
++static void parse_key_layer(const WCHAR *map, struct macdrv_key_action *layer)
++{
++    const WCHAR *p = map;
++
++    while (*p)
++    {
++        struct macdrv_key_action a = { 0 };
++        long keyc, n;
++        BOOL ok = FALSE;
++
++        while (*p == ',' || *p == ';' || *p == ' ') p++;
++        if (!*p) break;
++        keyc = read_hex(&p);
++        if (keyc >= 0 && keyc < 128 && *p == '=')
++        {
++            p++;
++            if (starts(&p, "NONE")) { a.type = MACDRV_KA_NONE; ok = TRUE; }
++            else if (starts(&p, "TRNS")) { a.type = MACDRV_KA_TRNS; ok = TRUE; }
++            else if (starts(&p, "MO") || starts(&p, "TG") || starts(&p, "TO"))
++            {
++                WCHAR k = p[-2], k2 = p[-1];
++                a.type = ascii_upper(k) == 'M' ? MACDRV_KA_MO : ascii_upper(k2) == 'G' ? MACDRV_KA_TG : MACDRV_KA_TO;
++                ok = (n = read_colon_hex(&p)) >= 0 && n < MACDRV_KEY_LAYERS;
++                a.arg = n;
++            }
++            else if (starts(&p, "LT"))
++            {
++                a.type = MACDRV_KA_LT;
++                ok = (n = read_colon_hex(&p)) > 0 && n < MACDRV_KEY_LAYERS && *p == ':' && (p++, read_key(&p, &a.vkey, &a.scan));
++                a.arg = n;
++            }
++            else if (starts(&p, "MT"))
++            {
++                a.type = MACDRV_KA_MT;
++                ok = *p == ':' && (p++, read_key(&p, &a.hold_vkey, &a.hold_scan)) && *p == ':' &&
++                     (p++, read_key(&p, &a.vkey, &a.scan));
++            }
++            else if (*p == 'M' || *p == 'm')
++            {
++                p++;
++                a.type = MACDRV_KA_MACRO;
++                ok = (n = read_colon_hex(&p)) >= 0 && n < MACDRV_KEY_MACROS;
++                a.arg = n;
++            }
++            else
++            {
++                a.type = MACDRV_KA_KEY;
++                ok = read_key(&p, &a.vkey, &a.scan);
++            }
++            if (ok) layer[keyc] = a;
++        }
++        while (*p && *p != ',' && *p != ';') p++;
++    }
++}
++
++/* A macro ("KeyMacro0".."KeyMacro15"): comma-separated steps D:VKEY:SCAN
++   (down), U:VKEY:SCAN (up), T:VKEY:SCAN (tap) and W:MS (wait, in hex ms). */
++static void parse_key_macro(const WCHAR *text, struct macdrv_macro_step *steps)
++{
++    const WCHAR *p = text;
++    unsigned int n = 0;
++
++    while (*p && n < MACDRV_MACRO_STEPS)
++    {
++        struct macdrv_macro_step s = { 0 };
++        long ms;
++
++        while (*p == ',' || *p == ' ') p++;
++        if (!*p) break;
++        s.kind = ascii_upper(*p++);
++        if (*p == ':') p++;
++        if (s.kind == 'W') { if ((ms = read_hex(&p)) >= 0) { s.ms = ms; steps[n++] = s; } }
++        else if ((s.kind == 'D' || s.kind == 'U' || s.kind == 'T') && read_key(&p, &s.vkey, &s.scan)) steps[n++] = s;
++        while (*p && *p != ',') p++;
++    }
++}
++
+ static void setup_options(void)
+ {
+     static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
+@@ -391,6 +534,35 @@
+             else if (!wcsicmp(buffer, ctrlW)) *keys[i].key = MACDRV_KEY_AS_CTRL;
+             else if (!wcsicmp(buffer, winW)) *keys[i].key = MACDRV_KEY_AS_WIN;
+             else if (!wcsicmp(buffer, optionW) && keys[i].option_ok) *keys[i].key = MACDRV_KEY_AS_OPTION;
++        }
++    }
++
++    /* The key layout: four layers, sixteen macros and the time that tells a
++       tap from a hold. A program's own values (AppDefaults) come first. */
++    {
++        WCHAR text[1024];
++        char name[32];
++        unsigned int i;
++
++        memset(key_layers, 0, sizeof(key_layers));
++        memset(key_macros, 0, sizeof(key_macros));
++        key_tapping_term_ms = 200;
++        for (i = 0; i < MACDRV_KEY_LAYERS; i++)
++        {
++            if (i) snprintf(name, sizeof(name), "KeyMap%u", i);
++            else strcpy(name, "KeyMap");
++            if (!get_config_key(hkey, appkey, name, text, sizeof(text))) parse_key_layer(text, key_layers[i]);
++        }
++        for (i = 0; i < MACDRV_KEY_MACROS; i++)
++        {
++            snprintf(name, sizeof(name), "KeyMacro%u", i);
++            if (!get_config_key(hkey, appkey, name, text, sizeof(text))) parse_key_macro(text, key_macros[i]);
++        }
++        if (!get_config_key(hkey, appkey, "KeyTappingTerm", text, sizeof(text)))
++        {
++            const WCHAR *p = text;
++            long ms = read_hex(&p);
++            if (ms >= 50 && ms <= 2000) key_tapping_term_ms = ms;
+         }
+     }
+ 

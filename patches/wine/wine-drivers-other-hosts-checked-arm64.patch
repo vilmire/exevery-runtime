@@ -1,0 +1,661 @@
+--- a/dlls/ntoskrnl.exe/other_hosts.h
++++ b/dlls/ntoskrnl.exe/other_hosts.h
+@@ -2,9 +2,10 @@
+  * What one driver host sees of the others
+  *
+  * Windows has one kernel: every driver finds every driver object and loaded
+- * image. Here each architecture has a host process. Each host publishes a table
+- * of what it has in a section; the others map a read-only copy of the images at
+- * the same addresses, list them in PsLoadedModuleList and make stand-ins for the
++ * image. Here each architecture has a host process. Each host keeps a table of
++ * what it has in its own memory, where no program can write; the others read it,
++ * take a read-only copy of the images at the same addresses, list them in
++ * PsLoadedModuleList and make stand-ins for the
+  * driver objects, whose routines lead to forward_dispatch. Nothing of another
+  * architecture is ever executed.
+  *
+@@ -19,6 +20,10 @@
+ #define MAX_HOST_DEVICES  256
+ #define MAX_HOST_MODULES  256
+ 
++/* where every host has its table: taken before any driver runs, and far from where images go */
++#define HOST_TABLE_ADDRESS ((void *)(ULONG_PTR)0x00006d0000000000)
++#define HOST_TABLE_MAGIC   0x74736877
++
+ struct host_driver
+ {
+     WCHAR name[64];     /* \Driver\x or \FileSystem\x */
+@@ -42,9 +47,11 @@
+ 
+ struct host_table
+ {
++    ULONG magic;
+     LONG seq;           /* odd while it is being written */
+     ULONG pid;
+-    ULONG nb_drivers, nb_devices, nb_modules, pad;
++    ULONG nb_drivers, nb_devices, nb_modules;
++    ULONG64 wake;       /* an event handle of this host, for the others to duplicate and set */
+     struct host_driver drivers[MAX_HOST_DRIVERS];
+     struct host_device devices[MAX_HOST_DEVICES];
+     struct host_module modules[MAX_HOST_MODULES];
+@@ -57,7 +64,7 @@
+     ULONG pid;
+     void *base, *copy;
+     ULONG size;
+-    KLDR_DATA_TABLE_ENTRY *module;
++    KLDR_DATA_TABLE_ENTRY *module;  /* NULL if the image was refused */
+     BOOL listed;
+     BOOL bound;          /* its imports point to what this host has */
+ };
+@@ -121,65 +128,9 @@
+     return NULL;
+ }
+ 
+-static void init_hosts_object( const WCHAR *prefix, ULONG pid, OBJECT_ATTRIBUTES *attr, UNICODE_STRING *name, WCHAR *buffer )
+-{
+-    swprintf( buffer, 16, L"%s%08x", prefix, pid );
+-    RtlInitUnicodeString( name, buffer );
+-    InitializeObjectAttributes( attr, name, OBJ_OPENIF, hosts_directory, NULL );
+-}
+-
+-/* the hosts that are there, by their tables: a host that dies takes its table with it */
+-static ULONG list_hosts( ULONG pids[MAX_HOSTS] )
+-{
+-    union
+-    {
+-        struct { UNICODE_STRING name, type; } info;
+-        char bytes[256];
+-    } buffer;
+-    ULONG context = 0, size, count = 0;
+-    BOOLEAN restart = TRUE;
+-
+-    if (!hosts_directory) return 0;
+-    while (count < MAX_HOSTS &&
+-           !NtQueryDirectoryObject( hosts_directory, (DIRECTORY_BASIC_INFORMATION *)&buffer, sizeof(buffer), TRUE, restart, &context, &size ))
+-    {
+-        const UNICODE_STRING *name = &buffer.info.name;
+-        ULONG pid = 0, i;
+-
+-        restart = FALSE;
+-        if (name->Length != 12 * sizeof(WCHAR) || wcsncmp( name->Buffer, L"host", 4 )) continue;
+-        for (i = 4; i < 12; i++)
+-            pid = pid * 16 + (name->Buffer[i] <= '9' ? name->Buffer[i] - '0' : name->Buffer[i] - 'a' + 10);
+-        if (pid != GetCurrentProcessId()) pids[count++] = pid;
+-    }
+-    return count;
+-}
+-
+-static void *map_table( ULONG pid, HANDLE *section, BOOL create )
+-{
+-    OBJECT_ATTRIBUTES attr;
+-    UNICODE_STRING name;
+-    LARGE_INTEGER size = { .QuadPart = sizeof(struct host_table) };
+-    SIZE_T view = 0;
+-    WCHAR buffer[16];
+-    void *ptr = NULL;
+-    NTSTATUS status;
+-
+-    init_hosts_object( L"host", pid, &attr, &name, buffer );
+-    if (create) status = NtCreateSection( section, SECTION_ALL_ACCESS, &attr, &size, PAGE_READWRITE, SEC_COMMIT, 0 );
+-    else status = NtOpenSection( section, SECTION_MAP_READ, &attr );
+-    if (status < 0) return NULL;
+-    if (NtMapViewOfSection( *section, NtCurrentProcess(), &ptr, 0, 0, NULL, &view, ViewUnmap, 0,
+-                            create ? PAGE_READWRITE : PAGE_READONLY ))
+-    {
+-        NtClose( *section );
+-        return NULL;
+-    }
+-    return ptr;
+-}
+-
+-/* Anything can make an object of that name. A driver host is what the server
+- * presents as System, which nothing else can claim. */
++/* Anything can make an object of any name, and in Wine give it any owner, so names
++ * say only where to look. A driver host is what the server presents as System,
++ * which nothing else can claim. */
+ static HANDLE open_driver_host( ULONG pid, ACCESS_MASK access )
+ {
+     CLIENT_ID id = { .UniqueProcess = ULongToHandle( pid ) };
+@@ -196,16 +147,124 @@
+     return 0;
+ }
+ 
++/* the next of the other hosts that are there, opened */
++static HANDLE next_host( ULONG *context, BOOLEAN *restart, ACCESS_MASK access, ULONG *pid )
++{
++    union
++    {
++        struct { UNICODE_STRING name, type; } info;
++        char bytes[256];
++    } buffer;
++    HANDLE process;
++    ULONG size, i;
++
++    while (!NtQueryDirectoryObject( hosts_directory, (DIRECTORY_BASIC_INFORMATION *)&buffer, sizeof(buffer),
++                                    TRUE, *restart, context, &size ))
++    {
++        const UNICODE_STRING *name = &buffer.info.name;
++
++        *restart = FALSE;
++        if (name->Length != 12 * sizeof(WCHAR) || wcsncmp( name->Buffer, L"host", 4 )) continue;
++        /* only the one spelling a host uses, so that no host is found twice */
++        for (*pid = 0, i = 4; i < 12; i++)
++        {
++            WCHAR c = name->Buffer[i];
++
++            if (c >= '0' && c <= '9') *pid = *pid * 16 + c - '0';
++            else if (c >= 'a' && c <= 'f') *pid = *pid * 16 + c - 'a' + 10;
++            else break;
++        }
++        if (i == 12 && *pid != GetCurrentProcessId() && (process = open_driver_host( *pid, access ))) return process;
++    }
++    return 0;
++}
++
++static BOOL read_memory( HANDLE process, const void *address, void *buffer, SIZE_T size )
++{
++    SIZE_T done;
++
++    return !NtReadVirtualMemory( process, address, buffer, size, &done ) && done == size;
++}
++
++/* the first bytes of another host's table, or all of it, as it was at one moment */
++static BOOL read_table( HANDLE process, ULONG pid, struct host_table *table, SIZE_T size )
++{
++    const struct host_table *remote = HOST_TABLE_ADDRESS;
++    MEMORY_BASIC_INFORMATION info;
++    unsigned int tries;
++    LONG seq, after;
++
++    if (NtQueryVirtualMemory( process, remote, MemoryBasicInformation, &info, sizeof(info), NULL ) ||
++        info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.AllocationBase != remote ||
++        info.Protect != PAGE_READWRITE || info.RegionSize < sizeof(*table))
++        return FALSE;
++
++    for (tries = 0; tries < 1000; tries++)
++    {
++        if (!read_memory( process, &remote->seq, &seq, sizeof(seq) )) return FALSE;
++        if (!(seq & 1))
++        {
++            MemoryBarrier();
++            if (!read_memory( process, remote, table, size )) return FALSE;
++            MemoryBarrier();
++            if (!read_memory( process, &remote->seq, &after, sizeof(after) )) return FALSE;
++            if (after == seq) return table->magic == HOST_TABLE_MAGIC && table->pid == pid;
++        }
++        Sleep( 1 );
++    }
++    return FALSE;
++}
++
+ /* ---- the images ---- */
++
++static const void *image_range( const void *image, ULONG size, ULONG64 rva, ULONG64 len )
++{
++    return rva <= size && len <= size - rva ? (const char *)image + rva : NULL;
++}
++
++static const char *image_string( const void *image, ULONG size, ULONG64 rva )
++{
++    const char *str = image_range( image, size, rva, 1 );
++
++    return str && memchr( str, 0, size - rva ) ? str : NULL;
++}
++
++/* the size of the headers of a mapped 64-bit image whose directories stay inside it, or 0 */
++static ULONG image_header_size( const void *image, ULONG size )
++{
++    const IMAGE_DOS_HEADER *dos = image;
++    const IMAGE_NT_HEADERS64 *nt;
++    ULONG i, end;
++
++    if (size < 0x1000 || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
++        dos->e_lfanew > 0x1000 - sizeof(*nt)) return 0;
++    nt = (const IMAGE_NT_HEADERS64 *)((const char *)image + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
++        nt->FileHeader.SizeOfOptionalHeader < sizeof(nt->OptionalHeader) ||
++        nt->OptionalHeader.SizeOfImage != size || nt->OptionalHeader.AddressOfEntryPoint >= size ||
++        nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_NUMBEROF_DIRECTORY_ENTRIES) return 0;
++    end = dos->e_lfanew + offsetof( IMAGE_NT_HEADERS64, OptionalHeader ) + nt->FileHeader.SizeOfOptionalHeader +
++          nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
++    if (end > size) return 0;
++    for (i = 0; i < nt->OptionalHeader.NumberOfRvaAndSizes; i++)
++    {
++        const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[i];
++
++        /* the certificates are a place in the file, not in the image */
++        if (i == IMAGE_DIRECTORY_ENTRY_SECURITY || !dir->VirtualAddress) continue;
++        if (!image_range( image, size, dir->VirtualAddress, dir->Size )) return 0;
++    }
++    return end;
++}
+ 
+ /* a copy placed elsewhere: what points into the image itself points into the copy */
+ static void rebase_copy( void *copy, const void *base, ULONG size )
+ {
+     IMAGE_NT_HEADERS *nt = RtlImageNtHeader( copy );
+     const IMAGE_BASE_RELOCATION *block, *end;
+-    ULONG dir_size = 0, i, count;
+-
+-    if (!nt) return;
++    ULONG dir_size = 0, i, count, headers;
++
++    if (!(headers = image_header_size( copy, size ))) return;
+     nt->OptionalHeader.ImageBase = (ULONG_PTR)copy;
+     if (!(block = RtlImageDirectoryEntryToData( copy, TRUE, IMAGE_DIRECTORY_ENTRY_BASERELOC, &dir_size ))) return;
+     end = (const IMAGE_BASE_RELOCATION *)((const char *)block + dir_size);
+@@ -220,7 +279,9 @@
+             ULONG rva = block->VirtualAddress + (reloc[i] & 0xfff);
+             ULONG_PTR *value;
+ 
+-            if (reloc[i] >> 12 != IMAGE_REL_BASED_DIR64 || rva > size - sizeof(*value)) continue;
++            /* the headers stay as they were checked */
++            if (reloc[i] >> 12 != IMAGE_REL_BASED_DIR64 || rva < headers ||
++                !image_range( copy, size, rva, sizeof(*value) )) continue;
+             value = (ULONG_PTR *)((char *)copy + rva);
+             if (*value >= (ULONG_PTR)base && *value - (ULONG_PTR)base <= size)
+                 *value += (ULONG_PTR)copy - (ULONG_PTR)base;
+@@ -231,12 +292,19 @@
+ 
+ static void *copy_image( ULONG pid, void *base, ULONG size )
+ {
++    MEMORY_BASIC_INFORMATION info;
+     HANDLE process;
+     void *copy = base;
+     SIZE_T len = size, done;
+     ULONG offset, protect;
+ 
+-    if (!size || size > 0x10000000 || !(process = open_driver_host( pid, PROCESS_VM_READ ))) return NULL;
++    if (size < 0x1000 || size > 0x10000000 || !(process = open_driver_host( pid, PROCESS_VM_READ ))) return NULL;
++    if (NtQueryVirtualMemory( process, base, MemoryBasicInformation, &info, sizeof(info), NULL ) ||
++        info.Type != MEM_IMAGE || info.AllocationBase != base)
++    {
++        NtClose( process );
++        return NULL;
++    }
+     /* where the list of the whole system says it is, unless something of ours is there */
+     if (NtAllocateVirtualMemory( NtCurrentProcess(), &copy, 0, &len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+     {
+@@ -249,15 +317,24 @@
+         }
+         WARN( "no room for the image of %p, its copy is at %p\n", base, copy );
+     }
+-    if (NtReadVirtualMemory( process, base, copy, size, &done ) || done != size)
+-    {
+-        for (offset = 0; offset < size; offset += 0x1000)
++    if (!read_memory( process, base, copy, 0x1000 )) goto failed;
++    /* what follows the headers may have holes */
++    if (!read_memory( process, base, copy, size ))
++    {
++        for (offset = 0x1000; offset < size; offset += 0x1000)
+             NtReadVirtualMemory( process, (char *)base + offset, (char *)copy + offset, min( 0x1000, size - offset ), &done );
+     }
++    if (!image_header_size( copy, size )) goto failed;
+     NtClose( process );
+     if (copy != base) rebase_copy( copy, base, size );
+     NtProtectVirtualMemory( NtCurrentProcess(), &(void *){ copy }, &(SIZE_T){ size }, PAGE_READONLY, &protect );
+     return copy;
++
++failed:
++    NtClose( process );
++    len = 0;
++    NtFreeVirtualMemory( NtCurrentProcess(), &copy, &len, MEM_RELEASE );
++    return NULL;
+ }
+ 
+ static KLDR_DATA_TABLE_ENTRY *create_mirrored_module( void *copy, ULONG size, const WCHAR *path )
+@@ -287,16 +364,47 @@
+     return entry;
+ }
+ 
+-/* a routine of a listed image or of a library of this process, without asking the loader about copies */
+-static void *local_routine( const char *dll, const char *name )
++/* a routine that a listed image exports; forwards are not followed */
++static void *image_export( const char *base, ULONG image_size, const char *routine )
+ {
+     const IMAGE_EXPORT_DIRECTORY *exports;
+-    const KLDR_DATA_TABLE_ENTRY *module;
+-    HMODULE loaded = GetModuleHandleA( dll );
+     const DWORD *names, *functions;
+     const WORD *ordinals;
+     ULONG size, i;
++
++    if (!image_header_size( base, image_size ) ||
++        !(exports = RtlImageDirectoryEntryToData( (HMODULE)base, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &size )) ||
++        size < sizeof(*exports) ||
++        !(names = image_range( base, image_size, exports->AddressOfNames, (ULONG64)exports->NumberOfNames * 4 )) ||
++        !(ordinals = image_range( base, image_size, exports->AddressOfNameOrdinals, (ULONG64)exports->NumberOfNames * 2 )) ||
++        !(functions = image_range( base, image_size, exports->AddressOfFunctions, (ULONG64)exports->NumberOfFunctions * 4 )))
++        return NULL;
++    for (i = 0; i < exports->NumberOfNames; i++)
++    {
++        const char *name = image_string( base, image_size, names[i] );
++        ULONG rva;
++
++        if (!name || strcmp( name, routine )) continue;
++        if (ordinals[i] >= exports->NumberOfFunctions) return NULL;
++        rva = functions[ordinals[i]];
++        if (rva >= image_size || ((const char *)base + rva >= (const char *)exports &&
++                                  (const char *)base + rva < (const char *)exports + size)) return NULL;
++        return (char *)base + rva;
++    }
++    return NULL;
++}
++
++/* a routine of a listed image or of a library of this process, without asking the loader about copies */
++static void *local_routine( const char *dll, const char *name )
++{
++    /* the system libraries that drivers import from and a host may not have yet; another
++     * host's image does not get to name any other file to load */
++    static const char *const libraries[] = { "iphlpapi.dll", "user32.dll", "win32u.dll" };
++    const KLDR_DATA_TABLE_ENTRY *module;
++    HMODULE loaded = GetModuleHandleA( dll );
++    unsigned int i;
+     WCHAR wide[64];
++    ULONG size = 0;
+     char *base;
+ 
+     if (loaded) return GetProcAddress( loaded, name );
+@@ -304,16 +412,14 @@
+     lock_modules( FALSE );
+     module = module_by_name( wide, FALSE );
+     base = module ? module->DllBase : NULL;
++    if (module) size = module->SizeOfImage;
+     unlock_modules();
+-    /* a library that no kernel module is: what the other build imports, this host loads */
+-    if (!base) return (loaded = LoadLibraryA( dll )) ? GetProcAddress( loaded, name ) : NULL;
+-    if (IS_INTRESOURCE( name ) || !(exports = RtlImageDirectoryEntryToData( (HMODULE)base, TRUE,
+-                                                  IMAGE_DIRECTORY_ENTRY_EXPORT, &size ))) return NULL;
+-    names = (const DWORD *)(base + exports->AddressOfNames);
+-    ordinals = (const WORD *)(base + exports->AddressOfNameOrdinals);
+-    functions = (const DWORD *)(base + exports->AddressOfFunctions);
+-    for (i = 0; i < exports->NumberOfNames; i++)
+-        if (!strcmp( base + names[i], name )) return base + functions[ordinals[i]];
++    if (base) return IS_INTRESOURCE( name ) ? NULL : image_export( base, size, name );
++
++    for (i = 0; i < ARRAY_SIZE(libraries); i++)
++        if (!stricmp( dll, libraries[i] ))
++            return (loaded = LoadLibraryExA( libraries[i], NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 ))
++                   ? GetProcAddress( loaded, name ) : NULL;
+     return NULL;
+ }
+ 
+@@ -325,23 +431,33 @@
+     char *base = mirror->copy;
+     void *protect_base = base;
+     SIZE_T protect_size = mirror->size;
+-    ULONG size, protect;
+-
+-    if (!(imports = RtlImageDirectoryEntryToData( (HMODULE)base, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &size ))) return;
++    ULONG size, protect, headers, left = mirror->size / sizeof(IMAGE_THUNK_DATA);
++
++    if (!(headers = image_header_size( base, mirror->size )) ||
++        !(imports = RtlImageDirectoryEntryToData( (HMODULE)base, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &size ))) return;
+     if (NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size, PAGE_READWRITE, &protect )) return;
+-    for (; imports->Name && imports->OriginalFirstThunk; imports++)
+-    {
+-        const IMAGE_THUNK_DATA *lookup = (const IMAGE_THUNK_DATA *)(base + imports->OriginalFirstThunk);
+-        IMAGE_THUNK_DATA *thunk = (IMAGE_THUNK_DATA *)(base + imports->FirstThunk);
+-
+-        for (; lookup->u1.AddressOfData; lookup++, thunk++)
+-        {
+-            const char *name = IMAGE_SNAP_BY_ORDINAL( lookup->u1.Ordinal )
+-                             ? (const char *)IMAGE_ORDINAL( lookup->u1.Ordinal )
+-                             : (const char *)((const IMAGE_IMPORT_BY_NAME *)(base + lookup->u1.AddressOfData))->Name;
+-            void *routine = local_routine( base + imports->Name, name );
+-
+-            if (routine) thunk->u1.Function = (ULONG_PTR)routine;
++    for (; image_range( base, mirror->size, (const char *)imports - base, sizeof(*imports) ) &&
++           imports->Name && imports->OriginalFirstThunk; imports++)
++    {
++        const char *dll = image_string( base, mirror->size, imports->Name );
++        ULONG64 offset;
++
++        if (!dll) continue;
++        for (offset = 0; left; offset += sizeof(IMAGE_THUNK_DATA), left--)
++        {
++            const IMAGE_THUNK_DATA *lookup = image_range( base, mirror->size, imports->OriginalFirstThunk + offset,
++                                                          sizeof(*lookup) );
++            IMAGE_THUNK_DATA *thunk = (IMAGE_THUNK_DATA *)image_range( base, mirror->size, imports->FirstThunk + offset,
++                                                                       sizeof(*thunk) );
++            const char *name;
++            void *routine;
++
++            if (!lookup || !thunk || (char *)thunk - base < headers || !lookup->u1.AddressOfData) break;
++            if (IMAGE_SNAP_BY_ORDINAL( lookup->u1.Ordinal )) name = (const char *)IMAGE_ORDINAL( lookup->u1.Ordinal );
++            else if (lookup->u1.AddressOfData >= mirror->size ||
++                     !(name = image_string( base, mirror->size, lookup->u1.AddressOfData +
++                                            offsetof( IMAGE_IMPORT_BY_NAME, Name )))) continue;
++            if ((routine = local_routine( dll, name ))) thunk->u1.Function = (ULONG_PTR)routine;
+         }
+     }
+     NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size, PAGE_READONLY, &protect );
+@@ -397,16 +513,15 @@
+                 mirror->pid = others[i]->pid;
+                 mirror->base = (void *)(ULONG_PTR)module->base;
+                 mirror->size = module->size;
+-                if (!(mirror->copy = copy_image( mirror->pid, mirror->base, mirror->size )) ||
+-                    !(mirror->module = create_mirrored_module( mirror->copy, mirror->size, module->path )))
+-                {
+-                    free( mirror );  /* a copy without an entry stays allocated, which harms nobody */
+-                    continue;
+-                }
++                if ((mirror->copy = copy_image( mirror->pid, mirror->base, mirror->size )))
++                    mirror->module = create_mirrored_module( mirror->copy, mirror->size, module->path );
++                /* kept either way, so that it is not tried again at every change */
++                if (!mirror->module) WARN( "not listing %s of another host\n", debugstr_w(module->path) );
+                 lock_modules( TRUE );
+                 list_add_tail( &mirrors, &mirror->entry );
+                 unlock_modules();
+             }
++            if (!mirror->module) continue;
+             lock_modules( TRUE );
+             InsertTailList( &PsLoadedModuleList, &mirror->module->InLoadOrderLinks );
+             mirror->listed = TRUE;
+@@ -424,46 +539,42 @@
+     }
+ }
+ 
++/* the table is another process's: its sizes and strings are checked all the same */
++static void bound_table( struct host_table *table )
++{
++    ULONG i;
++
++    table->nb_drivers = min( table->nb_drivers, MAX_HOST_DRIVERS );
++    table->nb_devices = min( table->nb_devices, MAX_HOST_DEVICES );
++    table->nb_modules = min( table->nb_modules, MAX_HOST_MODULES );
++    for (i = 0; i < table->nb_drivers; i++)
++        table->drivers[i].name[ARRAY_SIZE(table->drivers[i].name) - 1] = 0;
++    for (i = 0; i < table->nb_devices; i++)
++    {
++        table->devices[i].facts.host = table->pid;
++        table->devices[i].facts.driver[ARRAY_SIZE(table->devices[i].facts.driver) - 1] = 0;
++    }
++    for (i = 0; i < table->nb_modules; i++)
++        table->modules[i].path[ARRAY_SIZE(table->modules[i].path) - 1] = 0;
++}
++
+ /* takes the other hosts' tables and brings the module list up to them */
+ static void sync_hosts(void)
+ {
+-    ULONG pids[MAX_HOSTS], count, i, tries, nb = 0;
+-    const struct host_table *table;
+-    HANDLE section, process;
+-
++    ULONG context = 0, pid, nb = 0;
++    BOOLEAN restart = TRUE;
++    HANDLE process;
++
++    if (!own_table) return;  /* this host shares nothing */
+     /* a driver that holds the module list reads it as it is: waiting here would never end */
+     if (ExIsResourceAcquiredSharedLite( &PsLoadedModuleResource )) return;
+     EnterCriticalSection( &mirror_cs );
+-    count = list_hosts( pids );
+-    for (i = 0; i < count; i++)
+-    {
+-        if (!others[nb] && !(others[nb] = malloc( sizeof(*others[nb]) ))) break;
+-        if (!(process = open_driver_host( pids[i], 0 ))) continue;
++    while (nb < MAX_HOSTS && (process = next_host( &context, &restart, PROCESS_VM_READ, &pid )))
++    {
++        if ((others[nb] || (others[nb] = malloc( sizeof(*others[nb]) ))) &&
++            read_table( process, pid, others[nb], sizeof(*others[nb]) ))
++            bound_table( others[nb++] );
+         NtClose( process );
+-        if (!(table = map_table( pids[i], &section, FALSE ))) continue;
+-        for (tries = 0; tries < 1000; tries++)
+-        {
+-            LONG seq = ReadAcquire( &table->seq );
+-
+-            if (!(seq & 1))
+-            {
+-                memcpy( others[nb], table, sizeof(*table) );
+-                MemoryBarrier();
+-                if (ReadNoFence( &table->seq ) == seq) break;
+-            }
+-            Sleep( 1 );
+-        }
+-        NtUnmapViewOfSection( NtCurrentProcess(), (void *)table );
+-        NtClose( section );
+-        /* the table is another process's: nothing of it is taken on trust for a size */
+-        if (tries == 1000 || others[nb]->pid != pids[i] || others[nb]->nb_drivers > MAX_HOST_DRIVERS ||
+-            others[nb]->nb_devices > MAX_HOST_DEVICES || others[nb]->nb_modules > MAX_HOST_MODULES) continue;
+-        /* nor that a string ends */
+-        for (tries = 0; tries < others[nb]->nb_drivers; tries++)
+-            others[nb]->drivers[tries].name[ARRAY_SIZE(others[nb]->drivers[0].name) - 1] = 0;
+-        for (tries = 0; tries < others[nb]->nb_modules; tries++)
+-            others[nb]->modules[tries].path[ARRAY_SIZE(others[nb]->modules[0].path) - 1] = 0;
+-        nb++;
+     }
+     nb_others = nb;
+     update_mirrors();
+@@ -523,20 +634,6 @@
+     table->nb_modules = modules;
+ }
+ 
+-static HANDLE open_wake_event( ULONG pid, BOOL create )
+-{
+-    OBJECT_ATTRIBUTES attr;
+-    UNICODE_STRING name;
+-    WCHAR buffer[16];
+-    HANDLE event;
+-    NTSTATUS status;
+-
+-    init_hosts_object( L"wake", pid, &attr, &name, buffer );
+-    if (create) status = NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, SynchronizationEvent, FALSE );
+-    else status = NtOpenEvent( &event, EVENT_MODIFY_STATE, &attr );
+-    return status < 0 ? 0 : event;
+-}
+-
+ /* a walk of PsLoadedModuleList calls nothing, so changes are taken as they are told */
+ static DWORD WINAPI follow_other_hosts( void *event )
+ {
+@@ -547,30 +644,70 @@
+     }
+ }
+ 
++/* Takes the table's address and puts this host where the others look. A name that
++ * something else already holds is not used: this host then shares nothing. */
++static void start_sharing(void)
++{
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\KernelObjects\\WineDriverHosts" );
++    struct host_table *table = HOST_TABLE_ADDRESS;
++    SIZE_T size = sizeof(*table);
++    HANDLE hint, wake = 0;
++    OBJECT_ATTRIBUTES attr;
++    WCHAR buffer[16];
++    NTSTATUS status;
++
++    status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&table, 0, &size,
++                                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
++    if (!status)
++    {
++        InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, NULL, NULL );
++        status = NtCreateDirectoryObject( &hosts_directory, DIRECTORY_ALL_ACCESS, &attr );
++    }
++    if (status >= 0) status = NtCreateEvent( &wake, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE );
++    if (!status)
++    {
++        swprintf( buffer, ARRAY_SIZE(buffer), L"host%08x", GetCurrentProcessId() );
++        RtlInitUnicodeString( &name, buffer );
++        InitializeObjectAttributes( &attr, &name, 0, hosts_directory, NULL );
++        status = NtCreateEvent( &hint, SYNCHRONIZE, &attr, NotificationEvent, FALSE );  /* kept while the host is */
++    }
++    if (status)
++    {
++        ERR( "not sharing drivers with other hosts, status %#lx\n", status );
++        return;
++    }
++    table->magic = HOST_TABLE_MAGIC;
++    table->pid = GetCurrentProcessId();
++    table->wake = (ULONG_PTR)wake;
++    own_table = table;
++    CloseHandle( CreateThread( NULL, 0, follow_other_hosts, wake, 0, NULL ) );
++}
++
++static void wake_host( HANDLE process, ULONG pid )
++{
++    struct host_table header;
++    HANDLE event;
++
++    if (!read_table( process, pid, &header, offsetof( struct host_table, drivers ))) return;
++    if (NtDuplicateObject( process, (HANDLE)(ULONG_PTR)header.wake, NtCurrentProcess(), &event,
++                           EVENT_MODIFY_STATE, 0, 0 )) return;
++    NtSetEvent( event, NULL );
++    NtClose( event );
++}
++
+ /* tells the other hosts what this one has; no lock of drivers or modules is held */
+ static void publish_host(void)
+ {
+-    ULONG pids[MAX_HOSTS], count, i;
+-    HANDLE section, event;
++    static BOOL started;
++    ULONG context = 0, pid;
++    BOOLEAN restart = TRUE;
++    HANDLE process;
+ 
+     EnterCriticalSection( &publish_cs );
+-    if (!hosts_directory)
+-    {
+-        OBJECT_ATTRIBUTES attr;
+-        UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\KernelObjects\\WineDriverHosts" );
+-
+-        InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, NULL, NULL );
+-        if (NtCreateDirectoryObject( &hosts_directory, DIRECTORY_ALL_ACCESS, &attr ) < 0)
+-        {
+-            hosts_directory = 0;
+-            LeaveCriticalSection( &publish_cs );
+-            return;
+-        }
+-    }
+-    if (!own_table && (own_table = map_table( GetCurrentProcessId(), &section, TRUE )))
+-    {
+-        if ((event = open_wake_event( GetCurrentProcessId(), TRUE )))
+-            CloseHandle( CreateThread( NULL, 0, follow_other_hosts, event, 0, NULL ) );
++    if (!started)
++    {
++        started = TRUE;
++        start_sharing();
+     }
+     if (own_table)
+     {
+@@ -579,13 +716,12 @@
+         InterlockedIncrement( &own_table->seq );
+     }
+     LeaveCriticalSection( &publish_cs );
+-
+-    count = list_hosts( pids );
+-    for (i = 0; i < count; i++)
+-    {
+-        if (!(event = open_wake_event( pids[i], FALSE ))) continue;
+-        NtSetEvent( event, NULL );
+-        NtClose( event );
++    if (!own_table) return;
++
++    while ((process = next_host( &context, &restart, PROCESS_VM_READ | PROCESS_DUP_HANDLE, &pid )))
++    {
++        wake_host( process, pid );
++        NtClose( process );
+     }
+ }
+ 

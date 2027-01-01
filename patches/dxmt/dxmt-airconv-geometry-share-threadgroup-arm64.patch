@@ -1,0 +1,1064 @@
+Let geometry shader invocations share a mesh threadgroup.
+
+Each invocation had a mesh threadgroup of its own with one thread in it, which
+left most of a SIMD group idle. As many as Metal's limits of a mesh allow (256
+vertices, 32 KB), at most 32, now run in one threadgroup. Where Metal refuses
+such a pipeline, it is made with one invocation a threadgroup. The payload is
+declared as large as it is, so more object threadgroups run at once.
+
+The instances of an input primitive are drawn before those of the next one, as
+in Direct3D, and vertices emitted past maxvertexcount are dropped instead of
+written past the declared mesh.
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index dd9f3d6c..80ae75b9 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 1045
++#define AIRCONV_VERSION 1050
+ 
+ #ifdef __cplusplus
+ #include <string>
+@@ -95,6 +95,9 @@ struct MTL_GEOMETRY_SHADER_REFLECTION {
+   uint32_t Primitive;
+   uint32_t OutputTopology;
+   uint32_t InstanceCount;
++  /* the most invocations a mesh threadgroup has room for
++     (SM50_SHADER_PSO_GEOMETRY_SHADER_DATA) */
++  uint32_t InvocationsPerThreadgroup;
+ };
+ 
+ struct MTL_POST_TESSELLATOR_REFLECTION {
+@@ -468,6 +471,12 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA {
+   void *next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+   bool strip_topology;
++  /* So many invocations share a mesh threadgroup, one a thread, up to the
++     InvocationsPerThreadgroup of the geometry shader's reflection: the draws
++     of the pipeline give mesh threadgroups that many threads. 0 is 1. Both
++     functions of the pipeline are given the same number. A geometry shader
++     that streams out keeps to 1. */
++  uint32_t invocations;
+ };
+ 
+ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 6f788e86..3eb46ac0 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1489,6 +1489,8 @@ AIRCONV_API int SM50Initialize(
+       pRefl->GeometryShader.Primitive = sm50_shader->gs_input_primitive;
+       pRefl->GeometryShader.OutputTopology = sm50_shader->gs_output_topology;
+       pRefl->GeometryShader.InstanceCount = sm50_shader->gs_instance_count;
++      pRefl->GeometryShader.InvocationsPerThreadgroup =
++          geometry_invocations_per_threadgroup(sm50_shader.get());
+     }
+     if (sm50_shader->shader_type == microsoft::D3D10_SB_PIXEL_SHADER) {
+       pRefl->PixelShader.ValidRenderTargets = sm50_shader->pso_valid_output_reg_mask;
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index d1f4388d..23a5210c 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -160,6 +160,9 @@ struct interpolant_descriptor {
+   bool perspective;
+ };
+ 
++/* What a primitive of a mesh carries beside its vertices */
++enum class MeshPrimitiveSystemValue : uint32_t { RenderTargetArrayIndex, ViewportArrayIndex, PrimitiveID };
++
+ struct io_binding_map {
+   llvm::GlobalVariable *icb = nullptr;
+   llvm::Value *icb_float = nullptr;
+@@ -219,6 +222,10 @@ struct io_binding_map {
+   std::function<void()> call_cut;
+   /* the stream of the emit or cut being converted */
+   uint32_t emit_stream = 0;
++  /* set where a primitive has no place in the mesh yet when it is emitted; the
++     values stored so far are the bits of kept_primitive_outputs */
++  std::function<void(MeshPrimitiveSystemValue, llvm::Value *primitive, llvm::Value *value)> keep_primitive_output;
++  uint32_t kept_primitive_outputs = 0;
+ 
+   // mesh and amplification shaders (dxil_converter_mesh.cpp)
+   struct dxil_mesh_stage *mesh_stage = nullptr;
+@@ -497,6 +504,9 @@ void setup_immediate_constant_buffer(
+   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+ );
+ 
++/* MTL_GEOMETRY_SHADER_REFLECTION::InvocationsPerThreadgroup */
++uint32_t geometry_invocations_per_threadgroup(const SM50ShaderInternal *pGeometryStage);
++
+ llvm::Error convert_dxbc_geometry_shader(
+   SM50ShaderInternal *pShaderInternal, const char *name,
+   SM50ShaderInternal *pVertexStage, llvm::LLVMContext &context,
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 6374a4fb..a45b71b9 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -8,6 +8,7 @@
+ #include "llvm/Support/AtomicOrdering.h"
+ #include "llvm/Support/Error.h"
+ #include "llvm/Support/raw_ostream.h"
++#include <algorithm>
+ #include <cstdint>
+ #include <format>
+ #include <utility>
+@@ -105,6 +106,39 @@ tessellation_input_primitive_ids_offset(uint32_t warp_vertex_count, uint32_t ver
+ 
+ constexpr uint32_t kGeometryPayloadSize = 16256;
+ 
++/* The payload both functions of a geometry pipeline declare: four words, the
++   outputs of a warp of at most 32 vertices and, of a tessellation capture, the
++   primitive IDs. A payload declared larger than what is in it costs nothing
++   while each invocation has a mesh threadgroup, but does once they share one. */
++static uint32_t
++geometry_payload_size(uint32_t vertex_registers) {
++  return std::min(16 + 32 * vertex_registers * 16 + 32 * 4, kGeometryPayloadSize);
++}
++
++/* A mesh threadgroup has room for 256 vertices, which a mesh addresses with
++   bytes, and Metal takes no mesh of more than 32 KB ("Total mesh size (65536)
++   exceeds the maximum mesh size allowed (32768)" for 256 vertices of 16
++   registers) */
++uint32_t
++geometry_invocations_per_threadgroup(const SM50ShaderInternal *pGeometryStage) {
++  uint32_t vertices = std::max(pGeometryStage->gs_max_vertex_output, 1u);
++  uint32_t vertex_size = std::max(pGeometryStage->max_output_register, 1u) * 16;
++  return std::clamp(std::min(256u, 32768u / vertex_size) / vertices, 1u, 32u);
++}
++
++/* The mesh threadgroups an object threadgroup launches, which draw in the order
++   of the grid. The invocations are numbered in the order of Direct3D, the
++   instances of an input primitive one after the other. */
++static llvm::Value *
++geometry_mesh_grid(
++    llvm::air::AIRBuilder &air, const SM50ShaderInternal *pGeometryStage,
++    const SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data, bool stream_output, uint32_t warp_primitive_count
++) {
++  uint32_t instances = pGeometryStage->gs_instance_count;
++  uint32_t invocations = pso_data && !stream_output ? std::max(pso_data->invocations, 1u) : 1;
++  return air.getInt3((warp_primitive_count * instances + invocations - 1) / invocations, 1, 1);
++}
++
+ llvm::Error
+ convert_dxbc_geometry_shader(
+     SM50ShaderInternal *pShaderInternal, const char *name, SM50ShaderInternal *pVertexStage, llvm::LLVMContext &context,
+@@ -194,10 +228,24 @@ convert_dxbc_geometry_shader(
+     return llvm::make_error<UnsupportedFeature>("unsupported geometry shader output topology");
+   }
+ 
+-  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = kGeometryPayloadSize});
++  // Streaming out keeps to one invocation
++  uint32_t invocations = pso_data && !stream_output ? std::max(pso_data->invocations, 1u) : 1;
++  if (invocations > geometry_invocations_per_threadgroup(pShaderInternal))
++    return llvm::make_error<UnsupportedFeature>("too many geometry shader invocations for a mesh threadgroup");
++  bool packed = invocations > 1;
++  auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
++      get_vertex_primitive_count_in_warp(pShaderInternal->gs_input_primitive, is_strip);
++  // the threads past the last invocation of a warp have nothing to do
++  uint32_t lanes = std::min(invocations, warp_primitive_count * pShaderInternal->gs_instance_count);
++
++  uint32_t payload_idx =
++      func_signature.DefineInput(air::InputPayload{.size = geometry_payload_size(pVertexStage->max_output_register)});
+   // it's intended to declare a bit more max primitive count
+-  auto mesh_idx = func_signature.DefineInput(air::InputMesh{(uint32_t)max_vertex_out, (uint32_t)max_vertex_out, topology});
++  auto mesh_idx = func_signature.DefineInput(
++      air::InputMesh{(uint32_t)max_vertex_out * lanes, (uint32_t)max_vertex_out * lanes, topology}
++  );
+   uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
++  uint32_t thread_idx = packed ? func_signature.DefineInput(air::InputThreadPositionInThreadgroup{}) : ~0u;
+ 
+   if (metal_clip_distance_count(pShaderInternal) > 0) {
+     func_signature.DefineMeshVertexOutput(
+@@ -224,11 +272,24 @@ convert_dxbc_geometry_shader(
+   );
+   setup_metal_version(module, metal_version);
+ 
+-  auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
+-      get_vertex_primitive_count_in_warp(pShaderInternal->gs_input_primitive, is_strip);
+   auto tg_position_in_grid = function->getArg(tg_in_grid_idx);
+   auto primitive_id_in_warp = builder.CreateExtractElement(tg_position_in_grid, (uint32_t)0);
+-  resource_map.gs_instance_id = builder.CreateExtractElement(tg_position_in_grid, (uint32_t)1);
++  resource_map.gs_instance_id = builder.getInt32(0);
++  llvm::Value *lane = packed ? builder.CreateExtractElement(function->getArg(thread_idx), (uint32_t)0) : nullptr;
++  llvm::Value *lane_active = nullptr;
++  if (packed || pShaderInternal->gs_instance_count > 1) {
++    // In the order of Direct3D: input primitives, then the instances of the shader
++    auto instances = builder.getInt32(pShaderInternal->gs_instance_count);
++    auto index = primitive_id_in_warp;
++    if (packed) {
++      index = builder.CreateAdd(builder.CreateMul(index, builder.getInt32(invocations)), lane);
++      lane_active =
++          builder.CreateICmpULT(index, builder.getInt32(warp_primitive_count * pShaderInternal->gs_instance_count));
++      index = builder.CreateSelect(lane_active, index, builder.getInt32(0));
++    }
++    primitive_id_in_warp = builder.CreateUDiv(index, instances);
++    resource_map.gs_instance_id = builder.CreateURem(index, instances);
++  }
+ 
+   auto const zero_const = builder.getInt32(0);
+   auto const one_const = builder.getInt32(1);
+@@ -262,9 +323,75 @@ convert_dxbc_geometry_shader(
+     );
+   };
+ 
++  // Packed: a thread writes its vertices to a part of the mesh of its own and
++  // keeps its primitives (their first vertex, bit 16 the winding, and what they
++  // carry) until all threads know how many each of them has
++  uint32_t vertices_per_output = topology == air::MeshOutputTopology::Triangle ? 3
++                                 : topology == air::MeshOutputTopology::Line   ? 2
++                                                                               : 1;
++  auto kept_type = llvm::ArrayType::get(types._int, std::max(max_vertex_out, 1));
++  llvm::Value *kept_vertex = nullptr;
++  llvm::Value *kept_output[3] = {};
++  llvm::Value *written = packed ? builder.CreateAlloca(types._int, nullptr, "written") : nullptr;
++  auto kept_at = [&](llvm::Value *array, llvm::Value *index) {
++    return builder.CreateGEP(kept_type, array, {builder.getInt32(0), index});
++  };
++  if (packed) {
++    kept_vertex = builder.CreateAlloca(kept_type, nullptr, "kept_vertex");
++    for (auto &output : kept_output)
++      output = builder.CreateAlloca(kept_type, nullptr, "kept_output");
++    resource_map.keep_primitive_output = [&](MeshPrimitiveSystemValue which, llvm::Value *primitive, llvm::Value *value) {
++      builder.CreateStore(value, kept_at(kept_output[(uint32_t)which], primitive));
++    };
++  }
++
+   IOHelper io(air, function, types, resource_map);
+ 
+-  if (topology == air::MeshOutputTopology::Triangle) {
++  if (packed) {
++    resource_map.call_emit = [&]() {
++      auto strip_vertex = builder.CreateLoad(types._int, next_write_vertex);
++      auto vertex = builder.CreateAdd(
++          builder.CreateMul(lane, builder.getInt32(max_vertex_out)),
++          builder.CreateAdd(builder.CreateLoad(types._int, vertex_offset), strip_vertex)
++      );
++      auto primitive = builder.CreateAdd(builder.CreateLoad(types._int, primitive_count), strip_vertex);
++      MeshOutputContext gs_out_ctx{vertex, primitive};
++      for (auto &h : gs_output_handlers) {
++        h(gs_out_ctx, io);
++      }
++      emit_clip_distances(vertex);
++      if (vertices_per_output == 1)
++        air.CreateSetMeshPointSize(vertex, air.getFloat(1.0));
++      builder.CreateStore(
++          builder.CreateOr(
++              vertex, builder.CreateShl(builder.CreateAnd(strip_vertex, one_const), builder.getInt32(16))
++          ),
++          kept_at(kept_vertex, primitive)
++      );
++      builder.CreateStore(builder.CreateAdd(one_const, strip_vertex), next_write_vertex);
++    };
++    resource_map.call_cut = [&]() {
++      if (vertices_per_output == 1)
++        return;
++      auto strip_vertices = builder.CreateLoad(types._int, next_write_vertex);
++      builder.CreateStore(zero_const, next_write_vertex);
++      auto shared = builder.getInt32(vertices_per_output - 1);
++      auto complete = builder.CreateICmpUGT(strip_vertices, shared);
++      builder.CreateStore(
++          builder.CreateAdd(
++              builder.CreateLoad(types._int, vertex_offset), builder.CreateSelect(complete, strip_vertices, zero_const)
++          ),
++          vertex_offset
++      );
++      builder.CreateStore(
++          builder.CreateAdd(
++              builder.CreateLoad(types._int, primitive_count),
++              builder.CreateSelect(complete, builder.CreateSub(strip_vertices, shared), zero_const)
++          ),
++          primitive_count
++      );
++    };
++  } else if (topology == air::MeshOutputTopology::Triangle) {
+     resource_map.call_emit = [&]() {
+       auto current_write_vertex = builder.CreateLoad(types._int, next_write_vertex);
+       auto current_vertex_offset = builder.CreateLoad(types._int, vertex_offset);
+@@ -388,6 +515,21 @@ convert_dxbc_geometry_shader(
+     };
+   }
+ 
++  // What is emitted past the maximum vertex count is dropped, of all streams
++  auto emitted = builder.CreateAlloca(types._int, nullptr, "emitted");
++  builder.CreateStore(zero_const, emitted);
++  resource_map.call_emit = [&, emit = std::move(resource_map.call_emit)]() {
++    auto emit_vertex = llvm::BasicBlock::Create(context, "emit_vertex", function);
++    auto emit_end = llvm::BasicBlock::Create(context, "emit_end", function);
++    auto count = builder.CreateLoad(types._int, emitted);
++    builder.CreateCondBr(builder.CreateICmpULT(count, builder.getInt32(max_vertex_out)), emit_vertex, emit_end);
++    builder.SetInsertPoint(emit_vertex);
++    emit();
++    builder.CreateStore(builder.CreateAdd(count, one_const), emitted);
++    builder.CreateBr(emit_end);
++    builder.SetInsertPoint(emit_end);
++  };
++
+   auto payload = function->getArg(payload_idx);
+   auto valid_primitive_mask =
+       builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 1));
+@@ -450,12 +592,12 @@ convert_dxbc_geometry_shader(
+   setup_temp_register(shader_info, resource_map, types, module, builder);
+   setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
+ 
+-  builder.CreateCondBr(
+-      builder.CreateICmpNE(
+-          builder.CreateAnd(valid_primitive_mask, builder.CreateShl(one_const, primitive_id_in_warp)), zero_const
+-      ),
+-      active_, epilogue_bb
++  auto primitive_valid = builder.CreateICmpNE(
++      builder.CreateAnd(valid_primitive_mask, builder.CreateShl(one_const, primitive_id_in_warp)), zero_const
+   );
++  if (lane_active)
++    primitive_valid = builder.CreateAnd(primitive_valid, lane_active);
++  builder.CreateCondBr(primitive_valid, active_, epilogue_bb);
+   builder.SetInsertPoint(active_);
+ 
+   auto vertices_ptr = builder.CreateBitCast(
+@@ -604,7 +746,68 @@ convert_dxbc_geometry_shader(
+   resource_map.call_cut();
+   if (stream_output)
+     io.FinishGeometryStreamOutput(stream_output_state);
+-  if (!build_mesh)
++  if (packed) {
++    auto count = builder.CreateLoad(types._int, vertices_per_output == 1 ? next_write_vertex : primitive_count);
++    auto counts_type = llvm::ArrayType::get(types._int, invocations);
++    auto counts = new llvm::GlobalVariable(
++        module, counts_type, false, llvm::GlobalValue::InternalLinkage, llvm::Constant::getNullValue(counts_type),
++        "primitive_counts", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
++    );
++    builder.CreateStore(count, builder.CreateGEP(counts_type, counts, {zero_const, lane}));
++    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
++    llvm::Value *before = zero_const, *total = zero_const;
++    for (uint32_t i = 0; i < lanes; i++) {
++      auto n = builder.CreateLoad(types._int, builder.CreateGEP(counts_type, counts, {zero_const, builder.getInt32(i)}));
++      total = builder.CreateAdd(total, n);
++      before = builder.CreateAdd(
++          before, builder.CreateSelect(builder.CreateICmpULT(builder.getInt32(i), lane), n, zero_const)
++      );
++    }
++    auto set_count = llvm::BasicBlock::Create(context, "set_count", function);
++    auto write_header = llvm::BasicBlock::Create(context, "write_header", function);
++    auto write_body = llvm::BasicBlock::Create(context, "write_body", function);
++    auto write_end = llvm::BasicBlock::Create(context, "write_end", function);
++    builder.CreateStore(zero_const, written);
++    builder.CreateCondBr(builder.CreateICmpEQ(lane, zero_const), set_count, write_header);
++    builder.SetInsertPoint(set_count);
++    air.CreateSetMeshPrimitiveCount(total);
++    builder.CreateBr(write_header);
++
++    builder.SetInsertPoint(write_header);
++    auto i = builder.CreateLoad(types._int, written);
++    builder.CreateCondBr(builder.CreateICmpULT(i, count), write_body, write_end);
++
++    builder.SetInsertPoint(write_body);
++    auto primitive = builder.CreateAdd(before, i);
++    auto kept = builder.CreateLoad(types._int, kept_at(kept_vertex, i));
++    auto vertex = builder.CreateAnd(kept, builder.getInt32(0xffff));
++    auto odd = builder.CreateLShr(kept, builder.getInt32(16));
++    auto first_index = builder.CreateMul(primitive, builder.getInt32(vertices_per_output));
++    air.CreateSetMeshIndex(first_index, vertex);
++    if (vertices_per_output == 2)
++      air.CreateSetMeshIndex(builder.CreateAdd(first_index, one_const), builder.CreateAdd(vertex, one_const));
++    if (vertices_per_output == 3) {
++      air.CreateSetMeshIndex(
++          builder.CreateAdd(first_index, one_const), builder.CreateAdd(builder.CreateAdd(vertex, one_const), odd)
++      );
++      air.CreateSetMeshIndex(
++          builder.CreateAdd(first_index, two_const), builder.CreateSub(builder.CreateAdd(vertex, two_const), odd)
++      );
++    }
++    auto carried = [&](MeshPrimitiveSystemValue which) {
++      return builder.CreateLoad(types._int, kept_at(kept_output[(uint32_t)which], i));
++    };
++    if (resource_map.kept_primitive_outputs & (1u << (uint32_t)MeshPrimitiveSystemValue::RenderTargetArrayIndex))
++      air.CreateSetMeshRenderTargetArrayIndex(primitive, carried(MeshPrimitiveSystemValue::RenderTargetArrayIndex));
++    if (resource_map.kept_primitive_outputs & (1u << (uint32_t)MeshPrimitiveSystemValue::ViewportArrayIndex))
++      air.CreateSetMeshViewportArrayIndex(primitive, carried(MeshPrimitiveSystemValue::ViewportArrayIndex));
++    if (resource_map.kept_primitive_outputs & (1u << (uint32_t)MeshPrimitiveSystemValue::PrimitiveID))
++      air.CreateSetMeshPrimitiveID(primitive, carried(MeshPrimitiveSystemValue::PrimitiveID));
++    builder.CreateStore(builder.CreateAdd(i, one_const), written);
++    builder.CreateBr(write_header);
++
++    builder.SetInsertPoint(write_end);
++  } else if (!build_mesh)
+     air.CreateSetMeshPrimitiveCount(builder.getInt32(0));
+   else if (topology == air::MeshOutputTopology::Point)
+     air.CreateSetMeshPrimitiveCount(builder.CreateLoad(types._int, next_write_vertex));
+@@ -646,7 +849,7 @@ convert_tessellation_input_for_geometry_shader(
+   if ((primitive_ids_offset + warp_primitive_count) * 4 > kGeometryPayloadSize)
+     return llvm::make_error<UnsupportedFeature>("domain shader outputs do not fit the geometry shader payload");
+ 
+-  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = kGeometryPayloadSize});
++  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = geometry_payload_size(registers)});
+   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
+   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
+   func_signature.DefineInput(air::InputMeshGridProperties{});
+@@ -763,7 +966,9 @@ convert_tessellation_input_for_geometry_shader(
+         builder.CreateExtractElement(function->getArg(tg_count_idx), (uint32_t)0),
+         builder.CreateConstInBoundsGEP1_32(types._int, payload, 3)
+     );
+-  air.CreateSetMeshProperties(air.getInt3(warp_primitive_count, pGeometryStage->gs_instance_count, 1));
++  SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
++  args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data);
++  air.CreateSetMeshProperties(geometry_mesh_grid(air, pGeometryStage, pso_data, stream_output, warp_primitive_count));
+   builder.CreateBr(return_bb);
+ 
+   builder.SetInsertPoint(return_bb);
+@@ -836,7 +1041,7 @@ convert_dxbc_vertex_for_geometry_shader(
+   if (!binding_map)
+     return llvm::make_error<UnsupportedFeature>(SM50_ERROR_UNBOUND_RESOURCES);
+ 
+-  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
++  uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = geometry_payload_size(max_output_register)});
+   // (warp_size, 1, 1)
+   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
+   // (warp_count, instance_count, 1)
+@@ -1231,7 +1436,7 @@ convert_dxbc_vertex_for_geometry_shader(
+         builder.CreateConstInBoundsGEP1_32(types._int, payload, 3)
+     );
+ 
+-  air.CreateSetMeshProperties(air.getInt3(warp_primitive_count, pGeometryStage->gs_instance_count, 1));
++  air.CreateSetMeshProperties(geometry_mesh_grid(air, pGeometryStage, pso_data, stream_output, warp_primitive_count));
+ 
+   builder.CreateBr(return_);
+ 
+diff --git a/src/airconv/nt/dxbc_io_helper.cpp b/src/airconv/nt/dxbc_io_helper.cpp
+index 20f2393c..f5b598c4 100644
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -713,18 +713,30 @@ IOHelper::FinishGeometryStreamOutput(GeometryStreamOutput &state) {
+ void
+ IOHelper::PopulateMeshOutputRenderTargetArrayIndex(uint32_t from_reg, uint32_t mask, llvm::Value *primitive_id) {
+   auto result = ToDesiredTypeFromIntVec4(LoadFromArrayAt(io.output.ptr_int4, air.getInt(from_reg)), types._int, mask);
++  if (io.keep_primitive_output) {
++    io.kept_primitive_outputs |= 1u << (uint32_t)MeshPrimitiveSystemValue::RenderTargetArrayIndex;
++    return io.keep_primitive_output(MeshPrimitiveSystemValue::RenderTargetArrayIndex, primitive_id, result);
++  }
+   air.CreateSetMeshRenderTargetArrayIndex(primitive_id, result);
+ }
+ 
+ void
+ IOHelper::PopulateMeshOutputViewportArrayIndex(uint32_t from_reg, uint32_t mask, llvm::Value *primitive_id) {
+   auto result = ToDesiredTypeFromIntVec4(LoadFromArrayAt(io.output.ptr_int4, air.getInt(from_reg)), types._int, mask);
++  if (io.keep_primitive_output) {
++    io.kept_primitive_outputs |= 1u << (uint32_t)MeshPrimitiveSystemValue::ViewportArrayIndex;
++    return io.keep_primitive_output(MeshPrimitiveSystemValue::ViewportArrayIndex, primitive_id, result);
++  }
+   air.CreateSetMeshViewportArrayIndex(primitive_id, result);
+ }
+ 
+ void
+ IOHelper::PopulateMeshOutputPrimitiveID(uint32_t from_reg, uint32_t mask, llvm::Value *primitive_id) {
+   auto result = ToDesiredTypeFromIntVec4(LoadFromArrayAt(io.output.ptr_int4, air.getInt(from_reg)), types._int, mask);
++  if (io.keep_primitive_output) {
++    io.kept_primitive_outputs |= 1u << (uint32_t)MeshPrimitiveSystemValue::PrimitiveID;
++    return io.keep_primitive_output(MeshPrimitiveSystemValue::PrimitiveID, primitive_id, result);
++  }
+   air.CreateSetMeshPrimitiveID(primitive_id, result);
+ }
+ 
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 8271fdc0..e205e8fc 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1887,6 +1887,7 @@ public:
+     auto encode = [&, per_warp = vertex_per_warp]() {
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw_indirect>();
+       cmd.type = WMTRenderCommandDXMTGeometryDrawIndirect;
++      cmd.mesh_threads = enc.gs_invocations;
+       cmd.dispatch_args_buffer = dispatch.gpu_buffer;
+       cmd.dispatch_args_offset = dispatch.offset;
+       cmd.vertex_per_warp = per_warp;
+@@ -1945,6 +1946,7 @@ public:
+       auto encode = [&, per_warp = vertex_per_warp]() {
+         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw>();
+         cmd.type = WMTRenderCommandDXMTGeometryDraw;
++        cmd.mesh_threads = enc.gs_invocations;
+         cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+         cmd.instance_count = InstanceCount;
+         cmd.warp_count = warp_count;
+@@ -1994,6 +1996,7 @@ public:
+                      per_warp = vertex_per_warp]() {
+         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw_indexed>();
+         cmd.type = WMTRenderCommandDXMTGeometryDrawIndexed;
++        cmd.mesh_threads = enc.gs_invocations;
+         cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+         cmd.instance_count = InstanceCount;
+         cmd.warp_count = warp_count;
+@@ -2118,6 +2121,7 @@ public:
+                        per_warp = vertex_per_warp]() {
+           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw_indirect>();
+           cmd.type = WMTRenderCommandDXMTGeometryDrawIndirect;
++          cmd.mesh_threads = enc.gs_invocations;
+           cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+           cmd.dispatch_args_offset = dispatch_arg.offset;
+           cmd.vertex_per_warp = per_warp;
+@@ -2168,6 +2172,7 @@ public:
+                        per_warp = vertex_per_warp, ib = index_buffer, ib_offset = IndexBufferOffset + index_sub_offset]() {
+           auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_geometry_draw_indexed_indirect>();
+           cmd.type = WMTRenderCommandDXMTGeometryDrawIndexedIndirect;
++          cmd.mesh_threads = enc.gs_invocations;
+           cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+           cmd.dispatch_args_offset = dispatch_arg.offset;
+           cmd.vertex_per_warp = per_warp;
+@@ -5620,6 +5625,7 @@ public:
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+       enc.so_geometry_count_pso = GraphicsPipeline.StreamOutputCountState;
++      enc.gs_invocations = GraphicsPipeline.GeometryInvocations;
+       enc.currentRenderEncoder()->pso_valid = bool(GraphicsPipeline.PipelineState);
+       if (!GraphicsPipeline.PipelineState)
+         return;
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 366f5da0..380d375c 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -42,6 +42,8 @@ struct MTL_COMPILED_GRAPHICS_PIPELINE {
+   WMT::RenderPipelineState PipelineState;
+   /* Of a geometry pipeline that streams out: the pass that counts */
+   WMT::RenderPipelineState StreamOutputCountState;
++  /* Of a geometry pipeline: the threads of a mesh threadgroup */
++  uint32_t GeometryInvocations = 1;
+ };
+ 
+ struct MTL_COMPILED_COMPUTE_PIPELINE {
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 60897c9c..98bbcffb 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -21,6 +21,7 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
+ #include "log/log.hpp"
++#include <algorithm>
+ 
+ namespace dxmt {
+ 
+@@ -44,19 +45,24 @@ public:
+                                     pDesc->ColorAttachmentFormats[i]))
+                                 << i);
+     }
+-    VertexShader =
+-        pDesc->VertexShader->get_shader(ShaderVariantGeometryVertex{
+-            pDesc->InputLayout, pDesc->GeometryShader,
+-            pDesc->IndexBufferFormat, pDesc->GSStripTopology, pDesc->SOLayout != nullptr});
+-    GeometryShader = pDesc->GeometryShader->get_shader(ShaderVariantGeometry{
+-        pDesc->VertexShader, pDesc->GSStripTopology, (uint64_t)pDesc->SOLayout, SM50_GEOMETRY_STREAM_OUTPUT_WRITE,
+-        pDesc->SOLayout && pDesc->RasterizationEnabled});
++    vertex_variant_ = {pDesc->InputLayout,     pDesc->GeometryShader,        pDesc->IndexBufferFormat,
++                       pDesc->GSStripTopology, pDesc->SOLayout != nullptr, 1};
++    geometry_variant_ = {pDesc->VertexShader,
++                         pDesc->GSStripTopology,
++                         (uint64_t)pDesc->SOLayout,
++                         SM50_GEOMETRY_STREAM_OUTPUT_WRITE,
++                         pDesc->SOLayout && pDesc->RasterizationEnabled,
++                         1};
++    // A geometry shader that streams out keeps to one invocation
++    SetInvocations(
++        pDesc->SOLayout ? 1 : pDesc->GeometryShader->reflection().GeometryShader.InvocationsPerThreadgroup
++    );
+     // The pass that counts what a draw that streams out writes
+     CountGeometryShader = nullptr;
+     if (pDesc->SOLayout)
+       CountGeometryShader = pDesc->GeometryShader->get_shader(ShaderVariantGeometry{
+           pDesc->VertexShader, pDesc->GSStripTopology, (uint64_t)pDesc->SOLayout, SM50_GEOMETRY_STREAM_OUTPUT_COUNT,
+-          false});
++          false, 1});
+ 
+     if (pDesc->PixelShader) {
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+@@ -72,7 +78,7 @@ public:
+ 
+   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+     ready_.wait(false, std::memory_order_acquire);
+-    *pPipeline = {state_mesh_, state_count_};
++    *pPipeline = {state_mesh_, state_count_, invocations_};
+   }
+ 
+   ThreadpoolWork *RunThreadpoolWork() {
+@@ -83,6 +89,8 @@ public:
+     if (!VertexShader->GetShader(&vs)) {
+       return VertexShader;
+     }
++    if (!vs.Function && invocations_ > 1)
++      return RetryAlone("Invalid vertex shader");
+     if (!vs.Function) {
+       ERR("Failed to create mesh PSO, which skips its draws: Invalid vertex shader.");
+       return this;
+@@ -90,6 +98,8 @@ public:
+     if (!GeometryShader->GetShader(&gs)) {
+       return GeometryShader;
+     }
++    if (!gs.Function && invocations_ > 1)
++      return RetryAlone("Invalid geometry shader");
+     if (!gs.Function) {
+       ERR("Failed to create mesh PSO, which skips its draws: Invalid geometry shader.");
+       return this;
+@@ -119,7 +129,12 @@ public:
+ 
+     info.object_function = vs.Function;
+     info.mesh_function = gs.Function;
+-    info.payload_memory_length = 16256;
++    // as large as the functions declare it
++    info.payload_memory_length = 0;
++    // as d3d11_pipeline_ts.cpp has it
++    if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
++      info.payload_memory_length = 16256;
++    info.mesh_threads = invocations_;
+ 
+     info.immutable_object_buffers = (1 << 16)  | (1 << 21) | (1 << 29) | (1 << 30);
+     info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
+@@ -159,6 +174,9 @@ public:
+ 
+     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
++    if (state_mesh_ == nullptr && invocations_ > 1)
++      return RetryAlone(err.description().getUTF8String());
++
+     if (state_mesh_ == nullptr) {
+       ERR("Failed to create mesh PSO, which skips its draws: ", err.description().getUTF8String());
+       return this;
+@@ -191,6 +209,22 @@ public:
+   }
+ 
+ private:
++  void SetInvocations(uint32_t invocations) {
++    invocations_ = std::max(invocations, 1u);
++    vertex_variant_.invocations = invocations_;
++    geometry_variant_.invocations = invocations_;
++    VertexShader = geometry_variant_.vertex_shader_handle->get_shader(vertex_variant_);
++    GeometryShader = vertex_variant_.geometry_shader_handle->get_shader(geometry_variant_);
++  }
++
++  /* Without the pipeline whose geometry shader invocations share a mesh
++     threadgroup, the one that gives each a threadgroup of its own */
++  ThreadpoolWork *RetryAlone(const std::string &reason) {
++    WARN("Geometry shader invocations keep to a mesh threadgroup each, ", invocations_, " in one failed: ", reason);
++    SetInvocations(1);
++    return RunThreadpoolWork();
++  }
++
+   UINT num_rtvs;
+   UINT ps_valid_render_targets;
+   WMTPixelFormat rtv_formats[8];
+@@ -204,6 +238,11 @@ private:
+   UINT SampleCount;
+   uint8_t ShaderDepthBias;
+ 
++  /* the threads of a mesh threadgroup, one for each geometry shader invocation */
++  uint32_t invocations_ = 1;
++  ShaderVariantGeometryVertex vertex_variant_;
++  ShaderVariantGeometry geometry_variant_;
++
+   CompiledShader *VertexShader;
+   CompiledShader *PixelShader;
+   CompiledShader *GeometryShader;
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 3e29e82f..34c009ea 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -418,6 +418,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.geometry_shader_handle->sha1());
+   h.update(variant.index_buffer_format);
+   h.update(variant.strip_topology);
++  h.update(variant.invocations);
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   if (variant.stream_output)
+@@ -447,6 +448,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
+     geometry.next = &ia_layout;
+     geometry.strip_topology = variant.strip_topology;
++    geometry.invocations = variant.invocations;
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+@@ -473,6 +475,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(getGlobalShaderFlag());
+   h.update(variant.vertex_shader_handle->sha1());
+   h.update(variant.strip_topology);
++  h.update(variant.invocations);
+   auto so_layout = (IMTLD3D11StreamOutputLayout *)variant.stream_output_layout_handle;
+   if (so_layout) {
+     h.update(kGeometryStreamOutput);
+@@ -499,6 +502,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
+     geometry.next = so_layout ? (void *)&stream_output : (void *)common;
+     geometry.strip_topology = variant.strip_topology;
++    geometry.invocations = variant.invocations;
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index b7e01fe0..11f0dd9b 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -152,11 +152,14 @@ struct ShaderVariantGeometryVertex {
+   bool strip_topology;
+   /* the geometry shader streams out */
+   bool stream_output;
++  /* SM50_SHADER_PSO_GEOMETRY_SHADER_DATA */
++  uint32_t invocations;
+   bool operator==(const this_type &rhs) const {
+     return input_layout_handle == rhs.input_layout_handle &&
+            geometry_shader_handle == rhs.geometry_shader_handle &&
+            index_buffer_format == rhs.index_buffer_format &&
+-           strip_topology == rhs.strip_topology && stream_output == rhs.stream_output;
++           strip_topology == rhs.strip_topology && stream_output == rhs.stream_output &&
++           invocations == rhs.invocations;
+   }
+ };
+ 
+@@ -169,11 +172,14 @@ struct ShaderVariantGeometry {
+   /* SM50_GEOMETRY_STREAM_OUTPUT_PASS */
+   uint32_t stream_output_pass;
+   bool rasterized;
++  /* SM50_SHADER_PSO_GEOMETRY_SHADER_DATA */
++  uint32_t invocations;
+   bool operator==(const this_type &rhs) const {
+     return vertex_shader_handle == rhs.vertex_shader_handle &&
+            strip_topology == rhs.strip_topology &&
+            stream_output_layout_handle == rhs.stream_output_layout_handle &&
+-           stream_output_pass == rhs.stream_output_pass && rasterized == rhs.rasterized;
++           stream_output_pass == rhs.stream_output_pass && rasterized == rhs.rasterized &&
++           invocations == rhs.invocations;
+   }
+ };
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index ebf50490..9e0fceb1 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1069,7 +1069,7 @@ public:
+         EncodeGeometryStreamOutputDraw({warp_count, InstanceCount, 1}, {vertex_per_warp, 1, 1}, IsStripTopology());
+         return;
+       }
+-      EncodeDrawMesh({warp_count, InstanceCount, 1}, {vertex_per_warp, 1, 1}, {1, 1, 1});
++      EncodeDrawMesh({warp_count, InstanceCount, 1}, {vertex_per_warp, 1, 1}, pso_graphics_->mesh_threadgroup_size);
+       return;
+     }
+ 
+@@ -1174,7 +1174,7 @@ public:
+         EncodeGeometryStreamOutputDraw({warp_count, InstanceCount, 1}, {vertex_per_warp, 1, 1}, IsStripTopology());
+         return;
+       }
+-      EncodeDrawMesh({warp_count, InstanceCount, 1}, {vertex_per_warp, 1, 1}, {1, 1, 1});
++      EncodeDrawMesh({warp_count, InstanceCount, 1}, {vertex_per_warp, 1, 1}, pso_graphics_->mesh_threadgroup_size);
+       return;
+     }
+ 
+@@ -1446,7 +1446,7 @@ public:
+     draw.indirect_args_buffer = capture.MeshArguments.buffer;
+     draw.indirect_args_offset = capture.MeshArguments.offset;
+     draw.object_threadgroup_size = {pso_graphics_->gs_warp_vertices, 1, 1};
+-    draw.mesh_threadgroup_size = {1, 1, 1};
++    draw.mesh_threadgroup_size = pso_graphics_->mesh_threadgroup_size;
+   }
+ 
+   bool
+@@ -4407,7 +4407,7 @@ public:
+       if (pso_graphics_->is_geometry) {
+         auto [vertex_per_warp, _] = get_gs_vertex_count(topology_);
+         cmd_mesh.object_threadgroup_size = {vertex_per_warp, 1, 1};
+-        cmd_mesh.mesh_threadgroup_size = {1, 1, 1};
++        cmd_mesh.mesh_threadgroup_size = pso_graphics_->mesh_threadgroup_size;
+       } else if (pso_graphics_->is_tess) {
+         auto PatchPerGroup = 32 / pso_graphics_->tess_threads_per_patch;
+         auto ThreadsPerPatch = pso_graphics_->tess_threads_per_patch;
+diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
+index 4202c373..9d756be4 100644
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -382,7 +382,7 @@ public:
+                   "   : 0;\n";
+         if (mesh_icb_supported)
+           source << "cmd.draw_mesh_threadgroups(uint3(warp_count, arg.draw.instance_count, 1),"
+-                    "                           uint3(command_data.mesh_arg1, 1, 1), uint3(1, 1, 1));\n";
++                    "                           uint3(command_data.mesh_arg1, 1, 1), uint3(command_data.mesh_threadgroup_size));\n";
+         else
+           source << "mesh_args = uint3(warp_count, arg.draw.instance_count, 1);\n";
+         source << "} else if (is_tessellation) {\n"
+@@ -424,7 +424,7 @@ public:
+                   "   : 0;\n";
+         if (mesh_icb_supported)
+           source << "cmd.draw_mesh_threadgroups(uint3(warp_count, arg.draw_indexed.instance_count, 1), "
+-                    "                           uint3(command_data.mesh_arg1, 1, 1), uint3(1, 1, 1));\n";
++                    "                           uint3(command_data.mesh_arg1, 1, 1), uint3(command_data.mesh_threadgroup_size));\n";
+         else
+           source << "mesh_args = uint3(warp_count, arg.draw_indexed.instance_count, 1);\n";
+         source << "} else if (is_tessellation) {\n"
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b69737c8..5acd2292 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -257,6 +257,8 @@ public:
+   bool is_mesh = 0;
+   bool mesh_has_amplification = 0;
+   WMTSize mesh_object_threadgroup_size = {1, 1, 1};
++  /* also of a geometry pipeline, one thread for each geometry shader
++     invocation */
+   WMTSize mesh_threadgroup_size = {1, 1, 1};
+   uint32_t tess_threads_per_patch;
+   /* Tessellation feeds a geometry shader: a draw captures what the domain
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index c6bde67e..17bf5c26 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1364,6 +1364,20 @@ public:
+ 
+   virtual HRESULT
+   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    HRESULT hr = InitializeGeometry(pDesc, true);
++    if (FAILED(hr) && mesh_threadgroup_size.width > 1) {
++      // Without the pipeline whose geometry shader invocations share a mesh
++      // threadgroup, the one that gives each a threadgroup of its own
++      WARN("Geometry shader invocations keep to a mesh threadgroup each, ", mesh_threadgroup_size.width,
++           " in one failed");
++      hr = InitializeGeometry(pDesc, false);
++    }
++    return hr;
++  }
++
++  HRESULT
++  InitializeGeometry(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, bool share_threadgroup) {
++    mesh_threadgroup_size = {1, 1, 1};
+     if (pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode) {
+       ERR("CreatePipelineState: Geo-Tess not supported");
+       return E_NOTIMPL;
+@@ -1418,6 +1432,9 @@ public:
+     // SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT): the count pass emits
+     // nothing, and the write pass also rasterizes the rasterized stream
+     bool stream_output = pDesc->StreamOutput.NumEntries;
++    // A geometry shader that streams out keeps to one invocation
++    if (share_threadgroup && !stream_output)
++      mesh_threadgroup_size.width = std::max(ref_gs.GeometryShader.InvocationsPerThreadgroup, 1u);
+     SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT_DATA so_data = {};
+     so_data.type = SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT;
+     if (stream_output) {
+@@ -1482,6 +1499,7 @@ public:
+ 
+         SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+         geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
++        geometry.invocations = mesh_threadgroup_size.width;
+         geometry.next = &rootsig;
+ 
+         auto compile_vs = [&](bool strip) -> WMT::Reference<WMT::Function> {
+@@ -1522,6 +1540,7 @@ public:
+ 
+         SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+         geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
++        geometry.invocations = mesh_threadgroup_size.width;
+         so_data.next = &rootsig;
+         geometry.next = stream_output ? (void *)&so_data : (void *)&rootsig;
+ 
+@@ -1623,6 +1642,7 @@ public:
+       info.fragment_function = ps_func.handle;
+       if (!rasterized)
+         info.fragment_function = {};
++      info.mesh_threads = mesh_threadgroup_size.width;
+       info.rasterization_enabled = rasterized;
+ 
+       auto pso = metal.newRenderPipelineState(info, err);
+@@ -1993,6 +2013,20 @@ public:
+ 
+   virtual HRESULT
+   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    HRESULT hr = InitializeGeometry(pDesc, true);
++    if (FAILED(hr) && mesh_threadgroup_size.width > 1) {
++      // Without the pipeline whose geometry shader invocations share a mesh
++      // threadgroup, the one that gives each a threadgroup of its own
++      WARN("Geometry shader invocations keep to a mesh threadgroup each, ", mesh_threadgroup_size.width,
++           " in one failed");
++      hr = InitializeGeometry(pDesc, false);
++    }
++    return hr;
++  }
++
++  HRESULT
++  InitializeGeometry(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, bool share_threadgroup) {
++    mesh_threadgroup_size = {1, 1, 1};
+     if (!pDesc->VS.pShaderBytecode || !pDesc->HS.pShaderBytecode || !pDesc->DS.pShaderBytecode ||
+         !pDesc->GS.pShaderBytecode)
+       return E_INVALIDARG;
+@@ -2059,6 +2093,9 @@ public:
+ 
+     // A geometry shader that streams out runs twice, as without tessellation
+     bool stream_output = pDesc->StreamOutput.NumEntries;
++    // A geometry shader that streams out keeps to one invocation
++    if (share_threadgroup && !stream_output)
++      mesh_threadgroup_size.width = std::max(ref_gs.GeometryShader.InvocationsPerThreadgroup, 1u);
+     SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT_DATA so_data = {};
+     so_data.type = SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT;
+     if (stream_output) {
+@@ -2117,6 +2154,7 @@ public:
+ 
+       SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+       geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
++      geometry.invocations = mesh_threadgroup_size.width;
+       geometry.strip_topology = false;
+       so_data.next = &rootsig;
+       so_data.pass = SM50_GEOMETRY_STREAM_OUTPUT_WRITE;
+@@ -2237,6 +2275,7 @@ public:
+       }
+       info.rasterization_enabled = so_rasterized;
+     }
++    info.mesh_threads = mesh_threadgroup_size.width;
+     info.mesh_function = gs_func.handle;
+     info.fragment_function = ps_func.handle;
+     if (stream_output && !so_rasterized)
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 45648f53..3e83b3a1 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -1126,6 +1126,8 @@ public:
+ 
+   uint32_t tess_num_output_control_point_element;
+   uint32_t tess_threads_per_patch;
++  /* the threads of a mesh threadgroup of the current geometry pipeline */
++  uint32_t gs_invocations = 1;
+ 
+ private:
+   // Declared ahead of the command helpers below, which build their pipelines through this context
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 94215ba0..87b97675 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -1276,6 +1276,7 @@ InitializeMeshRenderPipelineInfo(WMTMeshRenderPipelineInfo &info) {
+   info.num_binary_archives_for_lookup = 0;
+   info.fail_on_binary_archive_miss = false;
+   info.support_indirect_command_buffers = false;
++  info.mesh_threads = 0;
+ }
+ 
+ inline void
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 1cd56089..2ddd6312 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -832,6 +832,14 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+                                                                                                   options:options
+                                                                                                reflection:nil
+                                                                                                     error:&err];
++  if (params->ret_pso &&
++      [(id<MTLRenderPipelineState>)params->ret_pso maxTotalThreadsPerMeshThreadgroup] < info->mesh_threads) {
++    [(id<MTLRenderPipelineState>)params->ret_pso release];
++    params->ret_pso = NULL_OBJECT_HANDLE;
++    err = [NSError errorWithDomain:@"winemetal"
++                              code:0
++                          userInfo:@{NSLocalizedDescriptionKey : @"too few threads in a mesh threadgroup"}];
++  }
+   params->ret_error = (obj_handle_t)[err retain];
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+@@ -1279,7 +1287,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
+           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+-            threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++            threadsPerMeshThreadgroup:MTLSizeMake(body->mesh_threads ? body->mesh_threads : 1, 1, 1)];
+       break;
+     }
+     case WMTRenderCommandDXMTGeometryDrawIndexed: {
+@@ -1290,7 +1298,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
+           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+-            threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++            threadsPerMeshThreadgroup:MTLSizeMake(body->mesh_threads ? body->mesh_threads : 1, 1, 1)];
+       break;
+     }
+     case WMTRenderCommandDXMTGeometryDrawIndirect: {
+@@ -1301,7 +1309,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
+                                  indirectBufferOffset:body->dispatch_args_offset
+                           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+-                            threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++                            threadsPerMeshThreadgroup:MTLSizeMake(body->mesh_threads ? body->mesh_threads : 1, 1, 1)];
+       [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
+                         offset:0
+                        atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+@@ -1319,7 +1327,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
+                                  indirectBufferOffset:body->dispatch_args_offset
+                           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
+-                            threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++                            threadsPerMeshThreadgroup:MTLSizeMake(body->mesh_threads ? body->mesh_threads : 1, 1, 1)];
+       [encoder setObjectBuffer:(id<MTLBuffer>)body->imm_draw_arguments
+                         offset:0
+                        atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+@@ -2437,6 +2445,7 @@ struct SM50_SHADER_PSO_GEOMETRY_SHADER_DATA32 {
+   uint32_t next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+   bool strip_topology;
++  uint32_t invocations;
+ };
+ 
+ struct SM50_SHADER_PSO_TESSELLATOR_DATA32 {
+@@ -2558,6 +2567,7 @@ sm50_compilation_argument32_convert(
+       last_arg->next = NULL;
+       data->type = src->type;
+       data->strip_topology = src->strip_topology;
++      data->invocations = src->invocations;
+       break;
+     }
+     case SM50_SHADER_PSO_TESSELLATOR: {
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index d27e42e1..81905a27 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -861,7 +861,10 @@ struct WMTMeshRenderPipelineInfo {
+   uint8_t num_binary_archives_for_lookup;
+   bool fail_on_binary_archive_miss;
+   bool support_indirect_command_buffers;
+-  uint8_t padding[5];
++  /* the threads its draws give a mesh threadgroup: a pipeline that allows fewer
++     is an error. 0 checks nothing. */
++  uint8_t mesh_threads;
++  uint8_t padding[4];
+ };
+ 
+ WINEMETAL_API obj_handle_t
+@@ -1514,7 +1517,8 @@ struct wmtcmd_render_setstencilref {
+ 
+ struct wmtcmd_render_dxmt_geometry_draw {
+   enum WMTRenderCommandType type;
+-  uint16_t reserved[3];
++  uint16_t mesh_threads; /* 0 is 1 */
++  uint16_t reserved[2];
+   struct WMTMemoryPointer next;
+   uint64_t draw_arguments_offset;
+   uint32_t warp_count;
+@@ -1524,7 +1528,8 @@ struct wmtcmd_render_dxmt_geometry_draw {
+ 
+ struct wmtcmd_render_dxmt_geometry_draw_indexed {
+   enum WMTRenderCommandType type;
+-  uint16_t reserved[3];
++  uint16_t mesh_threads; /* 0 is 1 */
++  uint16_t reserved[2];
+   struct WMTMemoryPointer next;
+   uint64_t draw_arguments_offset;
+   obj_handle_t index_buffer;
+@@ -1536,7 +1541,8 @@ struct wmtcmd_render_dxmt_geometry_draw_indexed {
+ 
+ struct wmtcmd_render_dxmt_geometry_draw_indirect {
+   enum WMTRenderCommandType type;
+-  uint16_t reserved[3];
++  uint16_t mesh_threads; /* 0 is 1 */
++  uint16_t reserved[2];
+   struct WMTMemoryPointer next;
+   obj_handle_t imm_draw_arguments;
+   obj_handle_t indirect_args_buffer;
+@@ -1548,7 +1554,8 @@ struct wmtcmd_render_dxmt_geometry_draw_indirect {
+ 
+ struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect {
+   enum WMTRenderCommandType type;
+-  uint16_t reserved[3];
++  uint16_t mesh_threads; /* 0 is 1 */
++  uint16_t reserved[2];
+   struct WMTMemoryPointer next;
+   obj_handle_t index_buffer;
+   uint64_t index_buffer_offset;

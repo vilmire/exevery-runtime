@@ -1,0 +1,353 @@
+Handle the cuts of indexed strips in geometry shaders.
+
+The index after a cut starts a new strip, whose first triangle is an even one,
+and incomplete primitives take no ID. An object threadgroup now looks for the
+last cut before its first index and, for a shader that reads the primitive ID,
+counts the complete primitives before it.
+
+The last cut is looked for up to 1024 indices back, and primitives are counted
+up to index 4096. A draw beyond that is logged once, and so is an indexed
+triangle strip with adjacency, whose cuts are not handled. Lists, draws without
+indices and strips without a geometry shader do none of this.
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 9bd17e85..4352529c 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 1051
++#define AIRCONV_VERSION 1052
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 3eb46ac0..0d85356e 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1788,6 +1788,8 @@ AIRCONV_API int SM50CompileGeometryPipelineVertex(
+     linkMSAD(*pModule);
+   if (shader_info.use_samplepos)
+     linkSamplePos(*pModule);
++  if (pModule->getFunction("dxmt.strip_state"))
++    linkTessellation(*pModule);
+ 
+   runOptimizationPasses(*pModule);
+ 
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 23a5210c..8b69514c 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -415,6 +415,7 @@ public:
+   microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY gs_output_topology = {};
+   uint32_t gs_max_vertex_output = 0;
+   uint32_t gs_instance_count = 1;
++  bool gs_reads_primitive_id = false;
+   uint32_t ps_has_coverage_output = 0;
+   uint32_t ps_has_depth_output = 0;
+   uint32_t ps_early_fragment_tests = 0;
+diff --git a/src/airconv/dxbc_converter_cfg.cpp b/src/airconv/dxbc_converter_cfg.cpp
+index 2d278c7a..e9ba93e7 100644
+--- a/src/airconv/dxbc_converter_cfg.cpp
++++ b/src/airconv/dxbc_converter_cfg.cpp
+@@ -548,9 +548,12 @@ read_control_flow(
+       }
+       break;
+     }
++    case D3D10_SB_OPCODE_DCL_INPUT:
++      if (Inst.m_Operands[0].m_Type == D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID)
++        sm50_shader->gs_reads_primitive_id = true;
++      [[fallthrough]];
+     case D3D10_SB_OPCODE_DCL_INPUT_SIV:
+     case D3D10_SB_OPCODE_DCL_INPUT_SGV:
+-    case D3D10_SB_OPCODE_DCL_INPUT:
+     case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
+     case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV:
+     case D3D10_SB_OPCODE_DCL_INPUT_PS:
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 0cfac58a..5dd02f4c 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -115,6 +115,24 @@ geometry_payload_size(uint32_t vertex_registers) {
+   return std::min(16 + 32 * vertex_registers * 16 + 32 * 4, kGeometryPayloadSize);
+ }
+ 
++/* Where the object function of a strip without adjacency passes what cuts do to
++   it, in the same place as the primitive IDs above: the primitive ID of the
++   first primitive of the warp, and a bit for each odd one. 0 without room. */
++static uint32_t
++strip_state_offset(D3D10_SB_PRIMITIVE primitive, bool strip, uint32_t vertex_registers) {
++  uint32_t offset = 4 + 32 * vertex_registers * 4;
++  if (!strip || (offset + 2) * 4 > kGeometryPayloadSize)
++    return 0;
++  switch (primitive) {
++  case D3D10_SB_PRIMITIVE_LINE:
++  case D3D10_SB_PRIMITIVE_TRIANGLE:
++  case D3D10_SB_PRIMITIVE_LINE_ADJ:
++    return offset;
++  default:
++    return 0;
++  }
++}
++
+ /* A mesh threadgroup has room for 256 vertices, which a mesh addresses with
+    bytes, and Metal takes no mesh of more than 32 KB ("Total mesh size (65536)
+    exceeds the maximum mesh size allowed (32768)" for 256 vertices of 16
+@@ -537,6 +555,18 @@ convert_dxbc_geometry_shader(
+       builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+ 
+   resource_map.patch_id = builder.CreateAdd(builder.CreateMul(warp_id, builder.getInt32(warp_primitive_count)), primitive_id_in_warp);
++  uint32_t strip_state =
++      strip_state_offset(pShaderInternal->gs_input_primitive, is_strip, pVertexStage->max_output_register);
++  if (strip_state) {
++    // the primitives before it that are complete
++    auto before = builder.CreateAnd(
++        valid_primitive_mask, builder.CreateSub(builder.CreateShl(one_const, primitive_id_in_warp), one_const)
++    );
++    resource_map.patch_id = builder.CreateAdd(
++        builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, strip_state)),
++        air.CreateIntUnOp(llvm::air::AIRBuilder::popcount, before)
++    );
++  }
+   if (tessellation_input) {
+     // the primitive ID of the patch the primitive was tessellated from
+     resource_map.patch_id = builder.CreateLoad(
+@@ -634,10 +664,15 @@ convert_dxbc_geometry_shader(
+       primitive 1: {1, 3, 2}
+       ...
+       primitive n: {n, n + 1 + (n & 1), n + 2 - (n & 1)}
+-
+-      I know primitive restart can be broken! just assume the 1st triangle of the thunk is at correct winding
++      where n counts from the start of the strip
+       */
+-      auto odd_bit = builder.CreateAnd(leading_vertex_index, builder.getInt32(1));
++      auto odd_bit = leading_vertex_index;
++      if (strip_state)
++        odd_bit = builder.CreateLShr(
++            builder.CreateLoad(types._int, builder.CreateConstInBoundsGEP1_32(types._int, payload, strip_state + 1)),
++            leading_vertex_index
++        );
++      odd_bit = builder.CreateAnd(odd_bit, builder.getInt32(1));
+       load_vertex(leading_vertex_index, 0);
+       load_vertex(builder.CreateAdd(builder.CreateAdd(leading_vertex_index, builder.getInt32(1)), odd_bit), 1);
+       load_vertex(builder.CreateSub(builder.CreateAdd(leading_vertex_index, builder.getInt32(2)), odd_bit), 2);
+@@ -1227,6 +1262,42 @@ convert_dxbc_vertex_for_geometry_shader(
+     );
+   }
+ 
++  uint32_t strip_state = strip_state_offset(pGeometryStage->gs_input_primitive, is_strip, max_output_register);
++  llvm::Value *strip_state_before = nullptr;
++  if (strip_state) {
++    auto indices_type = types._short->getPointerTo((uint32_t)air::AddressSpace::device);
++    llvm::Value *indices = llvm::ConstantPointerNull::get(indices_type);
++    llvm::Value *indexed = builder.getInt1(is_indexed_draw), *wide = builder.getInt1(false);
++    if (is_indexed_draw) {
++      auto start_index = builder.CreateExtractValue(draw_arguments, 2);
++      if (is_dyanmic_ib) {
++        auto index_format = builder.CreateExtractValue(draw_arguments, 5);
++        wide = builder.CreateICmpEQ(index_format, builder.getInt32(42));
++        indexed = builder.CreateOr(wide, builder.CreateICmpEQ(index_format, builder.getInt32(57)));
++        indices = builder.CreateExtractValue(draw_arguments, 6);
++      } else {
++        wide = builder.getInt1(ia_layout->index_buffer_format != 1);
++        indices = function->getArg(index_buffer_idx);
++      }
++      indices = builder.CreateGEP(
++          types._short, builder.CreatePointerCast(indices, indices_type),
++          {builder.CreateShl(start_index, builder.CreateZExt(wide, types._int))}
++      );
++    }
++    auto fn = module.getOrInsertFunction(
++        "dxmt.strip_state",
++        llvm::FunctionType::get(
++            llvm::FixedVectorType::get(types._int, 2),
++            {indices_type, types._bool, types._bool, types._int, types._int, types._int, types._bool, types._int}, false
++        )
++    );
++    strip_state_before = builder.CreateCall(
++        fn, {indices, indexed, wide, builder.CreateMul(warp_id, builder.getInt32(warp_vertex_count)), vertex_count,
++             builder.getInt32(vertex_per_primitive), builder.getInt1(pGeometryStage->gs_reads_primitive_id),
++             warp_vertex_id}
++    );
++  }
++
+   // explicit initialization
+   air.CreateAtomicRMW(llvm::AtomicRMWInst::BinOp::And, valid_vertex_mask, builder.getInt32(0));
+ 
+@@ -1448,6 +1519,20 @@ convert_dxbc_vertex_for_geometry_shader(
+ 
+   builder.CreateStore(warp_id, builder.CreateConstInBoundsGEP1_32(types._int, payload, 2));
+ 
++  if (strip_state) {
++    auto fn = module.getOrInsertFunction(
++        "dxmt.strip_odd_primitives", llvm::FunctionType::get(types._int, {types._int, types._int}, false)
++    );
++    builder.CreateStore(
++        builder.CreateExtractElement(strip_state_before, (uint32_t)0),
++        builder.CreateConstInBoundsGEP1_32(types._int, payload, strip_state)
++    );
++    builder.CreateStore(
++        builder.CreateCall(fn, {builder.CreateExtractElement(strip_state_before, 1), valid_vertex_result}),
++        builder.CreateConstInBoundsGEP1_32(types._int, payload, strip_state + 1)
++    );
++  }
++
+   if (tg_count_idx != ~0u)
+     builder.CreateStore(
+         builder.CreateExtractElement(function->getArg(tg_count_idx), (uint32_t)0),
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index ddd2f835..00836070 100644
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -1338,6 +1338,7 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+       shader->gs_input_primitive = (microsoft::D3D10_SB_PRIMITIVE)property.gs_state.input_primitive;
+       shader->gs_output_topology = (microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY)property.gs_state.output_topology;
+       shader->gs_instance_count = property.gs_state.instance_count;
++      shader->gs_reads_primitive_id = true; // it may
+       shader->gs_max_vertex_output = property.gs_state.max_vertex_count;
+       break;
+     }
+diff --git a/src/airconv/shaders/air_tessellation.metal b/src/airconv/shaders/air_tessellation.metal
+index 9802189b..a4336f72 100644
+--- a/src/airconv/shaders/air_tessellation.metal
++++ b/src/airconv/shaders/air_tessellation.metal
+@@ -1046,3 +1046,69 @@ DOMAIN_CAPTURE(triangle, 3, 0)
+ DOMAIN_CAPTURE(triangle_ccw, 3, 3)
+ DOMAIN_CAPTURE(line, 2, 0)
+ DOMAIN_CAPTURE(point, 1, 0)
++
++/*
++ * Not of tessellation: the strips of an indexed draw through a geometry shader, whose object
++ * threadgroup of 32 threads (a SIMD group) takes the primitives that start at
++ * the indices from `first` on. D3D11.3 Spec 8.12: the index after a cut starts
++ * a new strip, and with it the winding; 8.6.2: the primitive ID goes on.
++ */
++
++/* From so far into the draw on, primitive IDs do not take the cuts before it
++   into account: every threadgroup reads all indices before its first */
++constant uint kStripPrimitiveIdReach = 4096;
++/* A strip without a cut for so long is taken for one that starts with the draw.
++   With 4096 a long one took four times as long to draw as without looking. */
++constant uint kStripLength = 1024;
++
++bool
++is_cut(const device ushort *indices, bool wide, uint at) {
++  return wide ? reinterpret_cast<const device uint *>(indices)[at] == ~0u : indices[at] == 0xffff;
++}
++
++/* The primitives of the draw that start before `first`, and the parity of the
++   distance to the start of the strip around it. No index buffer: no cuts. */
++uint2 strip_state(const device ushort *indices, bool indexed, bool wide, uint first, uint count, uint vertices,
++                  bool primitive_id, uint thread_id) asm("dxmt.strip_state");
++uint2
++strip_state(const device ushort *indices, bool indexed, bool wide, uint first, uint count, uint vertices,
++            bool primitive_id, uint thread_id) {
++  // the threads read a part each: they have to be one SIMD group, as they are on every GPU so far
++  if (!indexed || simd_sum(1u) != 32)
++    return {first, first & 1};
++  uint begin = 0;
++  uint reach = min(first, kStripLength);
++  for (uint read = 0; read < reach && !begin; read += 256) {
++    uint after = 0;
++    for (uint back = read + thread_id; back < min(first, read + 256); back += 32)
++      after = max(after, is_cut(indices, wide, first - 1 - back) ? first - back : 0);
++    begin = simd_max(after);
++  }
++  uint before = first;
++  if (primitive_id && first <= kStripPrimitiveIdReach) {
++    // a primitive is one with its last vertex, the first of which is in the part of this thread
++    uint part = (first + 31) / 32;
++    uint at = min(first, thread_id * part), end = min(first, at + part);
++    end = at < end ? min(end + vertices - 1, count) : at;
++    uint run = 0, found = 0;
++    for (; at < end; at++) {
++      run = is_cut(indices, wide, at) ? 0 : run + 1;
++      found += run >= vertices;
++    }
++    before = simd_sum(found);
++  }
++  return {before, (first - begin) & 1};
++}
++
++/* A bit for each primitive of the threadgroup, set for the odd ones of a strip,
++   from the vertices that are no cuts */
++uint strip_odd_primitives(uint odd, uint valid_vertices) asm("dxmt.strip_odd_primitives");
++uint
++strip_odd_primitives(uint odd, uint valid_vertices) {
++  uint result = 0;
++  for (uint i = 0; i < 32; i++) {
++    result |= odd << i;
++    odd = valid_vertices >> i & 1 ? odd ^ 1 : 0;
++  }
++  return result;
++}
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index d0ae5a81..2c94bbc6 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -228,6 +228,21 @@ inline bool is_strip_topology(D3D11_PRIMITIVE_TOPOLOGY topo) {
+   return false;
+ }
+ 
++/* Of an indexed strip through a geometry shader: tells what of its cuts
++   airconv/shaders/air_tessellation.metal leaves out, if it has any */
++inline void
++log_strip_cuts(D3D11_PRIMITIVE_TOPOLOGY topology, uint32_t index_count) {
++  if (topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ||
++      topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ) {
++    if (index_count > 1024) {
++      ERR_ONCE("Geometry shader: indexed strip draw of ", index_count, ", if it has cuts: its winding is wrong past "
++               "1024 vertices without one, and its primitive IDs past index 4096");
++    }
++  } else if (topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ) {
++    ERR_ONCE("Geometry shader: cuts of an indexed triangle strip with adjacency are not handled");
++  }
++}
++
+ inline std::pair<uint32_t, uint32_t>
+ get_gs_vertex_count(D3D11_PRIMITIVE_TOPOLOGY primitive) {
+   switch (primitive) {
+@@ -2008,6 +2023,7 @@ public:
+ 
+       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
+       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
++      log_strip_cuts(topo, IndexCountPerInstance);
+       uint32_t warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
+       uint64_t threadgroups = uint64_t(warp_count) * InstanceCount;
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index cd774257..2f3eca02 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -130,6 +130,21 @@ to_metal_primitive_type(D3D12_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType &primiti
+   return true;
+ }
+ 
++/* Of an indexed strip through a geometry shader: tells what of its cuts
++   airconv/shaders/air_tessellation.metal leaves out, if it has any */
++inline void
++log_strip_cuts(D3D12_PRIMITIVE_TOPOLOGY topology, uint32_t index_count) {
++  if (topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ||
++      topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ) {
++    if (index_count > 1024) {
++      ERR_ONCE("Geometry shader: indexed strip draw of ", index_count, ", if it has cuts: its winding is wrong past "
++               "1024 vertices without one, and its primitive IDs past index 4096");
++    }
++  } else if (topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ) {
++    ERR_ONCE("Geometry shader: cuts of an indexed triangle strip with adjacency are not handled");
++  }
++}
++
+ inline std::pair<uint32_t, uint32_t>
+ get_gs_vertex_count(D3D12_PRIMITIVE_TOPOLOGY primitive) {
+   switch (primitive) {
+@@ -1162,6 +1177,7 @@ public:
+       draw_argument->IndexBuffer = index_buffer_address;
+ 
+       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topology_);
++      log_strip_cuts(topology_, IndexCountPerInstance);
+       auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
+ 
+       auto &cmd_update_draw_args = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();

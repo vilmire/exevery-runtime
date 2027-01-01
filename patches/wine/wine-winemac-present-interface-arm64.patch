@@ -1,0 +1,920 @@
+win32u, winemac.drv: Present OpenGL and GDI through winemetal.so.
+
+winemetal.so offers renderers other than DXMT what it does around a present
+(exevery_present.h, the same file as src/present/exevery_present.h): scaling
+with MetalFX, bilinear or nearest, the performance line, live settings, frame
+generation, the frame rate limit and captures.
+
+OpenGL: EGL gets the interface's stand-in in place of the window's Metal layer.
+It has the size the program draws at, so win32u copies the picture as it is
+(opengl_drawable.scales) and leaves enlarging it and the frame rate limit to the
+interface. With modeset emulation win32u's own surface is a raw one too, so
+win32u says which surface it copies to (opengl_drawable.framebuffer).
+
+GDI, and DirectDraw where it draws with GDI: a program in a display mode of its
+own has a window that fills the screen, which win32u enlarges on the CPU. Before
+that it now offers the unscaled contents to the driver
+(window_surface_funcs.show_unscaled), which hands them over in an IOSurface.
+Only an opaque, unshaped window without a client view that keeps drawing
+qualifies. At native size the window must repaint much of its area repeatedly.
+A separate queue shows the newest picture. Only a frame rate limit makes
+the program wait.
+
+Active only where the host app set DXMT_OVERLAY or DXMT_FRAME_GENERATION.
+EXEVERY_PRESENT_LAYER=0 turns it off. Needs
+dxmt-present-stand-in-layer-arm64.patch and kk-present-stand-in.patch; without
+them nothing changes.
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -150,6 +150,7 @@
+     struct window_surface *target_surface;
+     struct ratio dpi_from;
+     struct ratio dpi_to;
++    BOOL shown_unscaled;  /* the driver showed the last contents, the target surface has older ones */
+ };
+ 
+ static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
+@@ -172,6 +173,19 @@
+     struct scaled_surface *surface = get_scaled_surface( window_surface );
+     RECT src = *dirty, dst;
+     HDC hdc_dst, hdc_src;
++
++    /* Exevery: the driver can enlarge a full-screen picture itself, with the user's settings. */
++    if (surface->target_surface->funcs->show_unscaled)
++    {
++        BOOL shown = FALSE;
++
++        if (!shape_changed && !shape_bits && !window_surface->alpha_mask && surface->dpi_from.num && surface->dpi_to.den)
++            shown = surface->target_surface->funcs->show_unscaled( surface->target_surface, rect, color_info, color_bits,
++                                                                   (UINT64)surface->dpi_from.num * surface->dpi_to.den,
++                                                                   (UINT64)surface->dpi_to.num * surface->dpi_from.den );
++        if (!shown && surface->shown_unscaled) SetRect( &src, 0, 0, rect->right - rect->left, rect->bottom - rect->top );
++        if ((surface->shown_unscaled = shown)) return TRUE;
++    }
+ 
+     src.left &= ~7;
+     src.top &= ~7;
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -1019,7 +1019,7 @@
+ {
+     const struct opengl_funcs *funcs = &display_funcs;
+     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
+-    SIZE src = drawable->virtual_size, dst = drawable->monitor_size;
++    SIZE src = drawable->virtual_size, dst = surface->target->scales ? src : drawable->monitor_size;
+     BOOL compat = surface->root_context == root_compat;
+     GLenum filter = get_picture_scaling() == PICTURE_SMOOTH ? GL_LINEAR : GL_NEAREST;
+     float ramp_data[GAMMA_RAMP_SIZE * 4];
+@@ -1240,7 +1240,8 @@
+     {
+         make_thread_context_current( surface->root_context, surface->target );
+         blit_framebuffer_surface( drawable );
+-        limit_frame_rate( surface );
++        /* a drawable that scales has the limit as well */
++        if (!surface->target->scales) limit_frame_rate( surface );
+         opengl_drawable_swap( surface->target );
+     }
+ 
+@@ -1262,7 +1263,13 @@
+     struct framebuffer_surface *surface;
+ 
+     if (!(surface = opengl_drawable_create( &framebuffer_surface_funcs, format, client, size ))) return NULL;
+-    if ((surface->target = target)) opengl_drawable_add_ref( surface->target );
++    if ((surface->target = target))
++    {
++        opengl_drawable_add_ref( target );
++        target->framebuffer = TRUE;
++        /* before anything is drawn into it, for a target that scales */
++        if (target->scales) target->funcs->flush( target, GL_FLUSH_UPDATED );
++    }
+ 
+     opengl_drawable_map_buffer( &surface->base, GL_FRONT_LEFT, GL_COLOR_ATTACHMENT0 );
+     opengl_drawable_map_buffer( &surface->base, GL_FRONT, GL_COLOR_ATTACHMENT0 ); /* only front left */
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -26,6 +26,9 @@
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
+ 
++#import <IOSurface/IOSurfaceObjC.h>
++
++#include "exevery_present.h"
+ #import "cocoa_window.h"
+ #import "cocoa_v1.h"
+ 
+@@ -4616,8 +4619,248 @@
+     });
+ 
+     return layer;
++}
++
++/* Exevery: a window's GDI picture, shown through the present interface
++ * (exevery_present.h, submit) in a Metal layer above the view's own contents
++ * and below its client views. A program that draws with GDI does not wait for
++ * the display, so a queue of its own hands the pictures over: the newest one,
++ * and always the last. Only with a frame rate limit the program waits. */
++#define PICTURE_SLOTS 4     /* three with the GPU, one to write */
++
++@interface WinePicture : NSObject
++{
++@public
++    WineWindow *window;
++    const struct exevery_present_api *api;
++    CAMetalLayer *layer;
++    dispatch_queue_t queue;
++    dispatch_semaphore_t gpu;       /* pictures the GPU may still get */
++    /* set by the window's flush, read by the queue */
++    IOSurface *surfaces[PICTURE_SLOTS];
++    CGRect rects[PICTURE_SLOTS];
++    unsigned int flags;
++    /* under @synchronized(self) */
++    BOOL busy[PICTURE_SLOTS];
++    int pending;                    /* slot of a picture not yet handed over, or -1 */
++    BOOL scheduled, failed;
++    /* the queue's */
++    CGRect frame;
++    BOOL inserted;
+ }
++@end
+ 
++@implementation WinePicture
++
++    - (void) dealloc
++    {
++        for (int i = 0; i < PICTURE_SLOTS; i++) [surfaces[i] release];
++        [layer release];
++        dispatch_release(gpu);
++        dispatch_release(queue);
++        [super dealloc];
++    }
++
++@end
++
++struct picture_use
++{
++    WinePicture *picture;
++    int slot;
++};
++
++static void picture_done(void *context)
++{
++    struct picture_use *use = context;
++
++    @synchronized(use->picture) { use->picture->busy[use->slot] = NO; }
++    dispatch_semaphore_signal(use->picture->gpu);
++    [use->picture release];
++    free(use);
++}
++
++WinePicture *macdrv_picture_create(WineWindow *window, const struct exevery_present_api *api)
++{
++@autoreleasepool
++{
++    WinePicture *picture = [[WinePicture alloc] init];
++
++    picture->window = [window retain];
++    picture->api = api;
++    picture->pending = -1;
++    picture->gpu = dispatch_semaphore_create(PICTURE_SLOTS - 1);
++    picture->queue = dispatch_queue_create("exevery.gdi-picture", dispatch_queue_attr_make_with_qos_class(
++                                               DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
++    /* On the main thread: a Windows thread has no run loop to commit the
++     * implicit transaction these would open there, and the layer would never
++     * show anything. */
++    OnMainThread(^{
++        CAMetalLayer *layer = [[CAMetalLayer alloc] init];
++        CGColorSpaceRef colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++
++        layer.device = [MTLCreateSystemDefaultDevice() autorelease];
++        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
++        layer.colorspace = colorspace;
++        CGColorSpaceRelease(colorspace);
++        layer.opaque = YES;
++        layer.anchorPoint = CGPointZero;
++        layer.zPosition = -0.5;
++        layer.contentsScale = retina_on ? 2.0 : 1.0;
++        macdrv_hide_metal_hud(layer);
++        picture->layer = layer;
++    });
++    api->attach(picture->layer, "GDI");
++    return picture;
++}
++}
++
++/* On the picture's queue: the newest picture goes to the display. */
++static void picture_hand_over(WinePicture *picture)
++{
++@autoreleasepool
++{
++    struct exevery_present_frame frame = {.size = sizeof(frame)};
++    CAMetalLayer *layer = picture->layer;
++    struct picture_use *use;
++    int slot;
++    CGRect rect;
++
++    BOOL ready = !dispatch_semaphore_wait(picture->gpu, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
++    @synchronized(picture)
++    {
++        slot = picture->pending;
++        picture->pending = -1;
++        picture->scheduled = NO;
++        if (slot >= 0 && !ready)
++        {
++            picture->busy[slot] = NO;
++            picture->failed = YES;
++        }
++    }
++    if (slot < 0 && ready) dispatch_semaphore_signal(picture->gpu);
++    if (slot < 0 || !ready) return;
++
++    rect = picture->rects[slot];
++    if (!CGRectEqualToRect(rect, picture->frame))
++    {
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        layer.drawableSize = rect.size;
++        [CATransaction commit];
++    }
++
++    frame.flags = picture->flags;
++    frame.source_width = picture->surfaces[slot].width;
++    frame.source_height = picture->surfaces[slot].height;
++    frame.output_width = rect.size.width;
++    frame.output_height = rect.size.height;
++    use = malloc(sizeof(*use));
++    use->picture = [picture retain];
++    use->slot = slot;
++    if (!picture->api->submit(layer, EXEVERY_SOURCE_IOSURFACE, picture->surfaces[slot], &frame, picture_done, use))
++    {
++        picture_done(use);
++        @synchronized(picture) { picture->failed = YES; }
++        return;
++    }
++
++    if (!picture->inserted || !CGRectEqualToRect(rect, picture->frame))
++    {
++        picture->inserted = YES;
++        picture->frame = rect;
++        OnMainThreadAsync(^{
++            CALayer *parent = [[picture->window contentView] layer];
++            CGRect place = cgrect_mac_from_win(rect);
++
++            if (!parent) return;    /* destroyed since */
++            if (!parent.geometryFlipped)
++                place.origin.y = NSHeight(parent.bounds) - place.origin.y - place.size.height;
++            [CATransaction begin];
++            [CATransaction setDisableActions:YES];
++            layer.frame = place;
++            if (layer.superlayer != parent) [parent addSublayer:layer];
++            [CATransaction commit];
++        });
++    }
++}
++}
++
++/* Shows the picture at rect of the window, in Windows pixels. False when the
++ * last one could not be shown. */
++bool macdrv_picture_show(WinePicture *picture, const void *bits, int stride, int width, int height,
++                         CGRect rect, unsigned int flags)
++{
++@autoreleasepool
++{
++    static int limited = -1;
++    IOSurface *surface;
++    BOOL schedule;
++    int slot;
++
++    if (width <= 0 || height <= 0 || rect.size.width < 1 || rect.size.height < 1) return false;
++    if (limited == -1)
++    {
++        const char *value = getenv("EXEVERY_MAX_FRAME_RATE");
++        limited = value && atoi(value) > 0;
++    }
++
++    @synchronized(picture)
++    {
++        if (picture->failed) return false;
++        slot = picture->pending;    /* a newer one takes its place */
++        picture->pending = -1;
++        for (int i = 0; i < PICTURE_SLOTS && slot < 0; i++)
++            if (!picture->busy[i]) slot = i;
++        if (slot < 0) return false;
++        picture->busy[slot] = YES;
++    }
++
++    surface = picture->surfaces[slot];
++    if (!surface || surface.width != width || surface.height != height)
++    {
++        /* The keys' values are spelled out as the driver links no IOSurface framework. */
++        [surface release];
++        surface = [[NSClassFromString(@"IOSurface") alloc] initWithProperties:@{
++            @"IOSurfaceWidth" : @(width), @"IOSurfaceHeight" : @(height),
++            @"IOSurfaceBytesPerElement" : @4, @"IOSurfacePixelFormat" : @((uint32_t)'BGRA') }];
++        picture->surfaces[slot] = surface;
++    }
++    if (!surface || [surface lockWithOptions:0 seed:NULL])
++    {
++        @synchronized(picture) { picture->busy[slot] = NO; }
++        return false;
++    }
++    for (int y = 0; y < height; y++)
++        memcpy((char *)surface.baseAddress + y * surface.bytesPerRow, (const char *)bits + (size_t)y * stride, width * 4);
++    [surface unlockWithOptions:0 seed:NULL];
++    picture->rects[slot] = rect;
++
++    @synchronized(picture)
++    {
++        picture->flags = flags;
++        picture->pending = slot;
++        schedule = !picture->scheduled;
++        picture->scheduled = YES;
++    }
++    if (schedule) dispatch_async(picture->queue, ^{ picture_hand_over(picture); });
++    if (limited) dispatch_sync(picture->queue, ^{});
++    return true;
++}
++}
++
++void macdrv_picture_destroy(WinePicture *picture)
++{
++    OnMainThreadAsync(^{
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [picture->layer removeFromSuperlayer];
++        [CATransaction commit];
++        [picture->window release];  /* here, as the GPU may let go of the picture last */
++        picture->window = nil;
++        [picture release];
++    });
++}
++
+ __attribute__((visibility("hidden"))) WineContentView *macdrv_view_get_metal_view_superview(WineMetalView *view)
+ {
+     __block WineContentView *superview = nil;
+--- a/dlls/winemac.drv/egl.c
++++ b/dlls/winemac.drv/egl.c
+@@ -27,10 +27,12 @@
+ #include <dlfcn.h>
+ #include <limits.h>
+ #include <stdio.h>
++#include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ #include "macdrv.h"
++#include "exevery_present.h"
+ #include "wine/debug.h"
+ #include "wine/opengl_driver.h"
+ 
+@@ -44,6 +46,7 @@
+ {
+     struct opengl_drawable base;
+     int applied_interval;   /* swap interval last set on the EGL surface, -1 before the first swap */
++    void *stand_in;         /* the present interface's layer, which EGL has for the window's, or NULL */
+     BOOL scaled;            /* DPI virtualized when created, so win32u renders it at its virtual size */
+ };
+ 
+@@ -73,26 +76,71 @@
+                                   base->virtual_size.cy != base->monitor_size.cy);
+ }
+ 
+-/* Exevery: the performance line. Mesa shows every drawable to winemetal.so before it presents
+- * it, but only finds the library in a process that has loaded it, which a game without
+- * Direct3D 11 does not do on its own. The app sets DXMT_OVERLAY for games, hidden included, and
+- * empties it for launchers. The real path is the one Wine opens the library by for Direct3D, so
+- * a program that uses both has one copy. */
+-static void load_stats_overlay(void)
++/* Exevery: the present interface (exevery_present.h) of winemetal.so, which scales a game's
++ * picture with the user's settings and draws the performance line, or NULL. The app sets
++ * DXMT_OVERLAY for games, hidden included, and empties it for launchers. The real path is the
++ * one Wine opens the library by for Direct3D, so a program that uses both has one copy. Mesa
++ * finds the line's older entry in it by name, hence RTLD_GLOBAL.
++ * EXEVERY_PRESENT_LAYER=0 leaves all of it to win32u, for comparisons. */
++static const struct exevery_present_api *present_api;
++
++static void load_present_api(void)
+ {
+-    const char *value = getenv("DXMT_OVERLAY");
++    const char *overlay = getenv("DXMT_OVERLAY"), *generation = getenv("DXMT_FRAME_GENERATION");
++    const char *off = getenv("EXEVERY_PRESENT_LAYER");
+     char path[PATH_MAX], real[PATH_MAX], *name;
++    const struct exevery_present_api *api;
++    exevery_present_api_v1_fn get;
+     Dl_info info;
++    void *handle;
+ 
+-    if (!value || !*value) return;
++    if ((!overlay || !*overlay) && (!generation || !*generation)) return;
+     if (!dladdr(&egl_display, &info) || !info.dli_fname || !realpath(info.dli_fname, path)) return;
+     if (!(name = strrchr(path, '/')) || name + sizeof("/winemetal.so") > path + sizeof(path)) return;
+     strcpy(name, "/winemetal.so");
+     if (!realpath(path, real)) return;
+-    if (!dlopen(real, RTLD_NOW | RTLD_GLOBAL)) WARN("no stats overlay: %s\n", dlerror());
+-    else TRACE("stats overlay from %s\n", debugstr_a(real));
++    if (!(handle = dlopen(real, RTLD_NOW | RTLD_GLOBAL)))
++    {
++        WARN("no present interface: %s\n", dlerror());
++        return;
++    }
++    if (off && !strcmp(off, "0")) return;
++    if (!(get = dlsym(handle, "exevery_present_api_v1")) || !(api = get())) return;
++    if (api->size < offsetof(struct exevery_present_api, layer_set_source) + sizeof(api->layer_set_source)) return;
++    TRACE("present interface from %s\n", debugstr_a(real));
++    present_api = api;
+ }
+ 
++const struct exevery_present_api *macdrv_present_api(void)
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once(&once, load_present_api);
++    return present_api;
++}
++
++/* The user's scaling choice as win32u reads it, get_picture_scaling() there. */
++unsigned int macdrv_present_flags(void)
++{
++    static int flags = -1;
++
++    if (flags == -1)
++    {
++        const char *value = getenv("EXEVERY_PICTURE_SCALING");
++        flags = value && (!strcmp(value, "sharp") || !strcmp(value, "integer")) ? EXEVERY_FRAME_NEAREST : 0;
++    }
++    return flags;
++}
++
++/* What is drawn into the EGL surface: win32u's framebuffer of the window's virtual size (the
++ * client surface is a raw one then as well), or what the program draws itself, which has the
++ * physical size where the client surface is raw. */
++static void update_stand_in(struct macdrv_egl_drawable *gl)
++{
++    const SIZE *size = gl->base.client->raw && !gl->base.framebuffer ? &gl->base.monitor_size : &gl->base.virtual_size;
++
++    if (gl->stand_in) present_api->layer_set_source(gl->stand_in, size->cx, size->cy, macdrv_present_flags());
++}
++
+ static void check_drawable_size(struct opengl_drawable *base)
+ {
+     struct macdrv_egl_drawable *gl = impl_from_opengl_drawable(base);
+@@ -103,7 +151,7 @@
+        drawable is created into a framebuffer of its virtual size and scales that to
+        the surface (scale_virtualized_windows); a window whose scale only changes later
+        keeps rendering at its physical size. */
+-    if (gl->scaled || !is_drawable_virtualized(base)) return;
++    if (gl->scaled || gl->stand_in || !is_drawable_virtualized(base)) return;
+     if (!once++)
+         FIXME("DPI scale changed after the surface was created, %s renders at %dx%d instead of %dx%d\n",
+               debugstr_opengl_drawable(base), (int)base->monitor_size.cx, (int)base->monitor_size.cy,
+@@ -115,17 +163,23 @@
+     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+     EGLConfig config = egl->configs[(format - 1) % egl->config_count];
+     EGLint attribs[5], *attrib = attribs, *srgb = NULL, err = EGL_SUCCESS;
+-    static pthread_once_t overlay_once = PTHREAD_ONCE_INIT;
++    const struct exevery_present_api *api;
+     struct macdrv_egl_drawable *gl;
+     CAMetalLayer *layer;
+ 
+     TRACE("client %s, format %d\n", debugstr_client_surface(client), format);
+ 
+     if (!macdrv_client_surface_acquire_metal_swapchain(surface)) return FALSE;
+-    pthread_once(&overlay_once, load_stats_overlay);
+     if (!(gl = opengl_drawable_create(&macdrv_egl_drawable_funcs, format, client, NULL))) return FALSE;
+     gl->applied_interval = -1;
+     gl->scaled = is_drawable_virtualized(&gl->base);
++    layer = macdrv_swapchain_get_layer(surface->metal_swapchain);
++    if ((api = macdrv_present_api()) && (gl->stand_in = api->layer_create(layer, "OpenGL")))
++    {
++        gl->base.scales = TRUE;
++        update_stand_in(gl);
++        layer = gl->stand_in;
++    }
+ 
+     /* A window is opaque whatever its pixel format's alpha holds, as on Windows. */
+     if (!egl->extensions[EGL_EXT_present_opaque])
+@@ -148,7 +202,6 @@
+     opengl_drawable_map_buffer(&gl->base, GL_FRONT_AND_BACK, GL_BACK);
+     if (gl->base.stereo) opengl_drawable_map_buffer(&gl->base, GL_FRONT_RIGHT, GL_BACK_RIGHT);
+ 
+-    layer = macdrv_swapchain_get_layer(surface->metal_swapchain);
+     gl->base.surface = funcs->p_eglCreateWindowSurface(egl->display, config, (EGLNativeWindowType)layer, attribs);
+     if (!gl->base.surface) err = funcs->p_eglGetError();
+     /* win32u only offers sRGB for the configs that can make an sRGB pbuffer, which Mesa
+@@ -162,6 +215,17 @@
+         gl->base.surface = funcs->p_eglCreateWindowSurface(egl->display, config, (EGLNativeWindowType)layer, attribs);
+         if (!gl->base.surface) err = funcs->p_eglGetError();
+     }
++    /* Some EGL configurations accept only a real CAMetalLayer. Mesa can
++     * still draw the performance line there, and the host can use the window. */
++    if (!gl->base.surface && gl->stand_in)
++    {
++        CFRelease(gl->stand_in);
++        gl->stand_in = NULL;
++        gl->base.scales = FALSE;
++        layer = macdrv_swapchain_get_layer(surface->metal_swapchain);
++        gl->base.surface = funcs->p_eglCreateWindowSurface(egl->display, config, (EGLNativeWindowType)layer, attribs);
++        if (!gl->base.surface) err = funcs->p_eglGetError();
++    }
+     if (!gl->base.surface)
+     {
+         ERR("Failed to create an EGL surface for %s, error %#x\n", debugstr_client_surface(client), err);
+@@ -177,8 +241,12 @@
+ 
+ static void macdrv_egl_drawable_destroy(struct opengl_drawable *base)
+ {
+-    /* The Metal layer belongs to the client surface, which outlives the EGL surface. */
++    struct macdrv_egl_drawable *gl = impl_from_opengl_drawable(base);
++
++    /* The Metal layer belongs to the client surface, which outlives the EGL surface. EGL has a
++     * reference of its own to the stand-in. */
+     TRACE("drawable %s\n", debugstr_opengl_drawable(base));
++    if (gl->stand_in) CFRelease(gl->stand_in);
+ }
+ 
+ static void macdrv_egl_drawable_flush(struct opengl_drawable *base, UINT flags)
+@@ -187,7 +255,11 @@
+ 
+     /* The swap interval is applied in swap, where the surface is current. The surface follows
+        the Metal layer's size on its own. */
+-    if (flags & GL_FLUSH_UPDATED) check_drawable_size(base);
++    if (flags & GL_FLUSH_UPDATED)
++    {
++        update_stand_in(impl_from_opengl_drawable(base));
++        check_drawable_size(base);
++    }
+ }
+ 
+ static BOOL macdrv_egl_drawable_swap(struct opengl_drawable *base)
+--- /dev/null
++++ b/dlls/winemac.drv/exevery_present.h
+@@ -0,0 +1,129 @@
++/* Copyright 2026 Exevery */
++/*
++ * One way for any renderer to give a finished frame the features a Direct3D
++ * 11 game has: the stats overlay and display status, live settings, MetalFX
++ * upscaling, frame generation, the frame rate limit and development captures.
++ *
++ * Implemented in winemetal.so (DXMT's unix half, present_bridge.c) and found
++ * at run time:
++ *
++ *   void *so = dlopen("<wine>/lib/wine/aarch64-unix/winemetal.so", RTLD_NOW | RTLD_LOCAL);
++ *   exevery_present_api_v1_fn get = dlsym(so, "exevery_present_api_v1");
++ *   const struct exevery_present_api *api = get ? get() : NULL;
++ *
++ * Without it, or with NULL, present as if this did not exist. A renderer with a
++ * Metal present of its own calls present, one with a finished picture submit.
++ *
++ * This header is plain C. Objective-C objects are passed as void *; none is
++ * consumed, and one that is returned says so.
++ *
++ * Compatibility: a function or field is only ever added at the end. A caller
++ * checks `size` before it uses an entry added after version 1's; the callee
++ * reads no more of a caller's struct than its `size`. Anything else is a new
++ * name, exevery_present_api_v2.
++ */
++#ifndef EXEVERY_PRESENT_H
++#define EXEVERY_PRESENT_H
++
++#include <stdint.h>
++
++/* struct exevery_present_frame.flags */
++enum {
++  /* The renderer itself enlarged the frame with MetalFX, spatial or temporal.
++     Without either, a source smaller than the output is told as unscaled. */
++  EXEVERY_FRAME_METALFX_SPATIAL = 1,
++  EXEVERY_FRAME_METALFX_TEMPORAL = 2,
++  /* submit only: the first row of the source is the bottom one (OpenGL). */
++  EXEVERY_FRAME_BOTTOM_UP = 4,
++  /* submit only: enlarge with the nearest pixel instead of MetalFX or the
++     smooth filter. */
++  EXEVERY_FRAME_NEAREST = 8,
++};
++
++/* A finished frame, about to be presented. Set size to sizeof, the rest to 0
++   where it is not known. */
++struct exevery_present_frame {
++  uint32_t size;
++  uint32_t flags;
++  /* What the game drew: its own resolution, before any scaling. */
++  uint32_t source_width, source_height;
++  /* Where that picture goes in the drawable, in drawable pixels from the top
++     left. All 0: the whole drawable; for submit, the largest rectangle of the
++     source's shape, centred, with black around it. */
++  uint32_t output_x, output_y, output_width, output_height;
++  /* The least time in seconds this frame stays up (vsync, a present interval,
++     the renderer's own limit), or 0. The user's limit is settings'. */
++  double min_duration;
++};
++
++/* The user's choices as they are now. Cheap; read it for every frame. */
++struct exevery_present_settings {
++  uint32_t size; /* the caller's sizeof */
++  uint32_t metalfx;          /* enlarge with MetalFX (1) or a plain filter (0) */
++  double min_frame_duration; /* 1 / the frame rate limit, 0 without one */
++  uint32_t frame_generation; /* 0 off, 1 auto, 2 to 4 the multiplier */
++};
++
++enum { EXEVERY_SOURCE_TEXTURE = 1, EXEVERY_SOURCE_IOSURFACE = 2 };
++
++/* What a call answers. */
++enum {
++  EXEVERY_PRESENT_NOT_TAKEN = 0, /* nothing was shown; the caller presents */
++  EXEVERY_PRESENT_TAKEN = 1,     /* shown, or will be; the caller must not */
++};
++
++struct exevery_present_api {
++  uint32_t version; /* 1 */
++  uint32_t size;
++
++  /* A CAMetalLayer was made, or configured again, for a game's window. Once
++     its device and pixel format are set, on a thread of the Windows program
++     (which knows the program's name). `renderer` is shown in the overlay's
++     engine line and must stay valid. */
++  void (*attach)(void *layer, const char *renderer);
++
++  /* Path A, a renderer that encodes its present itself.
++
++     next_drawable: call in place of [layer nextDrawable], with drawableSize
++     already set. Returns frame generation's stand-in, retained for the
++     caller, which answers to -texture and to nothing else; or NULL, and the
++     caller takes the layer's own drawable.
++
++     present: the frame is complete in `drawable` through `command_buffer`,
++     which has no open encoder and is not committed. Draws the overlay, and
++     answers TAKEN for a stand-in. On NOT_TAKEN the caller presents its
++     drawable as it always did. The caller commits in either case. */
++  void *(*next_drawable)(void *layer);
++  int (*present)(void *command_buffer, void *layer, void *drawable, const struct exevery_present_frame *frame);
++
++  /* Path B, a renderer that has a picture and no Metal present (OpenGL,
++     GDI, DirectDraw). `source` is an id<MTLTexture> of the layer's device or
++     an IOSurfaceRef (BGRA8), by `source_kind`, whose contents are finished or
++     are ordered before this by the caller. Scales it onto the layer by the
++     user's settings, draws the overlay and presents. It waits as a present
++     does: for a drawable, and for the frame rate limit. The source may be
++     drawn into again once `done(context)` has run, on any thread, exactly
++     once for a TAKEN frame and never otherwise; `done` may be NULL. */
++  int (*submit)(void *layer, uint32_t source_kind, void *source, const struct exevery_present_frame *frame,
++                void (*done)(void *context), void *context);
++
++  void (*settings)(struct exevery_present_settings *settings);
++
++  /* Present when size covers them. Path C, a renderer that can only draw into
++     a CAMetalLayer (Vulkan, and OpenGL on it).
++
++     layer_create: does what attach does and returns an object, retained for
++     the caller, to use as the layer in its place. It has the size of the
++     game's picture and gives out drawables of that size; each one presented
++     goes to `layer` the way submit's pictures do. Vulkan's Metal 4 driver must
++     know these drawables (kk-present-stand-in.patch). NULL: use the layer.
++
++     layer_set_source: the size of the game's picture, also when it changes,
++     and frame flags (EXEVERY_FRAME_NEAREST). Any thread. */
++  void *(*layer_create)(void *layer, const char *renderer);
++  void (*layer_set_source)(void *stand_in, uint32_t width, uint32_t height, uint32_t flags);
++};
++
++typedef const struct exevery_present_api *(*exevery_present_api_v1_fn)(void);
++
++#endif
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -376,6 +376,8 @@
+ extern void macdrv_lost_pasteboard_ownership(HWND hwnd);
+ 
+ extern UINT macdrv_OpenGLInit(UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs);
++extern const struct exevery_present_api *macdrv_present_api(void);
++extern unsigned int macdrv_present_flags(void);
+ extern UINT macdrv_egl_init(const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs,
+                             char *reason, size_t len);
+ extern UINT macdrv_VulkanInit(UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs);
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -90,6 +90,7 @@
+ DECLARE_CLASS(WineEventQueue);
+ DECLARE_CLASS(WineMetalView);
+ DECLARE_CLASS(WineOpenGLContext);
++DECLARE_CLASS(WinePicture);
+ DECLARE_CLASS(WineStatusItem);
+ DECLARE_CLASS(WineWindow);
+ DECLARE_CLASS(CAMetalLayer);
+@@ -627,6 +628,11 @@
+ extern void macdrv_view_create_ca_layer_host(WineContentView *view, unsigned int context_id);
+ extern void macdrv_create_remote_layer(void* hwnd, unsigned int context_id);
+ extern void macdrv_release_remote_layer(void* hwnd, unsigned int context_id);
++struct exevery_present_api;
++extern WinePicture *macdrv_picture_create(WineWindow *window, const struct exevery_present_api *api);
++extern bool macdrv_picture_show(WinePicture *picture, const void *bits, int stride, int width, int height,
++                                CGRect rect, unsigned int flags);
++extern void macdrv_picture_destroy(WinePicture *picture);
+ extern bool macdrv_get_view_backing_size(WineContentView *view, int backing_size[2]);
+ extern void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[2]);
+ extern void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface);
+--- a/dlls/winemac.drv/surface.c
++++ b/dlls/winemac.drv/surface.c
+@@ -25,6 +25,7 @@
+ #endif
+ 
+ #include "config.h"
++#include <time.h>
+ #include "macdrv.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
+@@ -46,6 +47,11 @@
+     struct window_surface   header;
+     WineWindow             *window;
+     CGDataProviderRef       provider;
++    WinePicture            *picture;        /* the window or its unscaled contents */
++    BOOL                    scaled_surface; /* win32u offers the unscaled picture before flushing */
++    BOOL                    no_picture;     /* it did not or no longer qualifies */
++    UINT                    flush_count;    /* flushes without a pause, before there is a picture */
++    ULONG64                 flush_time;     /* the last of them, in ms */
+ };
+
+ static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface);
+@@ -127,6 +133,33 @@
+     }
+ }
+
++
++/* A window without a display mode of its own never reaches show_unscaled.
++ * Wait for a run of substantial repaints. A blinking caret, splash screen
++ * or a window behind a client view should stay with Core Graphics. */
++static BOOL window_picture_ready(struct macdrv_window_surface *surface, int width, int height,
++                                 const RECT *dirty, ULONG64 now)
++{
++    if (width < 160 || height < 100 || width > 8192 || height > 8192 || width * height > 4096 * 2304)
++        return FALSE;
++    if (surface->picture) return TRUE;
++    if (dirty->right - dirty->left < width / 2 || dirty->bottom - dirty->top < height / 2) return FALSE;
++    if (now - surface->flush_time > 500) surface->flush_count = 0;
++    surface->flush_time = now;
++    return ++surface->flush_count >= 12;
++}
++
++static BOOL show_window_picture(struct macdrv_window_surface *surface, const BITMAPINFO *info,
++                                const void *bits, const RECT *view)
++{
++    const struct exevery_present_api *api = macdrv_present_api();
++    int width = view->right, height = view->bottom;
++
++    if (!api) return FALSE;
++    if (!surface->picture) surface->picture = macdrv_picture_create(surface->window, api);
++    return surface->picture && macdrv_picture_show(surface->picture, bits, info->bmiHeader.biWidth * 4,
++                                                   width, height, cgrect_from_rect(*view), macdrv_present_flags());
++}
+
+ /***********************************************************************
+  *              macdrv_surface_flush
+@@ -161,6 +194,31 @@
+         cover_half_point(color_info, (void *)color_bits, &view_rect, &dirty_rect);
+     OffsetRect(&dirty_rect, surface_rect.left, surface_rect.top);
+
++    if (!surface->scaled_surface && !surface->no_picture)
++    {
++        if (data && !data->layered && !data->ulw_layered && !data->shaped && !data->shape_pending &&
++            !data->client_view && !data->client_overlay.count && !shape_changed && !shape_bits &&
++            !window_surface->alpha_mask && !surface_rect.left && !surface_rect.top &&
++            !view_rect.left && !view_rect.top && color_info->bmiHeader.biBitCount == 32 &&
++            color_info->bmiHeader.biWidth >= view_rect.right && color_info->bmiHeader.biHeight <= -view_rect.bottom &&
++            window_picture_ready(surface, view_rect.right, view_rect.bottom, dirty,
++                                 clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000))
++        {
++            /* Creating the layer visits the main thread. Never hold the window lock there. */
++            release_win_data(data);
++            if (show_window_picture(surface, color_info, color_bits, &view_rect)) return TRUE;
++            surface->no_picture = TRUE;
++            data = get_win_data(window_surface->hwnd);
++        }
++        if (surface->picture)
++        {
++            macdrv_picture_destroy(surface->picture);
++            surface->picture = NULL;
++            surface->flush_count = 0;
++            dirty_rect = surface_rect; /* Core Graphics missed every frame shown in the layer */
++        }
++    }
++
+     colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+     image = CGImageCreate(color_info->bmiHeader.biWidth, abs(color_info->bmiHeader.biHeight), 8, 32,
+                           color_info->bmiHeader.biSizeImage / abs(color_info->bmiHeader.biHeight), colorspace,
+@@ -231,6 +289,79 @@
+ }
+
+ /***********************************************************************
++ *              macdrv_surface_show_unscaled
++ *
++ * Exevery: a game that draws with GDI, or with DirectDraw onto the desktop,
++ * in a display mode of its own. Its window fills the screen, and win32u would
++ * enlarge it for the Mac's. The present interface does it instead, as for
++ * OpenGL and Direct3D: MetalFX or the chosen filter, the performance line and
++ * the frame rate limit. Only a window that keeps drawing counts, so what a
++ * game shows before its first Direct3D frame stays here, and a window that has
++ * a client view is never taken.
++ */
++static BOOL macdrv_surface_show_unscaled(struct window_surface *window_surface, const RECT *rect,
++                                         const BITMAPINFO *color_info, const void *color_bits, UINT64 num, UINT64 den)
++{
++    struct macdrv_window_surface *surface = get_mac_surface(window_surface);
++    int width, height, bits_width = color_info->bmiHeader.biWidth, bits_height = abs(color_info->bmiHeader.biHeight);
++    const struct exevery_present_api *api;
++    struct macdrv_win_data *data;
++    BOOL usable = FALSE;
++    RECT content;
++
++    if (!surface->scaled_surface)
++    {
++        surface->scaled_surface = TRUE;
++        surface->flush_count = 0;
++        if (surface->picture)
++        {
++            macdrv_picture_destroy(surface->picture);
++            surface->picture = NULL;
++        }
++    }
++    if (surface->no_picture || !(api = macdrv_present_api())) return FALSE;
++    if (color_info->bmiHeader.biBitCount != 32 || color_info->bmiHeader.biHeight >= 0 || !num || !den) return FALSE;
++
++    if (!surface->picture)
++    {
++        ULONG64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
++        if (now - surface->flush_time > 500) surface->flush_count = 0;
++        surface->flush_time = now;
++        if (++surface->flush_count < 30) return FALSE;
++    }
++
++    if ((data = get_win_data(window_surface->hwnd)))
++    {
++        usable = data->fullscreen && !data->layered && !data->ulw_layered && !data->shaped && !data->shape_pending &&
++                 !data->client_view;
++        if (!get_fullscreen_content_rect(&data->rects, &content))
++            SetRect(&content, 0, 0, data->rects.visible.right - data->rects.visible.left,
++                    data->rects.visible.bottom - data->rects.visible.top);
++        release_win_data(data);
++    }
++
++    if (usable)
++    {
++        width = min(((content.right - content.left) * num + den / 2) / den, bits_width);
++        height = min(((content.bottom - content.top) * num + den / 2) / den, bits_height);
++        if (!surface->picture) surface->picture = macdrv_picture_create(surface->window, api);
++        if (surface->picture && macdrv_picture_show(surface->picture, color_bits,
++                                                    bits_width * 4, width, height,
++                                                    cgrect_from_rect(content), macdrv_present_flags()))
++            return TRUE;
++    }
++
++    TRACE("hwnd %p is scaled by win32u\n", window_surface->hwnd);
++    if (surface->picture)
++    {
++        macdrv_picture_destroy(surface->picture);
++        surface->picture = NULL;
++        surface->no_picture = TRUE;
++    }
++    return FALSE;
++}
++
++/***********************************************************************
+  *              macdrv_surface_destroy
+  */
+ static void macdrv_surface_destroy(struct window_surface *window_surface)
+@@ -238,6 +369,7 @@
+     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
+ 
+     TRACE("freeing %p\n", surface);
++    if (surface->picture) macdrv_picture_destroy(surface->picture);
+     CGDataProviderRelease(surface->provider);
+ }
+ 
+@@ -247,6 +379,7 @@
+     .set_clip = macdrv_surface_set_clip,
+     .flush = macdrv_surface_flush,
+     .destroy = macdrv_surface_destroy,
++    .show_unscaled = macdrv_surface_show_unscaled,
+ };
+ 
+ static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface)
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -308,6 +308,10 @@
+                     const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                     const BITMAPINFO *shape_info, const void *shape_bits );
+     void  (*destroy)( struct window_surface *surface );
++    /* optional: show the contents of a window that is about to be scaled by den / num for
++     * this surface, unscaled bits of the size rect has. FALSE to have it scaled as usual. */
++    BOOL  (*show_unscaled)( struct window_surface *surface, const RECT *rect, const BITMAPINFO *color_info,
++                            const void *color_bits, UINT64 num, UINT64 den );
+ };
+ 
+ struct window_surface
+--- a/include/wine/opengl_driver.h
++++ b/include/wine/opengl_driver.h
+@@ -278,6 +278,8 @@
+     GLuint                              read_fbo;       /* default read FBO name when emulating framebuffer */
+     GLuint                              draw_fbo;       /* default draw FBO name when emulating framebuffer */
+     GLenum                              buffer_map[GL_AUX3 - GL_FRONT_LEFT + 1]; /* buffer constants mapping */
++    BOOL                                scales;         /* set by a driver that scales a framebuffer itself */
++    BOOL                                framebuffer;    /* set by win32u: it gets framebuffers of the virtual size */
+ };
+ 
+ static inline const char *debugstr_opengl_drawable( struct opengl_drawable *drawable )

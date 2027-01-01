@@ -1,0 +1,323 @@
+Wake pipeline cache readers together when storage or a recipe is ready.
+
+Give each pending recipe its own completion and publish the state before
+waking readers. Keep ordinary frame access nonblocking and use a bounded
+index to shorten lookups under the cache lock.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/src/winemetal/unix/pipeline_cache.c
++++ b/src/winemetal/unix/pipeline_cache.c
+@@ -31,6 +31,17 @@
+ static atomic_bool globallyStopped;
+ static const uint64_t DiagnosticByteLimit = 8u * 1024u * 1024u;
+
++// Completion wakes all waiters immediately. Bound each wait so a process
++// shutting down can stop without waiting for a Metal call to return.
++static void waitForPipelineWork(dispatch_group_t work, double deadline) {
++  while (!atomic_load(&globallyStopped)) {
++    double remaining = deadline - CACurrentMediaTime();
++    if (remaining <= 0) break;
++    dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MIN(remaining, 0.05) * NSEC_PER_SEC));
++    if (!dispatch_group_wait(work, until)) break;
++  }
++}
++
+ static NSString *digest(NSData *data) {
+   if (!data || data.length > UINT32_MAX) return nil;
+   unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
+@@ -132,7 +143,35 @@
+ typedef struct { char key[65]; double cost_us, start_us, end_us, observed_us; long long unix_ms, unix_us;
+   BOOL created, known_at_launch; unsigned lookup_reason, archive_result; } RuntimeRecord;
+ typedef struct { char key[65]; id<MTLRenderPipelineState> state; double cost_us; uint64_t tick; } CachedState;
++
++// One-based links keep the zero-initialized index empty. The first byte
++// selects a bucket only; collisions still require full key equality.
++typedef struct { uint16_t head[256], next[StateCapacity]; } StateIndex;
++
++static unsigned stateBucket(const char *key) {
++  unsigned hi = key[0] <= '9' ? key[0] - '0' : key[0] - 'a' + 10;
++  unsigned lo = key[1] <= '9' ? key[1] - '0' : key[1] - 'a' + 10;
++  return ((hi << 4) | lo) & 255;
++}
++
++static unsigned findState(const StateIndex *index, const CachedState *states, const char *key) {
++  if (!key || !key[0]) return StateCapacity;
++  for (unsigned n = index->head[stateBucket(key)]; n; n = index->next[n - 1])
++    if (!strcmp(states[n - 1].key, key)) return n - 1;
++  return StateCapacity;
++}
+
++static void indexState(StateIndex *index, unsigned slot, const char *oldKey, const char *key) {
++  if (oldKey) {
++    uint16_t *link = &index->head[stateBucket(oldKey)];
++    while (*link && *link != slot + 1) link = &index->next[*link - 1];
++    if (*link) *link = index->next[slot];
++  }
++  uint16_t *head = &index->head[stateBucket(key)];
++  index->next[slot] = *head;
++  *head = slot + 1;
++}
++
+ @interface DXMTPipelineCache : NSObject {
+   id<MTLDevice> _device;
+   NSString *_directory, *_libraryDirectory, *_recipeDirectory, *_archiveDirectory, *_logPath;
+@@ -142,7 +181,7 @@
+   NSString *_identity;
+   dispatch_queue_t _worker;
+   dispatch_source_t _timer, _drainSource;
+-  dispatch_semaphore_t _startupFinished, _storageFinished;
++  dispatch_group_t _storageFinished, _prewarmFinished;
+   os_unfair_lock _lock, _recordLock, _traceLock;
+   atomic_bool _accepting, _startupDone, _storageDone, _stopped;
+   // The recipe prewarm is restoring right now (under _lock); empty when none.
+@@ -165,6 +204,8 @@
+   int64_t _testFreeBytes;
+ #endif
+   CachedState _states[StateCapacity];
++  StateIndex _stateIndex;
++  unsigned _stateCount;
+   uint64_t _tick;
+   NSArray *_loadedArchives;
+   NSArray *_loadedArchiveKeys; /* ordered like _loadedArchives; NSNull means an opaque archive */
+@@ -197,7 +238,7 @@
+ - (void)consume:(CacheRecord)record overflow:(int)overflow;
+ - (id<MTLRenderPipelineState>)lookup:(NSString *)key descriptor:(MTLRenderPipelineDescriptor *)descriptor cost:(double *)cost
+     reason:(unsigned *)reason known:(BOOL *)known;
+-- (void)remember:(id<MTLRenderPipelineState>)state key:(NSString *)key cost:(double)cost;
++- (void)remember:(id<MTLRenderPipelineState>)state key:(NSString *)key cost:(double)cost prewarming:(BOOL)prewarming;
+ - (BOOL)stored:(NSString *)key;
+ - (void)unsupported;
+ - (void)recordArchiveLookup:(BOOL)hit;
+@@ -278,11 +319,10 @@
+ #endif
+   _startupBudget = budget;
+   _startupDeadline = CACurrentMediaTime() + budget / 1000.0;
+-  _startupFinished = dispatch_semaphore_create(0);
+-  _storageFinished = dispatch_semaphore_create(0);
++  _storageFinished = dispatch_group_create();
+   _worker = dispatch_queue_create("dxmt-pipeline-cache", dispatch_queue_attr_make_with_qos_class(
+       DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+-  if (!_worker || !_startupFinished || !_storageFinished) {
++  if (!_worker || !_storageFinished) {
+     atomic_store(&_accepting, false); atomic_store(&_storageDone, true); atomic_store(&_startupDone, true); return self;
+   }
+   _drainSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, _worker);
+@@ -290,6 +330,8 @@
+   if (!_drainSource || !_timer) {
+     atomic_store(&_accepting, false); atomic_store(&_storageDone, true); atomic_store(&_startupDone, true); return self;
+   }
++  // Every caller waiting on this inventory needs the same completion.
++  dispatch_group_enter(_storageFinished);
+   dispatch_async(_worker, ^{
+     @autoreleasepool {
+       // The application's pipeline lookups wait for the inventory and the
+@@ -306,14 +348,13 @@
+         atomic_store(&_accepting, false);
+       }
+       atomic_store_explicit(&_storageDone, true, memory_order_release);
+-      dispatch_semaphore_signal(_storageFinished);
++      dispatch_group_leave(_storageFinished);
+       @try { [self prewarm]; }
+       @catch (NSException *exception) {
+         atomic_fetch_add(&_prewarmFailures, 1);
+         atomic_store(&_accepting, false); // Failure reporting must not allocate again.
+       }
+       atomic_store_explicit(&_startupDone, true, memory_order_release);
+-      dispatch_semaphore_signal(_startupFinished);
+     }
+   });
+   dispatch_source_set_event_handler(_drainSource, ^{
+@@ -707,19 +748,32 @@
+ // Claims a recipe for the prewarm unless a state for it is already held.
+ - (BOOL)beginPrewarmOf:(NSString *)key {
+   const char *text = key.UTF8String;
+-  BOOL held = NO;
++  // Each recipe gets a separate completion so a delayed waiter cannot
++  // accidentally wait for another compilation.
++  dispatch_group_t pending = dispatch_group_create();
++  if (!pending) return NO;
+   os_unfair_lock_lock(&_lock);
+-  for (unsigned i = 0; i < StateCapacity && !held; ++i)
+-    held = _states[i].state && !strcmp(_states[i].key, text);
+-  if (!held) strlcpy(_prewarmKey, text, sizeof(_prewarmKey));
++  BOOL held = findState(&_stateIndex, _states, text) != StateCapacity;
++  if (!held) {
++    dispatch_group_enter(pending);
++    _prewarmFinished = pending;
++    strlcpy(_prewarmKey, text, sizeof(_prewarmKey));
++  }
+   os_unfair_lock_unlock(&_lock);
++  if (held) dispatch_release(pending);
+   return !held;
+ }
+
+ - (void)endPrewarm {
+   os_unfair_lock_lock(&_lock);
++  dispatch_group_t finished = _prewarmFinished;
++  _prewarmFinished = NULL;
+   _prewarmKey[0] = 0;
+   os_unfair_lock_unlock(&_lock);
++  if (finished) {
++    dispatch_group_leave(finished);
++    dispatch_release(finished);
++  }
+ }
+
+ - (void)prewarm {
+@@ -764,24 +818,27 @@
+       // Missing library files must not consume the PSO selection budget and
+       // repeatedly starve lower-ranked recipes that can actually be restored.
+       ++attempted;
+-      if (_loadedArchives.count) descriptor.binaryArchives = _loadedArchives;
+-      double started = CACurrentMediaTime();
+       id<MTLRenderPipelineState> state = nil;
+       BOOL archiveHit = NO;
+-      if (_loadedArchives.count) {
+-        state = [_device newRenderPipelineStateWithDescriptor:descriptor
+-            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&restoreError];
+-        archiveHit = state != nil;
+-        [self recordArchiveLookup:archiveHit];
+-      }
+-      if (!state && !_offlineVerify) {
+-        descriptor.binaryArchives = nil;
+-        if (CACurrentMediaTime() >= _startupDeadline) { [descriptor release]; break; }
+-        state = [_device newRenderPipelineStateWithDescriptor:descriptor
+-            options:MTLPipelineOptionNone reflection:nil error:&restoreError];
++      double started = CACurrentMediaTime();
++      @try {
++        if (_loadedArchives.count) {
++          descriptor.binaryArchives = _loadedArchives;
++          state = [_device newRenderPipelineStateWithDescriptor:descriptor
++              options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&restoreError];
++          archiveHit = state != nil;
++          [self recordArchiveLookup:archiveHit];
++        }
++        if (!state && !_offlineVerify) {
++          descriptor.binaryArchives = nil;
++          if (CACurrentMediaTime() >= _startupDeadline) { [descriptor release]; break; }
++          state = [_device newRenderPipelineStateWithDescriptor:descriptor
++              options:MTLPipelineOptionNone reflection:nil error:&restoreError];
++        }
++        if (state) [self remember:state key:entry[@"key"] cost:[entry[@"cost_us"] doubleValue] prewarming:YES];
++      } @finally {
++        [self endPrewarm];
+       }
+-      if (state) [self remember:state key:entry[@"key"] cost:[entry[@"cost_us"] doubleValue]];
+-      [self endPrewarm];
+       if (state) {
+         atomic_fetch_add(&_prewarmed, 1);
+         // Archive population is startup-only, and only begun while budget remains.
+@@ -1103,38 +1160,38 @@
+
+ - (id<MTLRenderPipelineState>)lookup:(NSString *)key descriptor:(MTLRenderPipelineDescriptor *)descriptor cost:(double *)cost
+     reason:(unsigned *)reason known:(BOOL *)known {
+-  // Startup waiting is bounded from cache initialization, shared by concurrent
+-  // callers. A normal frame never waits for persistence or an archive mutation.
+-  while (!atomic_load_explicit(&_storageDone, memory_order_acquire) && !atomic_load(&globallyStopped)) {
+-    double remaining = _startupDeadline - CACurrentMediaTime();
+-    if (remaining <= 0) break;
+-    dispatch_semaphore_wait(_storageFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MIN(remaining, 0.05) * NSEC_PER_SEC)));
+-  }
++  if (!atomic_load_explicit(&_storageDone, memory_order_acquire))
++    waitForPipelineWork(_storageFinished, _startupDeadline);
+   id<MTLRenderPipelineState> result = nil;
+   const char *text = key.UTF8String;
+-  // The prewarm is restoring this very recipe: take its state rather than
+-  // compile it a second time beside it.
+-  for (double waitUntil = CACurrentMediaTime() + 2.0;
+-       !atomic_load_explicit(&_startupDone, memory_order_acquire) && !atomic_load(&globallyStopped) &&
+-       CACurrentMediaTime() < waitUntil;) {
++  BOOL locked;
++  if (!atomic_load_explicit(&_startupDone, memory_order_acquire) && !atomic_load(&globallyStopped)) {
++    double deadline = CACurrentMediaTime() + 2.0;
+     os_unfair_lock_lock(&_lock);
+-    BOOL restoring = !strcmp(_prewarmKey, text);
+-    os_unfair_lock_unlock(&_lock);
+-    if (!restoring) break;
+-    usleep(500);
++    if (_prewarmFinished && !strcmp(_prewarmKey, text)) {
++      dispatch_group_t pending = _prewarmFinished;
++      dispatch_retain(pending);
++      os_unfair_lock_unlock(&_lock);
++      waitForPipelineWork(pending, deadline);
++      dispatch_release(pending);
++      os_unfair_lock_lock(&_lock);
++    }
++    // Keep the lock for the lookup. Simultaneous wakeups should all see
++    // the restored state instead of competing to compile it again.
++    locked = YES;
++  } else {
++    locked = os_unfair_lock_trylock(&_lock);
+   }
+-  if (os_unfair_lock_trylock(&_lock)) {
++  if (locked) {
+     if (known) *known = [_knownRecipeKeys containsObject:key];
+     // A zero-budget caller can arrive before the worker inventories disk.
+     // Distinguish unknown historical membership from a genuinely new recipe.
+     if (reason) *reason = _knownRecipeKeys ? 2 : 4;
+-    for (unsigned i = 0; i < StateCapacity; ++i) {
+-      if (_states[i].state && !strcmp(_states[i].key, text)) {
+-        result = [_states[i].state retain]; _states[i].tick = ++_tick;
+-        if (cost) *cost = _states[i].cost_us;
+-        if (reason) *reason = 1;
+-        break;
+-      }
++    unsigned i = findState(&_stateIndex, _states, text);
++    if (i != StateCapacity) {
++      result = [_states[i].state retain]; _states[i].tick = ++_tick;
++      if (cost) *cost = _states[i].cost_us;
++      if (reason) *reason = 1;
+     }
+     NSArray *archives = result ? nil : [_loadedArchives retain];
+     NSArray *archiveKeys = !_offline && archives ? [_loadedArchiveKeys retain] : nil;
+@@ -1148,20 +1205,30 @@
+   return result;
+ }
+
+-- (void)remember:(id<MTLRenderPipelineState>)state key:(NSString *)key cost:(double)cost {
++- (void)remember:(id<MTLRenderPipelineState>)state key:(NSString *)key cost:(double)cost prewarming:(BOOL)prewarming {
+   if (!state || !validKey(key) || (atomic_load(&_stopped) || atomic_load(&globallyStopped))) return;
+   const char *text = key.UTF8String;
+   id<MTLRenderPipelineState> retained = [state retain], retired = nil;
+-  if (!os_unfair_lock_trylock(&_lock)) { atomic_fetch_add(&_stateContentions, 1); [retained release]; return; }
+-  unsigned selected = 0;
+-  for (unsigned i = 0; i < StateCapacity; ++i) {
+-    if (!_states[i].state || !strcmp(_states[i].key, text)) { selected = i; break; }
+-    if (_states[i].cost_us < _states[selected].cost_us ||
+-        (_states[i].cost_us == _states[selected].cost_us && _states[i].tick < _states[selected].tick)) selected = i;
+-  }
+-  if (!_states[selected].state || !strcmp(_states[selected].key, text) || cost >= _states[selected].cost_us) {
++  // Publish on the worker before waking waiters. Keep normal frame writes nonblocking.
++  if (prewarming) os_unfair_lock_lock(&_lock);
++  else if (!os_unfair_lock_trylock(&_lock)) { atomic_fetch_add(&_stateContentions, 1); [retained release]; return; }
++  unsigned selected = findState(&_stateIndex, _states, text);
++  BOOL existing = selected != StateCapacity;
++  if (!existing) {
++    if (_stateCount < StateCapacity) selected = _stateCount++;
++    else {
++      selected = 0;
++      for (unsigned i = 1; i < StateCapacity; ++i)
++        if (_states[i].cost_us < _states[selected].cost_us ||
++            (_states[i].cost_us == _states[selected].cost_us && _states[i].tick < _states[selected].tick)) selected = i;
++    }
++  }
++  if (!_states[selected].state || existing || cost >= _states[selected].cost_us) {
+     retired = _states[selected].state;
+-    if (retired && strcmp(_states[selected].key, text)) atomic_fetch_add(&_stateEvictions, 1);
++    if (!existing) {
++      if (retired) atomic_fetch_add(&_stateEvictions, 1);
++      indexState(&_stateIndex, selected, retired ? _states[selected].key : NULL, text);
++    }
+     _states[selected] = (CachedState){.state = retained, .cost_us = cost, .tick = ++_tick};
+     memcpy(_states[selected].key, text, 64); retained = nil;
+   }
+@@ -1373,7 +1440,7 @@
+     if (state && cache && key) {
+       @try {
+         double elapsed = (CACurrentMediaTime() - started) * 1000000;
+-        [cache remember:state key:key cost:elapsed];
++        [cache remember:state key:key cost:elapsed prewarming:NO];
+         // A recipe on disk since launch keeps its record: a warm creation
+         // (Metal's cache hit) never costs more than the one recorded.
+         if (!knownAtLaunch) {

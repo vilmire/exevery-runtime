@@ -1,0 +1,533 @@
+Keep the attachment layout of the pipelines drawn in a render pass.
+
+Apple GPUs lay out tile memory by the pipeline's color attachment formats. A
+pass without an attachment where the pipeline has a format, or with one where
+it has none, put pixels into another attachment's memory.
+
+A slot the pipeline has a format for and the pass lacks gets a memoryless
+placeholder that is never loaded or stored. A pipeline that needs one restarts
+the pass, at most 8 times for each set of render targets. A pipeline drawn with
+attachments it has no format for gets a variant with them, unwritten, at most 8
+for each pipeline.
+
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index f3d1b69..2a8dd84 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -95,6 +95,9 @@ struct RenderEncoderStencilAttachmentData {
+ 
+ struct RenderEncoderData : EncoderData {
+   std::array<RenderEncoderColorAttachmentData, 8> colors{{}};
++  /* the formats of the color attachments, WMTPixelFormatInvalid where there
++     is none */
++  WMTPixelFormat color_formats[8] = {};
+   RenderEncoderDepthAttachmentData depth{};
+   RenderEncoderStencilAttachmentData stencil{};
+   uint8_t default_raster_sample_count = 0;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index cbbf18b..5f4fa14 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -273,6 +273,21 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+      validates it */
+   HRESULT record_error_ = S_OK;
+ 
++  /* Placeholder color attachments (see PreDraw): the format each slot had
++     last, in a pipeline or a render target, which a pass gives a slot it has
++     no attachment for, so that the passes and the pipelines drawn in them
++     keep one layout; which slots of the current pass have one; and how often
++     the pass started again for a pipeline that needed another since render
++     targets were set */
++  WMTPixelFormat placeholder_formats_[8] = {};
++  uint32_t pass_placeholder_mask_ = 0;
++  uint32_t binding_placeholder_mask_ = 0; // slots that had one since render targets were set
++  uint32_t placeholder_pass_restarts_ = 0;
++  static constexpr uint32_t kMaxPlaceholderPassRestarts = 8;
++  /* the most color attachment bytes per sample a placeholder may bring a
++     pass to (Apple GPUs take 64) */
++  static constexpr uint32_t kMaxColorBytesPerSample = 64;
++
+   VisibilityResultOffsetBumpState vro_state_;
+   CommandListOcclusionQueryState occlusion_query_state_;
+ 
+@@ -301,6 +316,10 @@ public:
+   ResetState(ID3D12PipelineState *pInitialPipelineState) {
+     resource_heap_va_ = 0;
+     sampler_heap_va_ = 0;
++    std::fill(std::begin(placeholder_formats_), std::end(placeholder_formats_), WMTPixelFormatInvalid);
++    pass_placeholder_mask_ = 0;
++    binding_placeholder_mask_ = 0;
++    placeholder_pass_restarts_ = 0;
+     pso_graphics_ = nullptr;
+     pso_compute_ = nullptr;
+     rt_state_ = nullptr;
+@@ -511,8 +530,67 @@ public:
+       bottom = std::clamp((LONG)std::floor(viewport_bottom), top, bottom);
+   }
+ 
++  /* The graphics pipeline to draw with in the current render pass, made
++     for the pass's color attachments */
++  WMT::RenderPipelineState
++  CurrentRenderPipeline(D3D12_PRIMITIVE_TOPOLOGY Topology) {
++    if (list_current_encoder_type_ == EncoderType::Render) {
++      auto render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
++      if (auto pso = pso_graphics_->GetRenderPipelineForAttachments(Topology, render->color_formats))
++        return pso;
++    }
++    return pso_graphics_->GetRenderPipelineVariant(Topology);
++  }
++
++  /* Whether the render pass suits the pipeline: it has an attachment of the
++     pipeline's format wherever the pipeline has a color format (see
++     PreDraw) */
++  bool
++  RenderPassHasPipelineAttachments() {
++    auto render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
++    for (unsigned i = 0; i < 8; i++) {
++      auto format = pso_graphics_->color_formats[i];
++      if (format == WMTPixelFormatInvalid || render->color_formats[i] == format)
++        continue;
++      if (render->color_formats[i] == WMTPixelFormatInvalid || (pass_placeholder_mask_ & (1u << i)))
++        return false;
++      // invalid in D3D12: the render target view's format must be the pipeline's
++      static std::atomic<bool> warned = false;
++      if (!warned.exchange(true))
++        WARN("Pipeline color format ", format, " differs from render target ", i, " format ", render->color_formats[i]);
++    }
++    return true;
++  }
++
++  /* Remember the pipeline's color formats for the placeholders of later
++     passes */
++  void
++  RememberPlaceholderFormats() {
++    for (unsigned i = 0; i < 8; i++) {
++      if (pso_graphics_->color_formats[i] != WMTPixelFormatInvalid)
++        placeholder_formats_[i] = pso_graphics_->color_formats[i];
++    }
++  }
++
+   DrawCallStatus
+   PreDraw(bool SkipResourceBinding = false) {
++    if (list_current_encoder_type_ == EncoderType::Render && pso_graphics_ &&
++        dirty_state_.test(DirtyState::GraphicsPipelineState)) {
++      RememberPlaceholderFormats();
++      if (!RenderPassHasPipelineAttachments()) {
++        /* the pass starts again with the attachments this pipeline needs;
++           a few times only, for pipelines that want different formats in
++           a slot would otherwise end a pass at every draw */
++        if (placeholder_pass_restarts_ < kMaxPlaceholderPassRestarts) {
++          placeholder_pass_restarts_++;
++          EndCommandListPass();
++        } else {
++          static std::atomic<bool> warned = false;
++          if (!warned.exchange(true))
++            WARN("Pipelines in one render pass want different placeholder attachments; drawing without them");
++        }
++      }
++    }
+     if (list_current_encoder_type_ != EncoderType::Render) {
+ 
+       auto render = StartCommandListPass<RenderEncoderData>();
+@@ -532,6 +610,7 @@ public:
+         effective_rtvs++;
+         auto &rt = render->colors[i];
+         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
++        render->color_formats[i] = AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View);
+         rt.depth_plane = AttachmentDesc.DepthPlane;
+         rt.load_action = WMTLoadActionLoad;
+         rt.store_action = WMTStoreActionStore;
+@@ -568,6 +647,74 @@ public:
+         render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+         break;
+       }
++      /* Apple GPUs lay out tile memory by the pipeline's color formats: in
++         a pass without an attachment where the pipeline has a color format,
++         or with one where it has none, pixels land in another attachment's
++         memory. A slot without a render target (or with a null one) gets a
++         memoryless placeholder of the pipeline's format, never loaded or
++         stored. A slot that had one in an earlier pass with these render
++         targets, and with render targets that leave a slot null any slot,
++         also gets one of the format a pipeline had there last, so that the pipelines drawn in
++         this pass and the next ones meet one layout (see
++         GetRenderPipelineForAttachments), as long as the pass stays within
++         the GPU's bytes per sample. */
++      pass_placeholder_mask_ = 0;
++      if (pso_graphics_) {
++        RememberPlaceholderFormats();
++        uint32_t placeholder_width = render_target_width, placeholder_height = render_target_height;
++        if (!effective_rtvs && num_viewports) {
++          placeholder_width = placeholder_height = 1;
++          for (unsigned v = 0; v < num_viewports; v++) {
++            placeholder_width = std::max(placeholder_width, (uint32_t)std::clamp(std::ceil(viewports[v].TopLeftX + viewports[v].Width), 1.0f, 16384.0f));
++            placeholder_height = std::max(placeholder_height, (uint32_t)std::clamp(std::ceil(viewports[v].TopLeftY + viewports[v].Height), 1.0f, 16384.0f));
++          }
++        }
++        auto add_placeholder = [&](unsigned i, WMTPixelFormat format) {
++          auto placeholder = device_->GetPlaceholderRenderTarget(
++              format, placeholder_width, placeholder_height, pso_graphics_->color_sample_count, render_target_array_length
++          );
++          if (!placeholder)
++            return;
++          auto &rt = render->colors[i];
++          rt.attachment = std::move(placeholder);
++          rt.load_action = WMTLoadActionDontCare;
++          rt.store_action = WMTStoreActionDontCare;
++          render->color_formats[i] = format;
++          pass_placeholder_mask_ |= 1u << i;
++          effective_rtvs++;
++        };
++        uint32_t color_bytes = 0;
++        for (unsigned i = 0; i < 8; i++) {
++          auto format = render->color_formats[i];
++          if (format == WMTPixelFormatInvalid)
++            format = pso_graphics_->color_formats[i];
++          if (format == WMTPixelFormatInvalid)
++            continue;
++          if (!render->colors[i].attachment)
++            add_placeholder(i, format);
++          auto size = std::max(1u, MTLGetTexelSize(format));
++          color_bytes = align(color_bytes, std::min(size, 4u)) + size;
++        }
++        bool null_bound = false;
++        for (unsigned i = 0; i < num_rtvs; i++)
++          null_bound |= !render->colors[i].attachment;
++        for (unsigned i = 0; i < 8; i++) {
++          auto format = placeholder_formats_[i];
++          if (format == WMTPixelFormatInvalid || render->colors[i].attachment)
++            continue;
++          if (!null_bound && !(binding_placeholder_mask_ & (1u << i)))
++            continue;
++          auto size = std::max(1u, MTLGetTexelSize(format));
++          auto bytes = align(color_bytes, std::min(size, 4u)) + size;
++          if (bytes > kMaxColorBytesPerSample)
++            continue;
++          color_bytes = bytes;
++          add_placeholder(i, format);
++        }
++        render_target_width = std::min(render_target_width, placeholder_width);
++        render_target_height = std::min(render_target_height, placeholder_height);
++        binding_placeholder_mask_ |= pass_placeholder_mask_;
++      }
+       render->render_target_width = render_target_width;
+       render->render_target_height = render_target_height;
+       render->render_target_array_length = render_target_array_length;
+@@ -603,7 +750,7 @@ public:
+     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
+       auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       cmd_setpso.type = WMTRenderCommandSetPSO;
+-      cmd_setpso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++      cmd_setpso.pso = CurrentRenderPipeline(topology_);
+ 
+       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
+       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
+@@ -1160,7 +1307,7 @@ public:
+ 
+     auto &set_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+     set_pso.type = WMTRenderCommandSetPSO;
+-    set_pso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++    set_pso.pso = CurrentRenderPipeline(topology_);
+     auto &draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
+     draw.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+     draw.indirect_args_buffer = capture.MeshArguments.buffer;
+@@ -1344,7 +1491,7 @@ public:
+ 
+     auto &set_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+     set_pso.type = WMTRenderCommandSetPSO;
+-    set_pso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++    set_pso.pso = CurrentRenderPipeline(topology_);
+     auto &set_record = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+     set_record.type = WMTRenderCommandSetMeshBuffer;
+     set_record.buffer = Buffer;
+@@ -1461,7 +1608,7 @@ public:
+ 
+     auto &restore_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+     restore_pso.type = WMTRenderCommandSetPSO;
+-    restore_pso.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++    restore_pso.pso = CurrentRenderPipeline(topology_);
+ 
+     EncodeDrawIndexed(
+         PrimitiveType, WMTIndexTypeUInt32, Indices.buffer, Indices.offset, IndexCount, InstanceCount, 0,
+@@ -1637,7 +1784,7 @@ public:
+ 
+     auto &restore_pso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+     restore_pso.type = WMTRenderCommandSetPSO;
+-    restore_pso.pso = pso_graphics_->GetRenderPipelineVariant(topology);
++    restore_pso.pso = CurrentRenderPipeline(topology);
+     auto &set_record = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+     set_record.type = WMTRenderCommandSetVertexBuffer;
+     set_record.buffer = Output.buffer;
+@@ -1833,7 +1980,7 @@ public:
+       EncodeStreamOutputFunction(vertex, Task);
+       auto &restore = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
+       restore.type = WMTRenderCommandSetPSO;
+-      restore.pso = pso_graphics_->GetRenderPipelineVariant(topology_);
++      restore.pso = CurrentRenderPipeline(topology_);
+     }
+     return Args;
+   }
+@@ -3238,6 +3385,8 @@ public:
+       const D3D12_CPU_DESCRIPTOR_HANDLE *DSV
+   ) {
+     EndCommandListPass();
++    placeholder_pass_restarts_ = 0;
++    binding_placeholder_mask_ = 0;
+ 
+     num_rtvs = NumRTV;
+     for (unsigned i = 0; i < NumRTV; i++) {
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 6828b38..28defc9 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -151,6 +151,15 @@ IsBarrierLayoutValidForListType(D3D12_COMMAND_LIST_TYPE Type, D3D12_BARRIER_LAYO
+ }
+ 
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
++  struct PlaceholderRenderTarget {
++    WMTPixelFormat format;
++    uint32_t width, height, sample_count, array_length;
++    Rc<Texture> texture;
++    TextureViewRef view;
++  };
++  dxmt::mutex placeholder_mutex_;
++  std::vector<PlaceholderRenderTarget> placeholders_;
++
+ 
+   Com<IMTLDXGIAdapter> adapter_;
+ 
+@@ -2083,6 +2092,52 @@ public:
+     return S_OK;
+   }
+ 
++  TextureViewRef
++  GetPlaceholderRenderTarget(
++      WMTPixelFormat Format, uint32_t Width, uint32_t Height, uint32_t SampleCount, uint32_t ArrayLength
++  ) final {
++    Width = std::clamp(Width, 1u, 16384u);
++    Height = std::clamp(Height, 1u, 16384u);
++    SampleCount = std::max(SampleCount, 1u);
++    ArrayLength = std::max(ArrayLength, 1u);
++    std::lock_guard<dxmt::mutex> lock(placeholder_mutex_);
++    for (auto &entry : placeholders_) {
++      if (entry.format == Format && entry.width == Width && entry.height == Height &&
++          entry.sample_count == SampleCount && entry.array_length == ArrayLength)
++        return entry.view;
++    }
++    WMTTextureType type = SampleCount > 1 ? (ArrayLength > 1 ? WMTTextureType2DMultisampleArray : WMTTextureType2DMultisample)
++                                          : (ArrayLength > 1 ? WMTTextureType2DArray : WMTTextureType2D);
++    WMTTextureInfo info = {};
++    info.pixel_format = Format;
++    info.width = Width;
++    info.height = Height;
++    info.depth = 1;
++    info.array_length = ArrayLength;
++    info.type = type;
++    info.mipmap_level_count = 1;
++    info.sample_count = SampleCount;
++    info.usage = WMTTextureUsageRenderTarget;
++    Rc<Texture> texture = new Texture(info, GetMTLDevice());
++    texture->rename(texture->allocate(Flags<TextureAllocationFlag>(TextureAllocationFlag::Memoryless)));
++    if (!texture->current() || !texture->current()->texture()) {
++      WARN("Failed to create a placeholder render target of format ", Format);
++      return {};
++    }
++    TextureViewDescriptor descriptor = {
++        .format = Format, .type = type, .firstMiplevel = 0, .miplevelCount = 1, .firstArraySlice = 0,
++        .arraySize = ArrayLength
++    };
++    TextureViewRef view;
++    view = texture->view(texture->createView(descriptor));
++    /* They take no memory, but keep the list short: the passes that use
++       one hold it */
++    if (placeholders_.size() >= 64)
++      placeholders_.erase(placeholders_.begin());
++    placeholders_.push_back({Format, Width, Height, SampleCount, ArrayLength, texture, view});
++    return view;
++  }
++
+   HRESULT
+   UnregisterResidency(WMT::Allocation allocation) {
+     std::unique_lock<dxmt::mutex> lock(residency_lock_);
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 90d7d6a..607e052 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -195,6 +195,11 @@ public:
+ class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
+ public:
+   uint32_t slot_mask = 0;
++  /* The pipeline's color attachment formats (WMTPixelFormatInvalid where it
++     has none) and sample count: a render pass must have an attachment of
++     each, for Apple GPUs lay out tile memory by them */
++  WMTPixelFormat color_formats[8] = {};
++  uint32_t color_sample_count = 1;
+   enum WMTTriangleFillMode fill_mode;
+   enum WMTCullMode cull_mode;
+   enum WMTDepthClipMode depth_clip_mode;
+@@ -266,6 +271,30 @@ public:
+   virtual WMT::RenderPipelineState
+   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) = 0;
+ 
++  /* Whether a render pass with these color attachment formats has one where
++     the pipeline has none */
++  bool
++  PassHasExtraAttachments(const WMTPixelFormat *PassFormats) const {
++    for (unsigned i = 0; i < 8; i++) {
++      if (color_formats[i] == WMTPixelFormatInvalid && PassFormats[i] != WMTPixelFormatInvalid)
++        return true;
++    }
++    return false;
++  }
++
++  /* The pipeline to draw with in a render pass with these color attachment
++     formats, which has an attachment wherever the pipeline has a format. A
++     pass with an attachment where the pipeline has none needs a pipeline
++     that has it (unwritten), for Apple GPUs lay out tile memory by the
++     pipeline's formats; null when there can be none (the pipeline is then
++     drawn as it is, which may write to the wrong attachment). */
++  virtual WMT::RenderPipelineState
++  GetRenderPipelineForAttachments(D3D12_PRIMITIVE_TOPOLOGY Topology, const WMTPixelFormat *PassFormats) {
++    if (PassHasExtraAttachments(PassFormats))
++      return {};
++    return GetRenderPipelineVariant(Topology);
++  }
++
+   virtual void AddRefPrivate() = 0;
+   virtual void ReleasePrivate() = 0;
+ };
+@@ -332,6 +361,11 @@ public:
+ 
+   virtual HRESULT RegisterResidency(WMT::Allocation allocation) = 0;
+ 
++  /* A memoryless render target of this format and size, which a render pass
++     takes where a pipeline has a color attachment the pass does not */
++  virtual TextureViewRef
++  GetPlaceholderRenderTarget(WMTPixelFormat Format, uint32_t Width, uint32_t Height, uint32_t SampleCount, uint32_t ArrayLength) = 0;
++
+   virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
+ 
+   virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation) = 0;
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 2c82dc3..0a35d73 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -624,6 +624,21 @@ protected:
+   WMTRenderPipelineInfo so_info_;
+   WMT::Reference<WMT::Function> so_ps_func_;
+   dxmt::mutex so_mutex_;
++
++  /* What a pipeline with the color attachments of another render pass is
++     made from, and the ones made: at most kMaxAttachmentVariants (one per
++     color slot), so a pipeline drawn in passes of many layouts does not
++     exhaust the GPU driver's room for compiled variants (which aborts the
++     process) */
++  static constexpr unsigned kMaxAttachmentVariants = 8;
++  WMTRenderPipelineInfo attachments_info_{};
++  WMT::Reference<WMT::Function> attachments_vs_func_, attachments_ps_func_;
++  struct AttachmentsVariant {
++    WMTPixelFormat formats[8];
++    WMT::Reference<WMT::RenderPipelineState> pso;
++  };
++  std::vector<AttachmentsVariant> attachments_variants_;
++  dxmt::mutex attachments_mutex_;
+   WMT::Reference<WMT::RenderPipelineState> so_pso_[SM50_STREAM_OUTPUT_TOPOLOGY_TRIANGLE_STRIP_ADJ + 1];
+ 
+   WMT::Reference<WMT::Function>
+@@ -766,6 +781,10 @@ public:
+     if (dual_source_blending && effective_dual_source_rtvs > 1)
+       return E_INVALIDARG;
+ 
++    for (unsigned i = 0; i < 8; i++)
++      color_formats[i] = info.colors[i].pixel_format;
++    color_sample_count = std::max(1u, pDesc->SampleDesc.Count);
++
+     // A depth-stencil format that is none is left out the same way
+     if (pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN &&
+         SUCCEEDED(MTLQueryDXGIFormat(device_->GetMTLDevice(), pDesc->DSVFormat, format_desc))) {
+@@ -1089,6 +1108,10 @@ public:
+         so_info_ = info;
+         so_ps_func_ = std::move(ps_func);
+         so_pso_[SM50_STREAM_OUTPUT_TOPOLOGY_LIST] = pso;
++      } else {
++        attachments_info_ = info;
++        attachments_vs_func_ = vs_func;
++        attachments_ps_func_ = ps_func;
+       }
+     }
+ 
+@@ -1157,6 +1180,48 @@ public:
+     }
+   }
+ 
++  virtual WMT::RenderPipelineState
++  GetRenderPipelineForAttachments(D3D12_PRIMITIVE_TOPOLOGY Topology, const WMTPixelFormat *PassFormats) override {
++    if (!PassHasExtraAttachments(PassFormats))
++      return GetRenderPipelineVariant(Topology);
++    if (is_stream_output || !attachments_info_.vertex_function)
++      return {};
++    /* only the attachments the pipeline has no format for tell variants
++       apart: the others are the pipeline's */
++    WMTPixelFormat formats[8];
++    for (unsigned i = 0; i < 8; i++)
++      formats[i] = color_formats[i] == WMTPixelFormatInvalid ? PassFormats[i] : WMTPixelFormatInvalid;
++
++    std::lock_guard<dxmt::mutex> lock(attachments_mutex_);
++    for (auto &variant : attachments_variants_) {
++      if (!memcmp(variant.formats, formats, sizeof(formats)))
++        return variant.pso;
++    }
++    if (attachments_variants_.size() >= kMaxAttachmentVariants) {
++      static std::atomic<bool> warned = false;
++      if (!warned.exchange(true))
++        WARN("A pipeline is drawn in render passes of too many layouts; drawing it without the attachments it lacks");
++      return {};
++    }
++    auto info = attachments_info_;
++    for (unsigned i = 0; i < 8; i++) {
++      if (formats[i] == WMTPixelFormatInvalid)
++        continue;
++      auto &rt = info.colors[i];
++      rt.pixel_format = formats[i];
++      rt.write_mask = 0;
++      rt.blending_enabled = false;
++    }
++    WMT::Reference<WMT::Error> err;
++    AttachmentsVariant variant;
++    memcpy(variant.formats, formats, sizeof(formats));
++    variant.pso = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    if (!variant.pso)
++      WARN("Failed to create a pipeline for the render pass's attachments: ", err.description().getUTF8String());
++    attachments_variants_.push_back(std::move(variant));
++    return attachments_variants_.back().pso;
++  }
++
+   virtual WMT::RenderPipelineState
+   GetRenderPipelineVariant(D3D12_PRIMITIVE_TOPOLOGY Topology) {
+     if (!is_stream_output)
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 6faf258..cd1e197 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -195,6 +195,9 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+   if (flags.test(TextureAllocationFlag::GpuManaged)) {
+     options |= WMTResourceStorageModeManaged;
+   }
++  if (flags.test(TextureAllocationFlag::Memoryless)) {
++    options |= WMTResourceStorageModeMemoryless;
++  }
+   info.options = options;
+   if (flags.test(TextureAllocationFlag::PlacementSparse)) {
+     info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate;
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 57ce43f..2664a59 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -42,6 +42,8 @@ enum class TextureAllocationFlag : uint32_t {
+   AllocatedOnHeap = 7,
+   /* placement sparse (a D3D12 reserved resource): no memory of its own */
+   PlacementSparse = 8,
++  /* tile memory only: a render target that is never loaded or stored */
++  Memoryless = 9,
+ };
+ 
+ struct TextureViewDescriptor {

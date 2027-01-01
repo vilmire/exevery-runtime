@@ -1,0 +1,918 @@
+Swap chains for composition
+
+CreateSwapChainForComposition and IDXGIFactoryMedia's swap chain for a surface
+handle. Such a swap chain has no window: Present copies the picture into a
+shared texture, which dcomp.dll composes, also in another process. For
+Direct3D 11 devices; one of a Direct3D 12 queue is refused.
+
+They are refused altogether when "Enabled" is "N" in
+HKCU\Software\Wine\DirectComposition, as dcomp.dll makes no devices then and
+the picture would never be shown.
+
+A window's swap chain with premultiplied alpha, which only dcomp.dll asks for,
+gets a layer that is not opaque. A child window in a window of another process
+gets a layer which that process hosts, see wine-winemac-guest-layers-arm64.patch.
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -258,6 +258,10 @@ public:
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
+                                  pDevice->GetDXMTDevice().queue().cmd_library,
+                                  1.0f, desc_.SampleDesc.Count, is_d3d10 ? 10 : 11));
++    /* Windows refuses this for a window, so only Wine's dcomp asks for it: a
++       composed picture lies on top of what its window has. */
++    if (desc_.AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED)
++      presenter->setTransparent();
+ 
+     // The device queue already limits ordinary swap chains.
+     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+diff --git a/src/dxgi/dxgi_composition_swapchain.cpp b/src/dxgi/dxgi_composition_swapchain.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/dxgi/dxgi_composition_swapchain.cpp
+@@ -0,0 +1,714 @@
++/*
++ * Swap chains that show their picture in a DirectComposition visual instead of
++ * a window. Present() copies the back buffer into a shared texture and tells
++ * of it in a section, the "composition surface". Wine's dcomp composes from
++ * there, in this process or in another one that was given the section's handle.
++ */
++
++#include "com/com_guid.hpp"
++#include "com/com_pointer.hpp"
++#include "dxgi_interfaces.h"
++#include "dxgi_object.hpp"
++#include "log/log.hpp"
++#include "util_hotpatch.h"
++#include "util_string.hpp"
++#include <algorithm>
++#include <atomic>
++#include <cwchar>
++#include <d3d11_4.h>
++#include <mutex>
++#include <vector>
++
++namespace dxmt {
++
++/* The same layout as in Wine's dlls/dcomp/surface_handle.h. */
++struct CompositionSurface {
++  UINT32 magic;
++  UINT32 version;
++  UINT32 id_high, id_low; // in the name of the event
++  std::atomic<LONG> sequence; // odd while the fields below change
++  UINT32 share;
++  UINT32 generation; // of the texture, since a token can come back
++  UINT32 width, height;
++  UINT32 source_width, source_height;
++  UINT32 format;
++  UINT32 alpha_mode;
++  UINT32 color_space;
++  float transform[6];
++  UINT32 present_count;
++};
++
++constexpr UINT32 kCompositionSurfaceMagic = 0x46534344;
++constexpr UINT32 kCompositionSurfaceVersion = 1;
++
++// {6a5d2c0e-3f0b-4c52-9d0c-511de47a209b}
++constexpr GUID kCompositionSurfaceHandle = {
++    0x6a5d2c0e, 0x3f0b, 0x4c52, {0x9d, 0x0c, 0x51, 0x1d, 0xe4, 0x7a, 0x20, 0x9b}
++};
++
++/* Without DirectComposition nobody would show these swap chains, and a program
++   that gets none draws into its window. The same setting as in Wine's dcomp. */
++bool
++CompositionEnabled() {
++  WCHAR value[4] = {};
++  DWORD size = sizeof(value);
++  return RegGetValueW(
++             HKEY_CURRENT_USER, L"Software\\Wine\\DirectComposition", L"Enabled", RRF_RT_REG_SZ, nullptr, value, &size
++         ) ||
++         (value[0] != L'N' && value[0] != L'n' && value[0] != L'0');
++}
++
++static HANDLE
++CreateCompositionSurface() {
++  LUID id;
++  if (!AllocateLocallyUniqueId(&id))
++    return nullptr;
++  HANDLE section =
++      CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(CompositionSurface), nullptr);
++  if (!section)
++    return nullptr;
++  auto surface = static_cast<CompositionSurface *>(
++      MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CompositionSurface))
++  );
++  if (!surface) {
++    CloseHandle(section);
++    return nullptr;
++  }
++  surface->version = kCompositionSurfaceVersion;
++  surface->id_high = id.HighPart;
++  surface->id_low = id.LowPart;
++  surface->magic = kCompositionSurfaceMagic;
++  UnmapViewOfFile(surface);
++  return section;
++}
++
++class CompositionSwapChain final : public MTLDXGIObject<IDXGISwapChain4> {
++public:
++  CompositionSwapChain(IDXGIFactory1 *pFactory, ID3D11Device *pDevice, const DXGI_SWAP_CHAIN_DESC1 *pDesc) :
++      factory_(pFactory),
++      device_(pDevice),
++      desc_(*pDesc),
++      source_width_(pDesc->Width),
++      source_height_(pDesc->Height) {
++    device_->GetImmediateContext(&context_);
++    color_space_ = DefaultColorSpace();
++  }
++
++  ~CompositionSwapChain() {
++    if (surface_)
++      UnmapViewOfFile(surface_);
++    if (event_)
++      CloseHandle(event_);
++    if (latency_)
++      CloseHandle(latency_);
++    if (section_)
++      CloseHandle(section_);
++  }
++
++  /** Takes the section. */
++  HRESULT
++  Initialize(HANDLE hSection) {
++    section_ = hSection;
++    surface_ = static_cast<CompositionSurface *>(
++        MapViewOfFile(section_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CompositionSurface))
++    );
++    if (!surface_ || surface_->magic != kCompositionSurfaceMagic || surface_->version != kCompositionSurfaceVersion) {
++      WARN("The handle is no composition surface");
++      return E_INVALIDARG;
++    }
++    WCHAR name[64];
++    swprintf(name, std::size(name), L"__wine_dcomp_surface_%08x%08x", surface_->id_high, surface_->id_low);
++    event_ = CreateEventW(nullptr, FALSE, FALSE, name);
++    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
++      latency_ = CreateSemaphoreW(nullptr, max_latency_, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
++      if (!latency_)
++        return E_FAIL;
++    }
++    HRESULT hr = CreateBuffers();
++    if (FAILED(hr))
++      return hr;
++    return SetPrivateData(kCompositionSurfaceHandle, sizeof(section_), &section_);
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  QueryInterface(REFIID riid, void **ppvObject) final {
++    if (!ppvObject)
++      return E_POINTER;
++    *ppvObject = nullptr;
++
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDXGIObject) || riid == __uuidof(IDXGIDeviceSubObject) ||
++        riid == __uuidof(IDXGISwapChain) || riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
++        riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4)) {
++      *ppvObject = ref(this);
++      return S_OK;
++    }
++    if (logQueryInterfaceError(__uuidof(IDXGISwapChain1), riid))
++      WARN("DXGICompositionSwapChain: Unknown interface query ", str::format(riid));
++    return E_NOINTERFACE;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetParent(REFIID riid, void **ppParent) final {
++    return factory_->QueryInterface(riid, ppParent);
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetDevice(REFIID riid, void **ppDevice) final {
++    return device_->QueryInterface(riid, ppDevice);
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  Present(UINT SyncInterval, UINT Flags) final {
++    return Present1(SyncInterval, Flags, nullptr);
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  Present1(UINT SyncInterval, UINT Flags, const DXGI_PRESENT_PARAMETERS *pParameters) final {
++    if (SyncInterval > 4)
++      return DXGI_ERROR_INVALID_CALL;
++    HRESULT hr = device_->GetDeviceRemovedReason();
++    if (FAILED(hr))
++      return DXGI_ERROR_DEVICE_REMOVED;
++    if (Flags & DXGI_PRESENT_TEST)
++      return S_OK;
++
++    std::lock_guard<std::mutex> lock(mutex_);
++    hr = shared_mutex_->AcquireSync(0, 100);
++    if (hr == S_OK) {
++      CopyToShared(pParameters);
++      shared_mutex_->ReleaseSync(0);
++    } else {
++      WARN("The composer does not let go of the picture");
++    }
++    if (!IsDiscard() && buffers_.size() > 1)
++      RotateBuffers();
++    context_->Flush();
++    present_count_++;
++    Publish();
++    Pace(SyncInterval);
++    if (latency_)
++      ReleaseSemaphore(latency_, 1, nullptr);
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetBuffer(UINT Buffer, REFIID riid, void **ppSurface) final {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!ppSurface)
++      return DXGI_ERROR_INVALID_CALL;
++    *ppSurface = nullptr;
++    // with the discard effect only buffer 0 is accessible
++    if (Buffer >= desc_.BufferCount || (Buffer && IsDiscard()))
++      return DXGI_ERROR_INVALID_CALL;
++    // the others only for a program that asks for them, since they cost a copy per frame
++    while (Buffer && buffers_.size() < desc_.BufferCount) {
++      Com<ID3D11Texture2D> texture;
++      HRESULT hr = CreateTexture(BindFlags(), 0, &texture);
++      if (FAILED(hr))
++        return hr;
++      buffers_.push_back(std::move(texture));
++    }
++    return buffers_[Buffer]->QueryInterface(riid, ppSurface);
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetFullscreenState(BOOL Fullscreen, IDXGIOutput *pTarget) final {
++    return Fullscreen ? DXGI_ERROR_NOT_CURRENTLY_AVAILABLE : S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) final {
++    if (pFullscreen)
++      *pFullscreen = FALSE;
++    if (ppTarget)
++      *ppTarget = nullptr;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetDesc(DXGI_SWAP_CHAIN_DESC *pDesc) final {
++    if (!pDesc)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    *pDesc = {};
++    pDesc->BufferDesc.Width = desc_.Width;
++    pDesc->BufferDesc.Height = desc_.Height;
++    pDesc->BufferDesc.Format = desc_.Format;
++    pDesc->SampleDesc = desc_.SampleDesc;
++    pDesc->BufferUsage = desc_.BufferUsage;
++    pDesc->BufferCount = desc_.BufferCount;
++    pDesc->Windowed = TRUE;
++    pDesc->SwapEffect = desc_.SwapEffect;
++    pDesc->Flags = desc_.Flags;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT Flags) final {
++    std::lock_guard<std::mutex> lock(mutex_);
++    // there is no window that a size could come from
++    if (!Width || !Height || Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
++        Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || BufferCount == 1 || BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS)
++      return DXGI_ERROR_INVALID_CALL;
++    if (Format != DXGI_FORMAT_UNKNOWN && !IsSupportedFormat(Format))
++      return DXGI_ERROR_INVALID_CALL;
++    // the waitable object is there from the creation or not at all
++    if ((Flags ^ desc_.Flags) & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
++      return DXGI_ERROR_INVALID_CALL;
++
++    desc_.Width = Width;
++    desc_.Height = Height;
++    if (BufferCount)
++      desc_.BufferCount = BufferCount;
++    if (Format != DXGI_FORMAT_UNKNOWN && Format != desc_.Format) {
++      desc_.Format = Format;
++      color_space_ = DefaultColorSpace();
++    }
++    desc_.Flags = Flags;
++    source_width_ = Width;
++    source_height_ = Height;
++    return CreateBuffers();
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  ResizeTarget(const DXGI_MODE_DESC *pNewTargetParameters) final {
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetContainingOutput(IDXGIOutput **ppOutput) final {
++    if (ppOutput)
++      *ppOutput = nullptr;
++    return DXGI_ERROR_UNSUPPORTED;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetFrameStatistics(DXGI_FRAME_STATISTICS *pStats) final {
++    if (!pStats)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    *pStats = {};
++    pStats->PresentCount = present_count_;
++    pStats->PresentRefreshCount = present_count_;
++    pStats->SyncRefreshCount = present_count_;
++    pStats->SyncQPCTime.QuadPart = last_present_;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetLastPresentCount(UINT *pLastPresentCount) final {
++    if (!pLastPresentCount)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    *pLastPresentCount = present_count_;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetDesc1(DXGI_SWAP_CHAIN_DESC1 *pDesc) final {
++    if (!pDesc)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    *pDesc = desc_;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pDesc) final {
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetHwnd(HWND *pHwnd) final {
++    if (pHwnd)
++      *pHwnd = nullptr;
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetCoreWindow(REFIID refiid, void **ppUnk) final {
++    if (ppUnk)
++      *ppUnk = nullptr;
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  BOOL STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  IsTemporaryMonoSupported() final {
++    return FALSE;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) final {
++    if (!ppRestrictToOutput)
++      return DXGI_ERROR_INVALID_CALL;
++    *ppRestrictToOutput = nullptr;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetBackgroundColor(const DXGI_RGBA *pColor) final {
++    // only seen where the picture does not reach, and it is stretched here
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetBackgroundColor(DXGI_RGBA *pColor) final {
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetRotation(DXGI_MODE_ROTATION Rotation) final {
++    return Rotation <= DXGI_MODE_ROTATION_IDENTITY ? S_OK : DXGI_ERROR_INVALID_CALL;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetRotation(DXGI_MODE_ROTATION *pRotation) final {
++    if (!pRotation)
++      return DXGI_ERROR_INVALID_CALL;
++    *pRotation = DXGI_MODE_ROTATION_IDENTITY;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetSourceSize(UINT Width, UINT Height) final {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!Width || !Height || Width > desc_.Width || Height > desc_.Height)
++      return E_INVALIDARG;
++    source_width_ = Width;
++    source_height_ = Height;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetSourceSize(UINT *pWidth, UINT *pHeight) final {
++    if (!pWidth || !pHeight)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(mutex_);
++    *pWidth = source_width_;
++    *pHeight = source_height_;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetMaximumFrameLatency(UINT MaxLatency) final {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!latency_ || !MaxLatency || MaxLatency > DXGI_MAX_SWAP_CHAIN_BUFFERS)
++      return DXGI_ERROR_INVALID_CALL;
++    if (MaxLatency > max_latency_)
++      ReleaseSemaphore(latency_, MaxLatency - max_latency_, nullptr);
++    for (UINT i = MaxLatency; i < max_latency_; i++)
++      WaitForSingleObject(latency_, 0);
++    max_latency_ = MaxLatency;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetMaximumFrameLatency(UINT *pMaxLatency) final {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!latency_ || !pMaxLatency)
++      return DXGI_ERROR_INVALID_CALL;
++    *pMaxLatency = max_latency_;
++    return S_OK;
++  }
++
++  HANDLE STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetFrameLatencyWaitableObject() final {
++    HANDLE handle = nullptr;
++    if (latency_)
++      DuplicateHandle(GetCurrentProcess(), latency_, GetCurrentProcess(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
++    return handle;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetMatrixTransform(const DXGI_MATRIX_3X2_F *pMatrix) final {
++    // it can scale and move
++    if (!pMatrix || pMatrix->_12 || pMatrix->_21)
++      return DXGI_ERROR_INVALID_CALL;
++    std::lock_guard<std::mutex> lock(mutex_);
++    matrix_ = *pMatrix;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetMatrixTransform(DXGI_MATRIX_3X2_F *pMatrix) final {
++    if (!pMatrix)
++      return DXGI_ERROR_INVALID_CALL;
++    std::lock_guard<std::mutex> lock(mutex_);
++    *pMatrix = matrix_;
++    return S_OK;
++  }
++
++  UINT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  GetCurrentBackBufferIndex() final {
++    return 0;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) final {
++    if (!pColorSpaceSupport)
++      return DXGI_ERROR_INVALID_CALL;
++    std::lock_guard<std::mutex> lock(mutex_);
++    *pColorSpaceSupport = ColorSpace == DefaultColorSpace() ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) final {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (ColorSpace != DefaultColorSpace())
++      return DXGI_ERROR_INVALID_CALL;
++    color_space_ = ColorSpace;
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  ResizeBuffers1(
++      UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT SwapChainFlags,
++      const UINT *pCreationNodeMask, IUnknown *const *ppPresentQueue
++  ) final {
++    return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
++  }
++
++  HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
++  SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData) final {
++    return Type == DXGI_HDR_METADATA_TYPE_NONE ? S_OK : DXGI_ERROR_UNSUPPORTED;
++  }
++
++  static bool
++  IsSupportedFormat(DXGI_FORMAT Format) {
++    return Format == DXGI_FORMAT_B8G8R8A8_UNORM || Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
++           Format == DXGI_FORMAT_R10G10B10A2_UNORM || Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
++  }
++
++private:
++  bool
++  IsDiscard() const {
++    return desc_.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
++  }
++
++  DXGI_COLOR_SPACE_TYPE
++  DefaultColorSpace() const {
++    return desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
++                                                          : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
++  }
++
++  UINT
++  BindFlags() const {
++    UINT flags = D3D11_BIND_RENDER_TARGET;
++    if (desc_.BufferUsage & DXGI_USAGE_SHADER_INPUT)
++      flags |= D3D11_BIND_SHADER_RESOURCE;
++    if (desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
++      flags |= D3D11_BIND_UNORDERED_ACCESS;
++    return flags;
++  }
++
++  HRESULT
++  CreateTexture(UINT BindFlags, UINT MiscFlags, ID3D11Texture2D **ppTexture) {
++    D3D11_TEXTURE2D_DESC desc = {};
++    desc.Width = desc_.Width;
++    desc.Height = desc_.Height;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = desc_.Format;
++    desc.SampleDesc.Count = 1;
++    desc.BindFlags = BindFlags;
++    desc.MiscFlags = MiscFlags;
++    return device_->CreateTexture2D(&desc, nullptr, ppTexture);
++  }
++
++  HRESULT
++  CreateBuffers() {
++    Com<ID3D11Texture2D> buffer, shared;
++    Com<IDXGIKeyedMutex> mutex;
++    Com<IDXGIResource> resource;
++    HANDLE share = nullptr;
++    HRESULT hr;
++
++    if (FAILED(hr = CreateTexture(BindFlags(), 0, &buffer)) ||
++        FAILED(hr = CreateTexture(
++                   D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, &shared
++               )) ||
++        FAILED(hr = shared->QueryInterface(IID_PPV_ARGS(&mutex))) ||
++        FAILED(hr = shared->QueryInterface(IID_PPV_ARGS(&resource))) || FAILED(hr = resource->GetSharedHandle(&share))) {
++      ERR("Failed to create the buffers of a composition swap chain, hr ", hr);
++      return hr;
++    }
++    buffers_.clear();
++    buffers_.push_back(std::move(buffer));
++    scratch_ = nullptr;
++    // the composer has the texture it shows open until the next present
++    shown_ = shared_;
++    shared_ = std::move(shared);
++    shared_mutex_ = std::move(mutex);
++    share_ = static_cast<UINT32>(reinterpret_cast<ULONG_PTR>(share));
++    shared_empty_ = true;
++    new_texture_ = true;
++    return S_OK;
++  }
++
++  void
++  CopyRect(ID3D11Texture2D *pDst, ID3D11Texture2D *pSrc, RECT Rect, POINT Offset) {
++    RECT bounds = {0, 0, LONG(desc_.Width), LONG(desc_.Height)};
++    // both the rectangle and where it comes from lie in the picture
++    Rect.left = std::max({Rect.left, 0L, Offset.x});
++    Rect.top = std::max({Rect.top, 0L, Offset.y});
++    Rect.right = std::min({Rect.right, bounds.right, bounds.right + Offset.x});
++    Rect.bottom = std::min({Rect.bottom, bounds.bottom, bounds.bottom + Offset.y});
++    if (Rect.left >= Rect.right || Rect.top >= Rect.bottom)
++      return;
++    D3D11_BOX box = {
++        UINT(Rect.left - Offset.x),  UINT(Rect.top - Offset.y),    0,
++        UINT(Rect.right - Offset.x), UINT(Rect.bottom - Offset.y), 1
++    };
++    context_->CopySubresourceRegion(pDst, 0, Rect.left, Rect.top, 0, pSrc, 0, &box);
++  }
++
++  /** The shared texture has the last frame, of which a present can change a part. */
++  void
++  CopyToShared(const DXGI_PRESENT_PARAMETERS *pParameters) {
++    ID3D11Texture2D *back = buffers_[0].ptr();
++    bool partial = pParameters && pParameters->DirtyRectsCount && pParameters->pDirtyRects && !shared_empty_;
++
++    if (!partial) {
++      context_->CopyResource(shared_.ptr(), back);
++    } else {
++      if (pParameters->pScrollRect && pParameters->pScrollOffset &&
++          (scratch_ || SUCCEEDED(CreateTexture(D3D11_BIND_RENDER_TARGET, 0, &scratch_)))) {
++        context_->CopyResource(scratch_.ptr(), shared_.ptr());
++        CopyRect(shared_.ptr(), scratch_.ptr(), *pParameters->pScrollRect, *pParameters->pScrollOffset);
++      }
++      for (UINT i = 0; i < pParameters->DirtyRectsCount; i++)
++        CopyRect(shared_.ptr(), back, pParameters->pDirtyRects[i], {0, 0});
++      // the buffer holds the whole frame then, as it was shown
++      if (!IsDiscard())
++        context_->CopyResource(back, shared_.ptr());
++    }
++    shared_empty_ = false;
++  }
++
++  /** Buffer 1 becomes buffer 0, and buffer 0 the last one. The textures stay, since a program keeps them. */
++  void
++  RotateBuffers() {
++    if (!scratch_ && FAILED(CreateTexture(D3D11_BIND_RENDER_TARGET, 0, &scratch_)))
++      return;
++    context_->CopyResource(scratch_.ptr(), buffers_[0].ptr());
++    for (size_t i = 1; i < buffers_.size(); i++)
++      context_->CopyResource(buffers_[i - 1].ptr(), buffers_[i].ptr());
++    context_->CopyResource(buffers_.back().ptr(), scratch_.ptr());
++  }
++
++  void
++  Publish() {
++    surface_->sequence.fetch_add(1);
++    surface_->share = share_;
++    if (new_texture_)
++      surface_->generation++;
++    new_texture_ = false;
++    surface_->width = desc_.Width;
++    surface_->height = desc_.Height;
++    surface_->source_width = source_width_;
++    surface_->source_height = source_height_;
++    surface_->format = desc_.Format;
++    surface_->alpha_mode = desc_.AlphaMode;
++    surface_->color_space = color_space_;
++    memcpy(surface_->transform, &matrix_, sizeof(surface_->transform));
++    // counted in the surface, which another swap chain may have used before
++    surface_->present_count++;
++    surface_->sequence.fetch_add(1);
++    if (event_)
++      SetEvent(event_);
++  }
++
++  void
++  Pace(UINT SyncInterval) {
++    LARGE_INTEGER now, frequency;
++    QueryPerformanceFrequency(&frequency);
++    QueryPerformanceCounter(&now);
++    if (SyncInterval) {
++      if (now.QuadPart < next_present_) {
++        Sleep(DWORD((next_present_ - now.QuadPart) * 1000 / frequency.QuadPart));
++        QueryPerformanceCounter(&now);
++      }
++      DEVMODEW mode = {};
++      mode.dmSize = sizeof(mode);
++      if (!refresh_rate_)
++        refresh_rate_ = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1
++                            ? mode.dmDisplayFrequency
++                            : 60;
++      next_present_ = std::max(next_present_, now.QuadPart) + frequency.QuadPart * SyncInterval / refresh_rate_;
++    }
++    last_present_ = now.QuadPart;
++  }
++
++  Com<IDXGIFactory1> factory_;
++  Com<ID3D11Device> device_;
++  Com<ID3D11DeviceContext> context_;
++  DXGI_SWAP_CHAIN_DESC1 desc_;
++  DXGI_COLOR_SPACE_TYPE color_space_;
++  UINT source_width_, source_height_;
++  DXGI_MATRIX_3X2_F matrix_ = {1, 0, 0, 1, 0, 0};
++  HANDLE section_ = nullptr;
++  HANDLE event_ = nullptr;
++  HANDLE latency_ = nullptr;
++  UINT max_latency_ = 1;
++  CompositionSurface *surface_ = nullptr;
++  std::vector<Com<ID3D11Texture2D>> buffers_;
++  Com<ID3D11Texture2D> shared_, shown_, scratch_;
++  Com<IDXGIKeyedMutex> shared_mutex_;
++  UINT32 share_ = 0;
++  bool shared_empty_ = true;
++  bool new_texture_ = true;
++  UINT present_count_ = 0;
++  UINT refresh_rate_ = 0;
++  LONGLONG next_present_ = 0, last_present_ = 0;
++  std::mutex mutex_;
++};
++
++/** Without a handle the swap chain makes a surface of its own. */
++HRESULT
++CreateCompositionSwapChain(
++    IDXGIFactory1 *pFactory, IUnknown *pDevice, HANDLE hSurface, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
++    IDXGISwapChain1 **ppSwapChain
++) {
++  if (!ppSwapChain)
++    return DXGI_ERROR_INVALID_CALL;
++  *ppSwapChain = nullptr;
++  if (!pDevice || !pDesc)
++    return DXGI_ERROR_INVALID_CALL;
++  if (!pDesc->Width || !pDesc->Height || pDesc->Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
++      pDesc->Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || pDesc->Stereo || pDesc->SampleDesc.Count != 1 ||
++      pDesc->BufferCount < 2 || pDesc->BufferCount > DXGI_MAX_SWAP_CHAIN_BUFFERS ||
++      pDesc->Scaling != DXGI_SCALING_STRETCH || pDesc->AlphaMode == DXGI_ALPHA_MODE_STRAIGHT ||
++      (pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL && pDesc->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD) ||
++      !CompositionSwapChain::IsSupportedFormat(pDesc->Format)) {
++    WARN("Invalid description of a composition swap chain");
++    return DXGI_ERROR_INVALID_CALL;
++  }
++
++  Com<ID3D11Device> device;
++  if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&device)))) {
++    WARN("Composition swap chains are only there for Direct3D 11 devices");
++    return DXGI_ERROR_UNSUPPORTED;
++  }
++
++  HANDLE section = nullptr;
++  if (!hSurface)
++    section = CreateCompositionSurface();
++  else if (!DuplicateHandle(
++               GetCurrentProcess(), hSurface, GetCurrentProcess(), &section, 0, FALSE, DUPLICATE_SAME_ACCESS
++           ))
++    return E_INVALIDARG;
++  if (!section)
++    return E_FAIL;
++
++  Com<CompositionSwapChain> swapchain = Com<CompositionSwapChain>::transfer(
++      new CompositionSwapChain(pFactory, device.ptr(), pDesc)
++  );
++  HRESULT hr = swapchain->Initialize(section);
++  if (FAILED(hr))
++    return hr;
++  *ppSwapChain = swapchain.takeOwnership();
++  return S_OK;
++}
++
++} // namespace dxmt
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -23,6 +23,12 @@ HRESULT CreateDXGIVkSwapChain(
+     const DXGI_SWAP_CHAIN_DESC1 *pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
+     IDXGISwapChain1 **ppSwapChain);
+ 
++bool CompositionEnabled();
++
++HRESULT CreateCompositionSwapChain(
++    IDXGIFactory1 *pFactory, IUnknown *pDevice, HANDLE hSurface, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
++    IDXGISwapChain1 **ppSwapChain);
++
+ /* A fullscreen swap chain needs a valid scanline order and scaling, as in
+    Wine's dxgi_validate_swapchain_fullscreen_desc. */
+ bool ValidateSwapChainFullscreenDesc(const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pDesc) {
+@@ -297,13 +303,46 @@ class MTLDXGIFactory : public MTLDXGIObject<IDXGIFactory6> {
+     MTLDXGIFactory *factory_;
+   };
+ 
++  /* aggregated as well */
++  class FactoryMedia : public IDXGIFactoryMedia {
++  public:
++
++    FactoryMedia(MTLDXGIFactory *pFactory) : factory_(pFactory) {}
++
++    HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE QueryInterface(REFIID riid, void **ppvObject) final {
++      return factory_->QueryInterface(riid, ppvObject);
++    }
++    ULONG STDMETHODCALLTYPE DXMT_HOTPATCHABLE AddRef() final { return factory_->AddRef(); }
++    ULONG STDMETHODCALLTYPE DXMT_HOTPATCHABLE Release() final { return factory_->Release(); }
++
++    HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE CreateSwapChainForCompositionSurfaceHandle(
++        IUnknown *pDevice, HANDLE hSurface, const DXGI_SWAP_CHAIN_DESC1 *pDesc, IDXGIOutput *pRestrictToOutput,
++        IDXGISwapChain1 **ppSwapChain) final {
++      InitReturnPtr(ppSwapChain);
++      if (!hSurface)
++        return DXGI_ERROR_INVALID_CALL;
++      return CreateCompositionSwapChain(factory_, pDevice, hSurface, pDesc, ppSwapChain);
++    }
++
++    HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE CreateDecodeSwapChainForCompositionSurfaceHandle(
++        IUnknown *pDevice, HANDLE hSurface, DXGI_DECODE_SWAP_CHAIN_DESC *pDesc, IDXGIResource *pYuvDecodeBuffers,
++        IDXGIOutput *pRestrictToOutput, IDXGIDecodeSwapChain **ppSwapChain) final {
++      InitReturnPtr(ppSwapChain);
++      WARN("DXGIFactory: decode swap chains are not supported");
++      return DXGI_ERROR_UNSUPPORTED;
++    }
++
++  private:
++    MTLDXGIFactory *factory_;
++  };
++
+ public:
+   // Overlays detour IUnknown too (a swap chain's Release tells them it is
+   // gone). Overridden here so these get hybrid-patchable entries without
+   // making every COM object's AddRef/Release patchable.
+   ULONG STDMETHODCALLTYPE DXMT_HOTPATCHABLE AddRef() override { return MTLDXGIObject<IDXGIFactory6>::AddRef(); }
+   ULONG STDMETHODCALLTYPE DXMT_HOTPATCHABLE Release() override { return MTLDXGIObject<IDXGIFactory6>::Release(); }
+-  MTLDXGIFactory(UINT Flags) : flags_(Flags), private_(this) {};
++  MTLDXGIFactory(UINT Flags) : flags_(Flags), private_(this), media_(this) {};
+ 
+   ~MTLDXGIFactory() { UnassociateWindows(this); }
+ 
+@@ -328,6 +367,12 @@ public:
+       return S_OK;
+     }
+ 
++    // Wine's dcomp takes this interface for a sign that swap chains can be composed
++    if (riid == __uuidof(IDXGIFactoryMedia) && CompositionEnabled()) {
++      *ppvObject = ref(&media_);
++      return S_OK;
++    }
++
+     if (logQueryInterfaceError(__uuidof(IDXGIFactory2), riid)) {
+       WARN("DXGIFactory: Unknown interface query ", str::format(riid));
+     }
+@@ -471,8 +516,11 @@ public:
+       IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) final {
+     InitReturnPtr(ppSwapChain);
+ 
+-    ERR("Not implemented");
+-    return E_NOTIMPL;
++    if (!CompositionEnabled()) {
++      WARN("DirectComposition is off, so nothing would show a composition swap chain");
++      return E_NOTIMPL;
++    }
++    return CreateCompositionSwapChain(this, pDevice, nullptr, pDesc, ppSwapChain);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE EnumAdapters(UINT Adapter,
+@@ -661,6 +709,7 @@ public:
+ private:
+   UINT flags_;
+   FactoryPrivate private_;
++  FactoryMedia media_;
+ };
+ 
+ extern "C" HRESULT __stdcall CreateDXGIFactory2(UINT Flags, REFIID riid,
+diff --git a/src/dxgi/meson.build b/src/dxgi/meson.build
+--- a/src/dxgi/meson.build
++++ b/src/dxgi/meson.build
+@@ -2,6 +2,7 @@ dxgi_res = wrc_generator.process('version.rc')
+ 
+ dxgi_src = [
+   'dxgi_adapter.cpp',
++  'dxgi_composition_swapchain.cpp',
+   'dxgi_factory.cpp',
+   'dxgi_output.cpp',
+   'dxgi_options.cpp',
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -37,6 +37,12 @@ public:
+     layer_props_.contents_scale *= ratio;
+   }
+ 
++  /* What is behind the window shows where the picture is not opaque; takes
++     effect with the next changeLayerProperties. */
++  void setTransparent() {
++    layer_props_.opaque = false;
++  }
++
+   bool changeLayerProperties(
+       WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
+   );
+diff --git a/src/winemetal/unix/frame_generation.c b/src/winemetal/unix/frame_generation.c
+--- a/src/winemetal/unix/frame_generation.c
++++ b/src/winemetal/unix/frame_generation.c
+@@ -1083,6 +1083,9 @@ present_note_rate(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, CAMetalLay
+   unsigned refresh = main_display_refresh();
+   if (is_off || !refresh || !layer)
+     return;
++  /* a picture with an alpha of its own keeps it */
++  if ([[layer valueForKey:@"exeveryTransparent"] boolValue])
++    return;
+   DXMTPresentRate *r = objc_getAssociatedObject(layer, &present_rate_key);
+   bool free_running = after * refresh < 0.95 && !layer.displaySyncEnabled;
+   if (!r) {
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2029,6 +2029,11 @@ _MetalLayer_setProps(void *obj) {
+   execute_on_main(^{
+     layer.device = (id<MTLDevice>)props->device;
+     layer.opaque = props->opaque;
++    if (!props->opaque) {
++      /* the view's black background would show through */
++      layer.backgroundColor = nil;
++      [layer setValue:@YES forKey:@"exeveryTransparent"];
++    }
+     layer.framebufferOnly = props->framebuffer_only;
+     layer.contentsScale = props->contents_scale;
+     layer.displaySyncEnabled = dxmt_fg_display_sync(props->display_sync_enabled);
+@@ -2186,10 +2191,12 @@ _CreateMetalViewFromHWND_inner(void *obj) {
+ 
+   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
+       pfn_macdrv_view_get_metal_layer) {
+-    struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
++    bool (*pfn_is_guest)(HWND) = dlsym(RTLD_DEFAULT, "macdrv_dxmt_is_guest_window");
++    bool guest = pfn_is_guest && pfn_is_guest((HWND)params->hwnd);
++    struct macdrv_win_data *win_data = guest ? NULL : pfn_get_win_data((HWND)params->hwnd);
+     if (!win_data) {
+-      /* A window of another process: its owner has the window data, and the
+-         driver can give a layer that the owner hosts instead. */
++      /* A window of another process, or in one: that process has the window
++         data, and the driver can give a layer that it hosts instead. */
+       void *(*pfn_create_remote)(HWND, CAMetalLayer **) = dlsym(RTLD_DEFAULT, "macdrv_dxmt_create_remote_layer");
+       CAMetalLayer *layer = nil;
+       void *handle = pfn_create_remote ? pfn_create_remote((HWND)params->hwnd, &layer) : NULL;

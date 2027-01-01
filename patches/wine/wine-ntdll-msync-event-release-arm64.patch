@@ -1,0 +1,1318 @@
+ntdll, server: Release one waiting thread for every SetEvent with msync.
+
+Setting an auto-reset event only raised a flag, which the woken thread took down
+itself. A second set before that thread ran had no effect, so of two waiting
+threads one slept on. Windows and Wine's server release one waiting thread for
+every set, and merge sets only while no thread waits.
+
+The state word of an event's slot now holds the number of waiting threads and of
+releases given to them that none has taken yet. include/wine/msync_event.h
+describes it, and ntdll and wineserver change it only through that header. A set
+or pulse gives a release to a thread that waited before it, or else leaves the
+event signaled. A waiter that times out, gets an APC, takes another object or is
+killed passes its release on, and those of a dead process do not swallow later
+sets. PulseEvent uses the same in place of its own count of untaken pulses. A
+thread that waits for all of several objects waits for an auto-reset event like
+any other once the rest is ready.
+
+A manual-reset event releases the waiting threads even if it is reset right
+after the set. A wait-all that has to put objects back wakes whoever waits for
+them, and no longer releases a mutex the thread owned before.
+
+A set that nobody waits for makes no system call. Because a set goes to the
+thread that waits rather than to whoever comes first, threads that use an event
+as a lock would sleep and wake at every turn; a thread that waits for a single
+auto-reset event therefore looks out for its release for 2 us before it sleeps.
+
+The slots have a new meaning, so the name of the msync service carries a
+version: ntdll and a wineserver of different builds do not find each other.
+
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -60,6 +60,7 @@
+ #include "winternl.h"
+ #include "wine/debug.h"
+ #include "wine/server.h"
++#include "wine/msync_event.h"
+ 
+ #include "unix_private.h"
+ #include "msync.h"
+@@ -206,24 +207,20 @@ struct semaphore
+ };
+ C_ASSERT(sizeof(struct semaphore) == 16);
+ 
++/* the first two members are the word that wine/msync_event.h describes */
+ struct event
+ {
+     int signaled;
+-    unsigned int pulse;  /* see msync_pulse_event_obj() */
++    unsigned int count;
+     unsigned short msync_type;
+     unsigned short refcount;
+     int multiple_waiters;
+ };
+ C_ASSERT(sizeof(struct event) == 16);
+ 
+-/* the pulse word: a pulse count, and the pulses of an auto-reset event that
+- * no waiter has taken yet */
+-#define PULSE_COUNT_ONE  0x100u
+-#define PULSE_UNTAKEN    0xffu
+-
+-static inline BOOL same_pulse_count( unsigned int a, unsigned int b )
++static inline BOOL is_auto_event( const struct event *event )
+ {
+-    return !((a ^ b) & ~PULSE_UNTAKEN);
++    return event->msync_type == MSYNC_AUTO_EVENT || event->msync_type == MSYNC_AUTO_SERVER;
+ }
+ 
+ static inline BOOL is_event( const void *obj_shm )
+@@ -261,12 +258,8 @@ static int *shm_tid_map;
+ 
+ static const mach_msg_bits_t msgh_bits_send = MACH_MSGH_BITS_REMOTE(MACH_MSG_TYPE_COPY_SEND);
+ 
+-/* A wait of msync_wait_multiple() as server_register_wait() registered it,
+- * named in the thread data while it is registered: a thread that is killed
+- * in the wait never gets to server_remove_wait(), so msync_abort_thread()
+- * calls it. abort_thread() runs on the same thread, in a signal handler, so
+- * a compiler barrier orders the thread data against the wait. */
+-struct msync_wait
++/* A wait of msync_wait_multiple() as server_register_wait() registered it */
++struct msync_server_wait
+ {
+     unsigned int msgh_id;
+     const int   *objs;
+@@ -276,7 +269,22 @@ struct msync_wait
+     int          count;
+ };
+ 
+-static inline mach_msg_return_t server_register_wait( struct thread_data *data, const struct msync_wait *wait )
++/* What a thread that waits holds in shared memory, named in the thread data
++ * while it does: a thread that is killed in the wait never gets to give it
++ * back, so msync_abort_thread() does it. abort_thread() runs on the same
++ * thread, in a signal handler, so a compiler barrier orders the thread data
++ * and this record against the wait. */
++struct msync_wait
++{
++    const struct msync_server_wait *server;  /* the registered wait, if any */
++    const int    *objs;
++    void        **objs_shm;
++    ULONG64       entered;   /* the auto-reset events this thread is a waiter of, by index */
++    struct event *changing;  /* event that it enters or leaves right now */
++    unsigned int  seen[MAXIMUM_WAIT_OBJECTS];  /* the events' counts, see event_released() and event_enter() */
++};
++
++static inline mach_msg_return_t server_register_wait( struct msync_wait *record, const struct msync_server_wait *wait )
+ {
+     const int *objs = wait->objs;
+     void **objs_shm = wait->objs_shm, *alert_obj_shm = wait->alert_obj_shm;
+@@ -308,7 +316,7 @@ static inline mach_msg_return_t server_register_wait( struct thread_data *data,
+      * registration: a removal of one it never got lowers the counts all the
+      * same, and the server's remove_tid() finds nothing to remove. */
+     __atomic_signal_fence( __ATOMIC_SEQ_CST );
+-    data->msync_wait = wait;
++    record->server = wait;
+     __atomic_signal_fence( __ATOMIC_SEQ_CST );
+ 
+     message.header.msgh_size = sizeof(mach_msg_header_t) +
+@@ -320,13 +328,13 @@ static inline mach_msg_return_t server_register_wait( struct thread_data *data,
+     if (mr != MACH_MSG_SUCCESS)
+     {
+         ERR("Failed to send server register wait: %#x\n", mr);
+-        data->msync_wait = NULL;
++        record->server = NULL;
+     }
+ 
+     return mr;
+ }
+ 
+-static inline void server_remove_wait( struct thread_data *data, const struct msync_wait *wait )
++static inline void server_remove_wait( struct msync_wait *record, const struct msync_server_wait *wait )
+ {
+     const int *objs = wait->objs;
+     void **objs_shm = wait->objs_shm, *alert_obj_shm = wait->alert_obj_shm;
+@@ -337,7 +345,7 @@ static inline void server_remove_wait( struct thread_data *data, const struct ms
+     message.header = (mach_msg_header_t){ .msgh_bits = msgh_bits_send, .msgh_remote_port = server_port,
+                                           .msgh_id = wait->msgh_id };
+ 
+-    data->msync_wait = NULL;
++    record->server = NULL;
+     __atomic_signal_fence( __ATOMIC_SEQ_CST );
+ 
+     for (i = 0; i < count; i++)
+@@ -372,48 +380,165 @@ static inline void server_remove_wait( struct thread_data *data, const struct ms
+         ERR("Failed to send server remove wait: %#x\n", mr);
+ }
+ 
+-/* Whether the event was pulsed since the waiter read *pulse_seen, which it
+- * then updates. A pulse releases every waiter of a manual-reset event, but
+- * only one waiter of an auto-reset event, the one that takes the pulse. */
+-static BOOL event_pulsed( struct event *event, unsigned int *pulse_seen )
++static BOOL signal_all( void *shm, unsigned int shm_idx );
++
++/* Whether a manual-reset event was set or pulsed since the waiter read
++ * *seen, which it then updates. */
++static BOOL event_released( const struct event *event, unsigned int *seen )
++{
++    unsigned int count = __atomic_load_n( &event->count, __ATOMIC_SEQ_CST );
++
++    if (count == *seen) return FALSE;
++    *seen = count;
++    return TRUE;
++}
++
++/* Every change of an event's waiters runs between these two, so that
++ * msync_abort_thread() knows when it cannot tell whether it was made. */
++static inline void begin_change( struct msync_wait *wait, struct event *event )
++{
++    wait->changing = event;
++    __atomic_signal_fence( __ATOMIC_SEQ_CST );
++}
++
++static inline void end_change( struct msync_wait *wait )
+ {
+-    unsigned int pulse = __atomic_load_n( &event->pulse, __ATOMIC_SEQ_CST );
++    __atomic_signal_fence( __ATOMIC_SEQ_CST );
++    wait->changing = NULL;
++}
+ 
++/* Try to take an auto-reset event that is signaled, or a grant if this
++ * thread is one of its waiters. If it takes one it is a waiter no more. */
++static BOOL event_take( struct msync_wait *wait, int i )
++{
++    struct event *event = wait->objs_shm[i];
++    unsigned long long new, word = msync_event_load( event ), bit = (ULONG64)1 << i;
++
++    /* what a thread does that need not wait */
++    if (!(wait->entered & bit))
++    {
++        do
++        {
++            if (!(word & MSYNC_EVENT_SIGNALED)) return FALSE;
++        } while (!msync_event_replace( event, &word, word & ~MSYNC_EVENT_SIGNALED ));
++        return TRUE;
++    }
++
++    begin_change( wait, event );
+     for (;;)
+     {
+-        if (same_pulse_count( pulse, *pulse_seen )) return FALSE;
+-        if (event->msync_type != MSYNC_AUTO_EVENT) break;
+-        if (!(pulse & PULSE_UNTAKEN))
++        if (!msync_event_same_epoch( msync_event_count( word ), wait->seen[i] ))
+         {
+-            /* other waiters took them */
+-            *pulse_seen = pulse;
++            wait->entered &= ~bit;
++            end_change( wait );
++            return event_take( wait, i );
++        }
++        if ((word & MSYNC_EVENT_GRANTS_MASK) && msync_event_count( word ) != wait->seen[i])
++        {
++            new = word - MSYNC_EVENT_WAITER - MSYNC_EVENT_GRANT;
++            if (!(new & MSYNC_EVENT_GRANTS_MASK)) new &= ~MSYNC_EVENT_PULSED;
++        }
++        else if (word & MSYNC_EVENT_SIGNALED)
++        {
++            new = (word - MSYNC_EVENT_WAITER) & ~MSYNC_EVENT_SIGNALED;
++        }
++        else
++        {
++            /* other waiters took the grants, if there were any */
++            wait->seen[i] = msync_event_count( word );
++            end_change( wait );
+             return FALSE;
+         }
+-        /* on failure this reloads pulse */
+-        if (__atomic_compare_exchange_n( &event->pulse, &pulse, pulse - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+-            break;
++        if (msync_event_replace( event, &word, new )) break;
+     }
+-    *pulse_seen = pulse;
++    wait->entered &= ~bit;
++    end_change( wait );
+     return TRUE;
+ }
+ 
+-/* Whether one of the events was pulsed since the waiter read its pulse word,
++/* Become a waiter of an auto-reset event, or take it if it is signaled. */
++static BOOL event_enter( struct msync_wait *wait, int i )
++{
++    struct event *event = wait->objs_shm[i];
++    unsigned long long word = msync_event_load( event );
++
++    begin_change( wait, event );
++    for (;;)
++    {
++        if (word & MSYNC_EVENT_SIGNALED)
++        {
++            if (!msync_event_replace( event, &word, word & ~MSYNC_EVENT_SIGNALED )) continue;
++            end_change( wait );
++            return TRUE;
++        }
++        if ((word & MSYNC_EVENT_WAITERS_MASK) == MSYNC_EVENT_WAITERS_MASK)
++        {
++            /* no room for a 65536th waiter */
++            usleep( 1000 );
++            word = msync_event_load( event );
++            continue;
++        }
++        if (msync_event_replace( event, &word, word + MSYNC_EVENT_WAITER )) break;
++    }
++    wait->seen[i] = msync_event_count( word );
++    wait->entered |= (ULONG64)1 << i;
++    end_change( wait );
++    return FALSE;
++}
++
++/* Stop being a waiter of an auto-reset event without taking it. */
++static void event_leave( struct msync_wait *wait, int i )
++{
++    struct event *event = wait->objs_shm[i];
++    unsigned long long new, word = msync_event_load( event );
++    BOOL wake;
++
++    begin_change( wait, event );
++    do
++    {
++        wake = FALSE;
++        if (!msync_event_same_epoch( msync_event_count( word ), wait->seen[i] )) break;
++        new = word - MSYNC_EVENT_WAITER;
++        if ((word & MSYNC_EVENT_GRANTS_MASK) && msync_event_count( word ) != wait->seen[i])
++        {
++            if (msync_event_grants( new ) > msync_event_waiters( new ))
++            {
++                new -= MSYNC_EVENT_GRANT;
++                if (!(new & MSYNC_EVENT_PULSED)) new |= MSYNC_EVENT_SIGNALED;
++            }
++            if (new & MSYNC_EVENT_GRANTS_MASK) new = msync_event_next_count( new );
++            else new &= ~MSYNC_EVENT_PULSED;
++            wake = TRUE;
++        }
++    } while (!msync_event_replace( event, &word, new ));
++    wait->entered &= ~((ULONG64)1 << i);
++    end_change( wait );
++
++    if (wake) signal_all( event, wait->objs[i] );
++}
++
++static inline void leave_events( struct msync_wait *wait )
++{
++    while (wait->entered) event_leave( wait, __builtin_ctzll( wait->entered ));
++}
++
++/* Whether the count of one of the events changed since the waiter saw it,
+  * so that the waiter has to look again before it goes to sleep. */
+-static inline BOOL pulse_pending( void **objs_shm, const unsigned int *pulse_seen, int count )
++static inline BOOL release_pending( void **objs_shm, const unsigned int *seen, int count )
+ {
+     int i;
+ 
+-    if (!pulse_seen) return FALSE;
++    if (!seen) return FALSE;
+     for (i = 0; i < count; i++)
+     {
+         if (is_event( objs_shm[i] ) &&
+-            !same_pulse_count( __atomic_load_n( &((struct event *)objs_shm[i])->pulse, __ATOMIC_SEQ_CST ), pulse_seen[i] ))
++            __atomic_load_n( &((struct event *)objs_shm[i])->count, __ATOMIC_SEQ_CST ) != seen[i])
+             return TRUE;
+     }
+     return FALSE;
+ }
+ 
+-static inline NTSTATUS msync_wait_single( int obj, void *obj_shm, const unsigned int *pulse_seen,
++static inline NTSTATUS msync_wait_single( int obj, void *obj_shm, const unsigned int *seen,
+                                           const struct deadline *end, int tid )
+ {
+     int ret, val = 0;
+@@ -424,12 +549,12 @@ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm, const unsigned
+     {
+         if (is_event( obj_shm ))
+         {
+-            /* Wait on the signaled state and the pulse word together, so
+-             * that a pulse, which changes only the pulse word, ends the wait
+-             * as a set does. */
+-            word = __atomic_load_n( (uint64_t *)obj_shm, __ATOMIC_ACQUIRE );
+-            if ((int)word) return STATUS_PENDING;
+-            if (pulse_seen && !same_pulse_count( word >> 32, *pulse_seen )) return STATUS_PENDING;
++            /* Wait on the signaled state and the count together, so that a
++             * grant or a pulse, which change only the count, end the wait as
++             * the signaled state does. */
++            word = msync_event_load( obj_shm );
++            if (word & MSYNC_EVENT_SIGNALED) return STATUS_PENDING;
++            if (seen && msync_event_count( word ) != *seen) return STATUS_PENDING;
+         }
+         else
+         {
+@@ -472,6 +597,10 @@ static inline int check_shm_contention( void **objs_shm, void *alert_obj_shm, in
+         {
+             if (val == 0 || val == ~0 || val == tid) return 1;
+         }
++        else if (is_event( objs_shm[i] ))
++        {
++            if (val & MSYNC_EVENT_SIGNALED) return 1;
++        }
+         else
+         {
+             if (val != 0)  return 1;
+@@ -487,7 +616,7 @@ static inline int check_shm_contention( void **objs_shm, void *alert_obj_shm, in
+     return 0;
+ }
+ 
+-static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, const unsigned int *pulse_seen,
++static NTSTATUS msync_wait_multiple( struct msync_wait *record, const int *objs, void **objs_shm, const unsigned int *seen,
+                                      int alert_obj, void *alert_obj_shm,
+                                      int count, const struct deadline *end, int tid )
+ {
+@@ -495,31 +624,30 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, const uns
+     int *addr = shm_tid_map + tid;
+     ULONGLONG ns_timeleft = 0;
+     mach_msg_return_t mr;
+-    struct thread_data *data = get_thread_data();
+-    struct msync_wait wait = { (tid << 8) | (count + (alert_obj ? 1 : 0)), objs, objs_shm,
+-                               alert_obj, alert_obj_shm, count };
++    struct msync_server_wait wait = { (tid << 8) | (count + (alert_obj ? 1 : 0)), objs, objs_shm,
++                                      alert_obj, alert_obj_shm, count };
+ 
+     __atomic_store_n( addr, 2, __ATOMIC_RELEASE );
+-    mr = server_register_wait( data, &wait );
++    mr = server_register_wait( record, &wait );
+ 
+     if (mr != MACH_MSG_SUCCESS)
+         return STATUS_PENDING;
+ 
+     while (__atomic_load_n( addr, __ATOMIC_ACQUIRE ) == 2)
+     {
+-        if (check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
++        if (check_shm_contention( objs_shm, alert_obj_shm, count, tid ) || release_pending( objs_shm, seen, count ))
+         {
+-            server_remove_wait( data, &wait );
++            server_remove_wait( record, &wait );
+             return STATUS_PENDING;
+         }
+     }
+ 
+-    /* A pulse that read multiple_waiters before server_register_wait()
+-     * raised it did not ask the server to wake us; check for one here. A
+-     * later pulse does ask. */
+-    if (pulse_pending( objs_shm, pulse_seen, count ))
++    /* A set or pulse that read multiple_waiters before
++     * server_register_wait() raised it did not ask the server to wake us;
++     * check for one here. A later one does ask. */
++    if (release_pending( objs_shm, seen, count ))
+     {
+-        server_remove_wait( data, &wait );
++        server_remove_wait( record, &wait );
+         return STATUS_PENDING;
+     }
+ 
+@@ -530,7 +658,7 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, const uns
+             ns_timeleft = update_timeout( end ) * 100;
+             if (!ns_timeleft)
+             {
+-                server_remove_wait( data, &wait );
++                server_remove_wait( record, &wait );
+                 return STATUS_TIMEOUT;
+             }
+         }
+@@ -540,7 +668,7 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, const uns
+             break;
+     } while (ret == -EINTR || ret == -EFAULT);
+ 
+-    server_remove_wait( data, &wait );
++    server_remove_wait( record, &wait );
+ 
+     if (ret == -ETIMEDOUT) return STATUS_TIMEOUT;
+ 
+@@ -550,7 +678,22 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, const uns
+ /* called by abort_thread() for a thread that is killed */
+ void msync_abort_thread( struct thread_data *data )
+ {
+-    if (data->msync_wait) server_remove_wait( data, data->msync_wait );
++    /* the wait and the arrays it names are on the stack of this thread */
++    struct msync_wait *wait = (struct msync_wait *)data->msync_wait;
++
++    if (!wait) return;
++    data->msync_wait = NULL;
++    if (wait->server) server_remove_wait( wait, wait->server );
++    if (wait->changing)
++    {
++        /* killed in the middle of it; have the others enter again instead */
++        int i;
++
++        for (i = 0; i < MAXIMUM_WAIT_OBJECTS; i++) if (wait->objs_shm[i] == wait->changing) break;
++        wait->entered &= ~((ULONG64)1 << i);
++        if (msync_event_new_epoch( wait->changing )) signal_all( wait->changing, wait->objs[i] );
++    }
++    leave_events( wait );
+ }
+ 
+ /* The server decides: it reads WINEMSYNC (see do_msync() in server/msync.c)
+@@ -788,7 +931,7 @@ void msync_init(void)
+     }
+ 
+     /* the config dir's device and inode, as wineserver names the service */
+-    snprintf( message_port_name, sizeof(message_port_name), "wine-%llx-%llx-msync",
++    snprintf( message_port_name, sizeof(message_port_name), MSYNC_SERVICE_NAME,
+               (unsigned long long)st.st_dev, (unsigned long long)st.st_ino );
+ 
+     pagesize = (long)vm_kernel_page_size;
+@@ -816,9 +959,12 @@ void msync_init(void)
+ 
+     if (bootstrap_look_up(bootstrap_port, message_port_name, &server_port) != KERN_SUCCESS)
+     {
+-        ERR( "wineserver runs msync, but its service %s is not reachable from this process; "
+-             "a process in another bootstrap namespace than wineserver cannot use msync, "
+-             "set WINEMSYNC=0 for wineserver to turn it off\n", message_port_name );
++        /* always printed, as a version mismatch of the server protocol is */
++        fprintf( stderr, "wine client error:%x: msync version mismatch, no service %s.\n"
++                         "Your wineserver is of another build than this ntdll: maybe the wrong wineserver\n"
++                         "is still running, or it was not upgraded correctly. (Or this process runs in\n"
++                         "another bootstrap namespace than wineserver; WINEMSYNC=0 for wineserver helps then.)\n",
++                 (int)GetCurrentThreadId(), message_port_name );
+         exit(1);
+     }
+ 
+@@ -834,7 +980,7 @@ void msync_init(void)
+ }
+ 
+ /* returns FALSE if nothing waited on the object */
+-static inline BOOL signal_all( void *shm, unsigned int shm_idx )
++static BOOL signal_all( void *shm, unsigned int shm_idx )
+ {
+     mach_msg_header_t send_header;
+     struct event *event_obj = (struct event *)shm;
+@@ -883,13 +1029,25 @@ NTSTATUS msync_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
++static LONG set_event( struct event *event, int obj )
+ {
+-    struct event *event = get_shm( obj );
+-    LONG current;
++    int prev_state, newly_signaled;
+ 
+-    if (!(current = __atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST )))
+-        signal_all( (void *)event, obj );
++    if (!is_auto_event( event ))
++    {
++        prev_state = !msync_event_set_manual( event );
++        if (!prev_state) signal_all( event, obj );
++    }
++    else if (msync_event_set_auto( event, &prev_state, &newly_signaled ) ||
++             (newly_signaled && __atomic_load_n( &event->multiple_waiters, __ATOMIC_SEQ_CST )))
++        signal_all( event, obj );
++
++    return prev_state;
++}
++
++NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
++{
++    LONG current = set_event( get_shm( obj ), obj );
+ 
+     if (prev_state) *prev_state = current;
+ 
+@@ -898,10 +1056,7 @@ NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
+ 
+ NTSTATUS msync_reset_event_obj( int obj, LONG *prev_state )
+ {
+-    struct event *event = get_shm( obj );
+-    LONG current;
+-
+-    current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
++    LONG current = msync_event_reset( get_shm( obj ));
+ 
+     if (prev_state) *prev_state = current;
+ 
+@@ -910,49 +1065,34 @@ NTSTATUS msync_reset_event_obj( int obj, LONG *prev_state )
+ 
+ /*
+  * A pulse cannot set the event and reset it again: a waiter that the set
+- * wakes runs only after the reset, finds the event not signaled and waits
+- * again. Instead a pulse leaves the signaled state alone and changes the
+- * pulse word, bits 8-31 of which count the pulses. A waiter reads the word
+- * when it starts to wait and is released once the count has changed (see
+- * event_pulsed()). Events are waited on with a 64-bit compare of the
+- * signaled state and the pulse word together, so a pulse wakes waiters that
+- * are asleep and keeps those that are about to sleep awake.
+- *
+- * Bits 0-7 count the pulses of an auto-reset event that no waiter has taken
+- * yet; each releases one waiter. A pulse that finds no waiter takes its own
+- * back, so that a thread that starts to wait later cannot take it. One that
+- * a woken waiter does not take, because its wait timed out or another object
+- * released it first, stays and may release a later waiter.
++ * wakes runs only after the reset. Instead it changes only the count, which
++ * releases the threads that wait on a manual-reset event, and gives a grant
++ * to one that waits on an auto-reset event. See wine/msync_event.h.
+  */
+ NTSTATUS msync_pulse_event_obj( int obj, LONG *prev_state )
+ {
+     struct event *event = get_shm( obj );
+-    unsigned int pulse, new;
+-    BOOL untaken;
+-    LONG current;
++    BOOL is_auto = is_auto_event( event ), wake;
++    unsigned long long new, word = msync_event_load( event );
+ 
+-    /* if the event is signaled, nothing waits on it, and the pulse only
+-     * resets it */
+-    if (!(current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST )))
++    do
+     {
+-        pulse = __atomic_load_n( &event->pulse, __ATOMIC_SEQ_CST );
+-        do
+-        {
+-            new = pulse + PULSE_COUNT_ONE;
+-            untaken = event->msync_type == MSYNC_AUTO_EVENT && (pulse & PULSE_UNTAKEN) != PULSE_UNTAKEN;
+-            if (untaken) new++;
+-        } while (!__atomic_compare_exchange_n( &event->pulse, &pulse, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+-
+-        if (!signal_all( (void *)event, obj ) && untaken)
++        new = word & ~MSYNC_EVENT_SIGNALED;
++        /* if the event is signaled, nothing waits on it without a grant, and
++         * the pulse only resets it */
++        wake = is_auto ? msync_event_waiters( word ) > msync_event_grants( word ) &&
++                         (word & MSYNC_EVENT_GRANTS_MASK) != MSYNC_EVENT_GRANTS_MASK
++                       : !(word & MSYNC_EVENT_SIGNALED);
++        if (wake)
+         {
+-            pulse = __atomic_load_n( &event->pulse, __ATOMIC_SEQ_CST );
+-            while ((pulse & PULSE_UNTAKEN) &&
+-                   !__atomic_compare_exchange_n( &event->pulse, &pulse, pulse - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
+-                ;
++            if (is_auto) new = (new + MSYNC_EVENT_GRANT) | MSYNC_EVENT_PULSED;
++            new = msync_event_next_count( new );
+         }
+-    }
++    } while (!msync_event_replace( event, &word, new ));
+ 
+-    if (prev_state) *prev_state = current;
++    if (wake) signal_all( event, obj );
++
++    if (prev_state) *prev_state = word & MSYNC_EVENT_SIGNALED;
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -961,7 +1101,7 @@ NTSTATUS msync_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
+ {
+     struct event *event = get_shm( obj );
+ 
+-    info->EventState = event->signaled;
++    info->EventState = event->signaled & MSYNC_EVENT_SIGNALED;
+     info->EventType = (event->msync_type == MSYNC_AUTO_EVENT ? SynchronizationEvent : NotificationEvent);
+ 
+     return STATUS_SUCCESS;
+@@ -997,7 +1137,15 @@ NTSTATUS msync_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS do_single_wait( int obj, void *obj_shm, int alert_obj, void *alert_obj_shm,
++static inline BOOL event_or_semaphore_ready( const struct event *obj )
++{
++    int val = __atomic_load_n( &obj->signaled, __ATOMIC_SEQ_CST );
++
++    return is_event( obj ) ? val & MSYNC_EVENT_SIGNALED : val != 0;
++}
++
++/* one step of a wait-all, which watches the object but is no waiter of it */
++static NTSTATUS do_single_wait( struct msync_wait *record, int obj, void *obj_shm, int alert_obj, void *alert_obj_shm,
+                                 const struct deadline *end, int tid )
+ {
+     NTSTATUS status;
+@@ -1007,18 +1155,94 @@ static NTSTATUS do_single_wait( int obj, void *obj_shm, int alert_obj, void *ale
+         if (__atomic_load_n( (int *)alert_obj_shm, __ATOMIC_SEQ_CST ))
+             return STATUS_USER_APC;
+ 
+-        status = msync_wait_multiple( &obj, &obj_shm, NULL, alert_obj, alert_obj_shm, 1, end, tid );
++        status = msync_wait_multiple( record, &obj, &obj_shm, NULL, alert_obj, alert_obj_shm, 1, end, tid );
+ 
+         if (__atomic_load_n( (int *)alert_obj_shm, __ATOMIC_SEQ_CST ))
+             return STATUS_USER_APC;
+     }
+     else
+     {
++        struct event *event = obj_shm;
++
++        /* A set of an auto-reset event looks for other waiters only if this
++         * is not 0. If the thread is killed it stays raised, which costs the
++         * next sets a wake each. */
++        if (is_auto_event( event )) __atomic_add_fetch( &event->multiple_waiters, 1, __ATOMIC_SEQ_CST );
+         status = msync_wait_single( obj, obj_shm, NULL, end, tid );
++        if (is_auto_event( event )) __atomic_sub_fetch( &event->multiple_waiters, 1, __ATOMIC_SEQ_CST );
+     }
+     return status;
+ }
+ 
++/* whether a wait-all could take every object but one now */
++static BOOL others_ready( void **objs_shm, int count, int except, int tid )
++{
++    int i, val;
++
++    for (i = 0; i < count; i++)
++    {
++        if (i == except) continue;
++        val = __atomic_load_n( (int *)objs_shm[i], __ATOMIC_SEQ_CST );
++        if (((struct mutex *)objs_shm[i])->msync_type == MSYNC_MUTEX)
++        {
++            if (val && val != ~0 && val != tid) return FALSE;
++        }
++        else if (!event_or_semaphore_ready( objs_shm[i] )) return FALSE;
++    }
++    return TRUE;
++}
++
++/* The last step of a wait-all, when only an auto-reset event is missing: be
++ * a waiter of it, so that every set releases one such thread, too. Returns
++ * STATUS_SUCCESS if it took the event. */
++static NTSTATUS wait_last_event( struct msync_wait *wait, int i, int alert_obj, void *alert_obj_shm,
++                                 const struct deadline *end, int tid )
++{
++    NTSTATUS status;
++
++    if (!(wait->entered & ((ULONG64)1 << i)) && event_enter( wait, i )) return STATUS_SUCCESS;
++
++    if (alert_obj)
++    {
++        if (__atomic_load_n( (int *)alert_obj_shm, __ATOMIC_SEQ_CST )) return STATUS_USER_APC;
++        status = msync_wait_multiple( wait, &wait->objs[i], &wait->objs_shm[i], &wait->seen[i],
++                                      alert_obj, alert_obj_shm, 1, end, tid );
++        if (__atomic_load_n( (int *)alert_obj_shm, __ATOMIC_SEQ_CST )) return STATUS_USER_APC;
++    }
++    else status = msync_wait_single( wait->objs[i], wait->objs_shm[i], &wait->seen[i], end, tid );
++
++    if (event_take( wait, i )) return STATUS_SUCCESS;
++    return status == STATUS_TIMEOUT ? STATUS_TIMEOUT : STATUS_PENDING;
++}
++
++/* A set hands the event to a thread that waits, so where threads use one as a
++ * lock, or answer each other, every turn would cost a sleep and a wake-up.
++ * Look out for the release this long before going to sleep, about what these
++ * two cost. */
++#define SPIN_NS 2000
++
++static BOOL spin_for_release( const struct msync_wait *wait )
++{
++    const struct event *event = wait->objs_shm[0];
++    unsigned long long word, end;
++
++    if (!is_auto_event( event )) return FALSE;
++
++    end = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) + SPIN_NS;
++    do
++    {
++        word = msync_event_load( event );
++        if ((word & MSYNC_EVENT_SIGNALED) || msync_event_count( word ) != wait->seen[0]) return TRUE;
++#if defined(__aarch64__)
++        __asm__ __volatile__( "isb" );  /* pauses for longer than yield, which does next to nothing here */
++#elif defined(__x86_64__)
++        __asm__ __volatile__( "pause" );
++#endif
++    } while (clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) < end);
++
++    return FALSE;
++}
++
+ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                           int alert_obj, const LARGE_INTEGER *timeout )
+ {
+@@ -1026,7 +1250,9 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+ 
+     int current_tid = 0;
+     void *objs_shm[MAXIMUM_WAIT_OBJECTS];
+-    unsigned int pulse_seen[MAXIMUM_WAIT_OBJECTS];  /* the events' pulse words */
++    struct msync_wait wait;
++    struct thread_data *data = get_thread_data();
++    BOOL timed_out = FALSE;
+     int *alert_obj_shm = NULL;
+     int single_wait = 0;
+     struct deadline end;
+@@ -1063,11 +1289,19 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+     for (i = 0; i < count; i++)
+     {
+         objs_shm[i] = (struct event *)get_shm( objs[i] );
+-        /* a pulse from here on releases this wait */
++        /* a set or pulse of a manual-reset event from here on releases this wait */
+         if (is_event( objs_shm[i] ))
+-            pulse_seen[i] = __atomic_load_n( &((struct event *)objs_shm[i])->pulse, __ATOMIC_SEQ_CST );
++            wait.seen[i] = __atomic_load_n( &((struct event *)objs_shm[i])->count, __ATOMIC_SEQ_CST );
+     }
+ 
++    wait.server = NULL;
++    wait.objs = objs;
++    wait.objs_shm = objs_shm;
++    wait.entered = 0;
++    wait.changing = NULL;
++    __atomic_signal_fence( __ATOMIC_SEQ_CST );
++    data->msync_wait = &wait;
++
+     if (wait_any || count <= 1)
+     {
+         while (1)
+@@ -1095,7 +1329,10 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                     while ((current = new))
+                     {
+                         if ((new = __sync_val_compare_and_swap( &semaphore->count, current, current - 1 )) == current)
+-                            return i;
++                        {
++                            ret = i;
++                            goto done;
++                        }
+                     }
+                     break;
+                 }
+@@ -1107,19 +1344,22 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                     if (mutex->tid == current_tid)
+                     {
+                         mutex->count++;
+-                        return i;
++                        ret = i;
++                        goto done;
+                     }
+ 
+                     tid = 0;
+                     if (__atomic_compare_exchange_n(&mutex->tid, &tid, current_tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                     {
+                         mutex->count = 1;
+-                        return i;
++                        ret = i;
++                        goto done;
+                     }
+                     else if (tid == ~0 && __atomic_compare_exchange_n(&mutex->tid, &tid, current_tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                     {
+                         mutex->count = 1;
+-                        return STATUS_ABANDONED_WAIT_0 + i;
++                        ret = STATUS_ABANDONED_WAIT_0 + i;
++                        goto done;
+                     }
+ 
+                     break;
+@@ -1127,14 +1367,11 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                 case MSYNC_AUTO_EVENT:
+                 case MSYNC_AUTO_SERVER:
+                 {
+-                    struct event *event = objs_shm[i];
+-                    int signaled = 1;
+-
+-                    if (__atomic_compare_exchange_n(&event->signaled, &signaled, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+-                        return i;
+-                    if (event_pulsed( event, &pulse_seen[i] ))
+-                        return i;
+-
++                    if (event_take( &wait, i ))
++                    {
++                        ret = i;
++                        goto done;
++                    }
+                     break;
+                 }
+                 case MSYNC_MANUAL_EVENT:
+@@ -1142,11 +1379,11 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                 {
+                     struct event *event = objs_shm[i];
+ 
+-                    if (__atomic_load_n(&event->signaled, __ATOMIC_SEQ_CST))
+-                        return i;
+-                    if (event_pulsed( event, &pulse_seen[i] ))
+-                        return i;
+-
++                    if (__atomic_load_n(&event->signaled, __ATOMIC_SEQ_CST) || event_released( event, &wait.seen[i] ))
++                    {
++                        ret = i;
++                        goto done;
++                    }
+                     break;
+                 }
+                 default:
+@@ -1157,22 +1394,36 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+ 
+             /* Looks like everything is contended, so wait. */
+ 
+-            if (timeout && !timeout->QuadPart)
++            if (timed_out || (timeout && !timeout->QuadPart))
+             {
+                 /* Unlike esync, we already know that we've timed out, so we
+                  * can avoid a syscall. */
+-                return STATUS_TIMEOUT;
++                ret = STATUS_TIMEOUT;
++                goto done;
++            }
++
++            for (i = 0; i < count; i++)
++            {
++                if (!is_auto_event( objs_shm[i] ) || (wait.entered & ((ULONG64)1 << i))) continue;
++                if (event_enter( &wait, i ))
++                {
++                    ret = i;
++                    goto done;
++                }
+             }
+ 
+             if (alert_obj && single_wait)
+                 ret = msync_wait_single( alert_obj, alert_obj_shm, NULL, timeout ? &end : NULL, current_tid );
++            else if (single_wait && spin_for_release( &wait ))
++                ret = STATUS_PENDING;
+             else if (single_wait)
+-                ret = msync_wait_single( objs[0], objs_shm[0], pulse_seen, timeout ? &end : NULL, current_tid );
++                ret = msync_wait_single( objs[0], objs_shm[0], wait.seen, timeout ? &end : NULL, current_tid );
+             else
+-                ret = msync_wait_multiple( objs, objs_shm, pulse_seen, alert_obj, alert_obj_shm, count,
++                ret = msync_wait_multiple( &wait, objs, objs_shm, wait.seen, alert_obj, alert_obj_shm, count,
+                                            timeout ? &end : NULL, current_tid );
+ 
+-            if (ret == STATUS_TIMEOUT) return STATUS_TIMEOUT;
++            /* one more look: what this thread was given is not a timeout */
++            if (ret == STATUS_TIMEOUT) timed_out = TRUE;
+         } /* while (1) */
+     }
+     else
+@@ -1203,9 +1454,11 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+         while (1)
+         {
+             BOOL abandoned;
++            int taken;  /* the event that wait_last_event() took */
+ 
+ tryagain:
+             abandoned = FALSE;
++            taken = -1;
+ 
+             /* First step: try to wait on each object in sequence. */
+ 
+@@ -1220,7 +1473,7 @@ tryagain:
+ 
+                     while (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ))
+                     {
+-                        status = do_single_wait( objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
++                        status = do_single_wait( &wait, objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+                         if (status != STATUS_PENDING)
+                             break;
+                     }
+@@ -1230,15 +1483,39 @@ tryagain:
+                     /* this works for semaphores too */
+                     struct event *event = (struct event *)objs_shm[i];
+ 
+-                    while (!__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
++                    while (!event_or_semaphore_ready( event ))
+                     {
+-                        status = do_single_wait( objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
++                        if (is_auto_event( event ))
++                        {
++                            /* Only then, or threads that cannot use the event
++                             * yet would pass it to each other all the time. */
++                            if (others_ready( objs_shm, count, i, current_tid ))
++                            {
++                                status = wait_last_event( &wait, i, alert_obj, alert_obj_shm,
++                                                          timeout ? &end : NULL, current_tid );
++                                if (status == STATUS_SUCCESS)
++                                {
++                                    taken = i;
++                                    goto grab;
++                                }
++                                if (status != STATUS_PENDING) break;
++                                continue;
++                            }
++                            if (wait.entered & ((ULONG64)1 << i)) event_leave( &wait, i );
++                        }
++                        status = do_single_wait( &wait, objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+                         if (status != STATUS_PENDING)
+                             break;
+                     }
++                    /* do not keep a grant from others while waiting elsewhere */
++                    if (wait.entered & ((ULONG64)1 << i)) event_leave( &wait, i );
+                 }
+ 
+-                if (status == STATUS_TIMEOUT) return STATUS_TIMEOUT;
++                if (status == STATUS_TIMEOUT)
++                {
++                    ret = STATUS_TIMEOUT;
++                    goto done;
++                }
+                 if (status == STATUS_USER_APC) goto userapc;
+             }
+ 
+@@ -1259,14 +1536,16 @@ tryagain:
+                 {
+                     struct event *event = (struct event *)objs_shm[i];
+ 
+-                    if (!__atomic_load_n( &event->signaled, __ATOMIC_SEQ_CST ))
++                    if (!event_or_semaphore_ready( event ))
+                         goto tryagain;
+                 }
+             }
+ 
++grab:
+             /* Yep, still signaled. Now quick, grab everything. */
+             for (i = 0; i < count; i++)
+             {
++                if (i == taken) continue;
+                 switch (((struct event *)objs_shm[i])->msync_type)
+                 {
+                 case MSYNC_MUTEX:
+@@ -1301,8 +1580,7 @@ tryagain:
+                 case MSYNC_AUTO_EVENT:
+                 case MSYNC_AUTO_SERVER:
+                 {
+-                    struct event *event = (struct event *)objs_shm[i];
+-                    if (!__sync_val_compare_and_swap( &event->signaled, 1, 0 ))
++                    if (!event_take( &wait, i ))
+                         goto tooslow;
+                     break;
+                 }
+@@ -1324,13 +1602,14 @@ tryagain:
+                 }
+             }
+ 
+-            if (abandoned) return STATUS_ABANDONED;
+-
+-            return STATUS_SUCCESS;
++            ret = abandoned ? STATUS_ABANDONED : STATUS_SUCCESS;
++            goto done;
+ 
+ tooslow:
++            if (taken >= 0) set_event( objs_shm[taken], objs[taken] );
+             for (--i; i >= 0; i--)
+             {
++                if (i == taken) continue;
+                 switch (((struct event *)objs_shm[i])->msync_type)
+                 {
+                 case MSYNC_MUTEX:
+@@ -1339,20 +1618,24 @@ tooslow:
+                     /* HACK: This won't do the right thing with abandoned
+                      * mutexes, but fixing it is probably more trouble than
+                      * it's worth. */
+-                    __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
++                    if (!mutex->count)  /* not one this thread owned before */
++                    {
++                        __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
++                        signal_all( mutex, objs[i] );
++                    }
+                     break;
+                 }
+                 case MSYNC_SEMAPHORE:
+                 {
+                     struct semaphore *semaphore = (struct semaphore *)objs_shm[i];
+                     __sync_fetch_and_add( &semaphore->count, 1 );
++                    signal_all( semaphore, objs[i] );
+                     break;
+                 }
+                 case MSYNC_AUTO_EVENT:
+                 case MSYNC_AUTO_SERVER:
+                 {
+-                    struct event *event = (struct event *)objs_shm[i];
+-                    __atomic_store_n( &event->signaled, 1, __ATOMIC_SEQ_CST );
++                    set_event( objs_shm[i], objs[i] );
+                     break;
+                 }
+                 default:
+@@ -1365,7 +1648,14 @@ tooslow:
+ 
+     assert(0);  /* shouldn't reach here... */
+ 
++done:
++    leave_events( &wait );
++    data->msync_wait = NULL;
++    return ret;
++
+ userapc:
++    leave_events( &wait );
++    data->msync_wait = NULL;
+     /* We have to make a server call anyway to get the APC to execute, so just
+      * delegate down to server_wait(). */
+     ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero );
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1142,6 +1142,7 @@ SOURCES = \
+ 	wine/mmsystem16.h \
+ 	wine/mscvpdb.h \
+ 	wine/mssign.h \
++	wine/msync_event.h \
+ 	wine/nsi.h \
+ 	wine/opengl_driver.h \
+ 	wine/orpc.idl \
+diff --git a/include/wine/msync_event.h b/include/wine/msync_event.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/msync_event.h
+@@ -0,0 +1,183 @@
++/*
++ * The state word of an msync event
++ *
++ * Copyright (C) 2026 Exevery
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_MSYNC_EVENT_H
++#define __WINE_WINE_MSYNC_EVENT_H
++
++/*
++ * Clients and wineserver change the first 64 bits of an event's slot with
++ * the functions below. Bit 0 is set while the event is signaled. The upper
++ * half is a count that a waiter compares with what it saw when it began to
++ * wait.
++ *
++ * Setting a manual-reset event raises the count, so that the threads that
++ * wait are released even if the event is reset before they run.
++ *
++ * For an auto-reset event it is not enough to be signaled: Windows hands
++ * each set to a thread that waits, and two sets in a row release two
++ * threads. The word therefore also has
++ *
++ *   waiters  the threads that wait (bits 16-31), and
++ *   grants   the releases given to them that none has taken yet (bits 2-15).
++ *
++ * A set or pulse gives a grant if there are fewer grants than waiters, and
++ * raises the count. A waiter may take a grant once the count has changed
++ * since it began to wait, so a thread that comes later does not take what
++ * was given to one that waited before. A set that finds no waiter without a
++ * grant leaves the event signaled; a reset takes that back, but no grant.
++ * There are never fewer waiters that may take a grant than grants.
++ *
++ * A waiter that leaves without taking one of the grants it could have taken
++ * offers the grants to the waiters that are left, those that came later
++ * included. If that is one more than there are waiters, the event becomes
++ * signaled instead, as if the set had come after the waiter had left. A
++ * pulse must not leave the event signaled, so bit 1 marks that one of the
++ * grants is from a pulse, and then the surplus is dropped.
++ *
++ * The waiters of a process that dies cannot leave. Wineserver then starts a
++ * new epoch, the top 8 bits of the count, without waiters or grants; the
++ * waiters of an older epoch find out and enter again.
++ */
++
++/* The name of wineserver's msync service: the config dir's device and inode,
++ * and the version of what is described above. Raise that with every change of
++ * the meaning of a slot: ntdll and a wineserver of different builds then do
++ * not find each other, instead of misreading each other's events. */
++#define MSYNC_SERVICE_NAME "wine-%llx-%llx-msync2"
++
++#define MSYNC_EVENT_SIGNALED      0x1ull
++#define MSYNC_EVENT_PULSED        0x2ull
++#define MSYNC_EVENT_GRANT         0x4ull
++#define MSYNC_EVENT_GRANTS_MASK   0xfffcull
++#define MSYNC_EVENT_WAITER        0x10000ull
++#define MSYNC_EVENT_WAITERS_MASK  0xffff0000ull
++
++static inline unsigned int msync_event_count( unsigned long long word )
++{
++    return word >> 32;
++}
++
++static inline unsigned int msync_event_grants( unsigned long long word )
++{
++    return (word & MSYNC_EVENT_GRANTS_MASK) / MSYNC_EVENT_GRANT;
++}
++
++static inline unsigned int msync_event_waiters( unsigned long long word )
++{
++    return (word & MSYNC_EVENT_WAITERS_MASK) / MSYNC_EVENT_WAITER;
++}
++
++static inline int msync_event_same_epoch( unsigned int a, unsigned int b )
++{
++    return !((a ^ b) >> 24);
++}
++
++/* the word with the next count of the same epoch */
++static inline unsigned long long msync_event_next_count( unsigned long long word )
++{
++    unsigned int count = msync_event_count( word );
++
++    count = (count & 0xff000000) | ((count + 1) & 0x00ffffff);
++    return (word & 0xffffffff) | (unsigned long long)count << 32;
++}
++
++static inline unsigned long long msync_event_load( const void *event )
++{
++    return __atomic_load_n( (const unsigned long long *)event, __ATOMIC_SEQ_CST );
++}
++
++/* on failure this updates *word */
++static inline int msync_event_replace( void *event, unsigned long long *word, unsigned long long new )
++{
++    return __atomic_compare_exchange_n( (unsigned long long *)event, word, new, 0,
++                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
++}
++
++/* Set an auto-reset event. Returns whether waiters have to be woken. If the
++ * event became signaled instead, *newly_signaled is set, and only threads
++ * that watch it for a wait-all have to be woken. */
++static inline int msync_event_set_auto( void *event, int *prev_state, int *newly_signaled )
++{
++    unsigned long long new, word = msync_event_load( event );
++    int granted;
++
++    do
++    {
++        *prev_state = word & MSYNC_EVENT_SIGNALED;
++        *newly_signaled = 0;
++        granted = msync_event_waiters( word ) > msync_event_grants( word );
++        if (granted)
++        {
++            /* thousands of waiters are about to run already */
++            if ((word & MSYNC_EVENT_GRANTS_MASK) == MSYNC_EVENT_GRANTS_MASK) return 1;
++            new = msync_event_next_count( word + MSYNC_EVENT_GRANT );
++        }
++        else
++        {
++            if (*prev_state) return 0;
++            new = word | MSYNC_EVENT_SIGNALED;
++            *newly_signaled = 1;
++        }
++    } while (!msync_event_replace( event, &word, new ));
++
++    return granted;
++}
++
++/* Set a manual-reset event. Returns whether it was not signaled before, and
++ * waiters have to be woken. */
++static inline int msync_event_set_manual( void *event )
++{
++    unsigned long long new, word = msync_event_load( event );
++
++    do
++    {
++        if (word & MSYNC_EVENT_SIGNALED) return 0;
++        new = msync_event_next_count( word | MSYNC_EVENT_SIGNALED );
++    } while (!msync_event_replace( event, &word, new ));
++
++    return 1;
++}
++
++/* Reset an event of either kind; returns the previous state. */
++static inline int msync_event_reset( void *event )
++{
++    return __atomic_fetch_and( (unsigned long long *)event, ~MSYNC_EVENT_SIGNALED, __ATOMIC_SEQ_CST ) &
++           MSYNC_EVENT_SIGNALED;
++}
++
++/* Have every waiter of an auto-reset event enter again, because some of
++ * them may not exist any more. Returns whether they have to be woken. */
++static inline int msync_event_new_epoch( void *event )
++{
++    unsigned long long new, word = msync_event_load( event );
++
++    do
++    {
++        if (!(word & (MSYNC_EVENT_WAITERS_MASK | MSYNC_EVENT_GRANTS_MASK))) return 0;
++        new = word & MSYNC_EVENT_SIGNALED;
++        /* a grant nobody has taken may have been for one that still exists */
++        if ((word & MSYNC_EVENT_GRANTS_MASK) && !(word & MSYNC_EVENT_PULSED)) new |= MSYNC_EVENT_SIGNALED;
++        new |= (unsigned long long)(msync_event_count( word ) + 0x01000000) << 32;
++    } while (!msync_event_replace( event, &word, new ));
++
++    return 1;
++}
++
++#endif  /* __WINE_WINE_MSYNC_EVENT_H */
+diff --git a/server/msync.c b/server/msync.c
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -55,6 +55,7 @@
+ #include "winternl.h"
+ 
+ #include "wine/rbtree.h"
++#include "wine/msync_event.h"
+ #include "handle.h"
+ #include "request.h"
+ #include "msync.h"
+@@ -522,6 +523,18 @@ static void client_release( unsigned int pid, unsigned int idx )
+     }
+ }
+ 
++/* The threads of a dead process that waited on an auto-reset event are still
++ * counted there, and would each swallow a set; count those left anew. */
++static void forget_dead_waiters( unsigned int idx )
++{
++    struct msync_shm *obj = get_shm( idx );
++
++    if (obj->msync_type != MSYNC_AUTO_EVENT && obj->msync_type != MSYNC_AUTO_SERVER) return;
++    if (!msync_event_new_epoch( obj )) return;
++    __ulock_wake( UL_COMPARE_AND_WAIT64_SHARED | ULF_WAKE_ALL, (void *)obj, 0 );
++    signal_all_internal( idx );
++}
++
+ /* process pid is gone; drop the references it still holds */
+ static void client_exit( unsigned int pid )
+ {
+@@ -531,6 +544,7 @@ static void client_exit( unsigned int pid )
+     if (!(process = get_client_process( pid ))) return;
+     RB_FOR_EACH_ENTRY_DESTRUCTOR( ref, next, &process->refs, struct client_ref, entry )
+     {
++        forget_dead_waiters( ref->idx );
+         for (; ref->count; ref->count--) destroy_all_internal( ref->idx );
+         free( ref );
+     }
+@@ -750,6 +764,9 @@ static void *mach_message_pump( void *args )
+             is_mutex = check_bit( 28, receive_message.shm_idx + i );
+             obj = get_shm( receive_message.shm_idx[i] );
+             val = __atomic_load_n( &obj->low, __ATOMIC_SEQ_CST );
++            /* the other bits of an event only change along with its count,
++             * which the client looks at itself */
++            if (!is_mutex && obj->msync_type != MSYNC_SEMAPHORE) val &= MSYNC_EVENT_SIGNALED;
+             if ((is_mutex && (val == 0 || val == ~0 || val == tid)) || (!is_mutex && val != 0))
+             {
+                 if (i > 0) unregister_wait( &receive_message, tid, i );
+@@ -875,7 +892,7 @@ void msync_init(void)
+         fatal_error( "cannot stat config dir\n" );
+ 
+     /* the config dir's device and inode, as in the name of the server dir */
+-    snprintf( message_port_name, sizeof(message_port_name), "wine-%llx-%llx-msync",
++    snprintf( message_port_name, sizeof(message_port_name), MSYNC_SERVICE_NAME,
+               (unsigned long long)st.st_dev, (unsigned long long)st.st_ino );
+ 
+     /* Bootstrap mach server message pump */
+@@ -1134,29 +1151,24 @@ struct msync *create_msync( int low, int high, enum msync_type type )
+     return msync;
+ }
+ 
+-/* shm layout for events or event-like objects. */
+-struct msync_event
+-{
+-    int signaled;
+-    unsigned int pulse;  /* see msync_pulse_event_obj() in ntdll */
+-    unsigned short msync_type;
+-    unsigned short refcount;
+-    int multiple_waiters;
+-};
+-
+ void msync_set_event( struct msync *msync )
+ {
+-    struct msync_event *event = get_shm( msync->shm_idx );
++    struct msync_shm *event = get_shm( msync->shm_idx );
++    int wake, prev_state, newly_signaled;
+ 
+-    if (!__atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST ))
+-        signal_all( msync->shm_idx, (int *)event );
++    if (event->msync_type == MSYNC_AUTO_EVENT || event->msync_type == MSYNC_AUTO_SERVER)
++    {
++        wake = msync_event_set_auto( event, &prev_state, &newly_signaled );
++        if (newly_signaled) wake = __atomic_load_n( &event->multiple_waiters, __ATOMIC_SEQ_CST ) != 0;
++    }
++    else wake = msync_event_set_manual( event );
++
++    if (wake) signal_all( msync->shm_idx, (int *)event );
+ }
+ 
+ void msync_reset_event( struct msync *msync )
+ {
+-    struct msync_event *event = get_shm( msync->shm_idx );
+-
+-    __atomic_store_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
++    msync_event_reset( get_shm( msync->shm_idx ));
+ }
+ 
+ struct mutex

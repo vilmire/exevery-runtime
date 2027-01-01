@@ -1,0 +1,1759 @@
+ntdll, server, ntoskrnl: Deliver file operations to minifilter callbacks.
+
+Create, read, write and the operations that end a file object are held by a
+server ticket while the driver host runs the pre- and post-operation callbacks
+of the filters interested in them. Only the transport is here
+(include/wine/file_filter.h); the filter manager is a separate module.
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index ec0cd5b..daf64e5 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2008,7 +2008,7 @@ static NTSTATUS server_get_file_info( HANDLE handle, IO_STATUS_BLOCK *io, void *
+ 
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+-                                             ULONG sharing, ULONG options );
++                                             ULONG sharing, ULONG options, ULONGLONG filter_id );
+ 
+ 
+ /* retrieve device/inode number for all the drives */
+@@ -2136,7 +2136,7 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
+     init_unicode_string( &string, MOUNTMGR_DEVICE_NAME );
+     InitializeObjectAttributes( &attr, &string, 0, NULL, NULL );
+     status = server_open_file_object( &mountmgr, GENERIC_READ | SYNCHRONIZE, &attr,
+-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT );
++                                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT,0 );
+     if (status) return status;
+ 
+     status = sync_ioctl( mountmgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, drive, sizeof(*drive), drive, size );
+@@ -4338,10 +4338,10 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
+ /******************************************************************************
+  *              NtCreateFile   (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++static NTSTATUS file_filter_raw_create( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                               IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size,
+                               ULONG attributes, ULONG sharing, ULONG disposition,
+-                              ULONG options, void *ea_buffer, ULONG ea_length )
++                              ULONG options, void *ea_buffer, ULONG ea_length, ULONGLONG filter_id )
+ {
+     OBJECT_ATTRIBUTES new_attr;
+     UNICODE_STRING nt_name;
+@@ -4375,7 +4375,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ 
+     if (status == STATUS_BAD_DEVICE_TYPE)
+     {
+-        status = server_open_file_object( handle, access, &new_attr, sharing, options );
++        /* The filter ticket binds the queued IRP; post waits for its actual
++         * driver result, not the namespace allocation reply. */
++        status = server_open_file_object( handle, access, &new_attr, sharing, options,filter_id );
+         if (status == STATUS_SUCCESS) io->Information = FILE_OPENED;
+         goto done;
+     }
+@@ -4579,7 +4581,7 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
+ 
+     status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE );
+     if (status == STATUS_BAD_DEVICE_TYPE &&
+-        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0 )))
++        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0, 0 )))
+     {
+         NtClose( file );
+         status = STATUS_INVALID_INFO_CLASS;
+@@ -5422,7 +5424,7 @@ static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info,
+ 
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+-                                             ULONG sharing, ULONG options )
++                                             ULONG sharing, ULONG options, ULONGLONG filter_id )
+ {
+     HANDLE handle, wait_handle;
+     struct async_irp *async;
+@@ -5438,6 +5440,7 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
+         req->rootdir    = wine_server_obj_handle( attr->RootDirectory );
+         req->sharing    = sharing;
+         req->options    = options;
++        req->filter_id  = filter_id;
+         req->async_user = wine_server_client_ptr( &async->io );
+         wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         status = wine_server_call( req );
+@@ -5820,7 +5823,7 @@ static void log_read_failure( HANDLE handle, int unix_fd, unsigned int status, i
+     pthread_mutex_unlock( &lock );
+ }
+ 
+-NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++static NTSTATUS file_filter_raw_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                             IO_STATUS_BLOCK *io, void *buffer, ULONG length,
+                             LARGE_INTEGER *offset, ULONG *key )
+ {
+@@ -6109,7 +6112,7 @@ error:
+ /******************************************************************************
+  *              NtWriteFile   (NTDLL.@)
+  */
+-NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++static NTSTATUS file_filter_raw_write( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                              IO_STATUS_BLOCK *io, const void *buffer, ULONG length,
+                              LARGE_INTEGER *offset, ULONG *key )
+ {
+@@ -6690,6 +6693,17 @@ static NTSTATUS cancel_io( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *
+ }
+ 
+ 
++static NTSTATUS cancel_filtered_io(HANDLE handle,IO_STATUS_BLOCK *io,IO_STATUS_BLOCK *result,BOOL thread_only)
++{
++    unsigned int count=0;NTSTATUS status;
++    SERVER_START_REQ(file_filter_cancel_io)
++    {req->handle=wine_server_obj_handle(handle);req->cookie=wine_server_client_ptr(io);req->thread_only=thread_only;
++     wine_server_call(req);count=reply->count;}SERVER_END_REQ;
++    status=cancel_io(handle,io,result,thread_only);
++    if(count){result->Status=STATUS_SUCCESS;result->Information=0;status=STATUS_SUCCESS;}
++    return status;
++}
++
+ /**************************************************************************
+  *           NtCancelIoFile   (NTDLL.@)
+  */
+@@ -6697,7 +6711,7 @@ NTSTATUS WINAPI NtCancelIoFile( HANDLE handle, IO_STATUS_BLOCK *io_status )
+ {
+     TRACE( "%p %p\n", handle, io_status );
+ 
+-    return cancel_io( handle, NULL, io_status, TRUE );
++    return cancel_filtered_io( handle, NULL, io_status, TRUE );
+ }
+ 
+ 
+@@ -6708,7 +6722,7 @@ NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_
+ {
+     TRACE( "%p %p %p\n", handle, io, io_status );
+ 
+-    return cancel_io( handle, io, io_status, FALSE );
++    return cancel_filtered_io( handle, io, io_status, FALSE );
+ }
+ 
+ 
+@@ -6717,10 +6731,13 @@ NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_
+  */
+ NTSTATUS WINAPI NtCancelSynchronousIoFile( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_BLOCK *io_status )
+ {
+-    unsigned int status;
++    unsigned int status,count=0;
+ 
+     TRACE( "(%p %p %p)\n", handle, io, io_status );
+ 
++    SERVER_START_REQ(file_filter_cancel_io)
++    {req->handle=wine_server_obj_handle(handle);req->cookie=wine_server_client_ptr(io);req->thread_only=2;
++     wine_server_call(req);count=reply->count;}SERVER_END_REQ;
+     SERVER_START_REQ( cancel_sync )
+     {
+         req->handle = wine_server_obj_handle( handle );
+@@ -6729,6 +6746,7 @@ NTSTATUS WINAPI NtCancelSynchronousIoFile( HANDLE handle, IO_STATUS_BLOCK *io, I
+     }
+     SERVER_END_REQ;
+ 
++    if(count && status==STATUS_NOT_FOUND)status=STATUS_SUCCESS;
+     io_status->Status = status;
+     io_status->Information = 0;
+     return status;
+@@ -7743,3 +7761,61 @@ NTSTATUS WINAPI NtSetInformationObject( HANDLE handle, OBJECT_INFORMATION_CLASS
+     }
+     return status;
+ }
++
++/* Actual public entrypoints: the synchronous bounded filter gate precedes Unix
++ * I/O as well as server-backed device IRPs. No producer pointer crosses IPC. */
++NTSTATUS WINAPI NtCreateFile(HANDLE *handle,ACCESS_MASK access,OBJECT_ATTRIBUTES *attr,IO_STATUS_BLOCK *io,
++                             LARGE_INTEGER *alloc_size,ULONG attributes,ULONG sharing,ULONG disposition,
++                             ULONG options,void *ea_buffer,ULONG ea_length)
++{
++    struct file_filter_call call;struct wine_filter_io op={.major=0,.access=access,.options=options,
++        .sharing=sharing,.disposition=disposition,.attributes=attributes,.cookie=(ULONG_PTR)io};NTSTATUS status;HANDLE opened=NULL;
++    if(!handle||!io||!attr||!attr->ObjectName)return STATUS_INVALID_PARAMETER;
++    op.name_size=attr->ObjectName->Length;
++    if(in_wow64_call() || op.name_size>WINE_FILTER_MAX_NAME || !(options&FILE_SYNCHRONOUS_IO_NONALERT) || (options&(FILE_SYNCHRONOUS_IO_ALERT|FILE_NO_INTERMEDIATE_BUFFERING)) || ea_length || alloc_size)
++    {op.flags|=2;op.name_size=0;}
++    status=file_filter_begin(&call,NULL,&op,attr->ObjectName->Buffer,NULL);
++    if(status){*handle=NULL;io->Status=status;io->Information=0;return status;}
++    if(!call.id){free(call.io);return file_filter_raw_create(handle,access,attr,io,alloc_size,attributes,sharing,disposition,options,ea_buffer,ea_length,FALSE);}
++    *handle=NULL;io->Information=0;
++    if(call.io->flags&1)status=call.io->status;
++    else status=file_filter_raw_create(&opened,call.io->access,attr,io,NULL,call.io->attributes,call.io->sharing,call.io->disposition,call.io->options,NULL,0,call.id);
++    status=file_filter_finish(&call,status,(call.io->flags&1)?call.io->information:io->Information);
++    if(!opened && !status)status=STATUS_NOT_SUPPORTED;
++    if(status && opened){NtClose(opened);opened=NULL;}
++    *handle=opened;
++    io->Status=status;io->Information=call.io->information;free(call.io);return status;
++}
++static NTSTATUS file_filter_rw(BOOL write,HANDLE handle,HANDLE event,PIO_APC_ROUTINE apc,void *apc_user,
++                              IO_STATUS_BLOCK *io,void *buffer,ULONG length,LARGE_INTEGER *offset,ULONG *key)
++{
++    struct file_filter_call call;struct wine_filter_io op={.major=write?4:3,.length=length,
++        .offset=offset?offset->QuadPart:FILE_USE_FILE_POINTER_POSITION,.cookie=(ULONG_PTR)io};LARGE_INTEGER pos;NTSTATUS status;void *copy;
++    if(!io)return STATUS_ACCESS_VIOLATION;
++    if(in_wow64_call() || length>WINE_FILTER_MAX_BUFFER || apc || apc_user || key){op.flags|=2;op.length=0;}
++    status=file_filter_begin(&call,handle,&op,NULL,buffer);
++    if(status){io->Status=status;io->Information=0;return status;}
++    if(!call.id)
++    {
++        free(call.io);
++        return write?file_filter_raw_write(handle,event,apc,apc_user,io,buffer,length,offset,key):file_filter_raw_read(handle,event,apc,apc_user,io,buffer,length,offset,key);
++    }
++    copy=(char *)(call.io+1)+call.io->name_size;pos.QuadPart=call.io->offset;io->Information=0;
++    if(call.io->flags&1)status=call.io->status;
++    else status=write?file_filter_raw_write(call.operation,NULL,NULL,NULL,io,copy,call.io->length,&pos,NULL):file_filter_raw_read(call.operation,NULL,NULL,NULL,io,copy,call.io->length,&pos,NULL);
++    /* Synchronous handles only: buffer and stack iosb cannot escape to async. */
++    if(status==STATUS_PENDING){status=STATUS_NOT_SUPPORTED;io->Information=0;}
++    file_filter_release_operation(&call);
++    status=file_filter_finish(&call,status,(call.io->flags&1)?call.io->information:io->Information);
++    if(!write && !NT_ERROR(status) && call.io->information<=length)
++    {
++        if(!virtual_check_buffer_for_write(buffer,call.io->information)){status=STATUS_ACCESS_VIOLATION;call.io->information=0;}
++        else if(!virtual_filter_copy(buffer,copy,call.io->information)){status=STATUS_ACCESS_VIOLATION;call.io->information=0;}
++    }
++    io->Status=status;io->Information=call.io->information;if(event)NtSetEvent(event,NULL);
++    free(call.io);return status;
++}
++NTSTATUS WINAPI NtReadFile(HANDLE h,HANDLE e,PIO_APC_ROUTINE a,void *c,IO_STATUS_BLOCK *s,void *b,ULONG n,LARGE_INTEGER *o,ULONG *k)
++{return file_filter_rw(FALSE,h,e,a,c,s,b,n,o,k);}
++NTSTATUS WINAPI NtWriteFile(HANDLE h,HANDLE e,PIO_APC_ROUTINE a,void *c,IO_STATUS_BLOCK *s,const void *b,ULONG n,LARGE_INTEGER *o,ULONG *k)
++{return file_filter_rw(TRUE,h,e,a,c,s,(void *)b,n,o,k);}
+diff --git a/dlls/ntdll/unix/file_filter_client.h b/dlls/ntdll/unix/file_filter_client.h
+new file mode 100644
+index 0000000..cf271ae
+--- /dev/null
++++ b/dlls/ntdll/unix/file_filter_client.h
+@@ -0,0 +1,91 @@
++/* Synchronous producer gate; no callback wait under fd_cache_mutex.
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++NTSTATUS file_filter_begin(struct file_filter_call *call,HANDLE handle,struct wine_filter_io *io,
++                           const void *name,const void *buffer)
++{
++    NTSTATUS status;unsigned int state=0;
++    memset(call,0,sizeof(*call));
++    {unsigned int enabled=0;
++     SERVER_START_REQ(query_file_filter_interest){req->major=io->major;status=wine_server_call(req);enabled=reply->enabled;}SERVER_END_REQ;
++     if(status||!enabled)return status;}
++    if(!(io->flags&2) && ((io->major==3&&!virtual_check_buffer_for_write((void *)buffer,io->length)) ||
++                          (io->major==4&&!virtual_check_buffer_for_read(buffer,io->length))))return STATUS_ACCESS_VIOLATION;
++    call->size=sizeof(*io)+io->name_size+io->length;
++    if(!(call->io=calloc(1,call->size)))return STATUS_NO_MEMORY;
++    memcpy(call->io,io,sizeof(*io));
++    if(io->name_size && !virtual_filter_copy(call->io+1,name,io->name_size))
++    {free(call->io);memset(call,0,sizeof(*call));return STATUS_ACCESS_VIOLATION;}
++    if(io->major==4 && io->length && !virtual_filter_copy((char *)(call->io+1)+io->name_size,buffer,io->length))
++    {free(call->io);memset(call,0,sizeof(*call));return STATUS_ACCESS_VIOLATION;}
++    SERVER_START_REQ(start_file_filter)
++    {
++        req->handle=wine_server_obj_handle(handle);wine_server_add_data(req,call->io,call->size);
++        status=wine_server_call(req);call->id=reply->id;call->event=wine_server_ptr_handle(reply->event);
++        call->operation=wine_server_ptr_handle(reply->operation_handle);
++    }SERVER_END_REQ;
++    if(!status && call->id)status=NtWaitForSingleObject(call->event,FALSE,NULL);
++    while(!status && call->id)
++    {
++        SERVER_START_REQ(file_filter_result)
++        {req->id=call->id;wine_server_set_reply(req,call->io,call->size);status=wine_server_call(req);state=reply->state;}SERVER_END_REQ;
++        if(status==STATUS_PENDING){status=NtWaitForSingleObject(call->event,FALSE,NULL);continue;}
++        if(!status && state!=2)status=call->io->status?call->io->status:STATUS_CANCELLED;
++        break;
++    }
++    if(status)
++    {
++        if(call->id){SERVER_START_REQ(cancel_file_filter){req->id=call->id;wine_server_call(req);}SERVER_END_REQ;}
++        free(call->io);memset(call,0,sizeof(*call));
++    }
++    return status;
++}
++void file_filter_release_operation(struct file_filter_call *call)
++{
++    sigset_t sigset;int fd;
++    if(!call->operation)return;
++    server_enter_uninterrupted_section(&fd_cache_mutex,&sigset);
++    fd=remove_fd_from_cache(call->operation);close_inproc_sync(call->operation);
++    SERVER_START_REQ(file_filter_release_operation){req->id=call->id;wine_server_call(req);}SERVER_END_REQ;
++    server_leave_uninterrupted_section(&fd_cache_mutex,&sigset);
++    if(fd!=-1)close(fd);call->operation=NULL;
++}
++NTSTATUS file_filter_finish(struct file_filter_call *call,NTSTATUS result,ULONG_PTR information)
++{
++    NTSTATUS status;unsigned int state;
++    call->io->status=result;call->io->information=information;
++    SERVER_START_REQ(file_filter_send_post)
++    {req->id=call->id;wine_server_add_data(req,call->io,call->size);status=wine_server_call(req);}SERVER_END_REQ;
++    if(status==STATUS_INVALID_PARAMETER)status=STATUS_SUCCESS;
++    if(!status)status=NtWaitForSingleObject(call->event,FALSE,NULL);
++    while(!status)
++    {
++        SERVER_START_REQ(file_filter_result)
++        {req->id=call->id;wine_server_set_reply(req,call->io,call->size);status=wine_server_call(req);state=reply->state;}SERVER_END_REQ;
++        if(status==STATUS_PENDING){status=NtWaitForSingleObject(call->event,FALSE,NULL);continue;}
++        if(!status && state!=4)status=call->io->status?call->io->status:STATUS_CANCELLED;
++        break;
++    }
++    if(status){SERVER_START_REQ(cancel_file_filter){req->id=call->id;wine_server_call(req);}SERVER_END_REQ;call->io->status=status;call->io->information=0;}
++    return status?status:call->io->status;
++}
++
++static NTSTATUS file_filter_close(HANDLE handle,BOOL *handled)
++{
++    struct file_filter_call call;struct wine_filter_io io={.major=18};NTSTATUS status;sigset_t sigset;int fd;
++    *handled=FALSE;status=file_filter_begin(&call,handle,&io,NULL,NULL);
++    if(status)return status;
++    if(call.id){*handled=TRUE;
++        SERVER_START_REQ(file_filter_cleanup_handle){req->id=call.id;status=wine_server_call(req);}SERVER_END_REQ;
++        file_filter_release_operation(&call);status=file_filter_finish(&call,status,0);}free(call.io);
++    /* Cleanup/close cannot veto resource release, including disconnect. */
++    io.major=2;status=file_filter_begin(&call,handle,&io,NULL,NULL);
++    if(status){*handled=FALSE;return STATUS_SUCCESS;}
++    if(!call.id){free(call.io);*handled=FALSE;return STATUS_SUCCESS;}
++    file_filter_release_operation(&call);
++    server_enter_uninterrupted_section(&fd_cache_mutex,&sigset);
++    fd=remove_fd_from_cache(handle);close_inproc_sync(handle);
++    SERVER_START_REQ(file_filter_close_handle){req->id=call.id;status=wine_server_call(req);}SERVER_END_REQ;
++    server_leave_uninterrupted_section(&fd_cache_mutex,&sigset);if(fd!=-1)close(fd);
++    {NTSTATUS close_status=status;file_filter_finish(&call,status,0);status=close_status;}
++    free(call.io);return status;
++}
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index f206f98..eb375d2 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -2032,11 +2032,14 @@ NTSTATUS WINAPI NtCompareTokens( HANDLE first, HANDLE second, BOOLEAN *equal )
+ }
+ 
+ 
++#include "file_filter_client.h"
++
+ /**************************************************************************
+  *           NtClose
+  */
+ NTSTATUS WINAPI NtClose( HANDLE handle )
+ {
++    BOOL filter_handled;NTSTATUS filter_status;
+     sigset_t sigset;
+     HANDLE port;
+     unsigned int ret;
+@@ -2045,6 +2048,10 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+     if (HandleToLong( handle ) >= ~5 && HandleToLong( handle ) <= ~0)
+         return STATUS_SUCCESS;
+ 
++    filter_status=file_filter_close(handle,&filter_handled);
++    if(filter_handled){ret=filter_status;goto handle_error;}
++    /* No filter failure may veto teardown. The original close/debug path
++     * handles invalid/non-file handles and service/allocation failure. */
+     /* hold fd_cache_mutex to prevent the fd from being added again between the
+      * call to remove_fd_from_cache and close_handle */
+     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+@@ -2065,6 +2072,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+ 
+     if (fd != -1) close( fd );
+ 
++handle_error:
+     if (ret != STATUS_INVALID_HANDLE || !handle) return ret;
+     if (!peb || !peb->BeingDebugged) return ret;
+     if (!NtQueryInformationProcess( NtCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL) && port)
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 84dc156..c7dc25e 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -754,4 +754,13 @@ static inline int is_gdt_sel( WORD sel )
+ 
+ #endif  /* defined(__i386__) || defined(__x86_64__) */
+ 
++
++#include "wine/file_filter.h"
++struct file_filter_call {struct wine_filter_io *io;unsigned int size;unsigned __int64 id;HANDLE event,operation;};
++extern NTSTATUS file_filter_begin(struct file_filter_call *,HANDLE,struct wine_filter_io *,const void *,const void *);
++extern NTSTATUS file_filter_finish(struct file_filter_call *,NTSTATUS,ULONG_PTR);
++extern void file_filter_release_operation(struct file_filter_call *);
++
++extern BOOL virtual_filter_copy(void *,const void *,SIZE_T);
++
+ #endif /* __NTDLL_UNIX_PRIVATE_H */
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 7a2dcd4..52cbae0 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7326,3 +7326,13 @@ NTSTATUS WINAPI NtWow64IsProcessorFeaturePresent( UINT feature )
+ }
+ 
+ #endif  /* _WIN64 */
++
++/* Copy only at producer boundaries, never while waiting for callbacks. A user
++ * buffer can be unmapped after probing; retain the existing Unix SEH policy. */
++BOOL virtual_filter_copy(void *dst,const void *src,SIZE_T size)
++{
++    __TRY {memcpy(dst,src,size);}
++    __EXCEPT {return FALSE;}
++    __ENDTRY
++    return TRUE;
++}
+diff --git a/dlls/ntoskrnl.exe/file_filter_notify.h b/dlls/ntoskrnl.exe/file_filter_notify.h
+new file mode 100644
+index 0000000..46894a7
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/file_filter_notify.h
+@@ -0,0 +1,59 @@
++/* Private remote file-I/O receiver. SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "wine/file_filter.h"
++typedef NTSTATUS (WINAPI *file_filter_dispatch_t)(unsigned int,struct wine_filter_io *,void *,WCHAR *,void **);
++static file_filter_dispatch_t file_filter_dispatch;
++NTSTATUS WINAPI __wine_set_file_filter(void *dispatch,BOOL enabled)
++{
++    NTSTATUS status;
++    if(!dispatch)return STATUS_INVALID_PARAMETER;
++    if(!InitOnceExecuteOnce(&notify_once,init_lifecycle_service,NULL,NULL))return STATUS_UNSUCCESSFUL;
++    {void *previous=InterlockedCompareExchangePointer((void **)&file_filter_dispatch,dispatch,NULL);
++     if(previous && previous!=dispatch)return STATUS_OBJECT_NAME_COLLISION;}
++    if((unsigned int)enabled==~0u)return STATUS_SUCCESS;
++    SERVER_START_REQ(set_file_filter_interest){req->enabled=enabled;status=wine_server_call(req);}SERVER_END_REQ;
++    return status;
++}
++static void file_filter_worker(struct lifecycle_delivery *event)
++{
++    unsigned int size=sizeof(struct wine_filter_io)+WINE_FILTER_MAX_NAME+WINE_FILTER_MAX_BUFFER;
++    struct wine_filter_io *io=calloc(1,size);HANDLE wait=NULL;void *context=NULL;NTSTATUS status;unsigned int actual=0;
++    file_filter_dispatch_t dispatch=InterlockedCompareExchangePointer((void **)&file_filter_dispatch,NULL,NULL);
++    if(!io){SERVER_START_REQ(file_filter_dispatch_failure){req->id=event->id;req->generation=event->generation;wine_server_call(req);}SERVER_END_REQ;free(event);return;} /* dispatcher death/cancellation remains fail-closed */
++    SERVER_START_REQ(begin_file_filter)
++    {
++        req->id=event->id;req->generation=event->generation;wine_server_set_reply(req,io,size);
++        status=wine_server_call(req);wait=wine_server_ptr_handle(reply->event);actual=wine_server_reply_size(reply);
++    }SERVER_END_REQ;
++    if(!status && (actual<sizeof(*io)||actual!=sizeof(*io)+io->name_size+io->length))status=STATUS_INVALID_PARAMETER;
++    if(!status)
++    {
++        __TRY {status=dispatch?dispatch(0,io,(char *)(io+1)+io->name_size,(WCHAR *)(io+1),&context):STATUS_PORT_DISCONNECTED;}
++        __EXCEPT_ALL {status=GetExceptionCode();}
++        __ENDTRY
++        if(status){io->status=status;io->information=0;io->flags|=1;}
++        SERVER_START_REQ(file_filter_pre_result)
++        {req->id=event->id;req->generation=event->generation;wine_server_add_data(req,io,actual);status=wine_server_call(req);}SERVER_END_REQ;
++        if(!status)status=NtWaitForSingleObject(wait,FALSE,NULL);
++        if(!status)
++        {
++            SERVER_START_REQ(file_filter_get_post)
++            {req->id=event->id;req->generation=event->generation;wine_server_set_reply(req,io,size);status=wine_server_call(req);}SERVER_END_REQ;
++        }
++        if(context)
++        {
++            __TRY {dispatch(status?2:1,io,(char *)(io+1)+io->name_size,(WCHAR *)(io+1),&context);}
++            __EXCEPT_ALL {io->status=GetExceptionCode();io->information=0;}
++            __ENDTRY
++        }
++        SERVER_START_REQ(file_filter_complete)
++        {req->id=event->id;req->generation=event->generation;wine_server_add_data(req,io,actual);wine_server_call(req);}SERVER_END_REQ;
++    }
++    else
++    {
++        SERVER_START_REQ(file_filter_dispatch_failure)
++        {req->id=event->id;req->generation=event->generation;wine_server_call(req);}SERVER_END_REQ;
++        SERVER_START_REQ(file_filter_complete)
++        {req->id=event->id;req->generation=event->generation;wine_server_call(req);}SERVER_END_REQ;
++    }
++    free(io);free(event);
++}
+diff --git a/dlls/ntoskrnl.exe/lifecycle_notify.h b/dlls/ntoskrnl.exe/lifecycle_notify.h
+index d473d84..ddb3e6c 100644
+--- a/dlls/ntoskrnl.exe/lifecycle_notify.h
++++ b/dlls/ntoskrnl.exe/lifecycle_notify.h
+@@ -175,11 +175,13 @@ static NTSTATUS deliver_lifecycle_event( struct lifecycle_delivery *event )
+ }
+ 
+ static void remote_ob_worker(struct lifecycle_delivery *event);
++static void file_filter_worker(struct lifecycle_delivery *event);
+ 
+ static void WINAPI lifecycle_worker( void *arg )
+ {
+     struct lifecycle_delivery *event = arg;
+     NTSTATUS status;
++    if(event->type==WINE_LIFECYCLE_FILE){file_filter_worker(event);return;}
+     if(event->type==WINE_LIFECYCLE_OB){remote_ob_worker(event);return;}
+     SERVER_START_REQ( begin_lifecycle_callback )
+     {
+@@ -252,6 +254,11 @@ static DWORD WINAPI lifecycle_dispatcher( void *arg )
+             if (!status) NtClose( worker );
+             else
+             {
++                if(event->type==WINE_LIFECYCLE_FILE)
++                {
++                    SERVER_START_REQ(file_filter_dispatch_failure){req->id=event->id;req->generation=event->generation;wine_server_call(req);}SERVER_END_REQ;
++                    free(event);continue;
++                }
+                 /* Do not run callbacks on the dispatcher: recursive creation
+                  * would then block the only consumer. Fail the event via ack. */
+                 SERVER_START_REQ( begin_lifecycle_callback )
+@@ -392,3 +399,5 @@ static void deliver_image_notify( UNICODE_STRING *name, HANDLE pid, IMAGE_INFO *
+ }
+ 
+ #include "remote_ob_notify.h"
++
++#include "file_filter_notify.h"
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 62ba59b..84f01d9 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -689,6 +689,7 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
+ /* process a close request for a given file */
+ static NTSTATUS dispatch_close( struct dispatch_context *context )
+ {
++    BOOL cleanup=context->params.type==IRP_CALL_CLEANUP;
+     IRP *irp;
+     IO_STACK_LOCATION *irpsp;
+     DEVICE_OBJECT *device;
+@@ -702,12 +703,12 @@ static NTSTATUS dispatch_close( struct dispatch_context *context )
+ 
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
+     {
+-        ObDereferenceObject( file );
++        if(!cleanup)ObDereferenceObject( file );
+         return STATUS_NO_MEMORY;
+     }
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MajorFunction = IRP_MJ_CLOSE;
++    irpsp->MajorFunction = cleanup?IRP_MJ_CLEANUP:IRP_MJ_CLOSE;
+     irpsp->FileObject = file;
+ 
+     irp->Tail.Overlay.OriginalFileObject = file;
+@@ -718,7 +719,7 @@ static NTSTATUS dispatch_close( struct dispatch_context *context )
+     irp->UserIosb = NULL;
+     irp->UserEvent = NULL;
+ 
+-    irp->Flags |= IRP_CLOSE_OPERATION;
++    if(!cleanup)irp->Flags |= IRP_CLOSE_OPERATION;
+     return dispatch_irp( device, irp, context );
+ }
+ 
+@@ -992,7 +993,8 @@ static const dispatch_func dispatch_funcs[] =
+     dispatch_ioctl,    /* IRP_CALL_IOCTL */
+     dispatch_volume,   /* IRP_CALL_VOLUME */
+     dispatch_free,     /* IRP_CALL_FREE */
+-    dispatch_cancel    /* IRP_CALL_CANCEL */
++    dispatch_cancel,   /* IRP_CALL_CANCEL */
++    dispatch_close     /* IRP_CALL_CLEANUP */
+ };
+ 
+ /* helper function to update service status */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 3df2445..5fb6ac5 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1748,3 +1748,5 @@
+ 
+ @ cdecl wine_ntoskrnl_main_loop(long)
+ @ cdecl wine_enumerate_root_devices(wstr)
++
++@ stdcall __wine_set_file_filter(ptr long)
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 67b27e5..81a950b 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1123,6 +1123,7 @@ SOURCES = \
+ 	wine/epm.idl \
+ 	wine/exception.h \
+ 	wine/fil_data.idl \
++	wine/file_filter.h \
+ 	wine/gdi_driver.h \
+ 	wine/glu.h \
+ 	wine/hid.h \
+diff --git a/include/wine/file_filter.h b/include/wine/file_filter.h
+new file mode 100644
+index 0000000..faef31b
+--- /dev/null
++++ b/include/wine/file_filter.h
+@@ -0,0 +1,18 @@
++/* Private bounded file-I/O transport. SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef __WINE_FILE_FILTER_H
++#define __WINE_FILE_FILTER_H
++#define WINE_FILTER_MAX_BUFFER 65536u
++#define WINE_FILTER_MAX_NAME 32768u
++#define WINE_FILTER_CREATE 0u
++#define WINE_FILTER_CLOSE 2u
++#define WINE_FILTER_READ 3u
++#define WINE_FILTER_WRITE 4u
++#define WINE_FILTER_CLEANUP 18u
++struct wine_filter_io
++{
++    unsigned int major,flags,status,length;
++    unsigned __int64 information,offset,cookie;
++    unsigned int access,options,sharing,disposition,attributes,name_size;
++};
++/* Private interface; no remote process pointers cross the broker. */
++#endif
+diff --git a/include/wine/lifecycle.h b/include/wine/lifecycle.h
+index 626ccef..f2fd228 100644
+--- a/include/wine/lifecycle.h
++++ b/include/wine/lifecycle.h
+@@ -8,6 +8,7 @@
+ /* Only the subscribed driverhost may create exempt dispatcher workers. */
+ #define WINE_LIFECYCLE_WORKER 0x80000000u
+ #define WINE_LIFECYCLE_OB 3
++#define WINE_LIFECYCLE_FILE 4
+ #define STATUS_WINE_OB_PENDING 0xe0fe0001u
+ static inline unsigned int wine_ob_restrict_access(unsigned int kind,unsigned int before,unsigned int requested)
+ {
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index e543f4e..5142db4 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -761,7 +761,8 @@ enum irp_type
+     IRP_CALL_IOCTL,
+     IRP_CALL_VOLUME,
+     IRP_CALL_FREE,
+-    IRP_CALL_CANCEL
++    IRP_CALL_CANCEL,
++    IRP_CALL_CLEANUP
+ };
+ 
+ union irp_params
+@@ -1915,6 +1916,7 @@ struct open_file_object_request
+     obj_handle_t rootdir;
+     unsigned int sharing;
+     unsigned int options;
++    unsigned __int64 filter_id;
+     client_ptr_t async_user;
+     /* VARARG(filename,unicode_str); */
+ };
+@@ -6512,6 +6514,190 @@ struct remote_ob_thread_process_reply
+     char __pad_12[4];
+ };
+ 
++/* Bounded synchronous minifilter broker. Payload is pointer-free wine_filter_io,
++ * then UTF16 name and at most WINE_FILTER_MAX_BUFFER bytes. */
++struct set_file_filter_interest_request
++{
++    struct request_header __header;
++    unsigned int enabled;
++};
++struct set_file_filter_interest_reply
++{
++    struct reply_header __header;
++};
++struct start_file_filter_request
++{
++    struct request_header __header;
++    obj_handle_t handle;
++    /* VARARG(operation,bytes); */
++};
++struct start_file_filter_reply
++{
++    struct reply_header __header;
++    unsigned __int64 id;
++    obj_handle_t event;
++    obj_handle_t operation_handle;
++};
++struct begin_file_filter_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    char __pad_28[4];
++};
++struct begin_file_filter_reply
++{
++    struct reply_header __header;
++    obj_handle_t event;
++    /* VARARG(operation,bytes); */
++    char __pad_12[4];
++};
++struct file_filter_pre_result_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    /* VARARG(operation,bytes); */
++    char __pad_28[4];
++};
++struct file_filter_pre_result_reply
++{
++    struct reply_header __header;
++};
++struct file_filter_result_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++};
++struct file_filter_result_reply
++{
++    struct reply_header __header;
++    unsigned int state;
++    /* VARARG(operation,bytes); */
++    char __pad_12[4];
++};
++struct file_filter_send_post_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    /* VARARG(operation,bytes); */
++};
++struct file_filter_send_post_reply
++{
++    struct reply_header __header;
++};
++struct file_filter_get_post_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    char __pad_28[4];
++};
++struct file_filter_get_post_reply
++{
++    struct reply_header __header;
++    /* VARARG(operation,bytes); */
++};
++struct file_filter_complete_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    /* VARARG(operation,bytes); */
++    char __pad_28[4];
++};
++struct file_filter_complete_reply
++{
++    struct reply_header __header;
++};
++struct cancel_file_filter_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++};
++struct cancel_file_filter_reply
++{
++    struct reply_header __header;
++};
++struct file_filter_close_handle_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++};
++struct file_filter_close_handle_reply
++{
++    struct reply_header __header;
++};
++
++struct file_filter_release_operation_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++};
++struct file_filter_release_operation_reply
++{
++    struct reply_header __header;
++};
++
++struct file_filter_cancel_io_request
++{
++    struct request_header __header;
++    obj_handle_t handle;
++    client_ptr_t cookie;
++    unsigned int thread_only;
++    char __pad_28[4];
++};
++struct file_filter_cancel_io_reply
++{
++    struct reply_header __header;
++    unsigned int count;
++    char __pad_12[4];
++};
++struct file_filter_dispatch_failure_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    char __pad_28[4];
++};
++struct file_filter_dispatch_failure_reply
++{
++    struct reply_header __header;
++};
++
++struct file_filter_cleanup_handle_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++};
++struct file_filter_cleanup_handle_reply
++{
++    struct reply_header __header;
++};
++
++struct query_file_filter_interest_request
++{
++    struct request_header __header;
++    unsigned int major;
++};
++struct query_file_filter_interest_reply
++{
++    struct reply_header __header;
++    unsigned int enabled;
++    char __pad_12[4];
++};
++
+ 
+ enum request
+ {
+@@ -6842,6 +7028,21 @@ enum request
+     REQ_get_remote_ob_result,
+     REQ_cancel_remote_ob_result,
+     REQ_remote_ob_thread_process,
++    REQ_set_file_filter_interest,
++    REQ_start_file_filter,
++    REQ_begin_file_filter,
++    REQ_file_filter_pre_result,
++    REQ_file_filter_result,
++    REQ_file_filter_send_post,
++    REQ_file_filter_get_post,
++    REQ_file_filter_complete,
++    REQ_cancel_file_filter,
++    REQ_file_filter_close_handle,
++    REQ_file_filter_release_operation,
++    REQ_file_filter_cancel_io,
++    REQ_file_filter_dispatch_failure,
++    REQ_file_filter_cleanup_handle,
++    REQ_query_file_filter_interest,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -7176,6 +7377,21 @@ union generic_request
+     struct get_remote_ob_result_request get_remote_ob_result_request;
+     struct cancel_remote_ob_result_request cancel_remote_ob_result_request;
+     struct remote_ob_thread_process_request remote_ob_thread_process_request;
++    struct set_file_filter_interest_request set_file_filter_interest_request;
++    struct start_file_filter_request start_file_filter_request;
++    struct begin_file_filter_request begin_file_filter_request;
++    struct file_filter_pre_result_request file_filter_pre_result_request;
++    struct file_filter_result_request file_filter_result_request;
++    struct file_filter_send_post_request file_filter_send_post_request;
++    struct file_filter_get_post_request file_filter_get_post_request;
++    struct file_filter_complete_request file_filter_complete_request;
++    struct cancel_file_filter_request cancel_file_filter_request;
++    struct file_filter_close_handle_request file_filter_close_handle_request;
++    struct file_filter_release_operation_request file_filter_release_operation_request;
++    struct file_filter_cancel_io_request file_filter_cancel_io_request;
++    struct file_filter_dispatch_failure_request file_filter_dispatch_failure_request;
++    struct file_filter_cleanup_handle_request file_filter_cleanup_handle_request;
++    struct query_file_filter_interest_request query_file_filter_interest_request;
+ };
+ union generic_reply
+ {
+@@ -7508,8 +7724,23 @@ union generic_reply
+     struct get_remote_ob_result_reply get_remote_ob_result_reply;
+     struct cancel_remote_ob_result_reply cancel_remote_ob_result_reply;
+     struct remote_ob_thread_process_reply remote_ob_thread_process_reply;
+-};
+-
+-#define SERVER_PROTOCOL_VERSION 975
++    struct set_file_filter_interest_reply set_file_filter_interest_reply;
++    struct start_file_filter_reply start_file_filter_reply;
++    struct begin_file_filter_reply begin_file_filter_reply;
++    struct file_filter_pre_result_reply file_filter_pre_result_reply;
++    struct file_filter_result_reply file_filter_result_reply;
++    struct file_filter_send_post_reply file_filter_send_post_reply;
++    struct file_filter_get_post_reply file_filter_get_post_reply;
++    struct file_filter_complete_reply file_filter_complete_reply;
++    struct cancel_file_filter_reply cancel_file_filter_reply;
++    struct file_filter_close_handle_reply file_filter_close_handle_reply;
++    struct file_filter_release_operation_reply file_filter_release_operation_reply;
++    struct file_filter_cancel_io_reply file_filter_cancel_io_reply;
++    struct file_filter_dispatch_failure_reply file_filter_dispatch_failure_reply;
++    struct file_filter_cleanup_handle_reply file_filter_cleanup_handle_reply;
++    struct query_file_filter_interest_reply query_file_filter_interest_reply;
++};
++
++#define SERVER_PROTOCOL_VERSION 976
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/device.c b/server/device.c
+index da0b129..0b68bc6 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -36,6 +36,7 @@
+ #include "file.h"
+ #include "handle.h"
+ #include "request.h"
++#include "lifecycle.h"
+ #include "process.h"
+ #include "thread.h"
+ 
+@@ -349,6 +350,8 @@ static void set_irp_result( struct irp_call *irp, unsigned int status,
+ 
+     if (!file) return;  /* already finished */
+ 
++    file_filter_irp_completed(&irp->obj,status,result);
++
+     /* remove it from the device queue */
+     list_remove( &irp->dev_entry );
+     irp->file = NULL;
+@@ -531,6 +534,7 @@ static int fill_irp_params( struct device_manager *manager, struct irp_call *irp
+                                                    irp->params.create.access, 0 );
+         if (!irp->params.create.file) return 0;
+         break;
++    case IRP_CALL_CLEANUP:
+     case IRP_CALL_CLOSE:
+         irp->params.close.file     = get_kernel_object_ptr( manager, &irp->file->obj );
+         break;
+@@ -1143,3 +1147,17 @@ DECL_HANDLER(get_kernel_object_handle)
+ 
+     release_object( manager );
+ }
++
++int file_filter_device_object(struct object *obj){return obj->ops==&device_file_ops;}
++
++void file_filter_cancel_irp(struct object *obj)
++{if(obj->ops==&irp_call_ops)cancel_irp_call((struct irp_call *)obj);}
++int file_filter_device_cleanup(struct object *obj,unsigned __int64 id)
++{
++    struct device_file *file=(struct device_file *)obj;struct irp_call *irp;union irp_params params;
++    if(obj->ops!=&device_file_ops)return 1;
++    memset(&params,0,sizeof(params));params.close.type=IRP_CALL_CLEANUP;
++    if(!(irp=create_irp(file,&params,NULL)))return 0;
++    if(!file_filter_bind_irp(&irp->obj,id,18)){release_object(irp);return 0;}
++    add_irp_to_queue(file->device->manager,irp,current);release_object(irp);return 1;
++}
+diff --git a/server/file.h b/server/file.h
+index 8b59c6f..63ce52a 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -302,3 +302,8 @@ static inline int async_queued( struct async_queue *queue )
+ #define FILE_MAPPING_ACCESS 0x20000000  /* set for all mappings */
+ 
+ #endif  /* __WINE_SERVER_FILE_H */
++
++extern int file_filter_device_object(struct object *);
++
++extern void file_filter_cancel_irp(struct object *);
++extern int file_filter_device_cleanup(struct object *,unsigned __int64);
+diff --git a/server/file_filter_impl.h b/server/file_filter_impl.h
+new file mode 100644
+index 0000000..da73f7d
+--- /dev/null
++++ b/server/file_filter_impl.h
+@@ -0,0 +1,271 @@
++/* Included in lifecycle.c; single-threaded server owns all state.
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "wine/file_filter.h"
++#include "file.h"
++struct file_filter_ticket
++{
++    struct list entry;
++    unsigned __int64 id,parent,serial;
++    struct thread *owner,*worker;
++    struct event *caller_event,*worker_event;
++    obj_handle_t caller_handle,worker_handle,operation_handle,original_handle;
++    unsigned int generation,state,capacity,size,abandoned;
++    void *payload;
++    struct object *irp;
++    unsigned int irp_done,irp_status;data_size_t irp_information;
++};
++static struct list file_tickets=LIST_INIT(file_tickets);
++static unsigned __int64 file_ids;
++static unsigned int file_interest;
++static struct file_filter_ticket *file_find(unsigned __int64 id)
++{struct file_filter_ticket *t;LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry)if(t->id==id)return t;return NULL;}
++static struct process *file_parent_process(unsigned __int64 id)
++{struct file_filter_ticket *t=file_find(id);return t?t->owner->process:NULL;}
++static unsigned __int64 file_parent(unsigned __int64 id)
++{struct file_filter_ticket *t=file_find(id);return t?t->parent:0;}
++static int file_ready(void)
++{struct file_filter_ticket *t;LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry)if(!t->state)return 1;return 0;}
++static void file_worker_release(struct file_filter_ticket *t)
++{
++    if(!t->worker)return;
++    if(t->worker->lifecycle_dispatch==t->id)t->worker->lifecycle_dispatch=0;
++    if(t->worker_handle)close_handle(t->worker->process,t->worker_handle);
++    t->worker_handle=0;release_object(t->worker);t->worker=NULL;
++}
++static void file_destroy(struct file_filter_ticket *t)
++{
++    list_remove(&t->entry);file_worker_release(t);
++    if(t->caller_handle)close_handle(t->owner->process,t->caller_handle);
++    if(t->operation_handle)close_handle(t->owner->process,t->operation_handle);
++    if(t->irp)release_object(t->irp);
++    release_object(t->owner);release_object(t->caller_event);release_object(t->worker_event);free(t->payload);free(t);
++}
++static void file_cancel(struct file_filter_ticket *t,unsigned int status)
++{
++    struct wine_filter_io *io=t->payload;
++    if(t->state==4||t->state==5)return;
++    io->status=status;io->information=0;t->state=5;
++    if(t->irp)file_filter_cancel_irp(t->irp);
++    set_event(t->caller_event);set_event(t->worker_event);
++}
++static void file_disconnect(void)
++{
++    struct file_filter_ticket *t;file_interest=0;
++    LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry){file_cancel(t,STATUS_PORT_DISCONNECTED);file_worker_release(t);}
++}
++static void file_thread_exit(struct thread *thread)
++{
++    struct file_filter_ticket *t,*next;
++    LIST_FOR_EACH_ENTRY_SAFE(t,next,&file_tickets,struct file_filter_ticket,entry)
++    {
++        if(t->owner==thread){t->abandoned=1;t->abandoned=1;file_cancel(t,STATUS_CANCELLED);if(!t->worker)file_destroy(t);}
++        else if(t->worker==thread){file_cancel(t,STATUS_THREAD_IS_TERMINATING);file_worker_release(t);if(t->abandoned||t->owner->state==TERMINATED)file_destroy(t);}
++    }
++}
++static int file_get_event(struct get_lifecycle_event_reply *reply)
++{
++    struct file_filter_ticket *t;
++    LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry)if(!t->state)
++    {t->state=1;reply->id=t->id;reply->generation=t->generation;reply->type=WINE_LIFECYCLE_FILE;return 1;}
++    return 0;
++}
++static struct file_filter_ticket *file_authorize(unsigned __int64 id,unsigned int epoch,int worker)
++{
++    struct file_filter_ticket *t=file_find(id);
++    if(!t || (worker?(t->generation!=epoch || current->process!=listener || t->worker!=current):t->owner!=current))
++    {set_error(STATUS_INVALID_PARAMETER);return NULL;}return t;
++}
++static int file_payload(struct file_filter_ticket *t,const void *data,unsigned int size)
++{
++    const struct wine_filter_io *io=data,*old=t->payload;
++    if(size!=t->size || size<sizeof(*io) || io->major!=old->major || io->name_size!=old->name_size ||
++       io->length>t->capacity || (io->access&~old->access) || memcmp(io+1,old+1,io->name_size) || (io->information>t->capacity && (io->major==3||io->major==4)))
++    {set_error(STATUS_INVALID_PARAMETER);return 0;}
++    memcpy(t->payload,data,size);return 1;
++}
++DECL_HANDLER(set_file_filter_interest)
++{
++    if(current->process!=listener){set_error(STATUS_ACCESS_DENIED);return;}
++    file_interest=req->enabled;
++    if(!file_interest){struct file_filter_ticket *t;LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry)file_cancel(t,STATUS_CANCELLED);}
++}
++DECL_HANDLER(start_file_filter)
++{
++    const struct wine_filter_io *io=get_req_data();struct file_filter_ticket *t;struct object *obj=NULL;
++    unsigned int size=get_req_data_size();
++    if(!file_interest||!listener)return;
++    if(size>=sizeof(*io) && (io->major>=32 || !(file_interest&(1u<<io->major))))return;
++    if(size<sizeof(*io)||io->name_size>WINE_FILTER_MAX_NAME||(io->name_size&1)||io->length>WINE_FILTER_MAX_BUFFER ||
++       size!=sizeof(*io)+io->name_size+io->length || !(io->major==0||io->major==2||io->major==3||io->major==4||io->major==18))
++    {set_error(STATUS_INVALID_PARAMETER);return;}
++    if(req->handle)
++    {
++        if(!(obj=get_handle_obj(current->process,req->handle,0,NULL)))return;
++        if(obj->ops->type!=&file_type){release_object(obj);return;}
++        if((io->major==2||io->major==18) && obj->handle_count!=1){release_object(obj);return;}
++        if(io->major==3||io->major==4)
++        {
++            struct fd *fd=get_obj_fd(obj);unsigned int options;
++            if(!fd){release_object(obj);return;}
++            options=get_fd_options(fd);release_object(fd);
++            if(!(options&FILE_SYNCHRONOUS_IO_NONALERT)||(options&(FILE_SYNCHRONOUS_IO_ALERT|FILE_NO_INTERMEDIATE_BUFFERING)))
++            {release_object(obj);set_error(STATUS_NOT_SUPPORTED);return;}
++        }
++    }
++    if(io->flags&2){if(obj)release_object(obj);set_error(STATUS_NOT_SUPPORTED);return;}
++    {unsigned int active=0;struct file_filter_ticket *entry;
++     LIST_FOR_EACH_ENTRY(entry,&file_tickets,struct file_filter_ticket,entry)active++;
++     if(active>=64){if(obj)release_object(obj);set_error(STATUS_INSUFFICIENT_RESOURCES);return;}}
++    if(!(t=calloc(1,sizeof(*t)))){if(obj)release_object(obj);set_error(STATUS_NO_MEMORY);return;}
++    t->owner=(struct thread *)grab_object(current);t->generation=generation;t->size=size;t->capacity=io->length;
++    t->id=(++file_ids)|(1ull<<62);t->parent=current->lifecycle_dispatch;
++    t->caller_event=create_event(NULL,NULL,0,1,0,NULL);t->worker_event=create_event(NULL,NULL,0,1,0,NULL);t->payload=malloc(size);
++    if(!t->caller_event||!t->worker_event||!t->payload)goto failed;
++    memcpy(t->payload,io,size);
++    t->caller_handle=alloc_handle(current->process,t->caller_event,SYNCHRONIZE,0);
++    if(!t->caller_handle)goto failed;
++    if(obj)
++    {
++        unsigned int access=get_handle_access(current->process,req->handle);
++        t->operation_handle=alloc_handle_no_access_check(current->process,obj,access,0);
++        if(!t->operation_handle)goto failed;
++        t->original_handle=req->handle;t->serial=file_filter_handle_serial(current->process,req->handle);
++    }
++    if(obj)release_object(obj);
++    list_add_tail(&file_tickets,&t->entry);reply->id=t->id;reply->event=t->caller_handle;reply->operation_handle=t->operation_handle;
++    refresh_ready();return;
++failed:
++    if(obj)release_object(obj);
++    if(t->caller_handle)close_handle(current->process,t->caller_handle);
++    if(t->operation_handle)close_handle(current->process,t->operation_handle);
++    if(t->caller_event)release_object(t->caller_event);if(t->worker_event)release_object(t->worker_event);
++    release_object(t->owner);free(t->payload);free(t);if(!get_error())set_error(STATUS_NO_MEMORY);
++}
++DECL_HANDLER(begin_file_filter)
++{
++    struct file_filter_ticket *t=file_find(req->id);
++    if(!t||t->state!=1||t->worker||current->process!=listener||req->generation!=generation||req->generation!=t->generation||current->lifecycle_dispatch)
++    {set_error(STATUS_INVALID_PARAMETER);return;}
++    t->worker_handle=alloc_handle(current->process,t->worker_event,SYNCHRONIZE,0);if(!t->worker_handle)return;
++    t->worker=(struct thread *)grab_object(current);current->lifecycle_dispatch=t->id;reply->event=t->worker_handle;
++    set_reply_data(t->payload,t->size);
++}
++DECL_HANDLER(file_filter_pre_result)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,req->generation,1);if(!t)return;
++    if(t->state!=1||!file_payload(t,get_req_data(),get_req_data_size())){set_error(STATUS_INVALID_PARAMETER);return;}
++    t->state=2;set_event(t->caller_event);
++}
++DECL_HANDLER(file_filter_result)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,0,0);if(!t)return;
++    if(t->state==5&&t->worker){reset_event(t->caller_event);set_error(STATUS_PENDING);return;}
++    if(t->state!=2&&t->state!=4&&t->state!=5){set_error(STATUS_PENDING);return;}
++    reply->state=t->state;set_reply_data(t->payload,t->size);
++    if(t->state==4 || (t->state==5&&!t->worker))file_destroy(t);
++}
++DECL_HANDLER(file_filter_send_post)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,0,0);if(!t)return;
++    if(t->state!=2||!file_payload(t,get_req_data(),get_req_data_size())){set_error(STATUS_INVALID_PARAMETER);return;}
++    t->state=3;reset_event(t->caller_event);
++    if(!t->irp || t->irp_done)
++    {
++        struct wine_filter_io *io=t->payload;
++        if(t->irp_done&&!io->status){io->status=t->irp_status;io->information=t->irp_information;}
++        set_event(t->worker_event);
++    }
++}
++DECL_HANDLER(file_filter_get_post)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,req->generation,1);if(!t)return;
++    if((t->state!=3&&t->state!=5)||(t->state==3&&t->irp&&!t->irp_done)){set_error(STATUS_PENDING);return;}
++    set_reply_data(t->payload,t->size);if(t->state==5)set_error(STATUS_CANCELLED);
++}
++DECL_HANDLER(file_filter_complete)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,req->generation,1);if(!t)return;
++    if(t->state==3&&t->irp&&!t->irp_done){set_error(STATUS_PENDING);return;}
++    if(t->state==1)file_cancel(t,STATUS_INVALID_PARAMETER);
++    if(t->state!=3&&t->state!=5){set_error(STATUS_INVALID_PARAMETER);return;}
++    if(t->state!=5 && !file_payload(t,get_req_data(),get_req_data_size()))return;
++    t->state=4;file_worker_release(t);set_event(t->caller_event);
++    if(t->abandoned||t->owner->state==TERMINATED)file_destroy(t);
++}
++DECL_HANDLER(cancel_file_filter)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,0,0);if(!t)return;
++    t->abandoned=1;file_cancel(t,STATUS_CANCELLED);if(!t->worker)file_destroy(t);
++}
++DECL_HANDLER(file_filter_close_handle)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,0,0);if(!t)return;
++    if(t->state!=2||((struct wine_filter_io *)t->payload)->major!=2){set_error(STATUS_INVALID_PARAMETER);return;}
++    set_error(file_filter_close_serial(current->process,t->original_handle,t->serial));
++}
++
++DECL_HANDLER(file_filter_release_operation)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,0,0);if(!t)return;
++    if(t->operation_handle){close_handle(current->process,t->operation_handle);t->operation_handle=0;}
++}
++
++DECL_HANDLER(file_filter_cancel_io)
++{
++    struct file_filter_ticket *t;struct object *obj=NULL;struct thread *thread=NULL;
++    if(req->thread_only==2)
++    {if(!(thread=get_thread_from_handle(req->handle,THREAD_TERMINATE)))return;}
++    else if(!(obj=get_handle_obj(current->process,req->handle,0,NULL)))return;
++    LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry)
++    {
++        struct object *operation;
++        if(t->owner->process!=current->process || (thread?t->owner!=thread:req->thread_only&&t->owner!=current) ||
++           (req->cookie && ((struct wine_filter_io *)t->payload)->cookie!=req->cookie) || t->state>=4)continue;
++        if(thread){file_cancel(t,STATUS_CANCELLED);reply->count++;continue;}
++        operation=get_handle_obj(t->owner->process,t->original_handle,0,NULL);
++        if(operation){if(operation==obj){file_cancel(t,STATUS_CANCELLED);reply->count++;}release_object(operation);}
++        clear_error();
++    }
++    if(obj)release_object(obj);if(thread)release_object(thread);
++}
++DECL_HANDLER(file_filter_dispatch_failure)
++{
++    struct file_filter_ticket *t=file_find(req->id);
++    if(!t||current->process!=listener||req->generation!=t->generation||t->worker||t->state!=1)
++    {set_error(STATUS_INVALID_PARAMETER);return;}
++    file_cancel(t,STATUS_NO_MEMORY);
++}
++
++/* Called only by the actual device queue/completion paths. No raw remote
++ * pointer or caller-supplied IRP identity is accepted. */
++int file_filter_bind_irp(struct object *irp,unsigned __int64 id,unsigned int major)
++{
++    struct file_filter_ticket *t;
++    if(!id)return 1;
++    if(!(t=file_authorize(id,0,0)))return 0;
++    if(t->state!=2||t->irp||t->irp_done||((struct wine_filter_io *)t->payload)->major!=major)
++    {set_error(STATUS_INVALID_PARAMETER);return 0;}
++    t->irp=grab_object(irp);return 1;
++}
++void file_filter_irp_completed(struct object *irp,unsigned int status,data_size_t information)
++{
++    struct file_filter_ticket *t;
++    LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry)if(t->irp==irp)
++    {
++        struct wine_filter_io *io=t->payload;
++        t->irp_done=1;t->irp_status=status==STATUS_PENDING?STATUS_INVALID_PARAMETER:status;t->irp_information=information;
++        t->irp=NULL;release_object(irp);
++        if(t->state==3){if(!io->status){io->status=t->irp_status;io->information=information;}set_event(t->worker_event);}
++        return;
++    }
++}
++DECL_HANDLER(file_filter_cleanup_handle)
++{
++    struct file_filter_ticket *t=file_authorize(req->id,0,0);struct object *obj;if(!t)return;
++    if(t->state!=2||((struct wine_filter_io *)t->payload)->major!=18){set_error(STATUS_INVALID_PARAMETER);return;}
++    if((obj=get_handle_obj(current->process,t->operation_handle,0,NULL)))
++    {file_filter_device_cleanup(obj,t->id);release_object(obj);}
++}
++
++DECL_HANDLER(query_file_filter_interest)
++{reply->enabled=listener && req->major<32 && (file_interest&(1u<<req->major));}
+diff --git a/server/handle.c b/server/handle.c
+index 7172963..1d6b46b 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -999,3 +999,8 @@ DECL_HANDLER(compare_objects)
+ }
+ 
+ #include "remote_ob_impl.h"
++
++unsigned __int64 file_filter_handle_serial(struct process *p,obj_handle_t h)
++{struct handle_entry *e=ob_entry(p,h);return e&&e->ptr?e->serial:0;}
++unsigned int file_filter_close_serial(struct process *p,obj_handle_t h,unsigned __int64 serial)
++{struct handle_entry *e=ob_entry(p,h);if(!e||!e->ptr||e->serial!=serial)return STATUS_INVALID_HANDLE;return close_handle(p,h);}
+diff --git a/server/handle.h b/server/handle.h
+index 1d01d32..be71227 100644
+--- a/server/handle.h
++++ b/server/handle.h
+@@ -59,3 +59,6 @@ void enum_handles_of_type( const struct object_ops *ops,
+                            int (*cb)(struct process*, struct object*, void*), void *user );
+ 
+ #endif  /* __WINE_SERVER_HANDLE_H */
++
++extern unsigned __int64 file_filter_handle_serial(struct process *,obj_handle_t);
++extern unsigned int file_filter_close_serial(struct process *,obj_handle_t,unsigned __int64);
+diff --git a/server/lifecycle.c b/server/lifecycle.c
+index b761907..638cd0c 100644
+--- a/server/lifecycle.c
++++ b/server/lifecycle.c
+@@ -41,6 +41,9 @@ static struct event *ready_event;
+ static unsigned int generation;
+ static unsigned __int64 next_id;
+ 
++static void refresh_ready(void);
++#include "file_filter_impl.h"
++
+ static struct lifecycle_ticket *find_ticket( unsigned __int64 id )
+ {
+     struct lifecycle_ticket *ticket;
+@@ -66,7 +69,7 @@ static int deliverable( struct lifecycle_ticket *ticket )
+         else
+         {
+             struct process *process=remote_ob_process(id);
+-            if(!process)break;
++            if(!process){process=file_parent_process(id);if(!process)break;if(process==ticket->target->process)ancestor=id;id=file_parent(id);continue;}
+             if(process==ticket->target->process)ancestor=id;
+             id=remote_ob_parent(id);
+         }
+@@ -89,7 +92,7 @@ static void refresh_ready(void)
+     if (!ready_event) return;
+     LIST_FOR_EACH_ENTRY( ticket, &tickets, struct lifecycle_ticket, entry )
+         if (deliverable( ticket )) { set_event( ready_event ); return; }
+-    if(remote_ob_ready())set_event(ready_event);
++    if(remote_ob_ready()||file_ready())set_event(ready_event);
+     else reset_event( ready_event );
+ }
+ 
+@@ -207,6 +210,7 @@ static void disconnect_listener(void)
+ {
+     struct lifecycle_ticket *ticket;
+     if (!listener) return;
++    file_disconnect();
+     remote_ob_disconnect();
+     release_object( ready_event ); ready_event = NULL;
+     release_object( listener_thread ); listener_thread = NULL;
+@@ -224,6 +228,7 @@ void lifecycle_thread_exit( struct thread *thread )
+     struct lifecycle_ticket *ticket;
+     unsigned int saved_error = get_error();
+     if (thread == listener_thread || (thread->process == listener && thread->process->running_threads == 1)) disconnect_listener();
++    file_thread_exit(thread);
+     remote_ob_thread_exit(thread);
+     LIST_FOR_EACH_ENTRY( ticket, &tickets, struct lifecycle_ticket, entry )
+     {
+@@ -314,7 +319,7 @@ DECL_HANDLER(get_lifecycle_event)
+         refresh_ready();
+         return;
+     }
+-    if(remote_ob_get_event(reply)){refresh_ready();return;}
++    if(file_get_event(reply)||remote_ob_get_event(reply)){refresh_ready();return;}
+     set_error( STATUS_NO_MORE_ENTRIES );
+ }
+ 
+diff --git a/server/lifecycle.h b/server/lifecycle.h
+index e1c2e8a..96b69fa 100644
+--- a/server/lifecycle.h
++++ b/server/lifecycle.h
+@@ -10,3 +10,6 @@ extern struct process *lifecycle_owner(void);
+ extern unsigned int lifecycle_epoch(void);
+ extern void lifecycle_ready_changed(void);
+ #endif
++
++extern int file_filter_bind_irp(struct object *,unsigned __int64,unsigned int);
++extern void file_filter_irp_completed(struct object *,unsigned int,data_size_t);
+diff --git a/server/protocol.def b/server/protocol.def
+index 53271f5..6c65b9b 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -777,7 +777,8 @@ enum irp_type
+     IRP_CALL_IOCTL,
+     IRP_CALL_VOLUME,
+     IRP_CALL_FREE,
+-    IRP_CALL_CANCEL
++    IRP_CALL_CANCEL,
++    IRP_CALL_CLEANUP
+ };
+ 
+ union irp_params
+@@ -1655,6 +1656,7 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
+     obj_handle_t rootdir;       /* root directory */
+     unsigned int sharing;       /* sharing flags */
+     unsigned int options;       /* file options */
++    unsigned __int64 filter_id; /* owned CREATE ticket, or zero */
+     client_ptr_t async_user;    /* async user ptr, same as async_data.user */
+     VARARG(filename,unicode_str); /* file name */
+ @REPLY
+@@ -4483,3 +4485,82 @@ enum inproc_sync_type
+ @REPLY
+     obj_handle_t process;
+ @END
++
++/* Bounded synchronous minifilter broker. Payload is pointer-free wine_filter_io,
++ * then UTF16 name and at most WINE_FILTER_MAX_BUFFER bytes. */
++@REQ(set_file_filter_interest)
++    unsigned int enabled;
++@END
++@REQ(start_file_filter)
++    obj_handle_t handle;
++    VARARG(operation,bytes);
++@REPLY
++    unsigned __int64 id;
++    obj_handle_t event;
++    obj_handle_t operation_handle;
++@END
++@REQ(begin_file_filter)
++    unsigned __int64 id;
++    unsigned int generation;
++@REPLY
++    obj_handle_t event;
++    VARARG(operation,bytes);
++@END
++@REQ(file_filter_pre_result)
++    unsigned __int64 id;
++    unsigned int generation;
++    VARARG(operation,bytes);
++@END
++@REQ(file_filter_result)
++    unsigned __int64 id;
++@REPLY
++    unsigned int state;
++    VARARG(operation,bytes);
++@END
++@REQ(file_filter_send_post)
++    unsigned __int64 id;
++    VARARG(operation,bytes);
++@END
++@REQ(file_filter_get_post)
++    unsigned __int64 id;
++    unsigned int generation;
++@REPLY
++    VARARG(operation,bytes);
++@END
++@REQ(file_filter_complete)
++    unsigned __int64 id;
++    unsigned int generation;
++    VARARG(operation,bytes);
++@END
++@REQ(cancel_file_filter)
++    unsigned __int64 id;
++@END
++@REQ(file_filter_close_handle)
++    unsigned __int64 id;
++@END
++
++@REQ(file_filter_release_operation)
++    unsigned __int64 id;
++@END
++
++@REQ(file_filter_cancel_io)
++    obj_handle_t handle;
++    client_ptr_t cookie;
++    unsigned int thread_only;
++@REPLY
++    unsigned int count;
++@END
++@REQ(file_filter_dispatch_failure)
++    unsigned __int64 id;
++    unsigned int generation;
++@END
++
++@REQ(file_filter_cleanup_handle)
++    unsigned __int64 id;
++@END
++
++@REQ(query_file_filter_interest)
++    unsigned int major;
++@REPLY
++    unsigned int enabled;
++@END
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 13a0a6e..21ebc05 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -334,6 +334,21 @@ DECL_HANDLER(remote_ob_post_result);
+ DECL_HANDLER(get_remote_ob_result);
+ DECL_HANDLER(cancel_remote_ob_result);
+ DECL_HANDLER(remote_ob_thread_process);
++DECL_HANDLER(set_file_filter_interest);
++DECL_HANDLER(start_file_filter);
++DECL_HANDLER(begin_file_filter);
++DECL_HANDLER(file_filter_pre_result);
++DECL_HANDLER(file_filter_result);
++DECL_HANDLER(file_filter_send_post);
++DECL_HANDLER(file_filter_get_post);
++DECL_HANDLER(file_filter_complete);
++DECL_HANDLER(cancel_file_filter);
++DECL_HANDLER(file_filter_close_handle);
++DECL_HANDLER(file_filter_release_operation);
++DECL_HANDLER(file_filter_cancel_io);
++DECL_HANDLER(file_filter_dispatch_failure);
++DECL_HANDLER(file_filter_cleanup_handle);
++DECL_HANDLER(query_file_filter_interest);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -665,6 +680,21 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_get_remote_ob_result,
+     (req_handler)req_cancel_remote_ob_result,
+     (req_handler)req_remote_ob_thread_process,
++    (req_handler)req_set_file_filter_interest,
++    (req_handler)req_start_file_filter,
++    (req_handler)req_begin_file_filter,
++    (req_handler)req_file_filter_pre_result,
++    (req_handler)req_file_filter_result,
++    (req_handler)req_file_filter_send_post,
++    (req_handler)req_file_filter_get_post,
++    (req_handler)req_file_filter_complete,
++    (req_handler)req_cancel_file_filter,
++    (req_handler)req_file_filter_close_handle,
++    (req_handler)req_file_filter_release_operation,
++    (req_handler)req_file_filter_cancel_io,
++    (req_handler)req_file_filter_dispatch_failure,
++    (req_handler)req_file_filter_cleanup_handle,
++    (req_handler)req_query_file_filter_interest,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -1026,8 +1056,9 @@ C_ASSERT( offsetof(struct open_file_object_request, attributes) == 16 );
+ C_ASSERT( offsetof(struct open_file_object_request, rootdir) == 20 );
+ C_ASSERT( offsetof(struct open_file_object_request, sharing) == 24 );
+ C_ASSERT( offsetof(struct open_file_object_request, options) == 28 );
+-C_ASSERT( offsetof(struct open_file_object_request, async_user) == 32 );
+-C_ASSERT( sizeof(struct open_file_object_request) == 40 );
++C_ASSERT( offsetof(struct open_file_object_request, filter_id) == 32 );
++C_ASSERT( offsetof(struct open_file_object_request, async_user) == 40 );
++C_ASSERT( sizeof(struct open_file_object_request) == 48 );
+ C_ASSERT( offsetof(struct open_file_object_reply, handle) == 8 );
+ C_ASSERT( offsetof(struct open_file_object_reply, wait) == 12 );
+ C_ASSERT( sizeof(struct open_file_object_reply) == 16 );
+@@ -2527,3 +2558,53 @@ C_ASSERT( offsetof(struct remote_ob_thread_process_request, thread) == 12 );
+ C_ASSERT( sizeof(struct remote_ob_thread_process_request) == 16 );
+ C_ASSERT( offsetof(struct remote_ob_thread_process_reply, process) == 8 );
+ C_ASSERT( sizeof(struct remote_ob_thread_process_reply) == 16 );
++C_ASSERT( offsetof(struct set_file_filter_interest_request, enabled) == 12 );
++C_ASSERT( sizeof(struct set_file_filter_interest_request) == 16 );
++C_ASSERT( offsetof(struct start_file_filter_request, handle) == 12 );
++C_ASSERT( sizeof(struct start_file_filter_request) == 16 );
++C_ASSERT( offsetof(struct start_file_filter_reply, id) == 8 );
++C_ASSERT( offsetof(struct start_file_filter_reply, event) == 16 );
++C_ASSERT( offsetof(struct start_file_filter_reply, operation_handle) == 20 );
++C_ASSERT( sizeof(struct start_file_filter_reply) == 24 );
++C_ASSERT( offsetof(struct begin_file_filter_request, id) == 16 );
++C_ASSERT( offsetof(struct begin_file_filter_request, generation) == 24 );
++C_ASSERT( sizeof(struct begin_file_filter_request) == 32 );
++C_ASSERT( offsetof(struct begin_file_filter_reply, event) == 8 );
++C_ASSERT( sizeof(struct begin_file_filter_reply) == 16 );
++C_ASSERT( offsetof(struct file_filter_pre_result_request, id) == 16 );
++C_ASSERT( offsetof(struct file_filter_pre_result_request, generation) == 24 );
++C_ASSERT( sizeof(struct file_filter_pre_result_request) == 32 );
++C_ASSERT( offsetof(struct file_filter_result_request, id) == 16 );
++C_ASSERT( sizeof(struct file_filter_result_request) == 24 );
++C_ASSERT( offsetof(struct file_filter_result_reply, state) == 8 );
++C_ASSERT( sizeof(struct file_filter_result_reply) == 16 );
++C_ASSERT( offsetof(struct file_filter_send_post_request, id) == 16 );
++C_ASSERT( sizeof(struct file_filter_send_post_request) == 24 );
++C_ASSERT( offsetof(struct file_filter_get_post_request, id) == 16 );
++C_ASSERT( offsetof(struct file_filter_get_post_request, generation) == 24 );
++C_ASSERT( sizeof(struct file_filter_get_post_request) == 32 );
++C_ASSERT( sizeof(struct file_filter_get_post_reply) == 8 );
++C_ASSERT( offsetof(struct file_filter_complete_request, id) == 16 );
++C_ASSERT( offsetof(struct file_filter_complete_request, generation) == 24 );
++C_ASSERT( sizeof(struct file_filter_complete_request) == 32 );
++C_ASSERT( offsetof(struct cancel_file_filter_request, id) == 16 );
++C_ASSERT( sizeof(struct cancel_file_filter_request) == 24 );
++C_ASSERT( offsetof(struct file_filter_close_handle_request, id) == 16 );
++C_ASSERT( sizeof(struct file_filter_close_handle_request) == 24 );
++C_ASSERT( offsetof(struct file_filter_release_operation_request, id) == 16 );
++C_ASSERT( sizeof(struct file_filter_release_operation_request) == 24 );
++C_ASSERT( offsetof(struct file_filter_cancel_io_request, handle) == 12 );
++C_ASSERT( offsetof(struct file_filter_cancel_io_request, cookie) == 16 );
++C_ASSERT( offsetof(struct file_filter_cancel_io_request, thread_only) == 24 );
++C_ASSERT( sizeof(struct file_filter_cancel_io_request) == 32 );
++C_ASSERT( offsetof(struct file_filter_cancel_io_reply, count) == 8 );
++C_ASSERT( sizeof(struct file_filter_cancel_io_reply) == 16 );
++C_ASSERT( offsetof(struct file_filter_dispatch_failure_request, id) == 16 );
++C_ASSERT( offsetof(struct file_filter_dispatch_failure_request, generation) == 24 );
++C_ASSERT( sizeof(struct file_filter_dispatch_failure_request) == 32 );
++C_ASSERT( offsetof(struct file_filter_cleanup_handle_request, id) == 16 );
++C_ASSERT( sizeof(struct file_filter_cleanup_handle_request) == 24 );
++C_ASSERT( offsetof(struct query_file_filter_interest_request, major) == 12 );
++C_ASSERT( sizeof(struct query_file_filter_interest_request) == 16 );
++C_ASSERT( offsetof(struct query_file_filter_interest_reply, enabled) == 8 );
++C_ASSERT( sizeof(struct query_file_filter_interest_reply) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index a913d51..fb4008b 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -652,6 +652,7 @@ static void dump_open_file_object_request( const struct open_file_object_request
+     fprintf( stderr, ", rootdir=%04x", req->rootdir );
+     fprintf( stderr, ", sharing=%08x", req->sharing );
+     fprintf( stderr, ", options=%08x", req->options );
++    dump_uint64( ", filter_id=", &req->filter_id );
+     dump_uint64( ", async_user=", &req->async_user );
+     dump_varargs_unicode_str( ", filename=", cur_size );
+ }
+@@ -3725,6 +3726,126 @@ static void dump_remote_ob_thread_process_reply( const struct remote_ob_thread_p
+     fprintf( stderr, " process=%04x", req->process );
+ }
+ 
++static void dump_set_file_filter_interest_request( const struct set_file_filter_interest_request *req )
++{
++    fprintf( stderr, " enabled=%08x", req->enabled );
++}
++
++static void dump_start_file_filter_request( const struct start_file_filter_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    dump_varargs_bytes( ", operation=", cur_size );
++}
++
++static void dump_start_file_filter_reply( const struct start_file_filter_reply *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", event=%04x", req->event );
++    fprintf( stderr, ", operation_handle=%04x", req->operation_handle );
++}
++
++static void dump_begin_file_filter_request( const struct begin_file_filter_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++}
++
++static void dump_begin_file_filter_reply( const struct begin_file_filter_reply *req )
++{
++    fprintf( stderr, " event=%04x", req->event );
++    dump_varargs_bytes( ", operation=", cur_size );
++}
++
++static void dump_file_filter_pre_result_request( const struct file_filter_pre_result_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++    dump_varargs_bytes( ", operation=", cur_size );
++}
++
++static void dump_file_filter_result_request( const struct file_filter_result_request *req )
++{
++    dump_uint64( " id=", &req->id );
++}
++
++static void dump_file_filter_result_reply( const struct file_filter_result_reply *req )
++{
++    fprintf( stderr, " state=%08x", req->state );
++    dump_varargs_bytes( ", operation=", cur_size );
++}
++
++static void dump_file_filter_send_post_request( const struct file_filter_send_post_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    dump_varargs_bytes( ", operation=", cur_size );
++}
++
++static void dump_file_filter_get_post_request( const struct file_filter_get_post_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++}
++
++static void dump_file_filter_get_post_reply( const struct file_filter_get_post_reply *req )
++{
++    dump_varargs_bytes( " operation=", cur_size );
++}
++
++static void dump_file_filter_complete_request( const struct file_filter_complete_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++    dump_varargs_bytes( ", operation=", cur_size );
++}
++
++static void dump_cancel_file_filter_request( const struct cancel_file_filter_request *req )
++{
++    dump_uint64( " id=", &req->id );
++}
++
++static void dump_file_filter_close_handle_request( const struct file_filter_close_handle_request *req )
++{
++    dump_uint64( " id=", &req->id );
++}
++
++static void dump_file_filter_release_operation_request( const struct file_filter_release_operation_request *req )
++{
++    dump_uint64( " id=", &req->id );
++}
++
++static void dump_file_filter_cancel_io_request( const struct file_filter_cancel_io_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    dump_uint64( ", cookie=", &req->cookie );
++    fprintf( stderr, ", thread_only=%08x", req->thread_only );
++}
++
++static void dump_file_filter_cancel_io_reply( const struct file_filter_cancel_io_reply *req )
++{
++    fprintf( stderr, " count=%08x", req->count );
++}
++
++static void dump_file_filter_dispatch_failure_request( const struct file_filter_dispatch_failure_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++}
++
++static void dump_file_filter_cleanup_handle_request( const struct file_filter_cleanup_handle_request *req )
++{
++    dump_uint64( " id=", &req->id );
++}
++
++static void dump_query_file_filter_interest_request( const struct query_file_filter_interest_request *req )
++{
++    fprintf( stderr, " major=%08x", req->major );
++}
++
++static void dump_query_file_filter_interest_reply( const struct query_file_filter_interest_reply *req )
++{
++    fprintf( stderr, " enabled=%08x", req->enabled );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -4056,6 +4177,21 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_remote_ob_result_request,
+     (dump_func)dump_cancel_remote_ob_result_request,
+     (dump_func)dump_remote_ob_thread_process_request,
++    (dump_func)dump_set_file_filter_interest_request,
++    (dump_func)dump_start_file_filter_request,
++    (dump_func)dump_begin_file_filter_request,
++    (dump_func)dump_file_filter_pre_result_request,
++    (dump_func)dump_file_filter_result_request,
++    (dump_func)dump_file_filter_send_post_request,
++    (dump_func)dump_file_filter_get_post_request,
++    (dump_func)dump_file_filter_complete_request,
++    (dump_func)dump_cancel_file_filter_request,
++    (dump_func)dump_file_filter_close_handle_request,
++    (dump_func)dump_file_filter_release_operation_request,
++    (dump_func)dump_file_filter_cancel_io_request,
++    (dump_func)dump_file_filter_dispatch_failure_request,
++    (dump_func)dump_file_filter_cleanup_handle_request,
++    (dump_func)dump_query_file_filter_interest_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4387,6 +4523,21 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_remote_ob_result_reply,
+     NULL,
+     (dump_func)dump_remote_ob_thread_process_reply,
++    NULL,
++    (dump_func)dump_start_file_filter_reply,
++    (dump_func)dump_begin_file_filter_reply,
++    NULL,
++    (dump_func)dump_file_filter_result_reply,
++    NULL,
++    (dump_func)dump_file_filter_get_post_reply,
++    NULL,
++    NULL,
++    NULL,
++    NULL,
++    (dump_func)dump_file_filter_cancel_io_reply,
++    NULL,
++    NULL,
++    (dump_func)dump_query_file_filter_interest_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4718,6 +4869,21 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "get_remote_ob_result",
+     "cancel_remote_ob_result",
+     "remote_ob_thread_process",
++    "set_file_filter_interest",
++    "start_file_filter",
++    "begin_file_filter",
++    "file_filter_pre_result",
++    "file_filter_result",
++    "file_filter_send_post",
++    "file_filter_get_post",
++    "file_filter_complete",
++    "cancel_file_filter",
++    "file_filter_close_handle",
++    "file_filter_release_operation",
++    "file_filter_cancel_io",
++    "file_filter_dispatch_failure",
++    "file_filter_cleanup_handle",
++    "query_file_filter_interest",
+ };
+ 
+ static const struct
+diff --git a/server/thread.c b/server/thread.c
+index 0d303eb..b232f3d 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -1705,7 +1705,7 @@ DECL_HANDLER(new_thread)
+         if(req->flags & WINE_LIFECYCLE_WORKER)
+         {
+             if(current->process!=lifecycle_owner() || process!=lifecycle_owner())
+-            {set_error(STATUS_ACCESS_DENIED);kill_thread(thread,1);goto done;}
++            {thread->lifecycle_status=STATUS_ACCESS_DENIED;set_error(STATUS_ACCESS_DENIED);kill_thread(thread,1);goto done;}
+             thread->lifecycle_internal=1;
+         }
+         thread->system_regs = current->system_regs;
+diff --git a/server/trace.c b/server/trace.c
+index ec87158..162998f 100644
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -423,8 +423,9 @@ static void dump_irp_params( const char *prefix, const union irp_params *data )
+         dump_uint64( ",device=", &data->create.device );
+         fprintf( stderr, ",file=%08x}", data->create.file );
+         break;
++    case IRP_CALL_CLEANUP:
+     case IRP_CALL_CLOSE:
+-        fprintf( stderr, "%s{CLOSE", prefix );
++        fprintf( stderr, "%s{%s", prefix, data->type==IRP_CALL_CLEANUP?"CLEANUP":"CLOSE" );
+         dump_uint64( ",file=", &data->close.file );
+         fputc( '}', stderr );
+         break;

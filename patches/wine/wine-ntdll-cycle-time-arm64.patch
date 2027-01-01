@@ -1,0 +1,216 @@
+ntdll: Report thread and process cycle times.
+
+They are the CPU times in units of the emulated time stamp counter: FEX's rdtsc
+counts at 1 GHz for 64-bit and 32-bit code, not at the 24 MHz of CNTVCT_EL0
+(hw.tbfrequency). ThreadCycleTime and ProcessCycleTime are forwarded through
+WoW64.
+
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1105,6 +1105,62 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
+         ret = STATUS_INVALID_INFO_CLASS; \
+         break
+ 
++/* The Unix pid behind a process handle, or -1. Another process is looked
++ * up in the server's process list, which carries each Unix pid. */
++static int get_process_unix_pid( HANDLE handle )
++{
++    process_id_t pid = 0;
++    data_size_t size = 0x10000;
++    char *buffer = NULL;
++    unsigned int status, count = 0, i, pos;
++    int unix_pid = -1;
++
++    if (handle == NtCurrentProcess()) return getpid();
++    SERVER_START_REQ( get_process_info )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        if (!(status = wine_server_call( req ))) pid = reply->pid;
++    }
++    SERVER_END_REQ;
++    if (status) return -1;
++    if (pid == HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess )) return getpid();
++
++    for (;;)
++    {
++        if (!(buffer = malloc( size ))) return -1;
++        SERVER_START_REQ( list_processes )
++        {
++            wine_server_set_reply( req, buffer, size );
++            status = wine_server_call( req );
++            count = reply->process_count;
++        }
++        SERVER_END_REQ;
++        if (status != STATUS_INFO_LENGTH_MISMATCH || size >= 0x4000000) break;
++        free( buffer );
++        size *= 2;
++    }
++    if (!status)
++    {
++        for (i = 0, pos = 0; i < count; i++)
++        {
++            const struct process_info *process;
++
++            pos = (pos + 7) & ~7;
++            process = (const struct process_info *)(buffer + pos);
++            if (process->pid == pid)
++            {
++                unix_pid = process->unix_pid;
++                break;
++            }
++            pos += sizeof(*process) + process->name_len;
++            pos = (pos + 7) & ~7;
++            pos += process->thread_count * sizeof(struct thread_info);
++        }
++    }
++    free( buffer );
++    return unix_pid;
++}
++
+ /**********************************************************************
+  *           NtQueryInformationProcess  (NTDLL.@)
+  */
+@@ -1263,14 +1319,23 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+                 else if (!handle) ret = STATUS_INVALID_HANDLE;
+                 else
+                 {
+-                    long ticks = sysconf(_SC_CLK_TCK);
+-                    struct tms tms;
++                    int unix_pid = get_process_unix_pid( handle );
+ 
+-                    /* FIXME: user/kernel times only work for current process */
+-                    if (ticks && times( &tms ) != -1)
++                    /* the times of the process the handle refers to, not of the caller */
++                    if (unix_pid == -1 || !get_thread_times( unix_pid, -1, &pti.KernelTime, &pti.UserTime ))
+                     {
+-                        pti.UserTime.QuadPart = (ULONGLONG)tms.tms_utime * 10000000 / ticks;
+-                        pti.KernelTime.QuadPart = (ULONGLONG)tms.tms_stime * 10000000 / ticks;
++                        if (unix_pid != getpid()) WARN( "no times for process %p\n", handle );
++                        else
++                        {
++                            long ticks = sysconf(_SC_CLK_TCK);
++                            struct tms tms;
++
++                            if (ticks && times( &tms ) != -1)
++                            {
++                                pti.UserTime.QuadPart = (ULONGLONG)tms.tms_utime * 10000000 / ticks;
++                                pti.KernelTime.QuadPart = (ULONGLONG)tms.tms_stime * 10000000 / ticks;
++                            }
++                        }
+                     }
+ 
+                     SERVER_START_REQ(get_process_info)
+@@ -1569,11 +1634,18 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+             if (!info) ret = STATUS_ACCESS_VIOLATION;
+             else
+             {
+-                PROCESS_CYCLE_TIME_INFORMATION cycles;
++                PROCESS_CYCLE_TIME_INFORMATION cycles = { 0 };
++                LARGE_INTEGER kernel = {{0}}, user = {{0}};
++                int unix_pid = get_process_unix_pid( handle );
+ 
+-                FIXME( "ProcessCycleTime (%p,%p,0x%08x,%p) stub\n", handle, info, size, ret_len );
+-                cycles.AccumulatedCycles = 0;
+-                cycles.CurrentCycleCount = 0;
++                if (unix_pid != -1 && get_thread_times( unix_pid, -1, &kernel, &user ) && get_cycle_frequency())
++                    cycles.AccumulatedCycles = cpu_time_to_cycles( &kernel, &user );
++                else
++                {
++                    static int once;
++                    if (!once++) FIXME( "ProcessCycleTime (%p,%p,0x%08x,%p): no cycle count on this platform\n",
++                                        handle, info, size, ret_len );
++                }
+ 
+                 memcpy(info, &cycles, sizeof(PROCESS_CYCLE_TIME_INFORMATION));
+             }
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2016,6 +2016,28 @@ void ntdll_set_exception_jmp_buf( jmp_buf jmp )
+ }
+ 
+ 
++/* The rate of the time stamp counter x86 code reads with rdtsc, which is the
++ * unit of Windows cycle times. 0 where it is not known. */
++ULONGLONG get_cycle_frequency(void)
++{
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* FEX's emulated rdtsc counts nanoseconds on macOS, not
++     * the 24 MHz CNTVCT_EL0 ticks (hw.tbfrequency) it reads them from */
++    return 1000000000;
++#else
++    return 0;
++#endif
++}
++
++/* CPU time, in 100ns units, as cycles of that counter; 0 where its rate is unknown */
++ULONGLONG cpu_time_to_cycles( const LARGE_INTEGER *kernel_time, const LARGE_INTEGER *user_time )
++{
++    ULONGLONG frequency = get_cycle_frequency(), time = kernel_time->QuadPart + user_time->QuadPart;
++
++    return time / 10000000 * frequency + time % 10000000 * frequency / 10000000;
++}
++
++
+ BOOL get_thread_times(int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time, LARGE_INTEGER *user_time)
+ {
+ #ifdef linux
+@@ -2331,6 +2353,34 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+         return status;
+     }
+ 
++    case ThreadCycleTime:
++    {
++        /* same layout as THREAD_CYCLE_TIME_INFORMATION */
++        PROCESS_CYCLE_TIME_INFORMATION cycles = { 0 };
++        LARGE_INTEGER kernel = {{0}}, user = {{0}};
++        int unix_pid = -1, unix_tid = -1;
++
++        if (length != sizeof(cycles)) return STATUS_INFO_LENGTH_MISMATCH;
++        SERVER_START_REQ( get_thread_times )
++        {
++            req->handle = wine_server_obj_handle( handle );
++            if (!(status = wine_server_call( req )))
++            {
++                unix_pid = reply->unix_pid;
++                unix_tid = reply->unix_tid;
++            }
++        }
++        SERVER_END_REQ;
++        if (status) return status;
++        if (unix_pid == -1 || unix_tid == -1 || !get_thread_times( unix_pid, unix_tid, &kernel, &user ))
++            return STATUS_NOT_SUPPORTED;
++        cycles.AccumulatedCycles = cpu_time_to_cycles( &kernel, &user );
++        if (!get_cycle_frequency()) return STATUS_NOT_SUPPORTED;
++        if (data) memcpy( data, &cycles, sizeof(cycles) );
++        if (ret_len) *ret_len = sizeof(cycles);
++        return STATUS_SUCCESS;
++    }
++
+     case ThreadTimes:
+     {
+         KERNEL_USER_TIMES kusrt;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -358,6 +358,8 @@ extern void *get_native_context( CONTEXT *context );
+ extern void *get_wow_context( CONTEXT *context );
+ extern BOOL get_thread_times( int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time,
+                               LARGE_INTEGER *user_time );
++extern ULONGLONG get_cycle_frequency(void);
++extern ULONGLONG cpu_time_to_cycles( const LARGE_INTEGER *kernel_time, const LARGE_INTEGER *user_time );
+ extern NTSTATUS signal_alloc_thread( TEB *teb );
+ extern void signal_free_thread( TEB *teb );
+ extern void signal_disable_syscall_dispatch(void);
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -761,6 +761,7 @@ NTSTATUS WINAPI wow64_NtQueryInformationThread( UINT *args )
+     case ThreadTimes:  /* KERNEL_USER_TIMES */
++    case ThreadCycleTime:  /* two 64-bit counters on both architectures */
+     case ThreadEnableAlignmentFaultFixup:  /* set only */
+     case ThreadAmILastThread:  /* ULONG */
+     case ThreadIsIoPending:  /* ULONG */
+     case ThreadIsTerminated: /* ULONG */
+     case ThreadHideFromDebugger:  /* BOOLEAN */

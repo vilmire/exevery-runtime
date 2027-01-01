@@ -1,0 +1,265 @@
+Use one address and one bounds check for each structure a shader reads.
+
+Every 32-bit word read from a structured buffer had a check of its index and a
+choice of its address, in DXBC and in DXIL. Metal joins loads of one structure
+only when their addresses differ by a constant, so none were joined. A
+structure now has one address and one count of the words that are inside; the
+loads are joined, and each word that is not inside becomes 0.
+
+This holds for reads at a constant offset inside the structure. Other offsets,
+raw buffers, coherent UAVs, groupshared memory, root descriptors and elements
+of 16 and 64 bits do not change.
+
+Two cases that Direct3D leaves undefined differ: when number * stride passes 32
+bits and lands inside the view again the result is 0, and the incomplete last
+structure of a view reads 0 if the whole structure would reach into the next 16
+KB page.
+
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 3e3b9f0b..4fe5fbcf 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -26,6 +26,7 @@ airconv_src = files([
+   'nt/dxil_converter_raytracing.cpp',
+  'nt/dxil_converter_mesh_ops.cpp',
+   'nt/rov_descriptors.cpp',
++  'nt/buffer_load.cpp',
+   'nt/buffer_residency.cpp',
+  'transforms/lower_16bit_texread.cpp',
+  'transforms/simdgroup_implicit_membarrier.cpp',
+diff --git a/src/airconv/nt/buffer_load.cpp b/src/airconv/nt/buffer_load.cpp
+new file mode 100644
+index 00000000..55d42072
+--- /dev/null
++++ b/src/airconv/nt/buffer_load.cpp
+@@ -0,0 +1,66 @@
++#include "buffer_load.hpp"
++
++namespace dxmt::dxbc {
++
++using namespace llvm;
++
++/* D3D reads 0 past the end of a buffer. With a check and a choice of the address
++   for every word, a shader that reads a hundred and fifty of them can take almost
++   twice as long: Metal joins loads of one structure only when
++   their addresses differ by a constant. So the address is chosen once for a
++   structure, and a word that is not inside is replaced by 0 after the load.
++   A null address alone would not do: a write past the end goes to it too, and
++   another thread of the same pass reads it back. A shader that takes such a value
++   for a loop count may never finish. */
++Value *
++LoadStructureWords(air::AIRBuilder &air, const StructureWords &Load) {
++  auto &B = air.builder;
++  auto *Int = B.getInt32Ty();
++  auto *Zero = B.getInt32(0);
++  auto *Offset = dyn_cast<ConstantInt>(Load.Offset);
++  const unsigned StrideWords = Load.Stride >> 2, PageBytes = 16384;
++  if (!Load.ByteLength || !StrideWords || Load.Stride % 4 || Load.Stride > PageBytes || !Offset)
++    return nullptr;
++  const uint64_t First = (Offset->getZExtValue() >> 2) + Load.First;
++  if (First + Load.Count > StrideWords)
++    return nullptr;
++
++  /* The same for all threads: the whole structures, and the words of the
++     incomplete one behind them. Only a view that was made with another stride or
++     as a raw one has it. It is loaded whole, so it counts as outside if it would
++     reach into the next page, which may not be there. */
++  auto *Words = B.CreateLShr(Load.ByteLength, 2);
++  auto *Structures = B.CreateUDiv(Words, B.getInt32(StrideWords));
++  auto *WholeWords = B.CreateMul(Structures, B.getInt32(StrideWords));
++  auto *Address = B.CreatePtrToInt(B.CreateGEP(Int, Load.Pointer, {WholeWords}), B.getInt64Ty());
++  auto *InPage = B.CreateAnd(B.CreateTrunc(Address, Int), B.getInt32(PageBytes - 1));
++  auto *Rest = B.CreateSelect(
++      B.CreateICmpULE(InPage, B.getInt32(PageBytes - StrideWords * 4)), B.CreateSub(Words, WholeWords), Zero
++  );
++  auto *Base = B.CreateSelect(
++      B.CreateICmpNE(B.CreateOr(Structures, Rest), Zero), Load.Pointer, Constant::getNullValue(Load.Pointer->getType())
++  );
++
++  /* The same for all reads of the structure: how many of its words are inside */
++  auto *Inside = B.CreateSelect(
++      B.CreateICmpULT(Load.Element, Structures), B.getInt32(StrideWords),
++      B.CreateSelect(B.CreateICmpEQ(Load.Element, Structures), Rest, Zero)
++  );
++  auto *Element = B.CreateSelect(B.CreateICmpNE(Inside, Zero), Load.Element, Zero);
++  auto *Structure = B.CreateGEP(Int, Base, {B.CreateMul(Element, B.getInt32(StrideWords))});
++
++  auto Word = [&](unsigned i) -> Value * {
++    auto *Number = B.getInt32(First + i);
++    return B.CreateSelect(
++        B.CreateICmpULT(Number, Inside), B.CreateLoad(Int, B.CreateGEP(Int, Structure, {Number})), Zero
++    );
++  };
++  if (Load.Count == 1)
++    return Word(0);
++  Value *Loaded = PoisonValue::get(FixedVectorType::get(Int, Load.Count));
++  for (unsigned i = 0; i < Load.Count; i++)
++    Loaded = B.CreateInsertElement(Loaded, Word(i), (uint64_t)i);
++  return Loaded;
++}
++
++} // namespace dxmt::dxbc
+diff --git a/src/airconv/nt/buffer_load.hpp b/src/airconv/nt/buffer_load.hpp
+new file mode 100644
+index 00000000..304a7c9d
+--- /dev/null
++++ b/src/airconv/nt/buffer_load.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include "air_builder.hpp"
++
++namespace dxmt::dxbc {
++
++/* Consecutive 32-bit words of one structure in a structured buffer, in device
++   or constant memory. */
++struct StructureWords {
++  llvm::Value *Pointer;    /* i32*, to the start of the view */
++  llvm::Value *ByteLength; /* i32, or null: not known, nothing is checked */
++  unsigned Stride;         /* bytes, as the shader has it */
++  llvm::Value *Element;    /* i32, the structure's number */
++  llvm::Value *Offset;     /* i32 bytes in the structure */
++  unsigned First;          /* words from Offset to the first one wanted */
++  unsigned Count;          /* 1 to 4 */
++};
++
++/* i32 or <Count x i32>, 0 past the end; null when this read has to be done word
++   by word. */
++llvm::Value *LoadStructureWords(llvm::air::AIRBuilder &air, const StructureWords &Load);
++
++} // namespace dxmt::dxbc
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 435d8248..3439a05a 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxbc_converter_base.hpp"
++#include "buffer_load.hpp"
+ #include "buffer_residency.hpp"
+ #include "../dxbc_converter.hpp"
+ #include "air_builder.hpp"
+@@ -2412,6 +2413,27 @@ Converter::operator()(const InstLoadStructured &load) {
+       ir.CreateMul(ir.getInt32(Buf->StructureStride >> 2), LoadOperand(load.src_address, kMaskComponentX));
+   auto Index = ir.CreateAdd(IndexStruct, ir.CreateLShr(LoadOperand(load.src_byte_offset, kMaskComponentX), 2));
+ 
++  if (auto AccessMask = MemoryAccessMask(Mask, Buf->Swizzle);
++      AccessMask && Buf->Metadata && !Buf->GlobalCoherent && !Volatile) {
++    uint32_t First = __builtin_ctz(AccessMask), Count = 32 - __builtin_clz(AccessMask) - First;
++    if (auto *Words = LoadStructureWords(
++            air, {Buf->Pointer, DecodeRawBufferByteLength(Buf->Metadata), Buf->StructureStride,
++                  LoadOperand(load.src_address, kMaskComponentX), LoadOperand(load.src_byte_offset, kMaskComponentX),
++                  First, Count}
++        )) {
++      if (ComponentFromScalarMask(Mask, Buf->Swizzle) >= 0) {
++        StoreOperand(load.dst, MaskSwizzle(Words, Mask));
++      } else {
++        llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
++        for (uint32_t i = 0; i < Count; i++)
++          ValueVec = ir.CreateInsertElement(ValueVec, Count > 1 ? ir.CreateExtractElement(Words, i) : Words, First + i);
++        StoreOperand(load.dst, MaskSwizzle(ValueVec, Mask, Buf->Swizzle));
++      }
++      StoreFeedbackStatus(load.feedback, RawLoadStatus(load.feedback, *Buf, Index));
++      return;
++    }
++  }
++
+   if (auto Comp = ComponentFromScalarMask(Mask, Buf->Swizzle); Comp >= 0) {
+     auto Ptr = CreateGEPInt32WithBoundCheck(Buf.value(), ir.CreateAdd(Index, ir.getInt32(Comp)));
+     llvm::Value *ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index c8b10bb3..13c1fe9d 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -1,4 +1,5 @@
+ #include "dxil_converter_base.hpp"
++#include "buffer_load.hpp"
+ #include "buffer_residency.hpp"
+ 
+ #include "../airconv_error.hpp"
+@@ -1596,7 +1597,10 @@ Converter::EmitBufferLoad(CallInst &Call) {
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+ 
+   Value *Words = Constant::getNullValue(FixedVectorType::get(ir.getInt32Ty(), 4));
+-  for (unsigned i = 0; i < 4; i++) {
++  auto *Structured = Coherent ? nullptr : LoadStructured(*Buffer, Call, *Index, ResRetComponentsUsed(Call));
++  if (Structured)
++    Words = Structured;
++  for (unsigned i = 0; i < 4 && !Structured; i++) {
+     auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
+     Value *Word = Coherent ? (Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+                            : (Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
+@@ -1617,6 +1621,45 @@ Converter::EmitBufferLoad(CallInst &Call) {
+   return BuildResRet(Call, Words, Status);
+ }
+ 
++/* Which of the four components of a ResRet are read */
++unsigned
++Converter::ResRetComponentsUsed(const CallInst &Call) {
++  unsigned Used = 0;
++  for (auto *U : Call.users()) {
++    auto *Extract = llvm::dyn_cast<llvm::ExtractValueInst>(U);
++    if (!Extract || Extract->getNumIndices() != 1)
++      return 15;
++    if (Extract->getIndices()[0] < 4)
++      Used |= 1u << Extract->getIndices()[0];
++  }
++  return Used;
++}
++
++/* <4 x i32>: the components in Used of the read of a structured buffer that Call
++   (bufferLoad or rawBufferLoad) does at Index; null when it has to be done word
++   by word. */
++llvm::Value *
++Converter::LoadStructured(dxbc::BufferDescriptor &Buffer, const CallInst &Call, llvm::Value *Index, unsigned Used) {
++  if (!Buffer.StructureStride || !Buffer.Metadata || !Used)
++    return nullptr;
++  auto Offset = Get(Call.getArgOperand(3));
++  if (!Offset) {
++    llvm::consumeError(Offset.takeError());
++    return nullptr;
++  }
++  unsigned First = __builtin_ctz(Used), Count = 32 - __builtin_clz(Used) - First;
++  auto *Words = dxbc::LoadStructureWords(
++      air, {Buffer.Pointer, ir.CreateTrunc(Buffer.Metadata, ir.getInt32Ty()), Buffer.StructureStride, Index, *Offset,
++            First, Count}
++  );
++  if (!Words)
++    return nullptr;
++  llvm::Value *Vector = llvm::Constant::getNullValue(llvm::FixedVectorType::get(ir.getInt32Ty(), 4));
++  for (unsigned i = 0; i < Count; i++)
++    Vector = ir.CreateInsertElement(Vector, Count > 1 ? ir.CreateExtractElement(Words, i) : Words, (uint64_t)(First + i));
++  return Vector;
++}
++
+ /* Whether the status (element 4) of a ResRet is read */
+ bool
+ Converter::ResRetStatusUsed(const CallInst &Call) {
+@@ -1931,7 +1974,12 @@ Converter::EmitRawBufferLoad(CallInst &Call) {
+   Type *TyElement = TyStruct->getElementType(0);
+ 
+   Value *Vector = Constant::getNullValue(FixedVectorType::get(TyElement, 4));
+-  for (unsigned i = 0; i < 4; i++) {
++  auto *Structured = Coherent || TyElement->getPrimitiveSizeInBits() != 32
++                         ? nullptr
++                         : LoadStructured(*Buffer, Call, *Index, ResRetComponentsUsed(Call) & *Mask);
++  if (Structured)
++    Vector = BitcastIfNeeded(Structured, Vector->getType());
++  for (unsigned i = 0; i < 4 && !Structured; i++) {
+     if (!(*Mask & (1u << i)))
+       continue;
+     auto *Ptr = CreateRawElementGEPWithBoundCheck(*Buffer, ByteOffset, TyElement, i);
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index 08910a93..18c3d0db 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -147,6 +147,8 @@ private:
+   llvm::Expected<llvm::Value *> EmitBufferStore(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitBufferLoad(llvm::CallInst &Call);
+   bool ResRetStatusUsed(const llvm::CallInst &Call);
++  static unsigned ResRetComponentsUsed(const llvm::CallInst &Call);
++  llvm::Value *LoadStructured(dxbc::BufferDescriptor &Buffer, const llvm::CallInst &Call, llvm::Value *Index, unsigned Used);
+   llvm::Expected<llvm::Value *> EmitTextureStore(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitTextureLoad(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitBufferUpdateCounter(llvm::CallInst &Call);

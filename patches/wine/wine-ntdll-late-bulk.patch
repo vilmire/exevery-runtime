@@ -1,0 +1,151 @@
+ntdll: Allow one bounded large continuation for sustained directory searches.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -57,6 +57,8 @@
+     UINT              data_pos;    /* current position in dir data */
+     UINT              data_len;    /* length of dir data */
+     UINT              data_size;   /* size of data buffer, or 0 when everything has been read */
++    BOOL              try_batch;   /* allow one large continuation */
++    BYTE             *batch;
+     BYTE              data[1];     /* directory data */
+ } FIND_FIRST_INFO;
+ 
+@@ -1407,6 +1409,8 @@
+     info->data_pos  = 0;
+     info->data_len  = 0;
+     info->data_size = size;
++    info->try_batch = (flags & FIND_FIRST_EX_LARGE_FETCH) && size == 65536;
++    info->batch     = NULL;
+     info->search_op = search_op;
+     info->level     = level;
+ 
+@@ -1536,6 +1540,40 @@
+ }
+ 
+ 
++/* Bound large continuations to one live buffer per process. */
++#define FIND_BATCH_SIZE (5 * 1024 * 1024)
++static LONG find_batch_busy;
++
++static void release_find_batch( FIND_FIRST_INFO *info )
++{
++    if (!info->batch) return;
++    HeapFree( GetProcessHeap(), 0, info->batch );
++    info->batch = NULL;
++    InterlockedExchange( &find_batch_busy, 0 );
++}
++
++static NTSTATUS refill_find_buffer( FIND_FIRST_INFO *info, IO_STATUS_BLOCK *io )
++{
++    release_find_batch( info );
++    if (!info->data_size) return STATUS_NO_MORE_FILES;
++    if (info->try_batch)
++    {
++        info->try_batch = FALSE;
++        if (info->data_len >= info->data_size - max_entry_size &&
++            !InterlockedCompareExchange( &find_batch_busy, 1, 0 ))
++        {
++            info->batch = HeapAlloc( GetProcessHeap(), 0, FIND_BATCH_SIZE );
++            if (info->batch)
++                return NtQueryDirectoryFile( info->handle, 0, NULL, NULL, io, info->batch, FIND_BATCH_SIZE,
++                                             FileBothDirectoryInformation, FALSE, NULL, FALSE );
++            InterlockedExchange( &find_batch_busy, 0 );
++        }
++    }
++    return NtQueryDirectoryFile( info->handle, 0, NULL, NULL, io, info->data, info->data_size,
++                                 FileBothDirectoryInformation, FALSE, NULL, FALSE );
++}
++
++
+ /******************************************************************************
+  *	FindNextFileW   (kernelbase.@)
+  */
+@@ -1563,12 +1601,7 @@
+         {
+             IO_STATUS_BLOCK io;
+ 
+-            if (info->data_size)
+-                status = NtQueryDirectoryFile( info->handle, 0, NULL, NULL, &io, info->data, info->data_size,
+-                                               FileBothDirectoryInformation, FALSE, NULL, FALSE );
+-            else
+-                status = STATUS_NO_MORE_FILES;
+-
++            status = refill_find_buffer( info, &io );
+             if (!set_ntstatus( status ))
+             {
+                 if (status == STATUS_NO_MORE_FILES)
+@@ -1582,7 +1615,7 @@
+             info->data_pos = 0;
+         }
+ 
+-        dir_info = (FILE_BOTH_DIR_INFORMATION *)(info->data + info->data_pos);
++        dir_info = (FILE_BOTH_DIR_INFORMATION *)((info->batch ? info->batch : info->data) + info->data_pos);
+ 
+         if (dir_info->NextEntryOffset) info->data_pos += dir_info->NextEntryOffset;
+         else info->data_pos = info->data_len;
+@@ -1628,6 +1661,7 @@
+         break;
+     }
+ 
++    if (info->data_pos >= info->data_len) release_find_batch( info );
+     RtlLeaveCriticalSection( &info->cs );
+     return ret;
+ }
+@@ -1667,6 +1701,7 @@
+                 info->magic = 0;
+                 if (info->handle) CloseHandle( info->handle );
+                 info->handle = 0;
++                release_find_batch( info );
+                 RtlFreeUnicodeString( &info->path );
+                 info->data_pos = 0;
+                 info->data_len = 0;
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -228,6 +228,7 @@
+     unsigned int            size;    /* size of the names array */
+     unsigned int            count;   /* count of used entries in the names array */
+     unsigned int            pos;     /* current reading position in the names array */
++    BOOL                    bulk_attempted;
+     struct file_identity    id;      /* directory file identity */
+     struct dir_data_names  *names;   /* directory file names */
+     struct dir_data_buffer *buffer;  /* head of data buffers list */
+@@ -2192,7 +2193,7 @@
+ 
+ /* Only the names live in Wine's directory cache. Match a fresh batch by exact
+  * Unix name for one query, using a separate cursor so retries cannot skip names. */
+-static struct stat *read_directory_stats( int fd, const struct dir_data *data, ULONG length,
++static struct stat *read_directory_stats( int fd, struct dir_data *data, ULONG length,
+                                           FILE_INFORMATION_CLASS class, BOOLEAN single )
+ {
+     struct attrlist attr = {
+@@ -2209,11 +2210,14 @@
+     char *buffer = NULL;
+     int dir, count;
+ 
+-    /* Avoid repeated full scans for sparse masks and small output buffers. */
+-    if (single || class == FileNamesInformation || data->pos || data->count < 32 || data->count > 65536 ||
+-        length / dir_info_size( class, 0 ) < data->count / 2) return NULL;
+-    if (fstatfs( fd, &fs ) || (strcmp( fs.f_fstypename, "apfs" ) && strcmp( fs.f_fstypename, "exfat" )))
+-        return NULL;
++    /* A large continuation can follow a short first page. Scan at most once per enumeration. */
++    if (!data->pos) data->bulk_attempted = FALSE;
++    if (single || class == FileNamesInformation || data->bulk_attempted || data->count > 65536 ||
++        data->pos + 32 > data->count || length / dir_info_size( class, 0 ) < data->count / 2) return NULL;
++    if (data->pos && (class != FileBothDirectoryInformation || length < 5 * 1024 * 1024)) return NULL;
++    data->bulk_attempted = TRUE;
++    /* exFAT bulk records can still describe the previous contents after a rewrite. */
++    if (fstatfs( fd, &fs ) || strcmp( fs.f_fstypename, "apfs" )) return NULL;
+     if (fstat( fd, &before ) || (dir = openat( fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+         return NULL;
+ 
+@@ -2250,7 +2254,6 @@
+             if ((rec->fields.commonattr & attr.commonattr) != attr.commonattr ||
+                 (rec->fields.fileattr & attr.fileattr) != attr.fileattr || rec->type != VREG) continue;
+ 
+-            /* Empty exFAT files can have different synthetic IDs in bulk and individual lookups. */
+             if (rec->length <= 0 || (int64_t)rec->ino <= 0 || rec->allocated < 0 || rec->allocated % 512 ||
+                 rec->dev != before.st_dev) continue;
+             if (rec->name.attr_dataoffset < 0 || rec->name.attr_dataoffset > rec->size) goto failed;

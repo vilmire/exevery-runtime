@@ -1,0 +1,215 @@
+kk: Declare a shader's values where they are assigned.
+
+The Metal source declared every SSA value at the top of the function and
+assigned it further down. A large shader then opens with tens of thousands of
+declarations, on which the Metal compiler's front end spends about half its
+time.
+
+A value is now declared at its assignment when every use is inside the scope of
+that assignment. A value used outside it, such as after the loop whose body
+defines it, stays at the top, as do registers and sparse results. A value whose
+assignment is wrapped in a scope of its own for a floating-point #pragma is
+declared just before that scope.
+
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include "util/bitset.h"
+ #include "util/string_buffer.h"
+ #include "nir.h"
+ 
+@@ -36,6 +37,9 @@ struct nir_to_msl_ctx {
+    uint64_t disabled_workarounds;
+    bool uses_per_draw_data;
+    unsigned short indentlevel;
++   /* SSA values declared where they are assigned rather than at the top of
++    * the function, indexed by nir_def::index. */
++   BITSET_WORD *decl_at_def;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+    struct io_slot_info outputs_info[NUM_TOTAL_VARYING_SLOTS];
+ };
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1168,6 +1168,23 @@ bounded_load_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr,
+    P(ctx, " : %s(0);\n", type);
+ }
+ 
++/* Starts the statement that assigns def. A value declared where it is
++ * assigned (see mark_defs_declared_at_definition) gets its type here. */
++static void
++def_assignment_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr,
++                      nir_def *def)
++{
++   P_INDENT(ctx);
++   if (BITSET_TEST(ctx->decl_at_def, def->index)) {
++      if (msl_def_is_texture(ctx, def))
++         msl_emit_texture_type(ctx, nir_instr_as_intrinsic(instr));
++      else
++         P(ctx, "%s", msl_type_for_def(ctx->types, def));
++      P(ctx, " ");
++   }
++   P(ctx, "t%d = ", def->index);
++}
++
+ static void
+ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+ {
+@@ -1182,7 +1199,7 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+ 
+    const nir_intrinsic_info *info = &nir_intrinsic_infos[instr->intrinsic];
+    if (instrinsic_needs_dest_type(instr)) {
+-      P_IND(ctx, "t%d = ", instr->def.index);
++      def_assignment_to_msl(ctx, &instr->instr, &instr->def);
+    }
+    switch (instr->intrinsic) {
+    case nir_intrinsic_decl_reg: {
+@@ -1965,7 +1982,7 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+    if (tex->is_sparse) {
+       P_IND(ctx, "{ auto s%d = ", tex->def.index);
+    } else {
+-      P_IND(ctx, "t%d = ", tex->def.index);
++      def_assignment_to_msl(ctx, &tex->instr, &tex->def);
+    }
+ 
+    switch (tex->op) {
+@@ -2244,10 +2261,16 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+       nir_alu_instr *alu = nir_instr_as_alu(instr);
+       const char *math_mode = alu_fp_math_mode_pragma(ctx, alu);
+       if (math_mode) {
++         /* The pragma needs a scope of its own, which the value must outlive. */
++         if (BITSET_TEST(ctx->decl_at_def, alu->def.index)) {
++            P_IND(ctx, "%s t%d;\n", msl_type_for_def(ctx->types, &alu->def),
++                  alu->def.index);
++            BITSET_CLEAR(ctx->decl_at_def, alu->def.index);
++         }
+          P_IND(ctx, "{\n");
+          P_IND(ctx, "#pragma METAL fp math_mode(%s)\n", math_mode);
+       }
+-      P_IND(ctx, "t%d = ", alu->def.index);
++      def_assignment_to_msl(ctx, instr, &alu->def);
+       alu_to_msl(ctx, alu);
+       P(ctx, ";\n");
+       if (math_mode)
+@@ -2581,6 +2604,92 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
+    }
+ }
+ 
++/* True when a and b are emitted into the same MSL statement list: the
++ * function body, a loop body, or the same branch of an if. */
++static bool
++cf_nodes_share_scope(nir_cf_node *a, nir_cf_node *b)
++{
++   if (a->parent != b->parent)
++      return false;
++   if (a->parent->type != nir_cf_node_if)
++      return true;
++   /* Blocks are indexed in program order (msl_gather_info). */
++   nir_if *nif = nir_cf_node_as_if(a->parent);
++   unsigned last_then = nir_if_last_then_block(nif)->index;
++   return (nir_cf_node_cf_tree_first(a)->index <= last_then) ==
++          (nir_cf_node_cf_tree_first(b)->index <= last_then);
++}
++
++/* True when node is emitted inside the scope block is emitted into, at any
++ * depth. */
++static bool
++scope_encloses(nir_block *block, nir_cf_node *node)
++{
++   for (; node && node->type != nir_cf_node_function; node = node->parent) {
++      if (cf_nodes_share_scope(&block->cf_node, node))
++         return true;
++   }
++   return false;
++}
++
++/* Every SSA value used to be declared at the top of the function. A large
++ * shader then opens with tens of thousands of declarations, and the Metal
++ * compiler's front end spends much of its time on them. A value whose every
++ * use is emitted inside the scope of its definition is declared where it is
++ * assigned instead; that is C scoping, and SSA (out of SSA, phis are
++ * registers) guarantees the definition comes first. A value used outside
++ * that scope, such as after the loop or if that defines it, stays at the
++ * top, as do registers and sparse results, which are declared with their
++ * residency code. */
++static void
++mark_defs_declared_at_definition(struct nir_to_msl_ctx *ctx,
++                                 nir_function_impl *impl)
++{
++   ctx->decl_at_def =
++      rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc));
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         nir_def *def;
++         switch (instr->type) {
++         case nir_instr_type_alu:
++            def = &nir_instr_as_alu(instr)->def;
++            break;
++         case nir_instr_type_intrinsic: {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (!instrinsic_needs_dest_type(intr))
++               continue;
++            def = &intr->def;
++            break;
++         }
++         case nir_instr_type_tex: {
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (tex->is_sparse)
++               continue;
++            def = &tex->def;
++            break;
++         }
++         default:
++            continue;
++         }
++         if (!msl_def_is_texture(ctx, def) &&
++             !msl_type_for_def(ctx->types, def))
++            continue;
++         bool local = true;
++         nir_foreach_use_including_if(src, def) {
++            nir_cf_node *node =
++               nir_src_is_if(src) ? &nir_src_use_if(src)->cf_node
++                                  : &nir_src_use_instr(src)->block->cf_node;
++            if (!scope_encloses(block, node)) {
++               local = false;
++               break;
++            }
++         }
++         if (local)
++            BITSET_SET(ctx->decl_at_def, def->index);
++      }
++   }
++}
++
+ static void
+ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+ {
+@@ -2634,6 +2743,8 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+          default:
+             continue;
+          }
++         if (BITSET_TEST(ctx->decl_at_def, def->index))
++            continue;
+          if (msl_def_is_texture(ctx, def)) {
+             P_INDENT(ctx);
+             msl_emit_texture_type(ctx, nir_instr_as_intrinsic(instr));
+@@ -2713,6 +2824,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+    ctx.indentlevel++;
+    msl_emit_output_var(&ctx, shader);
+    emit_local_vars(&ctx, shader);
++   mark_defs_declared_at_definition(&ctx, impl);
+    predeclare_ssa_values(&ctx, impl);
+    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+       cf_node_to_metal(&ctx, node);
+@@ -2722,6 +2834,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+    P(&ctx, "}\n");
+    char *ret = ctx.text->buf;
+    _mesa_hash_table_destroy(ctx.types, NULL);
++   ralloc_free(ctx.decl_at_def);
+    ralloc_steal(options->mem_ctx, ctx.text->buf);
+    ralloc_free(ctx.text);
+    return ret;

@@ -1,0 +1,3524 @@
+netio.sys: Rewrite kernel sockets, add address tables and the module registrar.
+
+Every request on a kernel socket is an overlapped operation of its own, can be
+cancelled, and is completed outside all locks. IPv6 addresses, chained MDLs,
+stream and basic sockets, SendMessages, GetNameInfo, SocketConnect, options,
+controls and event callbacks work. The IP helper functions answer what
+iphlpapi does and refuse to change the host's configuration. The network
+module registrar is in exevery_ntoskrnl.dll.
+
+diff --git a/dlls/netio.sys/Makefile.in b/dlls/netio.sys/Makefile.in
+index d5230a5..9a07806 100644
+--- a/dlls/netio.sys/Makefile.in
++++ b/dlls/netio.sys/Makefile.in
+@@ -1,9 +1,10 @@
+ MODULE    = netio.sys
+ IMPORTLIB = netio
+-IMPORTS   = ntoskrnl ws2_32
++IMPORTS   = iphlpapi ntoskrnl ws2_32
+ 
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+ SOURCES = \
++	iphelper.c \
+ 	netio.c \
+ 	netio.sys.spec
+diff --git a/dlls/netio.sys/netio.c b/dlls/netio.sys/netio.c
+index 929e1a6..974dc38 100644
+--- a/dlls/netio.sys/netio.c
++++ b/dlls/netio.sys/netio.c
+@@ -2,6 +2,7 @@
+  * WSK (Winsock Kernel) driver library.
+  *
+  * Copyright 2020 Paul Gofman <pgofman@codeweavers.com> for CodeWeavers
++ * Copyright 2026 Exevery
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -26,42 +27,59 @@
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ #include "ddk/wsk.h"
+-#include "wine/debug.h"
+ #include "winsock2.h"
+ #include "ws2tcpip.h"
++#include "mswsock.h"
++#include "wine/debug.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(netio);
+ 
++/* Every request on a socket is one overlapped operation of its own, and is
++ * completed from a thread pool callback or by the function that found an error.
++ * No lock is held while an IRP is completed or a client's callback runs. */
++
+ struct _WSK_CLIENT
+ {
+     WSK_REGISTRATION *registration;
+-    WSK_CLIENT_NPI *client_npi;
++    WSK_CLIENT_NPI client_npi;
++    ULONG static_events;    /* for every new socket of the client */
++    LONG captures;
++    BOOL closing;
++    HANDLE released;        /* set when the last captured NPI is released */
+ };
+ 
+-struct listen_socket_callback_context
++static CRITICAL_SECTION client_cs;
++static CRITICAL_SECTION_DEBUG client_cs_debug =
+ {
+-    SOCKADDR *local_address;
+-    SOCKADDR *remote_address;
+-    const void *client_dispatch;
+-    void *client_context;
+-    char addr_buffer[2 * (sizeof(SOCKADDR) + 16)];
+-    SOCKET acceptor;
++    0, 0, &client_cs,
++    { &client_cs_debug.ProcessLocksList, &client_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": client_cs") }
+ };
++static CRITICAL_SECTION client_cs = { &client_cs_debug, -1, 0, 0, 0, 0 };
+ 
+-#define MAX_PENDING_IO 10
++#define ADDRESS_BUFFER_SIZE (sizeof(SOCKADDR_STORAGE) + 16)
++#define EVENT_BUFFER_SIZE   0x10000
+ 
+-struct wsk_pending_io
++/* what an event callback is given, and may keep until WskRelease */
++struct indication
+ {
+-    OVERLAPPED ovr;
+-    TP_WAIT *tp_wait;
+-    void *callback;
+-    IRP *irp;
++    union
++    {
++        WSK_DATA_INDICATION data;
++        WSK_DATAGRAM_INDICATION datagram;
++    };
++    SOCKADDR_STORAGE address;
++    SIZE_T offset;          /* received, but not taken by the client */
++    SIZE_T length;
++    char *buffer;
+ };
+ 
+ struct wsk_socket_internal
+ {
+     WSK_SOCKET wsk_socket;
+     SOCKET s;
++    TP_IO *tp_io;
+     const void *client_dispatch;
+     void *client_context;
+     ULONG flags;
+@@ -69,23 +87,95 @@ struct wsk_socket_internal
+     USHORT socket_type;
+     ULONG protocol;
+     BOOL bound;
++    BOOL listening;
++    BOOL connected;
++    BOOL nodelay;
++    BOOL disconnected;      /* nothing more will be received */
+ 
+-    CRITICAL_SECTION cs_socket;
++    CRITICAL_SECTION cs;
++    LONG refs;              /* the client's, and one for each operation */
++    BOOL closing;
++    IRP *close_irp;
+ 
+-    struct wsk_pending_io pending_io[MAX_PENDING_IO];
++    ULONG events;
++    BOOL event_pending;     /* an operation for an event is on its way, or its callback runs */
++    OVERLAPPED *event_ovr;
++    struct indication *held; /* data the receive event did not take; WskReceive gets them */
++    struct list waiting;    /* WskReceive calls that wait for an event operation being cancelled */
++    SOCKADDR_STORAGE sendto_address;
++};
+ 
+-    union
+-    {
+-        struct listen_socket_callback_context listen_socket_callback_context;
+-    }
+-    callback_context;
++struct wsk_io;
++typedef void (*io_complete)(struct wsk_io *io, NTSTATUS status, SIZE_T size);
++
++struct wsk_io
++{
++    OVERLAPPED ovr;
++    struct list entry;      /* in pending_ios */
++    struct list wait_entry; /* in the socket's waiting list */
++    struct wsk_socket_internal *socket;
++    IRP *irp;
++    io_complete complete;
++    BOOL cancelled;
++    BOOL wait_all;          /* goes on until the buffers are full */
++    SIZE_T done;            /* bytes that were there before the operation */
++
++    SOCKET acceptor;
++    void *accept_context;
++    const void *accept_dispatch;
++    SOCKADDR *local_address;
++    SOCKADDR *remote_address;
++    SOCKADDR_STORAGE address;
++    INT address_len;
++    DWORD flags;
++    WSAMSG msg;
++    ULONG *control_len;
++    ULONG *control_flags;
++    ULONG control_room;
++    struct indication *indication;
++    struct send_group *group;
++    void *copy;             /* memory freed with the operation */
++
++    DWORD count;
++    WSABUF buffers[1];
++};
++
++/* the datagrams of one WskSendMessages */
++struct send_group
++{
++    LONG refs;
++    IRP *irp;
++    NTSTATUS status;
++    LONG64 size;
+ };
+ 
++static struct list pending_ios = LIST_INIT(pending_ios);
++static CRITICAL_SECTION pending_cs;
++static CRITICAL_SECTION_DEBUG pending_cs_debug =
++{
++    0, 0, &pending_cs,
++    { &pending_cs_debug.ProcessLocksList, &pending_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": pending_cs") }
++};
++static CRITICAL_SECTION pending_cs = { &pending_cs_debug, -1, 0, 0, 0, 0 };
++
+ static LPFN_ACCEPTEX pAcceptEx;
+ static LPFN_GETACCEPTEXSOCKADDRS pGetAcceptExSockaddrs;
+ static LPFN_CONNECTEX pConnectEx;
++static LPFN_WSARECVMSG pWSARecvMsg;
+ 
++/* ws2_32 exports it; the headers have only its type */
++int WINAPI WSASendMsg(SOCKET s, WSAMSG *msg, DWORD flags, DWORD *sent, OVERLAPPED *ovr,
++        LPWSAOVERLAPPED_COMPLETION_ROUTINE completion);
++
++static const WSK_PROVIDER_BASIC_DISPATCH wsk_provider_basic_dispatch;
++static const WSK_PROVIDER_LISTEN_DISPATCH wsk_provider_listen_dispatch;
+ static const WSK_PROVIDER_CONNECTION_DISPATCH wsk_provider_connection_dispatch;
++static const WSK_PROVIDER_DATAGRAM_DISPATCH wsk_provider_datagram_dispatch;
++static const WSK_PROVIDER_STREAM_DISPATCH wsk_provider_stream_dispatch;
++
++static void start_events(struct wsk_socket_internal *socket);
++static void started_io(struct wsk_io *io, IRP *irp, BOOL success);
+ 
+ static inline struct wsk_socket_internal *wsk_socket_internal_from_wsk_socket(WSK_SOCKET *wsk_socket)
+ {
+@@ -125,6 +215,14 @@ static NTSTATUS sock_error_to_ntstatus(DWORD err)
+         case WSAENETDOWN:          return STATUS_NETWORK_BUSY;
+         case WSAECONNRESET:        return STATUS_CONNECTION_RESET;
+         case WSAECONNABORTED:      return STATUS_CONNECTION_ABORTED;
++        case WSAEHOSTUNREACH:      return STATUS_HOST_UNREACHABLE;
++        case WSAENETRESET:         return STATUS_CONNECTION_RESET;
++        case WSAEISCONN:           return STATUS_CONNECTION_ACTIVE;
++        case WSAENOBUFS:
++        case WSA_NOT_ENOUGH_MEMORY: return STATUS_INSUFFICIENT_RESOURCES;
++        case WSA_OPERATION_ABORTED: return STATUS_CANCELLED;
++        case WSATRY_AGAIN:
++        case WSANO_DATA:
+         case WSAHOST_NOT_FOUND:    return STATUS_NOT_FOUND;
+         default:
+             FIXME("Unmapped error %lu.\n", err);
+@@ -132,266 +230,530 @@ static NTSTATUS sock_error_to_ntstatus(DWORD err)
+     }
+ }
+ 
+-static inline void lock_socket(struct wsk_socket_internal *socket)
++
++static void dispatch_irp(IRP *irp, NTSTATUS status, ULONG_PTR information)
+ {
+-    EnterCriticalSection(&socket->cs_socket);
++    TRACE("irp %p, status %#lx, information %#Ix.\n", irp, status, information);
++
++    irp->IoStatus.Information = information;
++    irp->IoStatus.Status = status;
++    --irp->CurrentLocation;
++    --irp->Tail.Overlay.CurrentStackLocation;
++    IoCompleteRequest(irp, IO_NO_INCREMENT);
+ }
+ 
+-static inline void unlock_socket(struct wsk_socket_internal *socket)
++/* for a request that is done when its function returns */
++static NTSTATUS finish_irp(IRP *irp, NTSTATUS status, ULONG_PTR information)
+ {
+-    LeaveCriticalSection(&socket->cs_socket);
++    dispatch_irp(irp, status, information);
++    return STATUS_PENDING;
+ }
+ 
+-static void socket_init(struct wsk_socket_internal *socket)
++static int address_length(const SOCKADDR *address)
+ {
+-    InitializeCriticalSection(&socket->cs_socket);
++    switch (address->sa_family)
++    {
++        case AF_INET:  return sizeof(SOCKADDR_IN);
++        case AF_INET6: return sizeof(SOCKADDR_IN6);
++        default:       return 0;
++    }
+ }
+ 
+-static void dispatch_irp(IRP *irp, NTSTATUS status)
++/* the client's buffer has the size of its address family's addresses */
++static void copy_address(SOCKADDR *dst, const SOCKADDR *src, int src_len)
+ {
+-    irp->IoStatus.Status = status;
+-    --irp->CurrentLocation;
+-    --irp->Tail.Overlay.CurrentStackLocation;
+-    IoCompleteRequest(irp, IO_NO_INCREMENT);
++    int len = address_length(src);
++
++    if (dst && len && len <= src_len)
++        memcpy(dst, src, len);
++}
++
++static BOOL is_listen_socket(const struct wsk_socket_internal *socket)
++{
++    return socket->flags == WSK_FLAG_LISTEN_SOCKET || socket->listening;
++}
++
++static const WSK_CLIENT_LISTEN_DISPATCH *listen_dispatch(const struct wsk_socket_internal *socket)
++{
++    if (socket->flags == WSK_FLAG_STREAM_SOCKET && socket->client_dispatch)
++        return ((const WSK_CLIENT_STREAM_DISPATCH *)socket->client_dispatch)->Listen;
++    return socket->client_dispatch;
++}
++
++static const WSK_CLIENT_CONNECTION_DISPATCH *connection_dispatch(const struct wsk_socket_internal *socket)
++{
++    if (socket->flags == WSK_FLAG_STREAM_SOCKET && socket->client_dispatch)
++        return ((const WSK_CLIENT_STREAM_DISPATCH *)socket->client_dispatch)->Connect;
++    return socket->client_dispatch;
+ }
+ 
+-static struct wsk_pending_io *allocate_pending_io(struct wsk_socket_internal *socket,
+-        PTP_WAIT_CALLBACK socket_async_callback, IRP *irp)
++/* ---- memory of the event callbacks ---- */
++
++static struct indication *allocate_indication(void)
+ {
+-    struct wsk_pending_io *io = socket->pending_io;
+-    unsigned int i, io_index;
++    struct indication *ind;
+ 
+-    io_index = ~0u;
+-    for (i = 0; i < ARRAY_SIZE(socket->pending_io); ++i)
++    if (!(ind = calloc(1, sizeof(*ind))))
++        return NULL;
++    if (!(ind->buffer = ExAllocatePoolWithTag(NonPagedPool, EVENT_BUFFER_SIZE, 0x204b5357)))
+     {
+-        if (!io[i].irp)
+-        {
+-            if (io[i].callback == socket_async_callback)
+-            {
+-                io[i].irp = irp;
+-                return &io[i];
+-            }
++        free(ind);
++        return NULL;
++    }
++    return ind;
++}
++
++static void free_indication(struct indication *ind)
++{
++    MDL *mdl;
++
++    if (!ind)
++        return;
++    if ((mdl = ind->data.Buffer.Mdl))
++        IoFreeMdl(mdl);
++    ExFreePool(ind->buffer);
++    free(ind);
++}
++
++static BOOL set_indication_buffer(struct indication *ind, WSK_BUF *buffer)
++{
++    MDL *mdl = NULL;
+ 
+-            if (io_index == ~0u)
+-                io_index = i;
++    if (buffer->Mdl)
++        IoFreeMdl(buffer->Mdl);
++    if (ind->length)
++    {
++        if (!(mdl = IoAllocateMdl(ind->buffer + ind->offset, ind->length, FALSE, FALSE, NULL)))
++        {
++            buffer->Mdl = NULL;
++            return FALSE;
+         }
++        MmBuildMdlForNonPagedPool(mdl);
+     }
++    buffer->Mdl = mdl;
++    buffer->Offset = 0;
++    buffer->Length = ind->length;
++    return TRUE;
++}
++
++/* ---- sockets ---- */
++
++static void release_socket(struct wsk_socket_internal *socket)
++{
++    NTSTATUS status;
++    IRP *irp;
++
++    if (InterlockedDecrement(&socket->refs))
++        return;
++
++    irp = socket->close_irp;
++    status = closesocket(socket->s) ? sock_error_to_ntstatus(WSAGetLastError()) : STATUS_SUCCESS;
++    if (socket->tp_io)
++        CloseThreadpoolIo(socket->tp_io);
++    free_indication(socket->held);
++    DeleteCriticalSection(&socket->cs);
++    free(socket);
++    if (irp)
++        dispatch_irp(irp, status, 0);
++}
++
++/* takes the operation off the list, and its IRP from IoCancelIrp */
++static void finish_io(struct wsk_io *io)
++{
++    KIRQL irql;
+ 
+-    if (io_index == ~0u)
++    EnterCriticalSection(&pending_cs);
++    list_remove(&io->entry);
++    LeaveCriticalSection(&pending_cs);
++
++    if (io->irp && !IoSetCancelRoutine(io->irp, NULL))
+     {
+-        FIXME("Pending io requests count exceeds limit.\n");
+-        return NULL;
++        /* the cancel routine may still be using the IRP */
++        IoAcquireCancelSpinLock(&irql);
++        IoReleaseCancelSpinLock(irql);
+     }
++}
+ 
+-    io[io_index].irp = irp;
++static void free_io(struct wsk_io *io)
++{
++    free(io->copy);
++    free(io);
++}
+ 
+-    if (io[io_index].tp_wait)
+-        CloseThreadpoolWait(io[io_index].tp_wait);
+-    else
+-        io[io_index].ovr.hEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
++/* takes out of the operation what its buffers have got */
++static void advance_buffers(struct wsk_io *io, SIZE_T size)
++{
++    DWORD i = 0;
+ 
+-    io[io_index].tp_wait = CreateThreadpoolWait(socket_async_callback, socket, NULL);
+-    io[io_index].callback = socket_async_callback;
++    while (i < io->count && size >= io->buffers[i].len)
++        size -= io->buffers[i++].len;
++    memmove(io->buffers, io->buffers + i, (io->count - i) * sizeof(*io->buffers));
++    io->count -= i;
++    if (io->count)
++    {
++        io->buffers[0].buf += size;
++        io->buffers[0].len -= size;
++    }
++}
++
++static void do_receive(struct wsk_io *io, IRP *irp)
++{
++    DWORD size;
+ 
+-    return &io[io_index];
++    io->flags = 0;
++    started_io(io, irp, !WSARecv(io->socket->s, io->buffers, max(io->count, 1), &size, &io->flags, &io->ovr, NULL));
+ }
+ 
+-static struct wsk_pending_io *find_pending_io(struct wsk_socket_internal *socket, TP_WAIT *tp_wait)
++static void complete_io(struct wsk_io *io, NTSTATUS status, SIZE_T size)
+ {
+-    unsigned int i;
++    struct wsk_socket_internal *socket = io->socket;
+ 
+-    for (i = 0; i < ARRAY_SIZE(socket->pending_io); ++i)
++    if (io->wait_all && !status && size)
+     {
+-        if (socket->pending_io[i].tp_wait == tp_wait)
+-            return &socket->pending_io[i];
++        advance_buffers(io, size);
++        io->done += size;
++        size = 0;
++        if (io->count)
++        {
++            memset(&io->ovr, 0, sizeof(io->ovr));
++            StartThreadpoolIo(socket->tp_io);
++            do_receive(io, io->irp);
++            return;
++        }
+     }
+ 
+-    FIXME("Pending io not found for tp_wait %p.\n", tp_wait);
+-    return NULL;
++    finish_io(io);
++    io->complete(io, status, size + io->done);
++    free_io(io);
++    release_socket(socket);
+ }
+ 
+-static void dispatch_pending_io(struct wsk_pending_io *io, NTSTATUS status, ULONG_PTR information)
++static void CALLBACK io_callback(TP_CALLBACK_INSTANCE *instance, void *context, void *ovr, ULONG result,
++        ULONG_PTR size, TP_IO *tp_io)
+ {
+-    TRACE("io %p, status %#lx, information %#Ix.\n", io, status, information);
++    struct wsk_io *io = CONTAINING_RECORD(ovr, struct wsk_io, ovr);
++
++    TRACE("io %p, result %lu, size %#Ix.\n", io, result, size);
+ 
+-    io->irp->IoStatus.Information = information;
+-    dispatch_irp(io->irp, status);
+-    io->irp = NULL;
++    complete_io(io, io->ovr.Internal, size);
+ }
+ 
+-static NTSTATUS WINAPI wsk_control_socket(WSK_SOCKET *socket, WSK_CONTROL_SOCKET_TYPE request_type,
+-        ULONG control_code, ULONG level, SIZE_T input_size, void *input_buffer, SIZE_T output_size,
+-        void *output_buffer, SIZE_T *output_size_returned, IRP *irp)
++static void WINAPI cancel_io(DEVICE_OBJECT *device, IRP *irp)
+ {
+-    FIXME("socket %p, request_type %u, control_code %#lx, level %lu, input_size %Iu, input_buffer %p, "
+-            "output_size %Iu, output_buffer %p, output_size_returned %p, irp %p stub.\n",
+-            socket, request_type, control_code, level, input_size, input_buffer, output_size,
+-            output_buffer, output_size_returned, irp);
++    struct wsk_io *io;
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    IoReleaseCancelSpinLock(irp->CancelIrql);
++
++    /* the IRP may be gone by now, so it is only compared */
++    EnterCriticalSection(&pending_cs);
++    LIST_FOR_EACH_ENTRY(io, &pending_ios, struct wsk_io, entry)
++    {
++        if (io->irp != irp)
++            continue;
++        io->cancelled = TRUE;
++        CancelIoEx((HANDLE)io->socket->s, &io->ovr);
++        break;
++    }
++    LeaveCriticalSection(&pending_cs);
+ }
+ 
+-static NTSTATUS WINAPI wsk_close_socket(WSK_SOCKET *socket, IRP *irp)
++static struct wsk_io *allocate_io(struct wsk_socket_internal *socket, IRP *irp, io_complete complete, DWORD count)
+ {
+-    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
+-    NTSTATUS status;
+-    unsigned int i;
++    struct wsk_io *io;
+ 
+-    TRACE("socket %p, irp %p.\n", socket, irp);
++    if (count > 0x10000 || !(io = calloc(1, offsetof(struct wsk_io, buffers[count]) + sizeof(WSABUF))))
++        return NULL;
++    io->socket = socket;
++    io->irp = irp;
++    io->complete = complete;
++    io->count = count;
++    io->address_len = sizeof(io->address);
++    return io;
++}
+ 
+-    lock_socket(s);
++/* Before the operation. FALSE if the socket is being closed; the operation is
++ * then to be freed. */
++static BOOL start_io(struct wsk_io *io)
++{
++    struct wsk_socket_internal *socket = io->socket;
+ 
+-    for (i = 0; i < ARRAY_SIZE(s->pending_io); ++i)
++    EnterCriticalSection(&socket->cs);
++    if (socket->closing)
+     {
+-        struct wsk_pending_io *io = &s->pending_io[i];
++        LeaveCriticalSection(&socket->cs);
++        return FALSE;
++    }
++    InterlockedIncrement(&socket->refs);
++    LeaveCriticalSection(&socket->cs);
+ 
+-        if (io->tp_wait)
+-        {
+-            CancelIoEx((HANDLE)s->s, &io->ovr);
+-            SetThreadpoolWait(io->tp_wait, NULL, NULL);
+-            unlock_socket(s);
+-            WaitForThreadpoolWaitCallbacks(io->tp_wait, FALSE);
+-            lock_socket(s);
+-            CloseThreadpoolWait(io->tp_wait);
+-            CloseHandle(io->ovr.hEvent);
+-        }
++    EnterCriticalSection(&pending_cs);
++    list_add_tail(&pending_ios, &io->entry);
++    LeaveCriticalSection(&pending_cs);
++    if (io->irp)
++        IoSetCancelRoutine(io->irp, cancel_io);
++    StartThreadpoolIo(socket->tp_io);
++    return TRUE;
++}
++
++/* After the operation, which may be over: the callback runs also for one that
++ * succeeded at once, and never for one that failed at once. */
++static void started_io(struct wsk_io *io, IRP *irp, BOOL success)
++{
++    int error = success ? 0 : WSAGetLastError();
++    struct wsk_io *other;
++
++    if (!success && error != WSA_IO_PENDING)
++    {
++        CancelThreadpoolIo(io->socket->tp_io);
++        complete_io(io, sock_error_to_ntstatus(error), 0);
++        return;
++    }
+ 
+-        if (io->irp)
+-            dispatch_pending_io(io, STATUS_CANCELLED, 0);
++    /* what was cancelled, or whose socket was closed, before it had begun */
++    EnterCriticalSection(&pending_cs);
++    LIST_FOR_EACH_ENTRY(other, &pending_ios, struct wsk_io, entry)
++    {
++        if (other != io || io->irp != irp)
++            continue;
++        if (io->cancelled || io->socket->closing || (irp && irp->Cancel))
++            CancelIoEx((HANDLE)io->socket->s, &io->ovr);
++        break;
+     }
++    LeaveCriticalSection(&pending_cs);
++}
+ 
+-    if (s->flags & WSK_FLAG_LISTEN_SOCKET && s->callback_context.listen_socket_callback_context.acceptor)
+-        closesocket(s->callback_context.listen_socket_callback_context.acceptor);
++static struct wsk_socket_internal *create_socket(SOCKET s, ULONG flags, ADDRESS_FAMILY family, USHORT type,
++        ULONG protocol, void *context, const void *dispatch)
++{
++    struct wsk_socket_internal *socket;
+ 
+-    status = closesocket(s->s) ? sock_error_to_ntstatus(WSAGetLastError()) : STATUS_SUCCESS;
++    if (!(socket = calloc(1, sizeof(*socket))))
++        return NULL;
+ 
+-    unlock_socket(s);
+-    DeleteCriticalSection(&s->cs_socket);
+-    free(socket);
++    switch (flags)
++    {
++        case WSK_FLAG_BASIC_SOCKET:
++            socket->wsk_socket.Dispatch = &wsk_provider_basic_dispatch;
++            break;
++        case WSK_FLAG_LISTEN_SOCKET:
++            socket->wsk_socket.Dispatch = &wsk_provider_listen_dispatch;
++            break;
++        case WSK_FLAG_CONNECTION_SOCKET:
++            socket->wsk_socket.Dispatch = &wsk_provider_connection_dispatch;
++            break;
++        case WSK_FLAG_DATAGRAM_SOCKET:
++            socket->wsk_socket.Dispatch = &wsk_provider_datagram_dispatch;
++            break;
++        case WSK_FLAG_STREAM_SOCKET:
++            socket->wsk_socket.Dispatch = &wsk_provider_stream_dispatch;
++            break;
++    }
++    socket->s = s;
++    socket->client_dispatch = dispatch;
++    socket->client_context = context;
++    socket->flags = flags;
++    socket->address_family = family;
++    socket->socket_type = type;
++    socket->protocol = protocol;
++    socket->refs = 1;
++    if (!(socket->tp_io = CreateThreadpoolIo((HANDLE)s, io_callback, socket, NULL)))
++    {
++        ERR("No thread pool I/O, error %lu.\n", GetLastError());
++        free(socket);
++        return NULL;
++    }
++    InitializeCriticalSection(&socket->cs);
++    list_init(&socket->waiting);
++    return socket;
++}
++
++static void close_socket(struct wsk_socket_internal *socket, IRP *irp)
++{
++    EnterCriticalSection(&socket->cs);
++    socket->closing = TRUE;
++    socket->events = 0;
++    socket->close_irp = irp;
++    LeaveCriticalSection(&socket->cs);
++
++    CancelIoEx((HANDLE)socket->s, NULL);
++    release_socket(socket);
++}
++
++static NTSTATUS WINAPI wsk_close_socket(WSK_SOCKET *socket, IRP *irp)
++{
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++
++    TRACE("socket %p, irp %p.\n", socket, irp);
+ 
+-    irp->IoStatus.Information = 0;
+-    dispatch_irp(irp, status);
++    if (!irp)
++        return STATUS_INVALID_PARAMETER;
+ 
+-    return status ? status : STATUS_PENDING;
++    /* the IRP is completed after everything else that waits on the socket */
++    close_socket(s, irp);
++    return STATUS_PENDING;
+ }
+ 
+ static NTSTATUS WINAPI wsk_bind(WSK_SOCKET *socket, SOCKADDR *local_address, ULONG flags, IRP *irp)
+ {
+     struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
+-    NTSTATUS status;
++    NTSTATUS status = STATUS_SUCCESS;
+ 
+     TRACE("socket %p, local_address %p, flags %#lx, irp %p.\n",
+             socket, local_address, flags, irp);
+ 
+     if (!irp)
+         return STATUS_INVALID_PARAMETER;
++    if (!local_address || !address_length(local_address))
++        return finish_irp(irp, STATUS_INVALID_PARAMETER, 0);
+ 
+-    if (bind(s->s, local_address, sizeof(*local_address)))
++    if (bind(s->s, local_address, address_length(local_address)))
+         status = sock_error_to_ntstatus(WSAGetLastError());
+-    else if (s->flags & WSK_FLAG_LISTEN_SOCKET && listen(s->s, SOMAXCONN))
++    else if (s->flags == WSK_FLAG_LISTEN_SOCKET && listen(s->s, SOMAXCONN))
+         status = sock_error_to_ntstatus(WSAGetLastError());
+     else
+-        status = STATUS_SUCCESS;
+-
+-    if (status == STATUS_SUCCESS)
+         s->bound = TRUE;
+ 
+-    TRACE("status %#lx.\n", status);
+-    irp->IoStatus.Information = 0;
+-    dispatch_irp(irp, status);
+-    return STATUS_PENDING;
++    if (!status)
++        start_events(s);
++    return finish_irp(irp, status, 0);
+ }
+ 
+-static void create_accept_socket(struct wsk_socket_internal *socket, struct wsk_pending_io *io)
++static NTSTATUS get_address(WSK_SOCKET *socket, SOCKADDR *address, IRP *irp, BOOL remote)
+ {
+-    struct listen_socket_callback_context *context
+-            = &socket->callback_context.listen_socket_callback_context;
+-    INT local_address_len, remote_address_len;
+-    SOCKADDR *local_address, *remote_address;
+-    struct wsk_socket_internal *accept_socket;
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    NTSTATUS status = STATUS_SUCCESS;
++    SOCKADDR_STORAGE storage;
++    int len = sizeof(storage);
++
++    if (!irp)
++        return STATUS_INVALID_PARAMETER;
+ 
+-    if (!(accept_socket = calloc(1, sizeof(*accept_socket))))
++    if (!address)
++        status = STATUS_INVALID_PARAMETER;
++    else if (remote ? getpeername(s->s, (SOCKADDR *)&storage, &len) : getsockname(s->s, (SOCKADDR *)&storage, &len))
+     {
+-        ERR("No memory.\n");
+-        dispatch_pending_io(io, STATUS_NO_MEMORY, 0);
++        int error = WSAGetLastError();
++        /* a socket without the address: not bound, or not connected */
++        status = error == WSAEINVAL || error == WSAENOTCONN ? STATUS_INVALID_DEVICE_STATE : sock_error_to_ntstatus(error);
+     }
+     else
+-    {
+-        TRACE("accept_socket %p.\n", accept_socket);
+-        accept_socket->wsk_socket.Dispatch = &wsk_provider_connection_dispatch;
+-        accept_socket->s = context->acceptor;
+-        accept_socket->client_dispatch = context->client_dispatch;
+-        accept_socket->client_context = context->client_context;
+-        accept_socket->socket_type = socket->socket_type;
+-        accept_socket->address_family = socket->address_family;
+-        accept_socket->protocol = socket->protocol;
+-        accept_socket->flags = WSK_FLAG_CONNECTION_SOCKET;
+-        socket_init(accept_socket);
+-
+-        pGetAcceptExSockaddrs(context->addr_buffer, 0, sizeof(SOCKADDR) + 16, sizeof(SOCKADDR) + 16,
+-                &local_address, &local_address_len, &remote_address, &remote_address_len);
+-
+-        if (context->local_address)
+-            memcpy(context->local_address, local_address,
+-                    min(sizeof(*context->local_address), local_address_len));
++        copy_address(address, (SOCKADDR *)&storage, len);
++    return finish_irp(irp, status, 0);
++}
+ 
+-        if (context->remote_address)
+-            memcpy(context->remote_address, remote_address,
+-                    min(sizeof(*context->remote_address), remote_address_len));
++static NTSTATUS WINAPI wsk_get_local_address(WSK_SOCKET *socket, SOCKADDR *local_address, IRP *irp)
++{
++    TRACE("socket %p, local_address %p, irp %p.\n", socket, local_address, irp);
+ 
+-        dispatch_pending_io(io, STATUS_SUCCESS, (ULONG_PTR)&accept_socket->wsk_socket);
+-    }
++    return get_address(socket, local_address, irp, FALSE);
+ }
+ 
+-static void WINAPI accept_callback(TP_CALLBACK_INSTANCE *instance, void *socket_, TP_WAIT *wait,
+-        TP_WAIT_RESULT wait_result)
++static NTSTATUS WINAPI wsk_get_remote_address(WSK_SOCKET *socket, SOCKADDR *remote_address, IRP *irp)
+ {
+-    struct listen_socket_callback_context *context;
+-    struct wsk_socket_internal *socket = socket_;
+-    struct wsk_pending_io *io;
+-    DWORD size;
++    TRACE("socket %p, remote_address %p, irp %p.\n", socket, remote_address, irp);
+ 
+-    TRACE("instance %p, socket %p, wait %p, wait_result %#lx.\n", instance, socket, wait, wait_result);
++    return get_address(socket, remote_address, irp, TRUE);
++}
+ 
+-    lock_socket(socket);
+-    context = &socket->callback_context.listen_socket_callback_context;
+-    io = find_pending_io(socket, wait);
++/* ---- extension functions of Winsock ---- */
+ 
+-    if (GetOverlappedResult((HANDLE)socket->s, &io->ovr, &size, FALSE))
++static BOOL WINAPI init_extension_functions(INIT_ONCE *once, void *param, void **context)
++{
++    static const GUID acceptex_guid = WSAID_ACCEPTEX, sockaddrs_guid = WSAID_GETACCEPTEXSOCKADDRS;
++    static const GUID connectex_guid = WSAID_CONNECTEX, recvmsg_guid = WSAID_WSARECVMSG;
++    const struct { const GUID *guid; void *func; } functions[] =
+     {
+-        create_accept_socket(socket, io);
+-    }
+-    else
++        { &acceptex_guid, &pAcceptEx },
++        { &sockaddrs_guid, &pGetAcceptExSockaddrs },
++        { &connectex_guid, &pConnectEx },
++        { &recvmsg_guid, &pWSARecvMsg },
++    };
++    SOCKET s;
++    unsigned int i;
++    DWORD size;
++
++    if ((s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0)) == INVALID_SOCKET)
++        return FALSE;
++    for (i = 0; i < ARRAY_SIZE(functions); ++i)
+     {
+-        closesocket(context->acceptor);
+-        context->acceptor = 0;
+-        dispatch_pending_io(io, io->ovr.Internal, 0);
++        if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, (void *)functions[i].guid, sizeof(GUID),
++                functions[i].func, sizeof(void *), &size, NULL, NULL))
++        {
++            ERR("Extension function %s is missing, error %u.\n", debugstr_guid(functions[i].guid), WSAGetLastError());
++            closesocket(s);
++            return FALSE;
++        }
+     }
+-    unlock_socket(socket);
++    closesocket(s);
++    return TRUE;
+ }
+ 
+-static BOOL WINAPI init_accept_functions(INIT_ONCE *once, void *param, void **context)
++static BOOL have_extension_functions(void)
+ {
+-    GUID get_acceptex_guid = WSAID_GETACCEPTEXSOCKADDRS;
+-    GUID acceptex_guid = WSAID_ACCEPTEX;
+-    SOCKET s = (SOCKET)param;
+-    DWORD size;
++    static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
+ 
+-    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &acceptex_guid, sizeof(acceptex_guid),
+-            &pAcceptEx, sizeof(pAcceptEx), &size, NULL, NULL))
+-    {
+-        ERR("Could not get AcceptEx address, error %u.\n", WSAGetLastError());
+-        return FALSE;
+-    }
++    return InitOnceExecuteOnce(&init_once, init_extension_functions, NULL, NULL);
++}
+ 
+-    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &get_acceptex_guid, sizeof(get_acceptex_guid),
+-            &pGetAcceptExSockaddrs, sizeof(pGetAcceptExSockaddrs), &size, NULL, NULL))
+-    {
+-        ERR("Could not get AcceptEx address, error %u.\n", WSAGetLastError());
+-        return FALSE;
+-    }
++/* ---- accepting ---- */
+ 
+-    return TRUE;
++/* the socket of a finished accept, whose handle it takes */
++static struct wsk_socket_internal *create_accepted_socket(struct wsk_io *io, SOCKADDR *local, SOCKADDR *remote,
++        void *context, const void *dispatch)
++{
++    struct wsk_socket_internal *socket = io->socket, *accepted;
++    SOCKADDR *local_address, *remote_address;
++    INT local_len, remote_len;
++
++    setsockopt(io->acceptor, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, (char *)&socket->s, sizeof(socket->s));
++    pGetAcceptExSockaddrs(io->copy, 0, ADDRESS_BUFFER_SIZE, ADDRESS_BUFFER_SIZE,
++            &local_address, &local_len, &remote_address, &remote_len);
++    copy_address(local, local_address, local_len);
++    copy_address(remote, remote_address, remote_len);
++
++    if (!(accepted = create_socket(io->acceptor, WSK_FLAG_CONNECTION_SOCKET, socket->address_family,
++            socket->socket_type, socket->protocol, context, dispatch)))
++        return NULL;
++    io->acceptor = INVALID_SOCKET;
++    accepted->bound = accepted->connected = TRUE;
++    return accepted;
++}
++
++static void accept_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    struct wsk_socket_internal *accepted = NULL;
++
++    if (!status && !(accepted = create_accepted_socket(io, io->local_address, io->remote_address,
++            io->accept_context, io->accept_dispatch)))
++        status = STATUS_INSUFFICIENT_RESOURCES;
++    if (io->acceptor != INVALID_SOCKET)
++        closesocket(io->acceptor);
++    if (accepted && io->accept_dispatch)
++        accepted->events = io->socket->events & (WSK_EVENT_RECEIVE | WSK_EVENT_DISCONNECT | WSK_EVENT_SEND_BACKLOG);
++    dispatch_irp(io->irp, status, accepted ? (ULONG_PTR)&accepted->wsk_socket : 0);
++    if (accepted)
++        start_events(accepted);
++}
++
++/* what an accept takes along; the socket's reference is the caller's */
++static NTSTATUS prepare_accept(struct wsk_io *io)
++{
++    struct wsk_socket_internal *s = io->socket;
++
++    if (!(io->copy = malloc(2 * ADDRESS_BUFFER_SIZE)))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    if ((io->acceptor = WSASocketW(s->address_family, s->socket_type, s->protocol, NULL, 0, WSA_FLAG_OVERLAPPED))
++            == INVALID_SOCKET)
++        return sock_error_to_ntstatus(WSAGetLastError());
++    return STATUS_SUCCESS;
++}
++
++static BOOL do_accept(struct wsk_io *io)
++{
++    DWORD size;
++
++    return pAcceptEx(io->socket->s, io->acceptor, io->copy, 0, ADDRESS_BUFFER_SIZE, ADDRESS_BUFFER_SIZE,
++            &size, &io->ovr);
+ }
+ 
+ static NTSTATUS WINAPI wsk_accept(WSK_SOCKET *listen_socket, ULONG flags, void *accept_socket_context,
+@@ -399,12 +761,8 @@ static NTSTATUS WINAPI wsk_accept(WSK_SOCKET *listen_socket, ULONG flags, void *
+         SOCKADDR *remote_address, IRP *irp)
+ {
+     struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(listen_socket);
+-    static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
+-    struct listen_socket_callback_context *context;
+-    struct wsk_pending_io *io;
+-    SOCKET acceptor;
+-    DWORD size;
+-    int error;
++    struct wsk_io *io;
++    NTSTATUS status;
+ 
+     TRACE("listen_socket %p, flags %#lx, accept_socket_context %p, accept_socket_dispatch %p, "
+             "local_address %p, remote_address %p, irp %p.\n",
+@@ -413,305 +771,1059 @@ static NTSTATUS WINAPI wsk_accept(WSK_SOCKET *listen_socket, ULONG flags, void *
+ 
+     if (!irp)
+         return STATUS_INVALID_PARAMETER;
++    if (!have_extension_functions())
++        return finish_irp(irp, STATUS_UNSUCCESSFUL, 0);
++    if (!(io = allocate_io(s, irp, accept_complete, 0)))
++        return finish_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
+ 
+-    if (!InitOnceExecuteOnce(&init_once, init_accept_functions, (void *)s->s, NULL))
++    io->accept_context = accept_socket_context;
++    io->accept_dispatch = accept_socket_dispatch;
++    io->local_address = local_address;
++    io->remote_address = remote_address;
++    if ((status = prepare_accept(io)) || !start_io(io))
+     {
+-        dispatch_irp(irp, STATUS_UNSUCCESSFUL);
+-        return STATUS_PENDING;
++        if (!status)
++            closesocket(io->acceptor);
++        free_io(io);
++        return finish_irp(irp, status ? status : STATUS_FILE_CLOSED, 0);
+     }
++    started_io(io, irp, do_accept(io));
++    return STATUS_PENDING;
++}
+ 
+-    lock_socket(s);
+-    if (!(io = allocate_pending_io(s, accept_callback, irp)))
+-    {
+-        irp->IoStatus.Information = 0;
+-        dispatch_irp(irp, STATUS_UNSUCCESSFUL);
+-        unlock_socket(s);
+-        return STATUS_PENDING;
+-    }
++/* Conditional accept, which would ask WskInspectEvent, cannot be turned on, so
++ * there is no request a client could name. */
++static NTSTATUS WINAPI wsk_inspect_complete(WSK_SOCKET *listen_socket, WSK_INSPECT_ID *inspect_id,
++        WSK_INSPECT_ACTION action, IRP *irp)
++{
++    WARN("listen_socket %p, inspect_id %p, action %u, irp %p.\n", listen_socket, inspect_id, action, irp);
+ 
+-    context = &s->callback_context.listen_socket_callback_context;
+-    if ((acceptor = WSASocketW(s->address_family, s->socket_type, s->protocol, NULL, 0, WSA_FLAG_OVERLAPPED))
+-            == INVALID_SOCKET)
+-    {
+-        dispatch_pending_io(io, sock_error_to_ntstatus(WSAGetLastError()), 0);
+-        unlock_socket(s);
+-        return STATUS_PENDING;
+-    }
++    if (!irp)
++        return STATUS_INVALID_PARAMETER;
++    return finish_irp(irp, STATUS_INVALID_PARAMETER, 0);
++}
+ 
+-    context->local_address = local_address;
+-    context->remote_address = remote_address;
+-    context->client_dispatch = accept_socket_dispatch;
+-    context->client_context = accept_socket_context;
+-    context->acceptor = acceptor;
++static NTSTATUS WINAPI wsk_listen(WSK_SOCKET *socket, IRP *irp)
++{
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    NTSTATUS status = STATUS_SUCCESS;
+ 
+-    if (pAcceptEx(s->s, acceptor, context->addr_buffer, 0,
+-            sizeof(SOCKADDR) + 16, sizeof(SOCKADDR) + 16, &size, &io->ovr))
+-    {
+-        create_accept_socket(s, io);
+-    }
+-    else if ((error = WSAGetLastError()) == ERROR_IO_PENDING)
++    TRACE("socket %p, irp %p.\n", socket, irp);
++
++    if (!irp)
++        return STATUS_INVALID_PARAMETER;
++    if (!s->bound || s->connected)
++        return finish_irp(irp, STATUS_INVALID_DEVICE_STATE, 0);
++    if (listen(s->s, SOMAXCONN))
++        status = sock_error_to_ntstatus(WSAGetLastError());
++    else
++        s->listening = TRUE;
++    if (!status)
++        start_events(s);
++    return finish_irp(irp, status, 0);
++}
++
++/* ---- buffers ---- */
++
++/* the parts of a chain of MDLs that a WSK_BUF names; NULL counts them only */
++static BOOL get_buffers(const WSK_BUF *wsk_buf, WSABUF *buffers, DWORD *count)
++{
++    SIZE_T offset = wsk_buf->Offset, left = wsk_buf->Length;
++    MDL *mdl = wsk_buf->Mdl;
++
++    *count = 0;
++    while (left)
+     {
+-        SetThreadpoolWait(io->tp_wait, io->ovr.hEvent, NULL);
++        SIZE_T part;
++        char *address;
++
++        if (!mdl)
++            return FALSE;
++        if (offset >= mdl->ByteCount)
++        {
++            offset -= mdl->ByteCount;
++            mdl = mdl->Next;
++            continue;
++        }
++        part = min(left, mdl->ByteCount - offset);
++        if (buffers)
++        {
++            if (!(address = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority)))
++                return FALSE;
++            buffers[*count].buf = address + offset;
++            buffers[*count].len = part;
++        }
++        ++*count;
++        left -= part;
++        offset = 0;
++        mdl = mdl->Next;
+     }
+-    else
++    return TRUE;
++}
++
++/* an operation with the client's buffers */
++static NTSTATUS allocate_buffer_io(struct wsk_socket_internal *socket, const WSK_BUF *wsk_buf, IRP *irp,
++        io_complete complete, struct wsk_io **ret)
++{
++    struct wsk_io *io;
++    DWORD count = 0;
++
++    if (wsk_buf && !get_buffers(wsk_buf, NULL, &count))
++        return STATUS_INVALID_PARAMETER;
++    if (!(io = allocate_io(socket, irp, complete, count)))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    if (wsk_buf && !get_buffers(wsk_buf, io->buffers, &count))
+     {
+-        closesocket(acceptor);
+-        context->acceptor = 0;
+-        dispatch_pending_io(io, sock_error_to_ntstatus(error), 0);
++        free_io(io);
++        return STATUS_INSUFFICIENT_RESOURCES;
+     }
+-    unlock_socket(s);
++    *ret = io;
++    return STATUS_SUCCESS;
++}
+ 
+-    return STATUS_PENDING;
++/* Winsock wants one buffer, even for no data */
++static inline DWORD buffer_count(const struct wsk_io *io)
++{
++    return max(io->count, 1);
+ }
+ 
+-static NTSTATUS WINAPI wsk_inspect_complete(WSK_SOCKET *listen_socket, WSK_INSPECT_ID *inspect_id,
+-        WSK_INSPECT_ACTION action, IRP *irp)
++static void plain_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    dispatch_irp(io->irp, status, size);
++}
++
++/* ---- connecting ---- */
++
++static void connect_done(struct wsk_socket_internal *socket)
+ {
+-    FIXME("listen_socket %p, inspect_id %p, action %u, irp %p stub.\n",
+-            listen_socket, inspect_id, action, irp);
++    setsockopt(socket->s, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0);
++    socket->connected = TRUE;
++}
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++static void connect_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    struct wsk_socket_internal *socket = io->socket;
++
++    if (!status)
++        connect_done(socket);
++    dispatch_irp(io->irp, status, status ? 0 : size);
++    if (!status)
++        start_events(socket);
+ }
+ 
+-static NTSTATUS WINAPI wsk_get_local_address(WSK_SOCKET *socket, SOCKADDR *local_address, IRP *irp)
++static void do_connect(struct wsk_io *io, IRP *irp, const SOCKADDR *address)
+ {
+-    FIXME("socket %p, local_address %p, irp %p stub.\n", socket, local_address, irp);
++    DWORD sent;
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    started_io(io, irp, pConnectEx(io->socket->s, address, address_length(address),
++            io->count ? io->buffers[0].buf : NULL, io->count ? io->buffers[0].len : 0, &sent, &io->ovr));
+ }
+ 
+-static const WSK_PROVIDER_LISTEN_DISPATCH wsk_provider_listen_dispatch =
++static NTSTATUS WINAPI wsk_connect_ex(WSK_SOCKET *socket, SOCKADDR *remote_address, WSK_BUF *buffer,
++        ULONG flags, IRP *irp)
+ {
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    struct wsk_io *io;
++    NTSTATUS status;
++    SIZE_T done;
++    DWORD i;
++
++    TRACE("socket %p, remote_address %p, buffer %p, flags %#lx, irp %p.\n",
++            socket, remote_address, buffer, flags, irp);
++
++    if (!irp)
++        return STATUS_INVALID_PARAMETER;
++    if (!remote_address || !address_length(remote_address))
++        return finish_irp(irp, STATUS_INVALID_PARAMETER, 0);
++    if (!s->bound)
+     {
+-        wsk_control_socket,
+-        wsk_close_socket,
+-    },
+-    wsk_bind,
+-    wsk_accept,
+-    wsk_inspect_complete,
+-    wsk_get_local_address,
+-};
++        dispatch_irp(irp, STATUS_INVALID_DEVICE_STATE, 0);
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++    if (!have_extension_functions())
++        return finish_irp(irp, STATUS_UNSUCCESSFUL, 0);
++    if ((status = allocate_buffer_io(s, buffer, irp, connect_complete, &io)))
++        return finish_irp(irp, status, 0);
++
++    if (io->count > 1)  /* ConnectEx takes one buffer */
++    {
++        if (buffer->Length > ~0u || !(io->copy = malloc(buffer->Length)))
++        {
++            free_io(io);
++            return finish_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
++        }
++        for (i = 0, done = 0; i < io->count; done += io->buffers[i++].len)
++            memcpy((char *)io->copy + done, io->buffers[i].buf, io->buffers[i].len);
++        io->count = 1;
++        io->buffers[0].buf = io->copy;
++        io->buffers[0].len = done;
++    }
++    if (!start_io(io))
++    {
++        free_io(io);
++        return finish_irp(irp, STATUS_FILE_CLOSED, 0);
++    }
++    do_connect(io, irp, remote_address);
++    return STATUS_PENDING;
++}
++
++static NTSTATUS WINAPI wsk_connect(WSK_SOCKET *socket, SOCKADDR *remote_address, ULONG flags, IRP *irp)
++{
++    return wsk_connect_ex(socket, remote_address, NULL, flags, irp);
++}
+ 
+-static void WINAPI connect_callback(TP_CALLBACK_INSTANCE *instance, void *socket_, TP_WAIT *wait,
+-        TP_WAIT_RESULT wait_result)
++/* ---- sending and receiving ---- */
++
++static NTSTATUS WINAPI wsk_send(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags, IRP *irp)
+ {
+-    struct wsk_socket_internal *socket = socket_;
+-    struct wsk_pending_io *io;
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    static const int on = 1, off = 0;
++    struct wsk_io *io;
++    BOOL now, success;
++    NTSTATUS status;
+     DWORD size;
+ 
+-    TRACE("instance %p, socket %p, wait %p, wait_result %#lx.\n", instance, socket, wait, wait_result);
++    TRACE("socket %p, buffer %p, flags %#lx, irp %p.\n", socket, buffer, flags, irp);
++
++    if (!irp || !buffer || (!buffer->Mdl && buffer->Length))
++        return STATUS_INVALID_PARAMETER;
++    if (flags & ~WSK_FLAG_NODELAY)
++        return finish_irp(irp, STATUS_NOT_SUPPORTED, 0);
++    if ((status = allocate_buffer_io(s, buffer, irp, plain_complete, &io)))
++        return finish_irp(irp, status, 0);
++    if (!start_io(io))
++    {
++        free_io(io);
++        return finish_irp(irp, STATUS_FILE_CLOSED, 0);
++    }
+ 
+-    lock_socket(socket);
+-    io = find_pending_io(socket, wait);
++    if ((now = (flags & WSK_FLAG_NODELAY) && !s->nodelay))
++    {
++        setsockopt(s->s, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof(on));
++        InterlockedIncrement(&s->refs);
++    }
++    success = !WSASend(s->s, io->buffers, buffer_count(io), &size, 0, &io->ovr, NULL);
++    if (now)
++    {
++        int error = WSAGetLastError();
+ 
+-    GetOverlappedResult((HANDLE)socket->s, &io->ovr, &size, FALSE);
+-    dispatch_pending_io(io, io->ovr.Internal, 0);
+-    unlock_socket(socket);
++        setsockopt(s->s, IPPROTO_TCP, TCP_NODELAY, (const char *)&off, sizeof(off));
++        WSASetLastError(error);
++    }
++    started_io(io, irp, success);
++    if (now)
++        release_socket(s);
++    return STATUS_PENDING;
+ }
+ 
+-static BOOL WINAPI init_connect_functions(INIT_ONCE *once, void *param, void **context)
++/* moves data that no event took into the client's buffers; "held" is the socket's */
++static SIZE_T take_held(struct wsk_socket_internal *socket, struct wsk_io *io)
+ {
+-    GUID connectex_guid = WSAID_CONNECTEX;
+-    SOCKET s = (SOCKET)param;
+-    DWORD size;
++    struct indication *held = socket->held;
++    SIZE_T done = 0;
+ 
+-    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &connectex_guid, sizeof(connectex_guid),
+-            &pConnectEx, sizeof(pConnectEx), &size, NULL, NULL))
++    while (held->length && io->count)
+     {
+-        ERR("Could not get AcceptEx address, error %u.\n", WSAGetLastError());
+-        return FALSE;
++        SIZE_T part = min(held->length, io->buffers[0].len);
++
++        memcpy(io->buffers[0].buf, held->buffer + held->offset, part);
++        advance_buffers(io, part);
++        held->offset += part;
++        held->length -= part;
++        done += part;
+     }
+-    return TRUE;
++    return done;
+ }
+ 
+-static NTSTATUS WINAPI wsk_connect(WSK_SOCKET *socket, SOCKADDR *remote_address, ULONG flags, IRP *irp)
++static NTSTATUS WINAPI wsk_receive(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags, IRP *irp)
+ {
+     struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
+-    static INIT_ONCE init_once = INIT_ONCE_STATIC_INIT;
+-    struct wsk_pending_io *io;
+-    int error;
++    struct indication *empty = NULL;
++    struct wsk_io *io;
++    NTSTATUS status;
+ 
+-    TRACE("socket %p, remote_address %p, flags %#lx, irp %p.\n",
+-            socket, remote_address, flags, irp);
++    TRACE("socket %p, buffer %p, flags %#lx, irp %p.\n", socket, buffer, flags, irp);
+ 
+-    if (!irp)
++    if (!irp || !buffer || (!buffer->Mdl && buffer->Length))
+         return STATUS_INVALID_PARAMETER;
++    if (flags & ~WSK_FLAG_WAITALL)
++        return finish_irp(irp, STATUS_NOT_SUPPORTED, 0);
++    if ((status = allocate_buffer_io(s, buffer, irp, plain_complete, &io)))
++        return finish_irp(irp, status, 0);
+ 
+-    if (!InitOnceExecuteOnce(&init_once, init_connect_functions, (void *)s->s, NULL))
++    EnterCriticalSection(&s->cs);
++    if (s->held && buffer->Length)
+     {
+-        dispatch_irp(irp, STATUS_UNSUCCESSFUL);
++        io->done = take_held(s, io);
++        if (!s->held->length)
++        {
++            empty = s->held;
++            s->held = NULL;
++        }
++    }
++    /* That operation may still get data, which come before those of this call. */
++    if (!io->done && s->event_pending && s->connected && !(s->events & WSK_EVENT_RECEIVE) && start_io(io))
++    {
++        io->wait_all = !!(flags & WSK_FLAG_WAITALL);
++        list_add_tail(&s->waiting, &io->wait_entry);
++        LeaveCriticalSection(&s->cs);
+         return STATUS_PENDING;
+     }
+-
+-    lock_socket(s);
+-
+-    if (!(io = allocate_pending_io(s, connect_callback, irp)))
++    LeaveCriticalSection(&s->cs);
++    if (io->done && (!(flags & WSK_FLAG_WAITALL) || !io->count))
+     {
+-        irp->IoStatus.Information = 0;
+-        dispatch_irp(irp, STATUS_UNSUCCESSFUL);
+-        unlock_socket(s);
++        SIZE_T done = io->done;
++
++        free_io(io);
++        free_indication(empty);
++        dispatch_irp(irp, STATUS_SUCCESS, done);
++        if (empty)
++            start_events(s);
+         return STATUS_PENDING;
+     }
++    free_indication(empty);
+ 
+-    if (!s->bound)
++    if (!start_io(io))
+     {
+-        dispatch_pending_io(io, STATUS_INVALID_DEVICE_STATE, 0);
+-        unlock_socket(s);
+-        return STATUS_INVALID_DEVICE_STATE;
++        free_io(io);
++        return finish_irp(irp, STATUS_FILE_CLOSED, 0);
+     }
++    io->wait_all = !!(flags & WSK_FLAG_WAITALL);
++    do_receive(io, irp);
++    if (empty)
++        start_events(s);
++    return STATUS_PENDING;
++}
+ 
+-    if (pConnectEx(s->s, remote_address, sizeof(*remote_address), NULL, 0, NULL, &io->ovr))
+-        dispatch_pending_io(io, STATUS_SUCCESS, 0);
+-    else if ((error = WSAGetLastError()) == ERROR_IO_PENDING)
+-        SetThreadpoolWait(io->tp_wait, io->ovr.hEvent, NULL);
+-    else
+-        dispatch_pending_io(io, sock_error_to_ntstatus(error), 0);
++static void disconnect_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    if (!status && shutdown(io->socket->s, SD_SEND))
++        status = sock_error_to_ntstatus(WSAGetLastError());
++    dispatch_irp(io->irp, status, size);
++}
++
++static NTSTATUS WINAPI wsk_disconnect(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags, IRP *irp)
++{
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    struct wsk_io *io;
++    NTSTATUS status;
++    DWORD size;
++
++    TRACE("socket %p, buffer %p, flags %#lx, irp %p.\n", socket, buffer, flags, irp);
++
++    if (!irp || (buffer && !buffer->Mdl && buffer->Length))
++        return STATUS_INVALID_PARAMETER;
++    if (!s->connected)
++        return finish_irp(irp, STATUS_INVALID_DEVICE_STATE, 0);
++
++    if (flags & WSK_FLAG_ABORTIVE)
++    {
++        LINGER linger = { 1, 0 };
+ 
+-    unlock_socket(s);
++        /* The connection is reset by the host when the socket is closed; until
++         * then nothing more goes either way. */
++        if (buffer && buffer->Length)
++            return finish_irp(irp, STATUS_INVALID_PARAMETER, 0);
++        setsockopt(s->s, SOL_SOCKET, SO_LINGER, (char *)&linger, sizeof(linger));
++        EnterCriticalSection(&s->cs);
++        s->events = 0;
++        LeaveCriticalSection(&s->cs);
++        CancelIoEx((HANDLE)s->s, NULL);
++        return finish_irp(irp, STATUS_SUCCESS, 0);
++    }
+ 
++    if (!buffer || !buffer->Length)
++    {
++        status = shutdown(s->s, SD_SEND) ? sock_error_to_ntstatus(WSAGetLastError()) : STATUS_SUCCESS;
++        return finish_irp(irp, status, 0);
++    }
++    if ((status = allocate_buffer_io(s, buffer, irp, disconnect_complete, &io)))
++        return finish_irp(irp, status, 0);
++    if (!start_io(io))
++    {
++        free_io(io);
++        return finish_irp(irp, STATUS_FILE_CLOSED, 0);
++    }
++    started_io(io, irp, !WSASend(s->s, io->buffers, buffer_count(io), &size, 0, &io->ovr, NULL));
+     return STATUS_PENDING;
+ }
+ 
+-static NTSTATUS WINAPI wsk_get_remote_address(WSK_SOCKET *socket, SOCKADDR *remote_address, IRP *irp)
++static NTSTATUS WINAPI wsk_release(WSK_SOCKET *socket, WSK_DATA_INDICATION *data_indication)
+ {
+-    FIXME("socket %p, remote_address %p, irp %p stub.\n", socket, remote_address, irp);
++    WSK_DATA_INDICATION *next;
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    TRACE("socket %p, data_indication %p.\n", socket, data_indication);
++
++    for (; data_indication; data_indication = next)
++    {
++        next = data_indication->Next;
++        free_indication(CONTAINING_RECORD(data_indication, struct indication, data));
++    }
++    return STATUS_SUCCESS;
+ }
+ 
+-static void WINAPI send_receive_callback(TP_CALLBACK_INSTANCE *instance, void *socket_, TP_WAIT *wait,
+-        TP_WAIT_RESULT wait_result)
++/* Windows reserves these two for itself and does not document their
++ * parameters. */
++static NTSTATUS WINAPI wsk_reserved(void)
+ {
+-    struct wsk_socket_internal *socket = socket_;
+-    struct wsk_pending_io *io;
+-    DWORD length, flags;
++    ERR("a function that is reserved for the system was called.\n");
+ 
+-    TRACE("instance %p, socket %p, wait %p, wait_result %#lx.\n", instance, socket, wait, wait_result);
++    return STATUS_NOT_IMPLEMENTED;
++}
+ 
+-    lock_socket(socket);
+-    io = find_pending_io(socket, wait);
++/* ---- datagrams ---- */
+ 
+-    if (WSAGetOverlappedResult(socket->s, &io->ovr, &length, FALSE, &flags))
+-        dispatch_pending_io(io, STATUS_SUCCESS, length);
+-    else
+-        dispatch_pending_io(io, io->ovr.Internal, 0);
++static NTSTATUS sendto_address(struct wsk_socket_internal *s, const SOCKADDR *address, const SOCKADDR **ret)
++{
++    *ret = address;
++    if (!address && s->sendto_address.ss_family)
++        *ret = (const SOCKADDR *)&s->sendto_address;
++    if (!*ret)
++        return s->connected ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
++    return address_length(*ret) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
++}
++
++static void do_send_to(struct wsk_io *io, IRP *irp, const SOCKADDR *address, ULONG control_len, CMSGHDR *control)
++{
++    int len = address ? address_length(address) : 0;
++    DWORD size;
++    int ret;
+ 
+-    unlock_socket(socket);
++    if (address)
++        memcpy(&io->address, address, len);
++    if (control_len && control)
++    {
++        io->msg.name = address ? (SOCKADDR *)&io->address : NULL;
++        io->msg.namelen = len;
++        io->msg.lpBuffers = io->buffers;
++        io->msg.dwBufferCount = buffer_count(io);
++        io->msg.Control.buf = (char *)control;
++        io->msg.Control.len = control_len;
++        ret = WSASendMsg(io->socket->s, &io->msg, 0, &size, &io->ovr, NULL);
++    }
++    else
++        ret = WSASendTo(io->socket->s, io->buffers, buffer_count(io), &size, 0,
++                address ? (SOCKADDR *)&io->address : NULL, len, &io->ovr, NULL);
++    started_io(io, irp, !ret);
+ }
+ 
+-static NTSTATUS do_send_receive(WSK_SOCKET *socket, WSK_BUF *wsk_buf, ULONG flags, IRP *irp, BOOL is_send)
++static NTSTATUS WINAPI wsk_send_to(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags, SOCKADDR *remote_address,
++        ULONG control_info_length, CMSGHDR *control_info, IRP *irp)
+ {
+     struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
+-    struct wsk_pending_io *io;
+-    DWORD wsa_flags;
+-    WSABUF wsa_buf;
+-    DWORD length;
+-    int error;
++    const SOCKADDR *address;
++    struct wsk_io *io;
++    NTSTATUS status;
+ 
+-    TRACE("socket %p, buffer %p, flags %#lx, irp %p, is_send %#x.\n",
+-            socket, wsk_buf, flags, irp, is_send);
++    TRACE("socket %p, buffer %p, flags %#lx, remote_address %p, control_info_length %lu, control_info %p, irp %p.\n",
++            socket, buffer, flags, remote_address, control_info_length, control_info, irp);
+ 
+-    if (!irp)
++    if (!irp || !buffer || (!buffer->Mdl && buffer->Length))
+         return STATUS_INVALID_PARAMETER;
++    if (!s->bound)
++        return finish_irp(irp, STATUS_INVALID_DEVICE_STATE, 0);
++    if ((status = sendto_address(s, remote_address, &address)))
++        return finish_irp(irp, status, 0);
++    if ((status = allocate_buffer_io(s, buffer, irp, plain_complete, &io)))
++        return finish_irp(irp, status, 0);
++    if (!start_io(io))
++    {
++        free_io(io);
++        return finish_irp(irp, STATUS_FILE_CLOSED, 0);
++    }
++    do_send_to(io, irp, address, control_info_length, control_info);
++    return STATUS_PENDING;
++}
++
++static void release_send_group(struct send_group *group)
++{
++    if (InterlockedDecrement(&group->refs))
++        return;
++    dispatch_irp(group->irp, group->status, group->status ? 0 : group->size);
++    free(group);
++}
++
++static void group_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    if (status)
++        InterlockedCompareExchange(&io->group->status, status, STATUS_SUCCESS);
++    InterlockedExchangeAdd64(&io->group->size, size);
++    release_send_group(io->group);
++}
++
++static NTSTATUS WINAPI wsk_send_messages(WSK_SOCKET *socket, WSK_BUF_LIST *buffer_list, ULONG flags,
++        SOCKADDR *remote_address, ULONG control_info_length, CMSGHDR *control_info, IRP *irp)
++{
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    const SOCKADDR *address;
++    struct send_group *group;
++    struct wsk_io *io;
++    NTSTATUS status;
++
++    TRACE("socket %p, buffer_list %p, flags %#lx, remote_address %p, control_info_length %lu, control_info %p, irp %p.\n",
++            socket, buffer_list, flags, remote_address, control_info_length, control_info, irp);
+ 
+-    if (!wsk_buf->Mdl && wsk_buf->Length)
++    if (!irp || !buffer_list)
+         return STATUS_INVALID_PARAMETER;
++    if (!s->bound)
++        return finish_irp(irp, STATUS_INVALID_DEVICE_STATE, 0);
++    if ((status = sendto_address(s, remote_address, &address)))
++        return finish_irp(irp, status, 0);
++    if (!(group = calloc(1, sizeof(*group))))
++        return finish_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
++    group->refs = 1;
++    group->irp = irp;
+ 
+-    if (wsk_buf->Mdl && wsk_buf->Mdl->Next)
++    for (; buffer_list && !group->status; buffer_list = buffer_list->Next)
+     {
+-        FIXME("Chained MDLs are not supported.\n");
+-        irp->IoStatus.Information = 0;
+-        dispatch_irp(irp, STATUS_UNSUCCESSFUL);
+-        return STATUS_PENDING;
++        if (!(status = allocate_buffer_io(s, &buffer_list->Buffer, NULL, group_complete, &io)))
++        {
++            io->group = group;
++            InterlockedIncrement(&group->refs);
++            if (start_io(io))
++            {
++                do_send_to(io, NULL, address, control_info_length, control_info);
++                continue;
++            }
++            free_io(io);
++            InterlockedDecrement(&group->refs);
++            status = STATUS_FILE_CLOSED;
++        }
++        InterlockedCompareExchange(&group->status, status, STATUS_SUCCESS);
+     }
++    release_send_group(group);
++    return STATUS_PENDING;
++}
+ 
+-    if (flags)
+-        FIXME("flags %#lx not implemented.\n", flags);
+-
+-    lock_socket(s);
+-    if (!(io = allocate_pending_io(s, send_receive_callback, irp)))
++static void receive_from_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    if (!status || status == STATUS_BUFFER_OVERFLOW)
+     {
+-        irp->IoStatus.Information = 0;
+-        dispatch_irp(irp, STATUS_UNSUCCESSFUL);
+-        unlock_socket(s);
+-        return STATUS_PENDING;
++        copy_address(io->remote_address, (SOCKADDR *)&io->address, sizeof(io->address));
++        if (io->control_len)
++            *io->control_len = io->msg.lpBuffers ? io->msg.Control.len : 0;
++        if (io->control_flags)
++            *io->control_flags = io->msg.lpBuffers ? io->msg.dwFlags : 0;
+     }
++    dispatch_irp(io->irp, status, size);
++}
+ 
+-    wsa_buf.len = wsk_buf->Length;
+-    wsa_buf.buf = wsk_buf->Mdl ? (CHAR *)wsk_buf->Mdl->StartVa
+-            + wsk_buf->Mdl->ByteOffset + wsk_buf->Offset : NULL;
++static NTSTATUS WINAPI wsk_receive_from(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags,
++        SOCKADDR *remote_address, ULONG *control_length, CMSGHDR *control_info, ULONG *control_flags, IRP *irp)
++{
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    struct wsk_io *io;
++    NTSTATUS status;
++    DWORD size;
++    int ret;
+ 
+-    wsa_flags = 0;
++    TRACE("socket %p, buffer %p, flags %#lx, remote_address %p, control_length %p, control_info %p, "
++            "control_flags %p, irp %p.\n", socket, buffer, flags, remote_address, control_length, control_info,
++            control_flags, irp);
+ 
+-    if (!(is_send ? WSASend(s->s, &wsa_buf, 1, &length, wsa_flags, &io->ovr, NULL)
+-            : WSARecv(s->s, &wsa_buf, 1, &length, &wsa_flags, &io->ovr, NULL)))
++    if (!irp || !buffer || (!buffer->Mdl && buffer->Length))
++        return STATUS_INVALID_PARAMETER;
++    if (!s->bound)
++        return finish_irp(irp, STATUS_INVALID_DEVICE_STATE, 0);
++    if (!have_extension_functions())
++        return finish_irp(irp, STATUS_UNSUCCESSFUL, 0);
++    if ((status = allocate_buffer_io(s, buffer, irp, receive_from_complete, &io)))
++        return finish_irp(irp, status, 0);
++    io->remote_address = remote_address;
++    io->control_len = control_length;
++    io->control_flags = control_flags;
++    if (!start_io(io))
+     {
+-        dispatch_pending_io(io, STATUS_SUCCESS, length);
++        free_io(io);
++        return finish_irp(irp, STATUS_FILE_CLOSED, 0);
+     }
+-    else if ((error = WSAGetLastError()) == WSA_IO_PENDING)
++
++    if (control_info && control_length && *control_length)
+     {
+-        SetThreadpoolWait(io->tp_wait, io->ovr.hEvent, NULL);
++        io->msg.name = (SOCKADDR *)&io->address;
++        io->msg.namelen = sizeof(io->address);
++        io->msg.lpBuffers = io->buffers;
++        io->msg.dwBufferCount = buffer_count(io);
++        io->msg.Control.buf = (char *)control_info;
++        io->msg.Control.len = *control_length;
++        ret = pWSARecvMsg(s->s, &io->msg, &size, &io->ovr, NULL);
+     }
+     else
++        ret = WSARecvFrom(s->s, io->buffers, buffer_count(io), &size, &io->flags, (SOCKADDR *)&io->address,
++                &io->address_len, &io->ovr, NULL);
++    started_io(io, irp, !ret);
++    return STATUS_PENDING;
++}
++
++static NTSTATUS WINAPI wsk_release_datagrams(WSK_SOCKET *socket, WSK_DATAGRAM_INDICATION *datagram_indication)
++{
++    WSK_DATAGRAM_INDICATION *next;
++
++    TRACE("socket %p, datagram_indication %p.\n", socket, datagram_indication);
++
++    for (; datagram_indication; datagram_indication = next)
+     {
+-        dispatch_pending_io(io, sock_error_to_ntstatus(error), 0);
++        next = datagram_indication->Next;
++        free_indication(CONTAINING_RECORD(datagram_indication, struct indication, datagram));
+     }
+-    unlock_socket(s);
++    return STATUS_SUCCESS;
++}
+ 
+-    return STATUS_PENDING;
++/* ---- event callbacks ----
++ *
++ * One operation at a time waits for what an enabled event is about. Its
++ * completion calls the client and begins the next one. */
++
++static void event_over(struct wsk_socket_internal *socket)
++{
++    struct indication *empty;
++    struct wsk_io *io;
++    struct list *entry;
++
++    EnterCriticalSection(&socket->cs);
++    socket->event_ovr = NULL;
++    while ((entry = list_head(&socket->waiting)))
++    {
++        io = LIST_ENTRY(entry, struct wsk_io, wait_entry);
++        list_remove(entry);
++        empty = NULL;
++        if (socket->held)
++        {
++            io->done = take_held(socket, io);
++            if (!socket->held->length)
++            {
++                empty = socket->held;
++                socket->held = NULL;
++            }
++        }
++        LeaveCriticalSection(&socket->cs);
++        free_indication(empty);
++        if (io->done && (!io->wait_all || !io->count))
++        {
++            CancelThreadpoolIo(socket->tp_io);
++            complete_io(io, STATUS_SUCCESS, 0);
++        }
++        else
++            do_receive(io, io->irp);
++        EnterCriticalSection(&socket->cs);
++    }
++    socket->event_pending = FALSE;
++    LeaveCriticalSection(&socket->cs);
+ }
+ 
+-static NTSTATUS WINAPI wsk_send(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags, IRP *irp)
++static void accept_event_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
+ {
+-    TRACE("socket %p, buffer %p, flags %#lx, irp %p.\n", socket, buffer, flags, irp);
++    struct wsk_socket_internal *socket = io->socket, *accepted;
++    const WSK_CLIENT_LISTEN_DISPATCH *dispatch = listen_dispatch(socket);
++    const WSK_CLIENT_CONNECTION_DISPATCH *accepted_dispatch = NULL;
++    SOCKADDR_STORAGE local, remote;
++    void *context = NULL;
+ 
+-    return do_send_receive(socket, buffer, flags, irp, TRUE);
++    if (!status && (accepted = create_accepted_socket(io, (SOCKADDR *)&local, (SOCKADDR *)&remote, NULL, NULL)))
++    {
++        /* the client may use the socket, and close it, within the callback */
++        InterlockedIncrement(&accepted->refs);
++        status = dispatch->WskAcceptEvent(socket->client_context, 0, (SOCKADDR *)&local, (SOCKADDR *)&remote,
++                &accepted->wsk_socket, &context, &accepted_dispatch);
++        if (status)
++            close_socket(accepted, NULL);
++        else
++        {
++            accepted->client_context = context;
++            accepted->client_dispatch = accepted_dispatch;
++            if (accepted_dispatch)
++                accepted->events |= socket->events & (WSK_EVENT_RECEIVE | WSK_EVENT_DISCONNECT | WSK_EVENT_SEND_BACKLOG);
++            start_events(accepted);
++        }
++        release_socket(accepted);
++        status = STATUS_SUCCESS;
++    }
++    if (io->acceptor != INVALID_SOCKET)
++        closesocket(io->acceptor);
++    event_over(socket);
++    /* a connection that was given up while it waited is no reason to stop */
++    if (!status || status == STATUS_CONNECTION_RESET || status == STATUS_CONNECTION_ABORTED)
++        start_events(socket);
+ }
+ 
+-static NTSTATUS WINAPI wsk_receive(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags, IRP *irp)
++static void receive_event_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
+ {
+-    TRACE("socket %p, buffer %p, flags %#lx, irp %p.\n", socket, buffer, flags, irp);
++    struct wsk_socket_internal *socket = io->socket;
++    const WSK_CLIENT_CONNECTION_DISPATCH *dispatch = connection_dispatch(socket);
++    struct indication *ind = io->indication;
++    SIZE_T accepted = 0;
++    ULONG events;
++
++    EnterCriticalSection(&socket->cs);
++    events = socket->closing ? 0 : socket->events;
++    /* with the events off nobody is told, and the next operation finds it again */
++    if ((status ? status != STATUS_CANCELLED : !size) && (events & (WSK_EVENT_RECEIVE | WSK_EVENT_DISCONNECT)))
++        socket->disconnected = TRUE;
++    LeaveCriticalSection(&socket->cs);
++
++    if (status || !size)
++    {
++        free_indication(ind);
++        /* an operation that was cancelled says nothing about the connection */
++        if (status != STATUS_CANCELLED && (events & WSK_EVENT_DISCONNECT) && dispatch->WskDisconnectEvent)
++            dispatch->WskDisconnectEvent(socket->client_context, status ? WSK_FLAG_ABORTIVE : 0);
++        else if (status && status != STATUS_CANCELLED && (events & WSK_EVENT_RECEIVE) && dispatch->WskReceiveEvent)
++            dispatch->WskReceiveEvent(socket->client_context, 0, NULL, 0, &accepted);
++        event_over(socket);
++        if (status == STATUS_CANCELLED)
++            start_events(socket);
++        return;
++    }
++
++    ind->length = size;
++    status = STATUS_DATA_NOT_ACCEPTED;
++    if ((events & WSK_EVENT_RECEIVE) && dispatch->WskReceiveEvent && set_indication_buffer(ind, &ind->data.Buffer))
++        status = dispatch->WskReceiveEvent(socket->client_context, 0, &ind->data, size, &accepted);
++    if (status == STATUS_PENDING)
++        ind = NULL;     /* the client's until it releases it */
++    else
++    {
++        accepted = status ? 0 : min(accepted, size);
++        ind->offset += accepted;
++        ind->length -= accepted;
++        if (!ind->length)
++        {
++            free_indication(ind);
++            ind = NULL;
++        }
++    }
++    EnterCriticalSection(&socket->cs);
++    socket->held = ind;
++    LeaveCriticalSection(&socket->cs);
++    event_over(socket);
++    start_events(socket);
++}
++
++static void receive_from_event_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    struct wsk_socket_internal *socket = io->socket;
++    const WSK_CLIENT_DATAGRAM_DISPATCH *dispatch = socket->client_dispatch;
++    struct indication *ind = io->indication;
++    BOOL enabled;
++
++    EnterCriticalSection(&socket->cs);
++    enabled = !socket->closing && (socket->events & WSK_EVENT_RECEIVE_FROM);
++    LeaveCriticalSection(&socket->cs);
+ 
+-    return do_send_receive(socket, buffer, flags, irp, FALSE);
++    if (!status && enabled)
++    {
++        ind->length = size;
++        ind->address = io->address;
++        ind->datagram.RemoteAddress = (SOCKADDR *)&ind->address;
++        if (set_indication_buffer(ind, &ind->datagram.Buffer) &&
++                dispatch->WskReceiveFromEvent(socket->client_context, 0, &ind->datagram) == STATUS_PENDING)
++            ind = NULL;
++    }
++    free_indication(ind);
++    event_over(socket);
++    /* the reset is an answer to a datagram sent before */
++    if (!status || status == STATUS_CANCELLED || status == STATUS_CONNECTION_RESET || status == STATUS_PORT_UNREACHABLE)
++        start_events(socket);
+ }
+ 
+-static NTSTATUS WINAPI wsk_disconnect(WSK_SOCKET *socket, WSK_BUF *buffer, ULONG flags, IRP *irp)
++static void start_events(struct wsk_socket_internal *socket)
+ {
+-    FIXME("socket %p, buffer %p, flags %#lx, irp %p stub.\n", socket, buffer, flags, irp);
++    struct wsk_io *io = NULL;
++    DWORD size;
++    int ret;
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    EnterCriticalSection(&socket->cs);
++    if (socket->closing || socket->event_pending || socket->held || socket->disconnected || !have_extension_functions())
++        ;
++    else if ((socket->events & WSK_EVENT_ACCEPT) && socket->bound && is_listen_socket(socket))
++        io = allocate_io(socket, NULL, accept_event_complete, 0);
++    else if ((socket->events & WSK_EVENT_RECEIVE) && socket->connected && socket->socket_type != SOCK_DGRAM)
++        io = allocate_io(socket, NULL, receive_event_complete, 1);
++    else if ((socket->events & WSK_EVENT_RECEIVE_FROM) && socket->bound)
++        io = allocate_io(socket, NULL, receive_from_event_complete, 1);
++    if (io)
++    {
++        socket->event_pending = TRUE;
++        socket->event_ovr = &io->ovr;
++    }
++    LeaveCriticalSection(&socket->cs);
++    if (!io)
++        return;
++
++    if (io->complete == accept_event_complete ? prepare_accept(io) : !(io->indication = allocate_indication()))
++        goto failed;
++    if (io->indication)
++    {
++        io->buffers[0].buf = io->indication->buffer;
++        io->buffers[0].len = EVENT_BUFFER_SIZE;
++    }
++    if (!start_io(io))
++    {
++        if (io->complete == accept_event_complete)
++            closesocket(io->acceptor);
++        goto failed;
++    }
++    if (io->complete == accept_event_complete)
++        started_io(io, NULL, do_accept(io));
++    else
++    {
++        if (io->complete == receive_event_complete)
++            ret = WSARecv(socket->s, io->buffers, 1, &size, &io->flags, &io->ovr, NULL);
++        else
++            ret = WSARecvFrom(socket->s, io->buffers, 1, &size, &io->flags, (SOCKADDR *)&io->address,
++                    &io->address_len, &io->ovr, NULL);
++        started_io(io, NULL, !ret);
++    }
++    return;
++
++failed:
++    WARN("events of socket %p stop.\n", socket);
++    event_over(socket);
++    free_indication(io->indication);
++    free_io(io);
+ }
+ 
+-static NTSTATUS WINAPI wsk_release(WSK_SOCKET *socket, WSK_DATA_INDICATION *data_indication)
++/* turns callbacks on or off */
++static NTSTATUS set_events(struct wsk_socket_internal *socket, const WSK_EVENT_CALLBACK_CONTROL *control, SIZE_T size)
+ {
+-    FIXME("socket %p, data_indication %p stub.\n", socket, data_indication);
++    ULONG mask, valid = 0;
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    if (!control || size < sizeof(*control))
++        return STATUS_INVALID_PARAMETER;
++    mask = control->EventMask & ~WSK_EVENT_DISABLE;
++
++    if (control->EventMask & WSK_EVENT_DISABLE)
++    {
++        EnterCriticalSection(&socket->cs);
++        socket->events &= ~mask;
++        /* data that arrive with the cancellation are kept for WskReceive */
++        if (socket->event_ovr && (mask & (WSK_EVENT_RECEIVE | WSK_EVENT_RECEIVE_FROM | WSK_EVENT_ACCEPT)))
++        {
++            /* it may not have begun yet: started_io() looks at this */
++            EnterCriticalSection(&pending_cs);
++            CONTAINING_RECORD(socket->event_ovr, struct wsk_io, ovr)->cancelled = TRUE;
++            CancelIoEx((HANDLE)socket->s, socket->event_ovr);
++            LeaveCriticalSection(&pending_cs);
++        }
++        LeaveCriticalSection(&socket->cs);
++        return STATUS_SUCCESS;
++    }
++
++    if (!socket->client_dispatch)
++        return STATUS_INVALID_PARAMETER;
++    if (socket->flags == WSK_FLAG_DATAGRAM_SOCKET)
++    {
++        if (((const WSK_CLIENT_DATAGRAM_DISPATCH *)socket->client_dispatch)->WskReceiveFromEvent)
++            valid = WSK_EVENT_RECEIVE_FROM;
++    }
++    else if (socket->flags != WSK_FLAG_BASIC_SOCKET)
++    {
++        if (socket->flags != WSK_FLAG_LISTEN_SOCKET && connection_dispatch(socket))
++        {
++            const WSK_CLIENT_CONNECTION_DISPATCH *dispatch = connection_dispatch(socket);
++
++            if (dispatch->WskReceiveEvent) valid |= WSK_EVENT_RECEIVE;
++            if (dispatch->WskDisconnectEvent) valid |= WSK_EVENT_DISCONNECT;
++            if (dispatch->WskSendBacklogEvent) valid |= WSK_EVENT_SEND_BACKLOG;
++        }
++        if (socket->flags != WSK_FLAG_CONNECTION_SOCKET && listen_dispatch(socket))
++        {
++            /* the others are for the sockets that it accepts */
++            valid |= WSK_EVENT_RECEIVE | WSK_EVENT_DISCONNECT | WSK_EVENT_SEND_BACKLOG;
++            if (listen_dispatch(socket)->WskAcceptEvent) valid |= WSK_EVENT_ACCEPT;
++        }
++    }
++    if (!mask || (mask & ~valid))
++        return STATUS_INVALID_PARAMETER;
++    if ((mask & WSK_EVENT_DISCONNECT) && !((mask | socket->events) & WSK_EVENT_RECEIVE))
++    {
++        FIXME("A disconnect event without the receive event is not supported.\n");
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    EnterCriticalSection(&socket->cs);
++    socket->events |= mask;
++    LeaveCriticalSection(&socket->cs);
++    start_events(socket);
++    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS WINAPI wsk_connext_ex(WSK_SOCKET *socket, SOCKADDR *remote_address, WSK_BUF *buffer,
+-        ULONG flags, IRP *irp)
++/* ---- options and controls ---- */
++
++static NTSTATUS set_option(struct wsk_socket_internal *s, ULONG option, ULONG level, void *input, SIZE_T size)
+ {
+-    FIXME("socket %p, remote_address %p, buffer %p, flags %#lx, irp %p stub.\n",
+-            socket, remote_address, buffer, flags, irp);
++    if (level == SOL_SOCKET && option == SO_WSK_EVENT_CALLBACK)
++        return set_events(s, input, size);
++    if (level == SOL_SOCKET && (option == SO_CONDITIONAL_ACCEPT || option == SO_WSK_SECURITY))
++    {
++        FIXME("Option %#lx is not supported.\n", option);
++        return STATUS_NOT_SUPPORTED;
++    }
++    if (size > INT_MAX || setsockopt(s->s, level, option, input, size))
++        return size > INT_MAX ? STATUS_INVALID_PARAMETER : sock_error_to_ntstatus(WSAGetLastError());
++    if (level == IPPROTO_TCP && option == TCP_NODELAY && size)
++        s->nodelay = !!*(char *)input;
++    return STATUS_SUCCESS;
++}
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++static NTSTATUS get_option(struct wsk_socket_internal *s, ULONG option, ULONG level, void *output, SIZE_T *size)
++{
++    int len = min(*size, INT_MAX);
++
++    *size = 0;
++    if (level == SOL_SOCKET && (option == SO_WSK_EVENT_CALLBACK || option == SO_WSK_SECURITY))
++        return STATUS_NOT_SUPPORTED;
++    if (getsockopt(s->s, level, option, output, &len))
++        return sock_error_to_ntstatus(WSAGetLastError());
++    *size = len;
++    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS WINAPI wsk_send_ex(void)
++/* the address of a datagram socket's peer; none with an empty input */
++static NTSTATUS set_datagram_address(struct wsk_socket_internal *s, const SOCKADDR *address, SIZE_T size, BOOL connected)
+ {
+-    FIXME("stub (no prototype, will crash).\n");
++    SOCKADDR none = { AF_UNSPEC };
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    if (s->flags != WSK_FLAG_DATAGRAM_SOCKET)
++        return STATUS_INVALID_DEVICE_REQUEST;
++    if (!s->bound)
++        return STATUS_INVALID_DEVICE_STATE;
++    if (address && size && (size < sizeof(*address) || !address_length(address) || size < address_length(address)))
++        return STATUS_INVALID_PARAMETER;
++    if (!size)
++        address = NULL;
++    if (connected)
++    {
++        if (connect(s->s, address ? address : &none, address ? address_length(address) : sizeof(none)))
++            return sock_error_to_ntstatus(WSAGetLastError());
++        s->connected = !!address;
++        return STATUS_SUCCESS;
++    }
++    memset(&s->sendto_address, 0, sizeof(s->sendto_address));
++    if (address)
++        memcpy(&s->sendto_address, address, address_length(address));
++    return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS WINAPI wsk_receive_ex(void)
++static NTSTATUS WINAPI wsk_control_socket(WSK_SOCKET *socket, WSK_CONTROL_SOCKET_TYPE request_type,
++        ULONG control_code, ULONG level, SIZE_T input_size, void *input_buffer, SIZE_T output_size,
++        void *output_buffer, SIZE_T *output_size_returned, IRP *irp)
+ {
+-    FIXME("stub (no prototype, will crash).\n");
++    struct wsk_socket_internal *s = wsk_socket_internal_from_wsk_socket(socket);
++    NTSTATUS status = STATUS_SUCCESS;
++    struct wsk_io *io;
++    SIZE_T size = 0;
++    DWORD returned;
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    TRACE("socket %p, request_type %u, control_code %#lx, level %lu, input_size %Iu, input_buffer %p, "
++            "output_size %Iu, output_buffer %p, output_size_returned %p, irp %p.\n",
++            socket, request_type, control_code, level, input_size, input_buffer, output_size,
++            output_buffer, output_size_returned, irp);
++
++    if ((input_size && !input_buffer) || (output_size && !output_buffer) || input_size > ~0u || output_size > ~0u)
++        status = STATUS_INVALID_PARAMETER;
++    else if (request_type == WskSetOption)
++        status = set_option(s, control_code, level, input_buffer, input_size);
++    else if (request_type == WskGetOption)
++    {
++        size = output_size;
++        status = get_option(s, control_code, level, output_buffer, &size);
++    }
++    else if (request_type != WskIoctl)
++        status = STATUS_INVALID_PARAMETER;
++    else switch (control_code)
++    {
++        case SIO_WSK_SET_REMOTE_ADDRESS:
++        case SIO_WSK_SET_SENDTO_ADDRESS:
++            status = set_datagram_address(s, input_buffer, input_size, control_code == SIO_WSK_SET_REMOTE_ADDRESS);
++            break;
++
++        case SIO_WSK_QUERY_IDEAL_SEND_BACKLOG:
++        case SIO_WSK_QUERY_RECEIVE_BACKLOG:
++        {
++            u_long value = 0;
++            int len = sizeof(value);
++
++            if (output_size < sizeof(SIZE_T))
++                status = STATUS_BUFFER_TOO_SMALL;
++            else if (!s->connected)
++                status = STATUS_INVALID_DEVICE_STATE;
++            else if (control_code == SIO_WSK_QUERY_RECEIVE_BACKLOG ? ioctlsocket(s->s, FIONREAD, &value)
++                    : getsockopt(s->s, SOL_SOCKET, SO_SNDBUF, (char *)&value, &len))
++                status = sock_error_to_ntstatus(WSAGetLastError());
++            else
++            {
++                *(SIZE_T *)output_buffer = value;
++                if (control_code == SIO_WSK_QUERY_RECEIVE_BACKLOG)
++                {
++                    EnterCriticalSection(&s->cs);
++                    if (s->held)
++                        *(SIZE_T *)output_buffer += s->held->length;
++                    LeaveCriticalSection(&s->cs);
++                }
++                size = sizeof(SIZE_T);
++            }
++            break;
++        }
++
++        case SIO_WSK_REGISTER_EXTENSION:
++        case SIO_WSK_QUERY_INSPECT_ID:
++            status = STATUS_NOT_SUPPORTED;
++            break;
++
++        case SIO_ADDRESS_LIST_CHANGE:
++        case SIO_ROUTING_INTERFACE_CHANGE:
++            if (!irp)   /* these wait for something to happen */
++                return STATUS_INVALID_PARAMETER;
++            /* fall through */
++        default:
++            if (irp)
++            {
++                if (!(io = allocate_io(s, irp, plain_complete, 0)))
++                {
++                    status = STATUS_INSUFFICIENT_RESOURCES;
++                    break;
++                }
++                if (!start_io(io))
++                {
++                    free_io(io);
++                    status = STATUS_FILE_CLOSED;
++                    break;
++                }
++                started_io(io, irp, !WSAIoctl(s->s, control_code, input_buffer, input_size, output_buffer,
++                        output_size, &returned, &io->ovr, NULL));
++                return STATUS_PENDING;
++            }
++            if (WSAIoctl(s->s, control_code, input_buffer, input_size, output_buffer, output_size, &returned, NULL, NULL))
++                status = sock_error_to_ntstatus(WSAGetLastError());
++            else
++                size = returned;
++            break;
++    }
++
++    if (output_size_returned)
++        *output_size_returned = size;
++    return irp ? finish_irp(irp, status, size) : status;
+ }
+ 
++static const WSK_PROVIDER_BASIC_DISPATCH wsk_provider_basic_dispatch =
++{
++    wsk_control_socket,
++    wsk_close_socket,
++};
++
++static const WSK_PROVIDER_LISTEN_DISPATCH wsk_provider_listen_dispatch =
++{
++    {
++        wsk_control_socket,
++        wsk_close_socket,
++    },
++    wsk_bind,
++    wsk_accept,
++    wsk_inspect_complete,
++    wsk_get_local_address,
++};
++
+ static const WSK_PROVIDER_CONNECTION_DISPATCH wsk_provider_connection_dispatch =
+ {
+     {
+@@ -726,18 +1838,99 @@ static const WSK_PROVIDER_CONNECTION_DISPATCH wsk_provider_connection_dispatch =
+     wsk_receive,
+     wsk_disconnect,
+     wsk_release,
+-    wsk_connext_ex,
+-    wsk_send_ex,
+-    wsk_receive_ex,
++    wsk_connect_ex,
++    wsk_reserved,
++    wsk_reserved,
++};
++
++static const WSK_PROVIDER_DATAGRAM_DISPATCH wsk_provider_datagram_dispatch =
++{
++    {
++        wsk_control_socket,
++        wsk_close_socket,
++    },
++    wsk_bind,
++    wsk_send_to,
++    wsk_receive_from,
++    wsk_release_datagrams,
++    wsk_get_local_address,
++    wsk_send_messages,
++};
++
++static const WSK_PROVIDER_STREAM_DISPATCH wsk_provider_stream_dispatch =
++{
++    {
++        wsk_control_socket,
++        wsk_close_socket,
++    },
++    wsk_bind,
++    wsk_accept,
++    wsk_connect,
++    wsk_listen,
++    wsk_send,
++    wsk_receive,
++    wsk_disconnect,
++    wsk_release,
++    wsk_get_local_address,
++    wsk_get_remote_address,
++    wsk_connect_ex,
++    wsk_reserved,
++    wsk_reserved,
+ };
+ 
++/* ---- the provider ---- */
++
++static NTSTATUS open_socket(WSK_CLIENT *client, ADDRESS_FAMILY address_family, USHORT socket_type, ULONG protocol,
++        ULONG flags, void *socket_context, const void *dispatch, struct wsk_socket_internal **ret)
++{
++    ULONG events = client->static_events;
++    NTSTATUS status;
++    SOCKET s;
++
++    switch (flags)
++    {
++        case WSK_FLAG_BASIC_SOCKET:      events = 0; break;
++        case WSK_FLAG_LISTEN_SOCKET:     events &= ~WSK_EVENT_RECEIVE_FROM; break;
++        case WSK_FLAG_CONNECTION_SOCKET: events &= ~(WSK_EVENT_RECEIVE_FROM | WSK_EVENT_ACCEPT); break;
++        case WSK_FLAG_DATAGRAM_SOCKET:   events &= WSK_EVENT_RECEIVE_FROM; break;
++        case WSK_FLAG_STREAM_SOCKET:     events &= ~WSK_EVENT_RECEIVE_FROM; break;
++        default:
++            WARN("Invalid flags %#lx.\n", flags);
++            return STATUS_INVALID_PARAMETER;
++    }
++
++    if ((s = WSASocketW(address_family, socket_type, protocol, NULL, 0, WSA_FLAG_OVERLAPPED)) == INVALID_SOCKET)
++        return sock_error_to_ntstatus(WSAGetLastError());
++    if (!(*ret = create_socket(s, flags, address_family, socket_type, protocol, socket_context, dispatch)))
++    {
++        closesocket(s);
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    if (events && dispatch)
++    {
++        /* Each event for which the client has a callback */
++        static const ULONG order[] = { WSK_EVENT_RECEIVE, WSK_EVENT_DISCONNECT, WSK_EVENT_SEND_BACKLOG,
++                WSK_EVENT_ACCEPT, WSK_EVENT_RECEIVE_FROM };
++        WSK_EVENT_CALLBACK_CONTROL control = { NULL };
++        unsigned int i;
++
++        for (i = 0; i < ARRAY_SIZE(order); ++i)
++        {
++            if (!(control.EventMask = events & order[i]))
++                continue;
++            if ((status = set_events(*ret, &control, sizeof(control))))
++                WARN("Event %#lx is not enabled, status %#lx.\n", order[i], status);
++        }
++    }
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS WINAPI wsk_socket(WSK_CLIENT *client, ADDRESS_FAMILY address_family, USHORT socket_type,
+         ULONG protocol, ULONG flags, void *socket_context, const void *dispatch, PEPROCESS owning_process,
+         PETHREAD owning_thread, SECURITY_DESCRIPTOR *security_descriptor, IRP *irp)
+ {
+     struct wsk_socket_internal *socket;
+     NTSTATUS status;
+-    SOCKET s;
+ 
+     TRACE("client %p, address_family %#x, socket_type %#x, protocol %#lx, flags %#lx, socket_context %p, dispatch %p, "
+             "owning_process %p, owning_thread %p, security_descriptor %p, irp %p.\n",
+@@ -750,55 +1943,28 @@ static NTSTATUS WINAPI wsk_socket(WSK_CLIENT *client, ADDRESS_FAMILY address_fam
+     if (!client)
+         return STATUS_INVALID_HANDLE;
+ 
+-    irp->IoStatus.Information = 0;
+-
+-    if ((s = WSASocketW(address_family, socket_type, protocol, NULL, 0, WSA_FLAG_OVERLAPPED)) == INVALID_SOCKET)
+-    {
+-        status = sock_error_to_ntstatus(WSAGetLastError());
+-        goto done;
+-    }
+-
+-    if (!(socket = calloc(1, sizeof(*socket))))
++    if ((status = open_socket(client, address_family, socket_type, protocol, flags, socket_context, dispatch, &socket)))
+     {
+-        status = STATUS_NO_MEMORY;
+-        closesocket(s);
+-        goto done;
++        dispatch_irp(irp, status, 0);
++        return status;
+     }
++    dispatch_irp(irp, STATUS_SUCCESS, (ULONG_PTR)&socket->wsk_socket);
++    return STATUS_PENDING;
++}
+ 
+-    socket->s = s;
+-    socket->client_dispatch = dispatch;
+-    socket->client_context = socket_context;
+-    socket->socket_type = socket_type;
+-    socket->flags = flags;
+-    socket->address_family = address_family;
+-    socket->protocol = protocol;
++static void socket_connect_complete(struct wsk_io *io, NTSTATUS status, SIZE_T size)
++{
++    struct wsk_socket_internal *socket = io->socket;
+ 
+-    switch (flags)
++    if (status)
+     {
+-        case WSK_FLAG_LISTEN_SOCKET:
+-            socket->wsk_socket.Dispatch = &wsk_provider_listen_dispatch;
+-            break;
+-
+-        case WSK_FLAG_CONNECTION_SOCKET:
+-            socket->wsk_socket.Dispatch = &wsk_provider_connection_dispatch;
+-            break;
+-
+-        default:
+-            FIXME("Flags %#lx not implemented.\n", flags);
+-            closesocket(s);
+-            free(socket);
+-            status = STATUS_NOT_IMPLEMENTED;
+-            goto done;
++        close_socket(socket, NULL);
++        dispatch_irp(io->irp, status, 0);
++        return;
+     }
+-
+-    socket_init(socket);
+-
+-    irp->IoStatus.Information = (ULONG_PTR)&socket->wsk_socket;
+-    status = STATUS_SUCCESS;
+-
+-done:
+-    dispatch_irp(irp, status);
+-    return status ? status : STATUS_PENDING;
++    connect_done(socket);
++    dispatch_irp(io->irp, STATUS_SUCCESS, (ULONG_PTR)&socket->wsk_socket);
++    start_events(socket);
+ }
+ 
+ static NTSTATUS WINAPI wsk_socket_connect(WSK_CLIENT *client, USHORT socket_type, ULONG protocol,
+@@ -806,13 +1972,75 @@ static NTSTATUS WINAPI wsk_socket_connect(WSK_CLIENT *client, USHORT socket_type
+         const WSK_CLIENT_CONNECTION_DISPATCH *dispatch, PEPROCESS owning_process, PETHREAD owning_thread,
+         SECURITY_DESCRIPTOR *security_descriptor, IRP *irp)
+ {
+-    FIXME("client %p, socket_type %#x, protocol %#lx, local_address %p, remote_address %p, "
++    struct wsk_socket_internal *socket;
++    struct wsk_io *io = NULL;
++    NTSTATUS status;
++
++    TRACE("client %p, socket_type %#x, protocol %#lx, local_address %p, remote_address %p, "
+             "flags %#lx, socket_context %p, dispatch %p, owning_process %p, owning_thread %p, "
+-            "security_descriptor %p, irp %p stub.\n",
++            "security_descriptor %p, irp %p.\n",
+             client, socket_type, protocol, local_address, remote_address, flags, socket_context,
+             dispatch, owning_process, owning_thread, security_descriptor, irp);
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    if (!irp)
++        return STATUS_INVALID_PARAMETER;
++    if (!client)
++        return STATUS_INVALID_HANDLE;
++    if (!local_address || !remote_address || !address_length(local_address) || !address_length(remote_address))
++        return finish_irp(irp, STATUS_INVALID_PARAMETER, 0);
++    if (!have_extension_functions())
++        return finish_irp(irp, STATUS_UNSUCCESSFUL, 0);
++
++    if ((status = open_socket(client, local_address->sa_family, socket_type, protocol, WSK_FLAG_CONNECTION_SOCKET,
++            socket_context, dispatch, &socket)))
++        return finish_irp(irp, status, 0);
++    if (bind(socket->s, local_address, address_length(local_address)))
++        status = sock_error_to_ntstatus(WSAGetLastError());
++    else if (!(io = allocate_io(socket, irp, socket_connect_complete, 0)))
++        status = STATUS_INSUFFICIENT_RESOURCES;
++    if (status)
++    {
++        close_socket(socket, NULL);
++        return finish_irp(irp, status, 0);
++    }
++    socket->bound = TRUE;
++    start_io(io);   /* nobody else has the socket yet to close it */
++    do_connect(io, irp, remote_address);
++    return STATUS_PENDING;
++}
++
++/* the transports there are, or how many bytes they take */
++static NTSTATUS query_transports(WSK_TRANSPORT *transports, SIZE_T size, SIZE_T *returned)
++{
++    WSAPROTOCOL_INFOW *info;
++    DWORD len = 0, i;
++    int count;
++
++    *returned = 0;
++    WSAEnumProtocolsW(NULL, NULL, &len);
++    if (!len || !(info = malloc(len)))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    if ((count = WSAEnumProtocolsW(NULL, info, &len)) == SOCKET_ERROR)
++    {
++        free(info);
++        return sock_error_to_ntstatus(WSAGetLastError());
++    }
++    *returned = count * sizeof(*transports);
++    if (size < *returned || !transports)
++    {
++        free(info);
++        return STATUS_BUFFER_OVERFLOW;
++    }
++    for (i = 0; i < count; ++i)
++    {
++        transports[i].Version = MAKE_WSK_VERSION(1, 0);
++        transports[i].SocketType = info[i].iSocketType;
++        transports[i].Protocol = info[i].iProtocol;
++        transports[i].AddressFamily = info[i].iAddressFamily;
++        transports[i].ProviderId = info[i].ProviderId;
++    }
++    free(info);
++    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS WINAPI wsk_control_client(WSK_CLIENT *client, ULONG control_code, SIZE_T input_size,
+@@ -820,23 +2048,56 @@ static NTSTATUS WINAPI wsk_control_client(WSK_CLIENT *client, ULONG control_code
+         IRP *irp
+ )
+ {
+-    FIXME("client %p, control_code %#lx, input_size %Iu, input_buffer %p, output_size %Iu, "
+-            "output_buffer %p, output_size_returned %p, irp %p, stub.\n",
++    const WSK_EVENT_CALLBACK_CONTROL *control = input_buffer;
++    NTSTATUS status;
++    SIZE_T size = 0;
++
++    TRACE("client %p, control_code %#lx, input_size %Iu, input_buffer %p, output_size %Iu, "
++            "output_buffer %p, output_size_returned %p, irp %p.\n",
+             client, control_code, input_size, input_buffer, output_size, output_buffer,
+             output_size_returned, irp);
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    switch (control_code)
++    {
++        case WSK_SET_STATIC_EVENT_CALLBACKS:
++            if (!control || input_size < sizeof(*control) || (control->EventMask & WSK_EVENT_DISABLE))
++                status = STATUS_INVALID_PARAMETER;
++            else
++            {
++                client->static_events = control->EventMask;
++                status = STATUS_SUCCESS;
++            }
++            break;
++
++        case WSK_TRANSPORT_LIST_QUERY:
++            status = query_transports(output_buffer, output_size, &size);
++            break;
++
++        /* asks not to go through transports of the TDI, and none is here */
++        case WSK_TDI_BEHAVIOR:
++            status = input_buffer && input_size >= sizeof(ULONG) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
++            break;
++
++        default:
++            FIXME("Control code %lu is not supported.\n", control_code);
++            status = STATUS_NOT_SUPPORTED;
++            break;
++    }
++    if (output_size_returned)
++        *output_size_returned = size;
++    return irp ? finish_irp(irp, status, size) : status;
+ }
+ 
+ struct wsk_get_address_info_context
+ {
+-    UNICODE_STRING *node_name;
+-    UNICODE_STRING *service_name;
++    WCHAR *node_name;
++    WCHAR *service_name;
+     ULONG namespace;
+     GUID *provider;
+     ADDRINFOEXW *hints;
+     ADDRINFOEXW **result;
+     IRP *irp;
++    WCHAR names[1];
+ };
+ 
+ static void WINAPI get_address_info_callback(TP_CALLBACK_INSTANCE *instance, void *context_)
+@@ -846,21 +2107,34 @@ static void WINAPI get_address_info_callback(TP_CALLBACK_INSTANCE *instance, voi
+ 
+     TRACE("instance %p, context %p.\n", instance, context);
+ 
+-    ret = GetAddrInfoExW( context->node_name ? context->node_name->Buffer : NULL,
+-            context->service_name ? context->service_name->Buffer : NULL, context->namespace,
++    ret = GetAddrInfoExW(context->node_name, context->service_name, context->namespace,
+             context->provider, context->hints, context->result, NULL, NULL, NULL, NULL);
+ 
+-    context->irp->IoStatus.Information = 0;
+-    dispatch_irp(context->irp, sock_error_to_ntstatus(ret));
++    dispatch_irp(context->irp, sock_error_to_ntstatus(ret), 0);
+     free(context);
+ }
+ 
++/* the name with an end, which a UNICODE_STRING need not have */
++static WCHAR *copy_name(WCHAR **pos, const UNICODE_STRING *name)
++{
++    WCHAR *ret = *pos;
++
++    if (!name)
++        return NULL;
++    memcpy(ret, name->Buffer, name->Length);
++    ret[name->Length / sizeof(WCHAR)] = 0;
++    *pos += name->Length / sizeof(WCHAR) + 1;
++    return ret;
++}
++
+ static NTSTATUS WINAPI wsk_get_address_info(WSK_CLIENT *client, UNICODE_STRING *node_name,
+         UNICODE_STRING *service_name, ULONG name_space, GUID *provider, ADDRINFOEXW *hints,
+         ADDRINFOEXW **result, PEPROCESS owning_process, PETHREAD owning_thread, IRP *irp)
+ {
+     struct wsk_get_address_info_context *context;
+     NTSTATUS status;
++    SIZE_T size;
++    WCHAR *pos;
+ 
+     TRACE("client %p, node_name %p, service_name %p, name_space %#lx, provider %p, hints %p, "
+             "result %p, owning_process %p, owning_thread %p, irp %p.\n",
+@@ -870,16 +2144,19 @@ static NTSTATUS WINAPI wsk_get_address_info(WSK_CLIENT *client, UNICODE_STRING *
+     if (!irp)
+         return STATUS_INVALID_PARAMETER;
+ 
+-    if (!(context = malloc(sizeof(*context))))
++    size = offsetof(struct wsk_get_address_info_context, names[2]) + (node_name ? node_name->Length : 0)
++            + (service_name ? service_name->Length : 0);
++    if (!(context = malloc(max(size, sizeof(*context)))))
+     {
+         ERR("No memory.\n");
+         status = STATUS_NO_MEMORY;
+-        dispatch_irp(irp, status);
++        dispatch_irp(irp, status, 0);
+         return status;
+     }
+ 
+-    context->node_name = node_name;
+-    context->service_name = service_name;
++    pos = context->names;
++    context->node_name = copy_name(&pos, node_name);
++    context->service_name = copy_name(&pos, service_name);
+     context->namespace = name_space;
+     context->provider = provider;
+     context->hints = hints;
+@@ -890,7 +2167,7 @@ static NTSTATUS WINAPI wsk_get_address_info(WSK_CLIENT *client, UNICODE_STRING *
+     {
+         ERR("Could not submit thread pool callback.\n");
+         status = STATUS_UNSUCCESSFUL;
+-        dispatch_irp(irp, status);
++        dispatch_irp(irp, status, 0);
+         free(context);
+         return status;
+     }
+@@ -905,16 +2182,77 @@ static void WINAPI wsk_free_address_info(WSK_CLIENT *client, ADDRINFOEXW *addr_i
+     FreeAddrInfoExW(addr_info);
+ }
+ 
++struct wsk_get_name_info_context
++{
++    SOCKADDR_STORAGE address;
++    UNICODE_STRING *node_name;
++    UNICODE_STRING *service_name;
++    ULONG flags;
++    IRP *irp;
++};
++
++static BOOL return_name(UNICODE_STRING *dst, const WCHAR *src)
++{
++    SIZE_T len = wcslen(src) * sizeof(WCHAR);
++
++    if (!dst)
++        return TRUE;
++    dst->Length = 0;
++    if (len > dst->MaximumLength)
++        return FALSE;
++    memcpy(dst->Buffer, src, len);
++    dst->Length = len;
++    if (len + sizeof(WCHAR) <= dst->MaximumLength)
++        dst->Buffer[len / sizeof(WCHAR)] = 0;
++    return TRUE;
++}
++
++static void WINAPI get_name_info_callback(TP_CALLBACK_INSTANCE *instance, void *context_)
++{
++    struct wsk_get_name_info_context *context = context_;
++    WCHAR node[NI_MAXHOST] = {0}, service[NI_MAXSERV] = {0};
++    NTSTATUS status;
++
++    status = sock_error_to_ntstatus(GetNameInfoW((SOCKADDR *)&context->address,
++            address_length((SOCKADDR *)&context->address), context->node_name ? node : NULL,
++            context->node_name ? ARRAY_SIZE(node) : 0, context->service_name ? service : NULL,
++            context->service_name ? ARRAY_SIZE(service) : 0, context->flags));
++    if (!status && (!return_name(context->node_name, node) || !return_name(context->service_name, service)))
++        status = STATUS_BUFFER_TOO_SMALL;
++    dispatch_irp(context->irp, status, 0);
++    free(context);
++}
++
+ static NTSTATUS WINAPI wsk_get_name_info(WSK_CLIENT *client, SOCKADDR *sock_addr, ULONG sock_addr_length,
+         UNICODE_STRING *node_name, UNICODE_STRING *service_name, ULONG flags, PEPROCESS owning_process,
+         PETHREAD owning_thread, IRP *irp)
+ {
+-    FIXME("client %p, sock_addr %p, sock_addr_length %lu, node_name %p, service_name %p, "
+-            "flags %#lx, owning_process %p, owning_thread %p, irp %p stub.\n",
++    struct wsk_get_name_info_context *context;
++
++    TRACE("client %p, sock_addr %p, sock_addr_length %lu, node_name %p, service_name %p, "
++            "flags %#lx, owning_process %p, owning_thread %p, irp %p.\n",
+             client, sock_addr, sock_addr_length, node_name, service_name, flags,
+             owning_process, owning_thread, irp);
+ 
+-    return STATUS_NOT_IMPLEMENTED;
++    if (!irp)
++        return STATUS_INVALID_PARAMETER;
++    if (!sock_addr || (!node_name && !service_name) || sock_addr_length < sizeof(*sock_addr)
++            || !address_length(sock_addr) || sock_addr_length < address_length(sock_addr))
++        return finish_irp(irp, STATUS_INVALID_PARAMETER, 0);
++    if (!(context = calloc(1, sizeof(*context))))
++        return finish_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
++
++    memcpy(&context->address, sock_addr, address_length(sock_addr));
++    context->node_name = node_name;
++    context->service_name = service_name;
++    context->flags = flags;
++    context->irp = irp;
++    if (!TrySubmitThreadpoolCallback(get_name_info_callback, context, NULL))
++    {
++        free(context);
++        return finish_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
++    }
++    return STATUS_PENDING;
+ }
+ 
+ static const WSK_PROVIDER_DISPATCH wsk_dispatch =
+@@ -931,20 +2269,55 @@ static const WSK_PROVIDER_DISPATCH wsk_dispatch =
+ NTSTATUS WINAPI WskCaptureProviderNPI(WSK_REGISTRATION *wsk_registration, ULONG wait_timeout,
+         WSK_PROVIDER_NPI *wsk_provider_npi)
+ {
+-    WSK_CLIENT *client = wsk_registration->ReservedRegistrationContext;
++    WSK_CLIENT *client;
++    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+ 
+     TRACE("wsk_registration %p, wait_timeout %lu, wsk_provider_npi %p.\n",
+             wsk_registration, wait_timeout, wsk_provider_npi);
+ 
+-    wsk_provider_npi->Client = client;
+-    wsk_provider_npi->Dispatch = &wsk_dispatch;
+-    return STATUS_SUCCESS;
++    EnterCriticalSection(&client_cs);
++    if ((client = wsk_registration->ReservedRegistrationContext) && !client->closing)
++    {
++        const WSK_CLIENT_DISPATCH *dispatch = client->client_npi.Dispatch;
++
++        /* the version of this provider, which an older client would not know */
++        if (dispatch && dispatch->Version && dispatch->Version < wsk_dispatch.Version)
++            status = STATUS_NOINTERFACE;
++        else
++        {
++            ++client->captures;
++            ResetEvent(client->released);
++            wsk_provider_npi->Client = client;
++            wsk_provider_npi->Dispatch = &wsk_dispatch;
++            status = STATUS_SUCCESS;
++        }
++    }
++    LeaveCriticalSection(&client_cs);
++    return status;
+ }
+ 
+ void WINAPI WskReleaseProviderNPI(WSK_REGISTRATION *wsk_registration)
+ {
++    WSK_CLIENT *client;
++
+     TRACE("wsk_registration %p.\n", wsk_registration);
+ 
++    EnterCriticalSection(&client_cs);
++    if ((client = wsk_registration->ReservedRegistrationContext) && client->captures && !--client->captures)
++        SetEvent(client->released);
++    LeaveCriticalSection(&client_cs);
++}
++
++NTSTATUS WINAPI WskQueryProviderCharacteristics(WSK_REGISTRATION *wsk_registration,
++        WSK_PROVIDER_CHARACTERISTICS *wsk_provider_characteristics)
++{
++    TRACE("wsk_registration %p, wsk_provider_characteristics %p.\n", wsk_registration, wsk_provider_characteristics);
++
++    if (!wsk_registration->ReservedRegistrationContext)
++        return STATUS_DEVICE_NOT_READY;
++    wsk_provider_characteristics->HighestVersion = wsk_dispatch.Version;
++    wsk_provider_characteristics->LowestVersion = wsk_dispatch.Version;
++    return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS WINAPI WskRegister(WSK_CLIENT_NPI *wsk_client_npi, WSK_REGISTRATION *wsk_registration)
+@@ -956,27 +2329,46 @@ NTSTATUS WINAPI WskRegister(WSK_CLIENT_NPI *wsk_client_npi, WSK_REGISTRATION *ws
+ 
+     TRACE("wsk_client_npi %p, wsk_registration %p.\n", wsk_client_npi, wsk_registration);
+ 
+-    if (!(client = malloc(sizeof(*client))))
++    if (!(client = calloc(1, sizeof(*client))))
+     {
+         ERR("No memory.\n");
+         return STATUS_NO_MEMORY;
+     }
+ 
+     client->registration = wsk_registration;
+-    client->client_npi = wsk_client_npi;
+-    wsk_registration->ReservedRegistrationContext = client;
+-
+-    if (WSAStartup(version, &data))
++    client->client_npi = *wsk_client_npi;
++    if (!(client->released = CreateEventW(NULL, TRUE, TRUE, NULL)) || WSAStartup(version, &data))
++    {
++        if (client->released)
++            CloseHandle(client->released);
++        free(client);
+         return STATUS_INTERNAL_ERROR;
+-
++    }
++    wsk_registration->ReservedRegistrationContext = client;
+     return STATUS_SUCCESS;
+ }
+ 
++/* waits, as documented, until the client has released what it captured */
+ void WINAPI WskDeregister(WSK_REGISTRATION *wsk_registration)
+ {
++    WSK_CLIENT *client;
++
+     TRACE("wsk_registration %p.\n", wsk_registration);
+ 
+-    free(wsk_registration->ReservedRegistrationContext);
++    EnterCriticalSection(&client_cs);
++    if ((client = wsk_registration->ReservedRegistrationContext))
++        client->closing = TRUE;
++    LeaveCriticalSection(&client_cs);
++    if (!client)
++        return;
++    WaitForSingleObject(client->released, INFINITE);
++
++    EnterCriticalSection(&client_cs);   /* waits for the one who released it last */
++    wsk_registration->ReservedRegistrationContext = NULL;
++    LeaveCriticalSection(&client_cs);
++    CloseHandle(client->released);
++    free(client);
++    WSACleanup();
+ }
+ 
+ static void WINAPI driver_unload(DRIVER_OBJECT *driver)
+diff --git a/dlls/netio.sys/netio.sys.spec b/dlls/netio.sys/netio.sys.spec
+index facd8ab..0c79641 100644
+--- a/dlls/netio.sys/netio.sys.spec
++++ b/dlls/netio.sys/netio.sys.spec
+@@ -1,25 +1,25 @@
+-@ stub CancelMibChangeNotify2
+-@ stub ConvertInterfaceAliasToLuid
+-@ stub ConvertInterfaceGuidToLuid
+-@ stub ConvertInterfaceIndexToLuid
+-@ stub ConvertInterfaceLuidToAlias
+-@ stub ConvertInterfaceLuidToGuid
+-@ stub ConvertInterfaceLuidToIndex
+-@ stub ConvertInterfaceLuidToNameA
+-@ stub ConvertInterfaceLuidToNameW
+-@ stub ConvertInterfaceNameToLuidA
+-@ stub ConvertInterfaceNameToLuidW
++@ stdcall CancelMibChangeNotify2(ptr) netio_CancelMibChangeNotify2
++@ stdcall ConvertInterfaceAliasToLuid(ptr ptr) netio_ConvertInterfaceAliasToLuid
++@ stdcall ConvertInterfaceGuidToLuid(ptr ptr) netio_ConvertInterfaceGuidToLuid
++@ stdcall ConvertInterfaceIndexToLuid(long ptr) netio_ConvertInterfaceIndexToLuid
++@ stdcall ConvertInterfaceLuidToAlias(ptr ptr long) netio_ConvertInterfaceLuidToAlias
++@ stdcall ConvertInterfaceLuidToGuid(ptr ptr) netio_ConvertInterfaceLuidToGuid
++@ stdcall ConvertInterfaceLuidToIndex(ptr ptr) netio_ConvertInterfaceLuidToIndex
++@ stdcall ConvertInterfaceLuidToNameA(ptr ptr long) netio_ConvertInterfaceLuidToNameA
++@ stdcall ConvertInterfaceLuidToNameW(ptr ptr long) netio_ConvertInterfaceLuidToNameW
++@ stdcall ConvertInterfaceNameToLuidA(ptr ptr) netio_ConvertInterfaceNameToLuidA
++@ stdcall ConvertInterfaceNameToLuidW(ptr ptr) netio_ConvertInterfaceNameToLuidW
+ @ stub ConvertInterfacePhysicalAddressToLuid
+ @ stub ConvertStringToInterfacePhysicalAddress
+-@ stub CreateAnycastIpAddressEntry
+-@ stub CreateIpForwardEntry2
+-@ stub CreateIpNetEntry2
+-@ stub CreateSortedAddressPairs
+-@ stub CreateUnicastIpAddressEntry
+-@ stub DeleteAnycastIpAddressEntry
+-@ stub DeleteIpForwardEntry2
+-@ stub DeleteIpNetEntry2
+-@ stub DeleteUnicastIpAddressEntry
++@ stdcall CreateAnycastIpAddressEntry(ptr) netio_CreateAnycastIpAddressEntry
++@ stdcall CreateIpForwardEntry2(ptr) netio_CreateIpForwardEntry2
++@ stdcall CreateIpNetEntry2(ptr) netio_CreateIpNetEntry2
++@ stdcall CreateSortedAddressPairs(ptr long ptr long long ptr ptr) netio_CreateSortedAddressPairs
++@ stdcall CreateUnicastIpAddressEntry(ptr) netio_CreateUnicastIpAddressEntry
++@ stdcall DeleteAnycastIpAddressEntry(ptr) netio_DeleteAnycastIpAddressEntry
++@ stdcall DeleteIpForwardEntry2(ptr) netio_DeleteIpForwardEntry2
++@ stdcall DeleteIpNetEntry2(ptr) netio_DeleteIpNetEntry2
++@ stdcall DeleteUnicastIpAddressEntry(ptr) netio_DeleteUnicastIpAddressEntry
+ @ stub DllInitialize
+ @ stub DllUnload
+ @ stub FeAcquireClassifyHandle
+@@ -30,9 +30,9 @@
+ @ stub FePendClassify
+ @ stub FeReleaseCalloutContextList
+ @ stub FeReleaseClassifyHandle
+-@ stub FlushIpNetTable2
+-@ stub FlushIpPathTable
+-@ stub FreeMibTable
++@ stdcall FlushIpNetTable2(long long) netio_FlushIpNetTable2
++@ stdcall FlushIpPathTable(long) netio_FlushIpPathTable
++@ stdcall FreeMibTable(ptr) netio_FreeMibTable
+ @ stub FsbAllocate
+ @ stub FsbAllocateAtDpcLevel
+ @ stub FsbCreatePool
+@@ -44,29 +44,29 @@
+ @ stub FwppStreamDeleteDpcQueue
+ @ stub FwppStreamInject
+ @ stub FwppTruncateStreamDataAfterOffset
+-@ stub GetAnycastIpAddressEntry
+-@ stub GetAnycastIpAddressTable
+-@ stub GetBestInterface
+-@ stub GetBestInterfaceEx
+-@ stub GetBestRoute2
+-@ stub GetIfEntry2
+-@ stub GetIfStackTable
+-@ stub GetIfTable2
+-@ stub GetIfTable2Ex
+-@ stub GetInvertedIfStackTable
+-@ stub GetIpForwardEntry2
+-@ stub GetIpForwardTable2
+-@ stub GetIpInterfaceEntry
+-@ stub GetIpInterfaceTable
+-@ stub GetIpNetEntry2
+-@ stub GetIpNetTable2
+-@ stub GetIpPathEntry
+-@ stub GetIpPathTable
+-@ stub GetMulticastIpAddressEntry
+-@ stub GetMulticastIpAddressTable
+-@ stub GetTeredoPort
+-@ stub GetUnicastIpAddressEntry
+-@ stub GetUnicastIpAddressTable
++@ stdcall GetAnycastIpAddressEntry(ptr) netio_GetAnycastIpAddressEntry
++@ stdcall GetAnycastIpAddressTable(long ptr) netio_GetAnycastIpAddressTable
++@ stdcall GetBestInterface(long ptr) netio_GetBestInterface
++@ stdcall GetBestInterfaceEx(ptr ptr) netio_GetBestInterfaceEx
++@ stdcall GetBestRoute2(ptr long ptr ptr long ptr ptr) netio_GetBestRoute2
++@ stdcall GetIfEntry2(ptr) netio_GetIfEntry2
++@ stdcall GetIfStackTable(ptr) netio_GetIfStackTable
++@ stdcall GetIfTable2(ptr) netio_GetIfTable2
++@ stdcall GetIfTable2Ex(long ptr) netio_GetIfTable2Ex
++@ stdcall GetInvertedIfStackTable(ptr) netio_GetInvertedIfStackTable
++@ stdcall GetIpForwardEntry2(ptr) netio_GetIpForwardEntry2
++@ stdcall GetIpForwardTable2(long ptr) netio_GetIpForwardTable2
++@ stdcall GetIpInterfaceEntry(ptr) netio_GetIpInterfaceEntry
++@ stdcall GetIpInterfaceTable(long ptr) netio_GetIpInterfaceTable
++@ stdcall GetIpNetEntry2(ptr) netio_GetIpNetEntry2
++@ stdcall GetIpNetTable2(long ptr) netio_GetIpNetTable2
++@ stdcall GetIpPathEntry(ptr) netio_GetIpPathEntry
++@ stdcall GetIpPathTable(long ptr) netio_GetIpPathTable
++@ stdcall GetMulticastIpAddressEntry(ptr) netio_GetMulticastIpAddressEntry
++@ stdcall GetMulticastIpAddressTable(long ptr) netio_GetMulticastIpAddressTable
++@ stdcall GetTeredoPort(ptr) netio_GetTeredoPort
++@ stdcall GetUnicastIpAddressEntry(ptr) netio_GetUnicastIpAddressEntry
++@ stdcall GetUnicastIpAddressTable(long ptr) netio_GetUnicastIpAddressTable
+ @ stub HfAllocateHandle32
+ @ stub HfCreateFactory
+ @ stub HfDestroyFactory
+@@ -74,11 +74,11 @@
+ @ stub HfGetPointerFromHandle32
+ @ stub HfResumeHandle32
+ @ stub HfSuspendHandle32
+-@ stub if_indextoname
+-@ stub if_nametoindex
+-@ stub InitializeIpForwardEntry
+-@ stub InitializeIpInterfaceEntry
+-@ stub InitializeUnicastIpAddressEntry
++@ stdcall if_indextoname(long ptr) netio_if_indextoname
++@ stdcall if_nametoindex(ptr) netio_if_nametoindex
++@ stdcall InitializeIpForwardEntry(ptr) netio_InitializeIpForwardEntry
++@ stdcall InitializeIpInterfaceEntry(ptr) netio_InitializeIpInterfaceEntry
++@ stdcall InitializeUnicastIpAddressEntry(ptr) netio_InitializeUnicastIpAddressEntry
+ @ stub InternalCleanupPersistentStore
+ @ stub InternalCreateAnycastIpAddressEntry
+ @ stub InternalCreateIpForwardEntry2
+@@ -236,20 +236,20 @@
+ @ stub NetioUpdateNetBufferListContext
+ @ stub NetioValidateNetBuffer
+ @ stub NetioValidateNetBufferList
+-@ stub NmrClientAttachProvider
+-@ stub NmrClientDetachProviderComplete
+-@ stub NmrDeregisterClient
+-@ stub NmrDeregisterProvider
+-@ stub NmrProviderDetachClientComplete
+-@ stub NmrRegisterClient
+-@ stub NmrRegisterProvider
+-@ stub NmrWaitForClientDeregisterComplete
+-@ stub NmrWaitForProviderDeregisterComplete
+-@ stub NotifyIpInterfaceChange
+-@ stub NotifyRouteChange2
+-@ stub NotifyStableUnicastIpAddressTable
+-@ stub NotifyTeredoPortChange
+-@ stub NotifyUnicastIpAddressChange
++@ stdcall NmrClientAttachProvider() exevery_ntoskrnl.NmrClientAttachProvider
++@ stdcall NmrClientDetachProviderComplete() exevery_ntoskrnl.NmrClientDetachProviderComplete
++@ stdcall NmrDeregisterClient() exevery_ntoskrnl.NmrDeregisterClient
++@ stdcall NmrDeregisterProvider() exevery_ntoskrnl.NmrDeregisterProvider
++@ stdcall NmrProviderDetachClientComplete() exevery_ntoskrnl.NmrProviderDetachClientComplete
++@ stdcall NmrRegisterClient() exevery_ntoskrnl.NmrRegisterClient
++@ stdcall NmrRegisterProvider() exevery_ntoskrnl.NmrRegisterProvider
++@ stdcall NmrWaitForClientDeregisterComplete() exevery_ntoskrnl.NmrWaitForClientDeregisterComplete
++@ stdcall NmrWaitForProviderDeregisterComplete() exevery_ntoskrnl.NmrWaitForProviderDeregisterComplete
++@ stdcall NotifyIpInterfaceChange(long ptr ptr long ptr) netio_NotifyIpInterfaceChange
++@ stdcall NotifyRouteChange2(long ptr ptr long ptr) netio_NotifyRouteChange2
++@ stdcall NotifyStableUnicastIpAddressTable(long ptr ptr ptr ptr) netio_NotifyStableUnicastIpAddressTable
++@ stdcall NotifyTeredoPortChange(ptr ptr long ptr) netio_NotifyTeredoPortChange
++@ stdcall NotifyUnicastIpAddressChange(long ptr ptr long ptr) netio_NotifyUnicastIpAddressChange
+ @ stub NsiAllocateAndGetTable
+ @ stub NsiClearPersistentSetting
+ @ stub NsiDeregisterChangeNotification
+@@ -290,7 +290,7 @@
+ @ stub PtGetNumNodes
+ @ stub PtInsertEntry
+ @ stub PtSetData
+-@ stub ResolveIpNetEntry2
++@ stdcall ResolveIpNetEntry2(ptr ptr) netio_ResolveIpNetEntry2
+ @ stub RtlAllocateDummyMdlChain
+ @ stub RtlCleanupTimerWheel
+ @ stub RtlCleanupTimerWheelEntry
+@@ -321,10 +321,10 @@
+ @ stub RtlReturnTimerWheelEntry
+ @ stub RtlSuspendTimerWheel
+ @ stub RtlUpdateCurrentTimerWheelTick
+-@ stub SetIpForwardEntry2
+-@ stub SetIpInterfaceEntry
+-@ stub SetIpNetEntry2
+-@ stub SetUnicastIpAddressEntry
++@ stdcall SetIpForwardEntry2(ptr) netio_SetIpForwardEntry2
++@ stdcall SetIpInterfaceEntry(ptr) netio_SetIpInterfaceEntry
++@ stdcall SetIpNetEntry2(ptr) netio_SetIpNetEntry2
++@ stdcall SetUnicastIpAddressEntry(ptr) netio_SetUnicastIpAddressEntry
+ @ stub SetWfpDeviceObject
+ @ stub TlDefaultEventAbort
+ @ stub TlDefaultEventConnect
+@@ -386,6 +386,6 @@
+ @ stub WfpUninitializeLeastRecentlyUsedList
+ @ stdcall WskCaptureProviderNPI(ptr long ptr)
+ @ stdcall WskDeregister(ptr)
+-@ stub WskQueryProviderCharacteristics
++@ stdcall WskQueryProviderCharacteristics(ptr ptr)
+ @ stdcall WskRegister(ptr ptr)
+ @ stdcall WskReleaseProviderNPI(ptr)
+diff --git a/include/ddk/wsk.h b/include/ddk/wsk.h
+index 3e0debb..6c080c4 100644
+--- a/include/ddk/wsk.h
++++ b/include/ddk/wsk.h
+@@ -45,6 +45,66 @@ typedef struct _WSK_SOCKET
+ #define WSK_FLAG_DATAGRAM_SOCKET   0x00000004
+ #define WSK_FLAG_STREAM_SOCKET     0x00000008
+ 
++/* WskReceive, WskReceiveFrom */
++#define WSK_FLAG_WAITALL           0x00000002
++#define WSK_FLAG_DRAIN             0x00000004
++/* WskSend, WskDisconnect */
++#define WSK_FLAG_ABORTIVE          0x00000001
++#define WSK_FLAG_NODELAY           0x00000002
++/* event callbacks */
++#define WSK_FLAG_RELEASE_ASAP      0x00000002
++#define WSK_FLAG_ENTIRE_MESSAGE    0x00000004
++#define WSK_FLAG_AT_DISPATCH_LEVEL 0x00000008
++
++#define WSK_EVENT_SEND_BACKLOG     0x00000010
++#define WSK_EVENT_RECEIVE          0x00000040
++#define WSK_EVENT_DISCONNECT       0x00000080
++#define WSK_EVENT_RECEIVE_FROM     0x00000100
++#define WSK_EVENT_ACCEPT           0x00000200
++#define WSK_EVENT_DISABLE          0x80000000
++
++/* WskControlClient */
++#define WSK_TDI_DEVICENAME_MAPPING     1
++#define WSK_TRANSPORT_LIST_QUERY       2
++#define WSK_TRANSPORT_LIST_CHANGE      3
++#define WSK_CACHE_SD                   4
++#define WSK_RELEASE_SD                 5
++#define WSK_TDI_BEHAVIOR               6
++#define WSK_SET_STATIC_EVENT_CALLBACKS 7
++
++#define WSK_SO_BASE                0x4000
++#define SO_WSK_SECURITY            (WSK_SO_BASE + 1)
++#define SO_WSK_EVENT_CALLBACK      (WSK_SO_BASE + 2)
++
++#define IOC_WSK                    0x0f000000
++#define SIO_WSK_SET_REMOTE_ADDRESS       (0x80000000 | IOC_WSK | 1)
++#define SIO_WSK_REGISTER_EXTENSION       (0xc0000000 | IOC_WSK | 2)
++#define SIO_WSK_QUERY_IDEAL_SEND_BACKLOG (0x40000000 | IOC_WSK | 3)
++#define SIO_WSK_QUERY_RECEIVE_BACKLOG    (0x40000000 | IOC_WSK | 4)
++#define SIO_WSK_QUERY_INSPECT_ID         (0x40000000 | IOC_WSK | 5)
++#define SIO_WSK_SET_SENDTO_ADDRESS       (0x80000000 | IOC_WSK | 6)
++
++typedef struct _WSK_EVENT_CALLBACK_CONTROL
++{
++    const GUID *NpiId;
++    ULONG EventMask;
++} WSK_EVENT_CALLBACK_CONTROL, *PWSK_EVENT_CALLBACK_CONTROL;
++
++typedef struct _WSK_TRANSPORT
++{
++    USHORT Version;
++    USHORT SocketType;
++    ULONG Protocol;
++    ADDRESS_FAMILY AddressFamily;
++    GUID ProviderId;
++} WSK_TRANSPORT, *PWSK_TRANSPORT;
++
++typedef struct _WSK_PROVIDER_CHARACTERISTICS
++{
++    USHORT HighestVersion;
++    USHORT LowestVersion;
++} WSK_PROVIDER_CHARACTERISTICS, *PWSK_PROVIDER_CHARACTERISTICS;
++
+ typedef enum _WSK_CONTROL_SOCKET_TYPE
+ {
+      WskSetOption,
+@@ -150,6 +210,20 @@ typedef struct _WSK_CLIENT_LISTEN_DISPATCH
+   PFN_WSK_ABORT_EVENT WskAbortEvent;
+ } WSK_CLIENT_LISTEN_DISPATCH, *PWSK_CLIENT_LISTEN_DISPATCH;
+ 
++typedef NTSTATUS (WINAPI *PFN_WSK_RECEIVE_FROM_EVENT)(void *socket_context, ULONG flags,
++        WSK_DATAGRAM_INDICATION *indication);
++
++typedef struct _WSK_CLIENT_DATAGRAM_DISPATCH
++{
++    PFN_WSK_RECEIVE_FROM_EVENT WskReceiveFromEvent;
++} WSK_CLIENT_DATAGRAM_DISPATCH, *PWSK_CLIENT_DATAGRAM_DISPATCH;
++
++typedef struct _WSK_CLIENT_STREAM_DISPATCH
++{
++    const WSK_CLIENT_LISTEN_DISPATCH *Listen;
++    const WSK_CLIENT_CONNECTION_DISPATCH *Connect;
++} WSK_CLIENT_STREAM_DISPATCH, *PWSK_CLIENT_STREAM_DISPATCH;
++
+ typedef struct _WSK_CLIENT_DISPATCH
+ {
+     USHORT Version;
+@@ -274,6 +348,8 @@ NTSTATUS WINAPI WskRegister(WSK_CLIENT_NPI *wsk_client_npi, WSK_REGISTRATION *ws
+ void WINAPI WskDeregister(WSK_REGISTRATION *wsk_registration);
+ NTSTATUS WINAPI WskCaptureProviderNPI(WSK_REGISTRATION *wsk_registration, ULONG wait_timeout,
+         WSK_PROVIDER_NPI *wsk_provider_npi);
++NTSTATUS WINAPI WskQueryProviderCharacteristics(WSK_REGISTRATION *wsk_registration,
++        WSK_PROVIDER_CHARACTERISTICS *wsk_provider_characteristics);
+ void WINAPI WskReleaseProviderNPI(WSK_REGISTRATION *wsk_registration);
+ 
+ #ifdef __cplusplus
+diff --git a/dlls/netio.sys/iphelper.c b/dlls/netio.sys/iphelper.c
+new file mode 100644
+index 0000000..f711b12
+--- /dev/null
++++ b/dlls/netio.sys/iphelper.c
+@@ -0,0 +1,458 @@
++/*
++ * IP helper functions for drivers
++ *
++ * Copyright 2026 Exevery
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* These have the names and parameters of iphlpapi's functions and answer from
++ * them, but return an NTSTATUS. The network's settings are the host's: they
++ * can be read, and changes are refused. */
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winsock2.h"
++#include "ws2ipdef.h"
++#include "iphlpapi.h"
++#include "netioapi.h"
++#include "ddk/wdm.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netio);
++
++/* exported by iphlpapi, but not in the headers */
++DWORD WINAPI CreateSortedAddressPairs( const SOCKADDR_IN6 *src_list, DWORD src_count, const SOCKADDR_IN6 *dst_list,
++                                       DWORD dst_count, DWORD options, SOCKADDR_IN6_PAIR **pair_list, DWORD *pair_count );
++DWORD WINAPI NotifyIpInterfaceChange( ADDRESS_FAMILY family, PIPINTERFACE_CHANGE_CALLBACK callback, void *context,
++                                      BOOLEAN initial, HANDLE *handle );
++DWORD WINAPI NotifyRouteChange2( ADDRESS_FAMILY family, PIPFORWARD_CHANGE_CALLBACK callback, void *context,
++                                 BOOLEAN initial, HANDLE *handle );
++DWORD WINAPI NotifyUnicastIpAddressChange( ADDRESS_FAMILY family, PUNICAST_IPADDRESS_CHANGE_CALLBACK callback,
++                                           void *context, BOOLEAN initial, HANDLE *handle );
++DWORD WINAPI CancelMibChangeNotify2( HANDLE handle );
++
++static NTSTATUS status_from_error( DWORD err )
++{
++    switch (err)
++    {
++    case NO_ERROR:                  return STATUS_SUCCESS;
++    case ERROR_INVALID_PARAMETER:   return STATUS_INVALID_PARAMETER;
++    case ERROR_NOT_FOUND:
++    case ERROR_FILE_NOT_FOUND:      return STATUS_NOT_FOUND;
++    case ERROR_NOT_ENOUGH_MEMORY:   return STATUS_INSUFFICIENT_RESOURCES;
++    case ERROR_NOT_SUPPORTED:
++    case ERROR_CALL_NOT_IMPLEMENTED: return STATUS_NOT_SUPPORTED;
++    case ERROR_ACCESS_DENIED:       return STATUS_ACCESS_DENIED;
++    case ERROR_INVALID_NAME:        return STATUS_OBJECT_NAME_INVALID;
++    case ERROR_BUFFER_OVERFLOW:
++    case ERROR_INSUFFICIENT_BUFFER: return STATUS_BUFFER_TOO_SMALL;
++    case ERROR_NETWORK_UNREACHABLE:
++    case WSAENETUNREACH:            return STATUS_NETWORK_UNREACHABLE;
++    default:
++        WARN( "error %lu\n", err );
++        return STATUS_UNSUCCESSFUL;
++    }
++}
++
++static BOOL same_address( const SOCKADDR_INET *a, const SOCKADDR_INET *b )
++{
++    if (a->si_family != b->si_family) return FALSE;
++    if (a->si_family == AF_INET) return a->Ipv4.sin_addr.s_addr == b->Ipv4.sin_addr.s_addr;
++    if (a->si_family == AF_INET6) return !memcmp( &a->Ipv6.sin6_addr, &b->Ipv6.sin6_addr, sizeof(a->Ipv6.sin6_addr) );
++    return FALSE;
++}
++
++/* a row names its interface by the LUID or, if that is 0, by the index */
++static BOOL same_interface( const NET_LUID *luid, NET_IFINDEX index, const NET_LUID *row_luid, NET_IFINDEX row_index )
++{
++    return luid->Value ? luid->Value == row_luid->Value : index == row_index;
++}
++
++static BOOL valid_family( ADDRESS_FAMILY family )
++{
++    return family == AF_INET || family == AF_INET6;
++}
++
++/* ---- names and numbers of interfaces ---- */
++
++NTSTATUS WINAPI netio_ConvertInterfaceAliasToLuid( const WCHAR *alias, NET_LUID *luid )
++{
++    return status_from_error( ConvertInterfaceAliasToLuid( alias, luid ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceGuidToLuid( const GUID *guid, NET_LUID *luid )
++{
++    return status_from_error( ConvertInterfaceGuidToLuid( guid, luid ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceIndexToLuid( NET_IFINDEX index, NET_LUID *luid )
++{
++    return status_from_error( ConvertInterfaceIndexToLuid( index, luid ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceLuidToAlias( const NET_LUID *luid, WCHAR *alias, SIZE_T len )
++{
++    return status_from_error( ConvertInterfaceLuidToAlias( luid, alias, len ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceLuidToGuid( const NET_LUID *luid, GUID *guid )
++{
++    return status_from_error( ConvertInterfaceLuidToGuid( luid, guid ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceLuidToIndex( const NET_LUID *luid, NET_IFINDEX *index )
++{
++    return status_from_error( ConvertInterfaceLuidToIndex( luid, index ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceLuidToNameA( const NET_LUID *luid, char *name, SIZE_T len )
++{
++    return status_from_error( ConvertInterfaceLuidToNameA( luid, name, len ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceLuidToNameW( const NET_LUID *luid, WCHAR *name, SIZE_T len )
++{
++    return status_from_error( ConvertInterfaceLuidToNameW( luid, name, len ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceNameToLuidA( const char *name, NET_LUID *luid )
++{
++    return status_from_error( ConvertInterfaceNameToLuidA( name, luid ) );
++}
++
++NTSTATUS WINAPI netio_ConvertInterfaceNameToLuidW( const WCHAR *name, NET_LUID *luid )
++{
++    return status_from_error( ConvertInterfaceNameToLuidW( name, luid ) );
++}
++
++char * WINAPI netio_if_indextoname( NET_IFINDEX index, char *name )
++{
++    return if_indextoname( index, name );
++}
++
++NET_IFINDEX WINAPI netio_if_nametoindex( const char *name )
++{
++    return if_nametoindex( name );
++}
++
++/* ---- tables and entries ---- */
++
++void WINAPI netio_FreeMibTable( void *table )
++{
++    FreeMibTable( table );
++}
++
++NTSTATUS WINAPI netio_GetIfEntry2( MIB_IF_ROW2 *row )
++{
++    return status_from_error( GetIfEntry2( row ) );
++}
++
++NTSTATUS WINAPI netio_GetIfTable2( MIB_IF_TABLE2 **table )
++{
++    return status_from_error( GetIfTable2( table ) );
++}
++
++NTSTATUS WINAPI netio_GetIfTable2Ex( MIB_IF_TABLE_LEVEL level, MIB_IF_TABLE2 **table )
++{
++    return status_from_error( GetIfTable2Ex( level, table ) );
++}
++
++NTSTATUS WINAPI netio_GetIpInterfaceEntry( MIB_IPINTERFACE_ROW *row )
++{
++    return status_from_error( GetIpInterfaceEntry( row ) );
++}
++
++NTSTATUS WINAPI netio_GetIpInterfaceTable( ADDRESS_FAMILY family, MIB_IPINTERFACE_TABLE **table )
++{
++    return status_from_error( GetIpInterfaceTable( family, table ) );
++}
++
++NTSTATUS WINAPI netio_GetUnicastIpAddressEntry( MIB_UNICASTIPADDRESS_ROW *row )
++{
++    return status_from_error( GetUnicastIpAddressEntry( row ) );
++}
++
++NTSTATUS WINAPI netio_GetUnicastIpAddressTable( ADDRESS_FAMILY family, MIB_UNICASTIPADDRESS_TABLE **table )
++{
++    return status_from_error( GetUnicastIpAddressTable( family, table ) );
++}
++
++/* iphlpapi knows of no anycast addresses; that has a status of its own here */
++NTSTATUS WINAPI netio_GetAnycastIpAddressTable( ADDRESS_FAMILY family, MIB_ANYCASTIPADDRESS_TABLE **table )
++{
++    if (!table || (family != AF_UNSPEC && !valid_family( family ))) return STATUS_INVALID_PARAMETER;
++    *table = NULL;
++    return STATUS_NOT_FOUND;
++}
++
++NTSTATUS WINAPI netio_GetAnycastIpAddressEntry( MIB_ANYCASTIPADDRESS_ROW *row )
++{
++    if (!row || !valid_family( row->Address.si_family )) return STATUS_INVALID_PARAMETER;
++    return STATUS_NOT_FOUND;
++}
++
++NTSTATUS WINAPI netio_GetIpForwardTable2( ADDRESS_FAMILY family, MIB_IPFORWARD_TABLE2 **table )
++{
++    return status_from_error( GetIpForwardTable2( family, table ) );
++}
++
++NTSTATUS WINAPI netio_GetIpForwardEntry2( MIB_IPFORWARD_ROW2 *row )
++{
++    MIB_IPFORWARD_TABLE2 *table;
++    NTSTATUS status;
++    ULONG i;
++
++    if (!row || !valid_family( row->DestinationPrefix.Prefix.si_family )) return STATUS_INVALID_PARAMETER;
++    if (!row->InterfaceLuid.Value && !row->InterfaceIndex) return STATUS_INVALID_PARAMETER;
++    if ((status = status_from_error( GetIpForwardTable2( row->DestinationPrefix.Prefix.si_family, &table ) ))) return status;
++    status = STATUS_NOT_FOUND;
++    for (i = 0; i < table->NumEntries; i++)
++    {
++        const MIB_IPFORWARD_ROW2 *entry = &table->Table[i];
++
++        if (!same_interface( &row->InterfaceLuid, row->InterfaceIndex, &entry->InterfaceLuid, entry->InterfaceIndex ) ||
++            row->DestinationPrefix.PrefixLength != entry->DestinationPrefix.PrefixLength ||
++            !same_address( &row->DestinationPrefix.Prefix, &entry->DestinationPrefix.Prefix ) ||
++            !same_address( &row->NextHop, &entry->NextHop )) continue;
++        *row = *entry;
++        status = STATUS_SUCCESS;
++        break;
++    }
++    FreeMibTable( table );
++    return status;
++}
++
++NTSTATUS WINAPI netio_GetIpNetTable2( ADDRESS_FAMILY family, MIB_IPNET_TABLE2 **table )
++{
++    return status_from_error( GetIpNetTable2( family, table ) );
++}
++
++NTSTATUS WINAPI netio_GetIpNetEntry2( MIB_IPNET_ROW2 *row )
++{
++    MIB_IPNET_TABLE2 *table;
++    NTSTATUS status;
++    ULONG i;
++
++    if (!row || !valid_family( row->Address.si_family )) return STATUS_INVALID_PARAMETER;
++    if (!row->InterfaceLuid.Value && !row->InterfaceIndex) return STATUS_INVALID_PARAMETER;
++    if ((status = status_from_error( GetIpNetTable2( row->Address.si_family, &table ) ))) return status;
++    status = STATUS_NOT_FOUND;
++    for (i = 0; i < table->NumEntries; i++)
++    {
++        const MIB_IPNET_ROW2 *entry = &table->Table[i];
++
++        if (!same_interface( &row->InterfaceLuid, row->InterfaceIndex, &entry->InterfaceLuid, entry->InterfaceIndex ) ||
++            !same_address( &row->Address, &entry->Address )) continue;
++        *row = *entry;
++        status = STATUS_SUCCESS;
++        break;
++    }
++    FreeMibTable( table );
++    return status;
++}
++
++/* ---- the way to an address ---- */
++
++NTSTATUS WINAPI netio_GetBestInterface( IPAddr address, DWORD *index )
++{
++    return status_from_error( GetBestInterface( address, index ) );
++}
++
++NTSTATUS WINAPI netio_GetBestInterfaceEx( struct sockaddr *address, DWORD *index )
++{
++    return status_from_error( GetBestInterfaceEx( address, index ) );
++}
++
++NTSTATUS WINAPI netio_GetBestRoute2( NET_LUID *luid, NET_IFINDEX index, const SOCKADDR_INET *source,
++                                     const SOCKADDR_INET *destination, ULONG options, MIB_IPFORWARD_ROW2 *route,
++                                     SOCKADDR_INET *address )
++{
++    return status_from_error( GetBestRoute2( luid, index, source, destination, options, route, address ) );
++}
++
++NTSTATUS WINAPI netio_CreateSortedAddressPairs( const SOCKADDR_IN6 *sources, ULONG source_count,
++                                                const SOCKADDR_IN6 *destinations, ULONG destination_count, ULONG options,
++                                                SOCKADDR_IN6_PAIR **pairs, ULONG *count )
++{
++    return status_from_error( CreateSortedAddressPairs( (SOCKADDR_IN6 *)sources, source_count, (SOCKADDR_IN6 *)destinations,
++                                                        destination_count, options, pairs, count ) );
++}
++
++/* ---- changes that others make ---- */
++
++NTSTATUS WINAPI netio_NotifyIpInterfaceChange( ADDRESS_FAMILY family, PIPINTERFACE_CHANGE_CALLBACK callback, void *context,
++                                               BOOLEAN initial, HANDLE *handle )
++{
++    return status_from_error( NotifyIpInterfaceChange( family, callback, context, initial, handle ) );
++}
++
++NTSTATUS WINAPI netio_NotifyRouteChange2( ADDRESS_FAMILY family, PIPFORWARD_CHANGE_CALLBACK callback, void *context,
++                                          BOOLEAN initial, HANDLE *handle )
++{
++    return status_from_error( NotifyRouteChange2( family, callback, context, initial, handle ) );
++}
++
++NTSTATUS WINAPI netio_NotifyUnicastIpAddressChange( ADDRESS_FAMILY family, PUNICAST_IPADDRESS_CHANGE_CALLBACK callback,
++                                                    void *context, BOOLEAN initial, HANDLE *handle )
++{
++    return status_from_error( NotifyUnicastIpAddressChange( family, callback, context, initial, handle ) );
++}
++
++NTSTATUS WINAPI netio_CancelMibChangeNotify2( HANDLE handle )
++{
++    return status_from_error( CancelMibChangeNotify2( handle ) );
++}
++
++/* The host brings its addresses up, so the table is given at once and the
++ * callback, which is for a table that is not ready, is not needed. */
++NTSTATUS WINAPI netio_NotifyStableUnicastIpAddressTable( ADDRESS_FAMILY family, MIB_UNICASTIPADDRESS_TABLE **table,
++                                                         void *callback, void *context, HANDLE *handle )
++{
++    if (!table || !callback || !handle || (family != AF_UNSPEC && !valid_family( family ))) return STATUS_INVALID_PARAMETER;
++    *handle = NULL;
++    return status_from_error( GetUnicastIpAddressTable( family, table ) );
++}
++
++/* there is no Teredo client, and with it no port */
++NTSTATUS WINAPI netio_GetTeredoPort( USHORT *port )
++{
++    return port ? STATUS_DEVICE_NOT_READY : STATUS_INVALID_PARAMETER;
++}
++
++/* ---- rows for a change: every member says "leave as it is" ---- */
++
++void WINAPI netio_InitializeIpInterfaceEntry( MIB_IPINTERFACE_ROW *row )
++{
++    memset( row, 0xff, sizeof(*row) );
++    row->Family = AF_UNSPEC;
++    row->InterfaceLuid.Value = 0;
++    row->InterfaceIndex = 0;
++}
++
++void WINAPI netio_InitializeIpForwardEntry( MIB_IPFORWARD_ROW2 *row )
++{
++    memset( row, 0, sizeof(*row) );
++    row->SitePrefixLength = 0xff;
++    row->ValidLifetime = row->PreferredLifetime = ~0u;
++    row->Metric = ~0u;
++    row->Protocol = MIB_IPPROTO_NETMGMT;
++    row->Loopback = row->AutoconfigureAddress = row->Publish = row->Immortal = TRUE;
++}
++
++void WINAPI netio_InitializeUnicastIpAddressEntry( MIB_UNICASTIPADDRESS_ROW *row )
++{
++    memset( row, 0, sizeof(*row) );
++    row->PrefixOrigin = IpPrefixOriginUnchanged;
++    row->SuffixOrigin = IpSuffixOriginUnchanged;
++    row->ValidLifetime = row->PreferredLifetime = ~0u;
++    row->OnLinkPrefixLength = 0xff;
++}
++
++/* ---- what is refused ---- */
++
++/* the network's settings are the host's */
++#define REFUSE_CHANGE( name, type, address ) \
++NTSTATUS WINAPI netio_##name( type *row ) \
++{ \
++    TRACE( "%p\n", row ); \
++    if (!row || !valid_family( row->address )) return STATUS_INVALID_PARAMETER; \
++    return STATUS_NOT_SUPPORTED; \
++}
++
++REFUSE_CHANGE( CreateAnycastIpAddressEntry, const MIB_ANYCASTIPADDRESS_ROW, Address.si_family )
++REFUSE_CHANGE( DeleteAnycastIpAddressEntry, const MIB_ANYCASTIPADDRESS_ROW, Address.si_family )
++REFUSE_CHANGE( CreateUnicastIpAddressEntry, const MIB_UNICASTIPADDRESS_ROW, Address.si_family )
++REFUSE_CHANGE( DeleteUnicastIpAddressEntry, const MIB_UNICASTIPADDRESS_ROW, Address.si_family )
++REFUSE_CHANGE( SetUnicastIpAddressEntry, const MIB_UNICASTIPADDRESS_ROW, Address.si_family )
++REFUSE_CHANGE( CreateIpForwardEntry2, const MIB_IPFORWARD_ROW2, DestinationPrefix.Prefix.si_family )
++REFUSE_CHANGE( DeleteIpForwardEntry2, const MIB_IPFORWARD_ROW2, DestinationPrefix.Prefix.si_family )
++REFUSE_CHANGE( SetIpForwardEntry2, const MIB_IPFORWARD_ROW2, DestinationPrefix.Prefix.si_family )
++REFUSE_CHANGE( CreateIpNetEntry2, const MIB_IPNET_ROW2, Address.si_family )
++REFUSE_CHANGE( DeleteIpNetEntry2, const MIB_IPNET_ROW2, Address.si_family )
++REFUSE_CHANGE( SetIpNetEntry2, const MIB_IPNET_ROW2, Address.si_family )
++REFUSE_CHANGE( SetIpInterfaceEntry, MIB_IPINTERFACE_ROW, Family )
++
++NTSTATUS WINAPI netio_FlushIpNetTable2( ADDRESS_FAMILY family, NET_IFINDEX index )
++{
++    if (family != AF_UNSPEC && !valid_family( family )) return STATUS_INVALID_PARAMETER;
++    return STATUS_NOT_SUPPORTED;
++}
++
++NTSTATUS WINAPI netio_FlushIpPathTable( ADDRESS_FAMILY family )
++{
++    if (family != AF_UNSPEC && !valid_family( family )) return STATUS_INVALID_PARAMETER;
++    return STATUS_NOT_SUPPORTED;
++}
++
++/* A neighbour the host knows is answered; asking the network for one is not
++ * possible from here. */
++NTSTATUS WINAPI netio_ResolveIpNetEntry2( MIB_IPNET_ROW2 *row, const SOCKADDR_INET *source )
++{
++    NTSTATUS status = netio_GetIpNetEntry2( row );
++
++    return status == STATUS_NOT_FOUND ? STATUS_NOT_SUPPORTED : status;
++}
++
++/* The host's paths, multicast memberships and stacks of interfaces are not
++ * known here. */
++NTSTATUS WINAPI netio_GetIpPathEntry( void *row )
++{
++    return row ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
++}
++
++NTSTATUS WINAPI netio_GetMulticastIpAddressEntry( void *row )
++{
++    return row ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
++}
++
++static NTSTATUS refuse_table( void **table )
++{
++    if (!table) return STATUS_INVALID_PARAMETER;
++    *table = NULL;
++    return STATUS_NOT_SUPPORTED;
++}
++
++NTSTATUS WINAPI netio_GetIpPathTable( ADDRESS_FAMILY family, void **table )
++{
++    return refuse_table( table );
++}
++
++NTSTATUS WINAPI netio_GetMulticastIpAddressTable( ADDRESS_FAMILY family, void **table )
++{
++    return refuse_table( table );
++}
++
++NTSTATUS WINAPI netio_GetIfStackTable( void **table )
++{
++    return refuse_table( table );
++}
++
++NTSTATUS WINAPI netio_GetInvertedIfStackTable( void **table )
++{
++    return refuse_table( table );
++}
++
++NTSTATUS WINAPI netio_NotifyTeredoPortChange( void *callback, void *context, BOOLEAN initial, HANDLE *handle )
++{
++    if (!callback || !handle) return STATUS_INVALID_PARAMETER;
++    *handle = NULL;
++    return STATUS_NOT_SUPPORTED;
++}

@@ -1,0 +1,1085 @@
+From: Exevery
+Licence: LGPL-2.1-or-later
+Subject: hal: Add bus data, port, DMA adapter and clock functions.
+
+Port access and PCI configuration go through what ntoskrnl answers. A bus-master
+adapter works on plain memory; a slave adapter is refused, as there is no DMA
+controller. Functions that need interrupt or processor hardware stay stubs.
+
+--- a/dlls/hal/Makefile.in
++++ b/dlls/hal/Makefile.in
+@@ -6,4 +6,5 @@
+ VER_PRODUCTVERSION = 5,1,2600,5512
+ 
+ SOURCES = \
++	dma.c \
+ 	hal.c
+--- /dev/null
++++ b/dlls/hal/dma.c
+@@ -0,0 +1,649 @@
++/*
++ * DMA adapters for bus masters
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A bus master reads and writes memory at its physical address. Drivers here
++ * have no such device, but they ask for the memory first: this gives them real
++ * buffers with the addresses MmGetPhysicalAddress reports. A slave needs the
++ * system's DMA controller, which does not exist. */
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "ddk/ntddk.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
++
++typedef struct _DEVICE_DESCRIPTION
++{
++    ULONG Version;
++    BOOLEAN Master;
++    BOOLEAN ScatterGather;
++    BOOLEAN DemandMode;
++    BOOLEAN AutoInitialize;
++    BOOLEAN Dma32BitAddresses;
++    BOOLEAN IgnoreCount;
++    BOOLEAN Reserved1;
++    BOOLEAN Dma64BitAddresses;
++    ULONG BusNumber;
++    ULONG DmaChannel;
++    INTERFACE_TYPE InterfaceType;
++    ULONG DmaWidth;
++    ULONG DmaSpeed;
++    ULONG MaximumLength;
++    ULONG DmaPort;
++} DEVICE_DESCRIPTION;
++
++typedef struct _SCATTER_GATHER_ELEMENT
++{
++    PHYSICAL_ADDRESS Address;
++    ULONG Length;
++    ULONG_PTR Reserved;
++} SCATTER_GATHER_ELEMENT;
++
++typedef struct _SCATTER_GATHER_LIST
++{
++    ULONG NumberOfElements;
++    ULONG_PTR Reserved;
++    SCATTER_GATHER_ELEMENT Elements[1];
++} SCATTER_GATHER_LIST;
++
++typedef enum _IO_ALLOCATION_ACTION
++{
++    KeepObject = 1,
++    DeallocateObject,
++    DeallocateObjectKeepRegisters
++} IO_ALLOCATION_ACTION;
++
++typedef IO_ALLOCATION_ACTION (WINAPI *adapter_control)( DEVICE_OBJECT *, IRP *, void *, void * );
++typedef void (WINAPI *adapter_list_control)( DEVICE_OBJECT *, IRP *, SCATTER_GATHER_LIST *, void * );
++
++typedef struct _DMA_ADAPTER DMA_ADAPTER;
++
++typedef struct _DMA_OPERATIONS
++{
++    ULONG Size;
++    void (WINAPI *PutDmaAdapter)( DMA_ADAPTER * );
++    void * (WINAPI *AllocateCommonBuffer)( DMA_ADAPTER *, ULONG, PHYSICAL_ADDRESS *, BOOLEAN );
++    void (WINAPI *FreeCommonBuffer)( DMA_ADAPTER *, ULONG, PHYSICAL_ADDRESS, void *, BOOLEAN );
++    NTSTATUS (WINAPI *AllocateAdapterChannel)( DMA_ADAPTER *, DEVICE_OBJECT *, ULONG, adapter_control, void * );
++    BOOLEAN (WINAPI *FlushAdapterBuffers)( DMA_ADAPTER *, MDL *, void *, void *, ULONG, BOOLEAN );
++    void (WINAPI *FreeAdapterChannel)( DMA_ADAPTER * );
++    void (WINAPI *FreeMapRegisters)( DMA_ADAPTER *, void *, ULONG );
++    PHYSICAL_ADDRESS (WINAPI *MapTransfer)( DMA_ADAPTER *, MDL *, void *, void *, ULONG *, BOOLEAN );
++    ULONG (WINAPI *GetDmaAlignment)( DMA_ADAPTER * );
++    ULONG (WINAPI *ReadDmaCounter)( DMA_ADAPTER * );
++    NTSTATUS (WINAPI *GetScatterGatherList)( DMA_ADAPTER *, DEVICE_OBJECT *, MDL *, void *, ULONG,
++                                             adapter_list_control, void *, BOOLEAN );
++    void (WINAPI *PutScatterGatherList)( DMA_ADAPTER *, SCATTER_GATHER_LIST *, BOOLEAN );
++    NTSTATUS (WINAPI *CalculateScatterGatherList)( DMA_ADAPTER *, MDL *, void *, ULONG, ULONG *, ULONG * );
++    NTSTATUS (WINAPI *BuildScatterGatherList)( DMA_ADAPTER *, DEVICE_OBJECT *, MDL *, void *, ULONG,
++                                               adapter_list_control, void *, BOOLEAN, void *, ULONG );
++    NTSTATUS (WINAPI *BuildMdlFromScatterGatherList)( DMA_ADAPTER *, SCATTER_GATHER_LIST *, MDL *, MDL ** );
++} DMA_OPERATIONS;
++
++struct _DMA_ADAPTER
++{
++    USHORT Version;
++    USHORT Size;
++    const DMA_OPERATIONS *DmaOperations;
++};
++
++/* What a driver knows as its map registers. The bounce buffer is there when the
++ * device may be unable to reach the pages of a transfer one by one. */
++struct map
++{
++    ULONG pages;
++    char *bounce;
++    PHYSICAL_ADDRESS bounce_address;
++    char *start;               /* page of the transfer the first page of the buffer stands for */
++};
++
++struct adapter
++{
++    DMA_ADAPTER header;
++    PHYSICAL_ADDRESS limit;    /* highest address the device can use */
++    ULONG max_pages;
++    BOOL bounce;
++    KSPIN_LOCK lock;
++    BOOL busy;
++    LIST_ENTRY waiting;
++    struct map *held;          /* registers that go back together with the channel */
++};
++
++struct request
++{
++    LIST_ENTRY entry;
++    DEVICE_OBJECT *device;
++    IRP *irp;
++    adapter_control routine;
++    void *context;
++    struct map *map;
++};
++
++/* kept behind the elements of a list */
++struct list_state
++{
++    struct map *map;
++    MDL *mdl;
++    void *va;
++    ULONG length;
++    BOOL allocated;
++};
++
++static struct adapter *get_adapter( DMA_ADAPTER *header )
++{
++    return CONTAINING_RECORD( header, struct adapter, header );
++}
++
++static void free_map( struct map *map )
++{
++    if (!map) return;
++    if (map->bounce) MmFreeContiguousMemory( map->bounce );
++    ExFreePool( map );
++}
++
++static struct map *alloc_map( struct adapter *adapter, ULONG pages )
++{
++    struct map *map;
++
++    if (!(map = ExAllocatePool( NonPagedPool, sizeof(*map) ))) return NULL;
++    memset( map, 0, sizeof(*map) );
++    map->pages = pages;
++    if (adapter->bounce && pages)
++    {
++        if (!(map->bounce = MmAllocateContiguousMemory( (SIZE_T)pages * PAGE_SIZE, adapter->limit )))
++        {
++            ExFreePool( map );
++            return NULL;
++        }
++        map->bounce_address = MmGetPhysicalAddress( map->bounce );
++    }
++    return map;
++}
++
++/* finds a byte of an MDL chain; left is what follows it on its page and in its MDL */
++static BOOL find_byte( MDL *mdl, ULONG_PTR offset, PHYSICAL_ADDRESS *address, char **data, ULONG *left )
++{
++    PFN_NUMBER *frames;
++    ULONG pos;
++
++    while (mdl && offset >= mdl->ByteCount)
++    {
++        offset -= mdl->ByteCount;
++        mdl = mdl->Next;
++    }
++    if (!mdl) return FALSE;
++
++    pos = mdl->ByteOffset + offset;
++    frames = (PFN_NUMBER *)(mdl + 1);
++    if (address) address->QuadPart = ((ULONGLONG)frames[pos / PAGE_SIZE] * PAGE_SIZE) + pos % PAGE_SIZE;
++    if (data)
++    {
++        if (!(*data = MmGetSystemAddressForMdlSafe( mdl, NormalPagePriority ))) return FALSE;
++        *data += offset;
++    }
++    *left = min( PAGE_SIZE - pos % PAGE_SIZE, mdl->ByteCount - offset );
++    return TRUE;
++}
++
++static ULONG_PTR mdl_offset( MDL *mdl, void *va )
++{
++    return (char *)va - ((char *)mdl->StartVa + mdl->ByteOffset);
++}
++
++/* length of the run of adjacent physical addresses that starts at offset, up to length */
++static ULONG find_run( MDL *mdl, ULONG_PTR offset, ULONG length, PHYSICAL_ADDRESS *address )
++{
++    PHYSICAL_ADDRESS next;
++    ULONG run = 0, left;
++
++    while (run < length && find_byte( mdl, offset + run, &next, NULL, &left ))
++    {
++        if (!run) *address = next;
++        else if (next.QuadPart != address->QuadPart + run) break;
++        run += min( left, length - run );
++    }
++    return run;
++}
++
++static BOOL copy_bounce( struct map *map, MDL *mdl, char *va, ULONG length, BOOLEAN to_device )
++{
++    ULONG_PTR offset = mdl_offset( mdl, va );
++    char *data, *bounce = map->bounce + (va - map->start);
++    ULONG left;
++
++    while (length)
++    {
++        if (!find_byte( mdl, offset, NULL, &data, &left )) return FALSE;
++        left = min( left, length );
++        if (to_device) memcpy( bounce, data, left );
++        else memcpy( data, bounce, left );
++        bounce += left;
++        offset += left;
++        length -= left;
++    }
++    return TRUE;
++}
++
++static void WINAPI adapter_put( DMA_ADAPTER *header )
++{
++    ExFreePool( get_adapter( header ) );
++}
++
++static void * WINAPI adapter_alloc_common( DMA_ADAPTER *header, ULONG length, PHYSICAL_ADDRESS *logical,
++                                           BOOLEAN cached )
++{
++    struct adapter *adapter = get_adapter( header );
++    void *buffer;
++
++    logical->QuadPart = 0;
++    if (!length || !(buffer = MmAllocateContiguousMemory( length, adapter->limit ))) return NULL;
++    *logical = MmGetPhysicalAddress( buffer );
++    return buffer;
++}
++
++static void WINAPI adapter_free_common( DMA_ADAPTER *header, ULONG length, PHYSICAL_ADDRESS logical,
++                                        void *buffer, BOOLEAN cached )
++{
++    MmFreeContiguousMemory( buffer );
++}
++
++/* the caller owns the channel */
++static void run_requests( struct adapter *adapter, struct request *request )
++{
++    IO_ALLOCATION_ACTION action;
++    struct map *map;
++    KIRQL irql;
++
++    while (request)
++    {
++        map = adapter->held = request->map;
++        action = request->routine( request->device, request->irp, map, request->context );
++        ExFreePool( request );
++        if (action == KeepObject) return;
++
++        adapter->held = NULL;
++        if (action == DeallocateObject) free_map( map );
++
++        KeAcquireSpinLock( &adapter->lock, &irql );
++        if (IsListEmpty( &adapter->waiting ))
++        {
++            adapter->busy = FALSE;
++            request = NULL;
++        }
++        else request = CONTAINING_RECORD( RemoveHeadList( &adapter->waiting ), struct request, entry );
++        KeReleaseSpinLock( &adapter->lock, irql );
++    }
++}
++
++static NTSTATUS allocate_channel( struct adapter *adapter, DEVICE_OBJECT *device, IRP *irp, ULONG pages,
++                                  adapter_control routine, void *context )
++{
++    struct request *request;
++    BOOL wait;
++    KIRQL irql;
++
++    if (pages > adapter->max_pages) return STATUS_INSUFFICIENT_RESOURCES;
++    if (!(request = ExAllocatePool( NonPagedPool, sizeof(*request) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    if (!(request->map = alloc_map( adapter, pages )))
++    {
++        ExFreePool( request );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    request->device = device;
++    request->irp = irp;
++    request->routine = routine;
++    request->context = context;
++
++    KeAcquireSpinLock( &adapter->lock, &irql );
++    if ((wait = adapter->busy)) InsertTailList( &adapter->waiting, &request->entry );
++    adapter->busy = TRUE;
++    KeReleaseSpinLock( &adapter->lock, irql );
++    if (!wait) run_requests( adapter, request );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS WINAPI adapter_alloc_channel( DMA_ADAPTER *header, DEVICE_OBJECT *device, ULONG pages,
++                                              adapter_control routine, void *context )
++{
++    return allocate_channel( get_adapter( header ), device, device->CurrentIrp, pages, routine, context );
++}
++
++static void WINAPI adapter_free_channel( DMA_ADAPTER *header )
++{
++    struct adapter *adapter = get_adapter( header );
++    struct request *request = NULL;
++    struct map *map;
++    KIRQL irql;
++
++    KeAcquireSpinLock( &adapter->lock, &irql );
++    map = adapter->held;
++    adapter->held = NULL;
++    if (!IsListEmpty( &adapter->waiting ))
++        request = CONTAINING_RECORD( RemoveHeadList( &adapter->waiting ), struct request, entry );
++    else adapter->busy = FALSE;
++    KeReleaseSpinLock( &adapter->lock, irql );
++    free_map( map );
++    run_requests( adapter, request );
++}
++
++static void WINAPI adapter_free_map( DMA_ADAPTER *header, void *base, ULONG pages )
++{
++    struct adapter *adapter = get_adapter( header );
++    KIRQL irql;
++
++    KeAcquireSpinLock( &adapter->lock, &irql );
++    if (adapter->held == base) adapter->held = NULL;
++    KeReleaseSpinLock( &adapter->lock, irql );
++    free_map( base );
++}
++
++static PHYSICAL_ADDRESS WINAPI adapter_map( DMA_ADAPTER *header, MDL *mdl, void *base, void *va,
++                                            ULONG *length, BOOLEAN to_device )
++{
++    PHYSICAL_ADDRESS address = {{0}};
++    struct map *map = base;
++    ULONG_PTR pos;
++
++    if (!map || !map->bounce)
++    {
++        *length = find_run( mdl, mdl_offset( mdl, va ), *length, &address );
++        return address;
++    }
++
++    if (!map->start) map->start = PAGE_ALIGN( va );
++    pos = (char *)va - map->start;
++    if ((char *)va < map->start || pos >= (SIZE_T)map->pages * PAGE_SIZE)
++    {
++        *length = 0;
++        return address;
++    }
++    *length = min( *length, (SIZE_T)map->pages * PAGE_SIZE - pos );
++    if (to_device && !copy_bounce( map, mdl, va, *length, TRUE ))
++    {
++        *length = 0;
++        return address;
++    }
++    address.QuadPart = map->bounce_address.QuadPart + pos;
++    return address;
++}
++
++static BOOLEAN WINAPI adapter_flush( DMA_ADAPTER *header, MDL *mdl, void *base, void *va,
++                                     ULONG length, BOOLEAN to_device )
++{
++    struct map *map = base;
++    BOOL ret = TRUE;
++
++    if (!map || !map->bounce || !map->start) return TRUE;
++    if (!to_device)
++    {
++        if ((char *)va < map->start ||
++            (char *)va - map->start + (ULONG_PTR)length > (SIZE_T)map->pages * PAGE_SIZE) return FALSE;
++        ret = copy_bounce( map, mdl, va, length, FALSE );
++    }
++    map->start = NULL;
++    return ret;
++}
++
++static ULONG WINAPI adapter_alignment( DMA_ADAPTER *header )
++{
++    return 1;
++}
++
++static ULONG WINAPI adapter_counter( DMA_ADAPTER *header )
++{
++    /* only the system's controller counts, and a bus master does not use it */
++    return 0;
++}
++
++static NTSTATUS WINAPI adapter_list_size( DMA_ADAPTER *header, MDL *mdl, void *va, ULONG length,
++                                          ULONG *size, ULONG *registers )
++{
++    ULONG pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES( va, length );
++
++    /* an MDL of a chain can add one page that is shared with the one before */
++    for (; mdl && mdl->Next; mdl = mdl->Next) pages += 2;
++    *size = FIELD_OFFSET( SCATTER_GATHER_LIST, Elements[pages] ) + sizeof(struct list_state);
++    if (registers) *registers = pages;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS build_list( DMA_ADAPTER *header, DEVICE_OBJECT *device, MDL *mdl, void *va, ULONG length,
++                            adapter_list_control routine, void *context, BOOLEAN to_device,
++                            SCATTER_GATHER_LIST *list, ULONG pages, BOOL allocated )
++{
++    struct adapter *adapter = get_adapter( header );
++    struct list_state *state = (struct list_state *)&list->Elements[pages];
++    ULONG done, run;
++    KIRQL irql;
++
++    if (!(state->map = alloc_map( adapter, pages ))) return STATUS_INSUFFICIENT_RESOURCES;
++    state->mdl = mdl;
++    state->va = va;
++    state->length = length;
++    state->allocated = allocated;
++    list->Reserved = (ULONG_PTR)state;
++    list->NumberOfElements = 0;
++
++    for (done = 0; done < length; done += run)
++    {
++        SCATTER_GATHER_ELEMENT *element = &list->Elements[list->NumberOfElements];
++
++        run = length - done;
++        element->Address = adapter_map( header, mdl, state->map, (char *)va + done, &run, to_device );
++        if (!run)
++        {
++            /* the MDLs describe less than length */
++            free_map( state->map );
++            return STATUS_INVALID_PARAMETER;
++        }
++        element->Length = run;
++        element->Reserved = 0;
++        list->NumberOfElements++;
++    }
++
++    irql = KfRaiseIrql( DISPATCH_LEVEL );
++    routine( device, device->CurrentIrp, list, context );
++    KeLowerIrql( irql );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS WINAPI adapter_get_list( DMA_ADAPTER *header, DEVICE_OBJECT *device, MDL *mdl, void *va,
++                                         ULONG length, adapter_list_control routine, void *context,
++                                         BOOLEAN to_device )
++{
++    SCATTER_GATHER_LIST *list;
++    ULONG size, pages;
++    NTSTATUS status;
++
++    adapter_list_size( header, mdl, va, length, &size, &pages );
++    if (pages > get_adapter( header )->max_pages) return STATUS_INSUFFICIENT_RESOURCES;
++    if (!(list = ExAllocatePool( NonPagedPool, size ))) return STATUS_INSUFFICIENT_RESOURCES;
++    if ((status = build_list( header, device, mdl, va, length, routine, context, to_device, list, pages, TRUE )))
++        ExFreePool( list );
++    return status;
++}
++
++static NTSTATUS WINAPI adapter_build_list( DMA_ADAPTER *header, DEVICE_OBJECT *device, MDL *mdl, void *va,
++                                           ULONG length, adapter_list_control routine, void *context,
++                                           BOOLEAN to_device, void *buffer, ULONG buffer_size )
++{
++    ULONG size, pages;
++
++    adapter_list_size( header, mdl, va, length, &size, &pages );
++    if (buffer_size < size) return STATUS_BUFFER_TOO_SMALL;
++    if (pages > get_adapter( header )->max_pages) return STATUS_INSUFFICIENT_RESOURCES;
++    return build_list( header, device, mdl, va, length, routine, context, to_device, buffer, pages, FALSE );
++}
++
++static void WINAPI adapter_put_list( DMA_ADAPTER *header, SCATTER_GATHER_LIST *list, BOOLEAN to_device )
++{
++    struct list_state *state = (struct list_state *)list->Reserved;
++    BOOL allocated = state->allocated;
++
++    adapter_flush( header, state->mdl, state->map, state->va, state->length, to_device );
++    free_map( state->map );
++    if (allocated) ExFreePool( list );
++}
++
++static NTSTATUS WINAPI adapter_build_mdl( DMA_ADAPTER *header, SCATTER_GATHER_LIST *list, MDL *original,
++                                          MDL **target )
++{
++    struct list_state *state = (struct list_state *)list->Reserved;
++
++    /* without a buffer in between, the original pages are what the device sees */
++    if (state->map->bounce) return STATUS_NOT_SUPPORTED;
++    *target = original;
++    return STATUS_SUCCESS;
++}
++
++static const DMA_OPERATIONS adapter_operations =
++{
++    sizeof(DMA_OPERATIONS),
++    adapter_put,
++    adapter_alloc_common,
++    adapter_free_common,
++    adapter_alloc_channel,
++    adapter_flush,
++    adapter_free_channel,
++    adapter_free_map,
++    adapter_map,
++    adapter_alignment,
++    adapter_counter,
++    adapter_get_list,
++    adapter_put_list,
++    adapter_list_size,
++    adapter_build_list,
++    adapter_build_mdl
++};
++
++/***********************************************************************
++ *           HalGetAdapter   (HAL.@)
++ */
++DMA_ADAPTER * WINAPI HalGetAdapter( DEVICE_DESCRIPTION *description, ULONG *registers )
++{
++    struct adapter *adapter;
++
++    TRACE( "(%p %p)\n", description, registers );
++
++    *registers = 0;
++    if (description->Version > 2 || !description->Master) return NULL;
++    if (!(adapter = ExAllocatePool( NonPagedPool, sizeof(*adapter) ))) return NULL;
++    memset( adapter, 0, sizeof(*adapter) );
++    adapter->header.Version = 1;
++    adapter->header.Size = sizeof(adapter->header);
++    adapter->header.DmaOperations = &adapter_operations;
++    if (description->Version && description->Dma64BitAddresses) adapter->limit.QuadPart = MAXLONGLONG;
++    else if (description->Dma32BitAddresses) adapter->limit.QuadPart = 0xffffffff;
++    else adapter->limit.QuadPart = 0xffffff;
++    adapter->max_pages = description->MaximumLength / PAGE_SIZE + 2;
++    adapter->bounce = !description->ScatterGather || adapter->limit.QuadPart != MAXLONGLONG;
++    KeInitializeSpinLock( &adapter->lock );
++    InitializeListHead( &adapter->waiting );
++    *registers = adapter->max_pages;
++    return &adapter->header;
++}
++
++/* The adapter can also come from a bus driver, so the exports go through its table. */
++
++/***********************************************************************
++ *           HalAllocateCommonBuffer   (HAL.@)
++ */
++void * WINAPI HalAllocateCommonBuffer( DMA_ADAPTER *adapter, ULONG length, PHYSICAL_ADDRESS *logical,
++                                       BOOLEAN cached )
++{
++    return adapter->DmaOperations->AllocateCommonBuffer( adapter, length, logical, cached );
++}
++
++/***********************************************************************
++ *           HalFreeCommonBuffer   (HAL.@)
++ */
++void WINAPI HalFreeCommonBuffer( DMA_ADAPTER *adapter, ULONG length, PHYSICAL_ADDRESS logical, void *buffer,
++                                 BOOLEAN cached )
++{
++    adapter->DmaOperations->FreeCommonBuffer( adapter, length, logical, buffer, cached );
++}
++
++/***********************************************************************
++ *           HalReadDmaCounter   (HAL.@)
++ */
++ULONG WINAPI HalReadDmaCounter( DMA_ADAPTER *adapter )
++{
++    return adapter->DmaOperations->ReadDmaCounter( adapter );
++}
++
++/***********************************************************************
++ *           HalAllocateAdapterChannel   (HAL.@)
++ */
++NTSTATUS WINAPI HalAllocateAdapterChannel( DMA_ADAPTER *adapter, WAIT_CONTEXT_BLOCK *wcb, ULONG registers,
++                                           adapter_control routine )
++{
++    if (adapter->DmaOperations == &adapter_operations)
++        return allocate_channel( get_adapter( adapter ), wcb->DeviceObject, wcb->CurrentIrp, registers,
++                                 routine, wcb->DeviceContext );
++    return adapter->DmaOperations->AllocateAdapterChannel( adapter, wcb->DeviceObject, registers, routine,
++                                                           wcb->DeviceContext );
++}
++
++/***********************************************************************
++ *           HalAllocateCrashDumpRegisters   (HAL.@)
++ */
++void * WINAPI HalAllocateCrashDumpRegisters( DMA_ADAPTER *adapter, ULONG *registers )
++{
++    /* no dump is ever written through a device, so none are set aside */
++    *registers = 0;
++    return NULL;
++}
++
++/***********************************************************************
++ *           IoFlushAdapterBuffers   (HAL.@)
++ */
++BOOLEAN WINAPI IoFlushAdapterBuffers( DMA_ADAPTER *adapter, MDL *mdl, void *base, void *va, ULONG length,
++                                      BOOLEAN to_device )
++{
++    return adapter->DmaOperations->FlushAdapterBuffers( adapter, mdl, base, va, length, to_device );
++}
++
++/***********************************************************************
++ *           IoFreeAdapterChannel   (HAL.@)
++ */
++void WINAPI IoFreeAdapterChannel( DMA_ADAPTER *adapter )
++{
++    adapter->DmaOperations->FreeAdapterChannel( adapter );
++}
++
++/***********************************************************************
++ *           IoFreeMapRegisters   (HAL.@)
++ */
++void WINAPI IoFreeMapRegisters( DMA_ADAPTER *adapter, void *base, ULONG registers )
++{
++    adapter->DmaOperations->FreeMapRegisters( adapter, base, registers );
++}
++
++/***********************************************************************
++ *           IoMapTransfer   (HAL.@)
++ */
++PHYSICAL_ADDRESS WINAPI IoMapTransfer( DMA_ADAPTER *adapter, MDL *mdl, void *base, void *va, ULONG *length,
++                                       BOOLEAN to_device )
++{
++    return adapter->DmaOperations->MapTransfer( adapter, mdl, base, va, length, to_device );
++}
+--- a/dlls/hal/hal.c
++++ b/dlls/hal/hal.c
+@@ -139,51 +139,251 @@
+     return get_current_irql();
+ }
+ 
+-UCHAR WINAPI READ_PORT_UCHAR(UCHAR *port)
++#endif /* __i386__ || __arm__ || __aarch64__ */
++
++/* A driver's own in and out instructions are answered by ntoskrnl on x86_64, so
++ * the exported functions execute the same ones. Elsewhere there is no port
++ * space: nothing drives the bus and all bits read as one. */
++static ULONG port_in( const void *port, unsigned int size )
+ {
+-    FIXME("(%p) stub!\n", port);
+-    return 0;
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    WORD number = (WORD)(ULONG_PTR)port;
++    ULONG value = 0;
++
++    if (size == 1) __asm__ __volatile__( "inb %w1,%b0" : "+a" (value) : "d" (number) );
++    else if (size == 2) __asm__ __volatile__( "inw %w1,%w0" : "+a" (value) : "d" (number) );
++    else __asm__ __volatile__( "inl %w1,%0" : "=a" (value) : "d" (number) );
++    return value;
++#else
++    return ~0u;
++#endif
+ }
+ 
+-ULONG WINAPI READ_PORT_ULONG(ULONG *port)
++static void port_out( void *port, unsigned int size, ULONG value )
+ {
+-    FIXME("(%p) stub!\n", port);
+-    return 0;
++#if defined(__x86_64__) && !defined(__arm64ec__)
++    WORD number = (WORD)(ULONG_PTR)port;
++
++    if (size == 1) __asm__ __volatile__( "outb %b0,%w1" : : "a" (value), "d" (number) );
++    else if (size == 2) __asm__ __volatile__( "outw %w0,%w1" : : "a" (value), "d" (number) );
++    else __asm__ __volatile__( "outl %0,%w1" : : "a" (value), "d" (number) );
++#endif
+ }
+ 
+-void WINAPI WRITE_PORT_UCHAR(UCHAR *port, UCHAR value)
++#if defined(__i386__) || defined(__arm__) || defined(__aarch64__)
++UCHAR WINAPI READ_PORT_UCHAR( UCHAR *port )
+ {
+-    FIXME("(%p %d) stub!\n", port, value);
++    return port_in( port, sizeof(*port) );
+ }
+ 
+-void WINAPI WRITE_PORT_ULONG(ULONG *port, ULONG value)
++ULONG WINAPI READ_PORT_ULONG( ULONG *port )
+ {
+-    FIXME("(%p %ld) stub!\n", port, value);
++    return port_in( port, sizeof(*port) );
+ }
+-#endif /* __i386__ || __arm__ || __aarch64__ */
+ 
+-ULONG WINAPI HalGetBusData(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG SlotNumber, PVOID Buffer, ULONG Length)
++void WINAPI WRITE_PORT_UCHAR( UCHAR *port, UCHAR value )
+ {
+-    FIXME("(%u %lu %lu %p %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Length);
+-    /* Claim that there is no such bus */
+-    return 0;
++    port_out( port, sizeof(*port), value );
+ }
+ 
+-ULONG WINAPI HalGetBusDataByOffset(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG SlotNumber, PVOID Buffer, ULONG Offset, ULONG Length)
++void WINAPI WRITE_PORT_ULONG( ULONG *port, ULONG value )
+ {
+-    FIXME("(%u %lu %lu %p %lu %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length);
+-    /* Claim that there is no such bus */
+-    return 0;
++    port_out( port, sizeof(*port), value );
+ }
++#endif
+ 
+-BOOLEAN WINAPI HalTranslateBusAddress(INTERFACE_TYPE InterfaceType, ULONG BusNumber, PHYSICAL_ADDRESS BusAddress,
+-		                              PULONG AddressSpace, PPHYSICAL_ADDRESS TranslatedAddress)
++USHORT WINAPI READ_PORT_USHORT( USHORT *port )
+ {
+-    FIXME("(%d %ld %s %p %p) stub!\n", InterfaceType, BusNumber,
+-		wine_dbgstr_longlong(BusAddress.QuadPart), AddressSpace, TranslatedAddress);
++    return port_in( port, sizeof(*port) );
++}
++
++void WINAPI WRITE_PORT_USHORT( USHORT *port, USHORT value )
++{
++    port_out( port, sizeof(*port), value );
++}
++
++void WINAPI READ_PORT_BUFFER_UCHAR( UCHAR *port, UCHAR *buffer, ULONG count )
++{
++    while (count--) *buffer++ = port_in( port, sizeof(*port) );
++}
++
++void WINAPI READ_PORT_BUFFER_USHORT( USHORT *port, USHORT *buffer, ULONG count )
++{
++    while (count--) *buffer++ = port_in( port, sizeof(*port) );
++}
++
++void WINAPI READ_PORT_BUFFER_ULONG( ULONG *port, ULONG *buffer, ULONG count )
++{
++    while (count--) *buffer++ = port_in( port, sizeof(*port) );
++}
++
++void WINAPI WRITE_PORT_BUFFER_UCHAR( UCHAR *port, UCHAR *buffer, ULONG count )
++{
++    while (count--) port_out( port, sizeof(*port), *buffer++ );
++}
++
++void WINAPI WRITE_PORT_BUFFER_USHORT( USHORT *port, USHORT *buffer, ULONG count )
++{
++    while (count--) port_out( port, sizeof(*port), *buffer++ );
++}
++
++void WINAPI WRITE_PORT_BUFFER_ULONG( ULONG *port, ULONG *buffer, ULONG count )
++{
++    while (count--) port_out( port, sizeof(*port), *buffer++ );
++}
++
++/* a serial port the kernel debugger holds; there is none */
++UCHAR *KdComPortInUse = NULL;
++
++void WINAPI KeRaiseIrql( KIRQL irql, KIRQL *old )
++{
++    *old = set_current_irql( irql );
++}
++
++#ifndef __i386__
++KIRQL WINAPI KeRaiseIrqlToSynchLevel(void)
++{
++    return set_current_irql( 12 /* SYNCH_LEVEL */ );
++}
++#endif
++
++void WINAPI KeFlushWriteBuffer(void)
++{
++    MemoryBarrier();
++}
++
++#define PCI_CONFIG_SIZE 256
++
++/* The address and data ports are a pair, so one reader at a time. */
++static ULONG pci_read( ULONG bus, ULONG slot, ULONG offset )
++{
++    static LONG lock;
++    ULONG address = 0x80000000 | (bus << 16) | ((slot & 0x1f) << 11) | ((slot & 0xe0) << 3) | (offset & 0xfc);
++    ULONG saved, value;
++
++    while (InterlockedExchange( &lock, 1 )) YieldProcessor();
++    saved = port_in( (void *)0xcf8, 4 );
++    port_out( (void *)0xcf8, 4, address );
++    value = port_in( (void *)0xcfc, 4 );
++    port_out( (void *)0xcf8, 4, saved );
++    InterlockedExchange( &lock, 0 );
++    return value;
++}
++
++static BOOL pci_bus_exists( ULONG bus )
++{
++    ULONG device;
++
++    if (bus > 0xff) return FALSE;
++    for (device = 0; device < 32; device++)
++        if ((pci_read( bus, device, 0 ) & 0xffff) != 0xffff) return TRUE;
+     return FALSE;
+ }
+ 
++ULONG WINAPI HalGetBusDataByOffset( BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer,
++                                    ULONG offset, ULONG length )
++{
++    UCHAR *dst = buffer;
++    ULONG i, value = 0;
++
++    TRACE( "(%u %lu %#lx %p %lu %lu)\n", type, bus, slot, buffer, offset, length );
++
++    /* zero is the answer for a bus that does not exist */
++    if (type != PCIConfiguration || bus > 0xff) return 0;
++    if ((pci_read( bus, slot, 0 ) & 0xffff) == 0xffff)
++    {
++        /* an empty slot of a bus that exists has only the invalid vendor */
++        if (!pci_bus_exists( bus )) return 0;
++        if (offset || length < sizeof(USHORT)) return 0;
++        dst[0] = dst[1] = 0xff;
++        return sizeof(USHORT);
++    }
++
++    if (offset >= PCI_CONFIG_SIZE) return 0;
++    length = min( length, PCI_CONFIG_SIZE - offset );
++    for (i = 0; i < length; i++, offset++)
++    {
++        if (!i || !(offset & 3)) value = pci_read( bus, slot, offset );
++        dst[i] = value >> ((offset & 3) * 8);
++    }
++    return length;
++}
++
++ULONG WINAPI HalGetBusData( BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer, ULONG length )
++{
++    return HalGetBusDataByOffset( type, bus, slot, buffer, 0, length );
++}
++
++/* the configuration space here is read only: no byte is ever written */
++ULONG WINAPI HalSetBusDataByOffset( BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer,
++                                    ULONG offset, ULONG length )
++{
++    TRACE( "(%u %lu %#lx %p %lu %lu)\n", type, bus, slot, buffer, offset, length );
++    return 0;
++}
++
++ULONG WINAPI HalSetBusData( BUS_DATA_TYPE type, ULONG bus, ULONG slot, void *buffer, ULONG length )
++{
++    return HalSetBusDataByOffset( type, bus, slot, buffer, 0, length );
++}
++
++/* a PC's buses use the processor's addresses */
++BOOLEAN WINAPI HalTranslateBusAddress( INTERFACE_TYPE type, ULONG bus, PHYSICAL_ADDRESS address,
++                                       ULONG *space, PHYSICAL_ADDRESS *translated )
++{
++    TRACE( "(%d %lu %s %p %p)\n", type, bus, wine_dbgstr_longlong(address.QuadPart), space, translated );
++
++    if (type == PCIBus ? !pci_bus_exists( bus ) : (type != Internal || bus)) return FALSE;
++    *translated = address;
++    return TRUE;
++}
++
++NTSTATUS WINAPI HalAssignSlotResources( UNICODE_STRING *registry_path, UNICODE_STRING *class_name,
++                                        DRIVER_OBJECT *driver, DEVICE_OBJECT *device, INTERFACE_TYPE type,
++                                        ULONG bus, ULONG slot, CM_RESOURCE_LIST **resources )
++{
++    TRACE( "(%p %p %d %lu %#lx %p)\n", driver, device, type, bus, slot, resources );
++
++    /* no slot here has a device whose resources could be assigned */
++    *resources = NULL;
++    return STATUS_DEVICE_DOES_NOT_EXIST;
++}
++
++ULONG WINAPI HalGetInterruptVector( INTERFACE_TYPE type, ULONG bus, ULONG level, ULONG vector,
++                                    KIRQL *irql, KAFFINITY *affinity )
++{
++    TRACE( "(%d %lu %lu %lu %p %p)\n", type, bus, level, vector, irql, affinity );
++
++    /* there are no interrupt lines, and no processor is the target of one */
++    *irql = 0;
++    *affinity = 0;
++    return 0;
++}
++
++BOOLEAN WINAPI HalMakeBeep( ULONG frequency )
++{
++    /* the PC speaker this drives does not exist */
++    TRACE( "(%lu)\n", frequency );
++    return FALSE;
++}
++
++void WINAPI HalAcquireDisplayOwnership( void *reset_display )
++{
++    /* the routine would be called before the HAL itself draws, which it never does */
++    TRACE( "(%p)\n", reset_display );
++}
++
++/* the clock of a PC runs on local time */
++BOOLEAN WINAPI HalQueryRealTimeClock( TIME_FIELDS *fields )
++{
++    LARGE_INTEGER system, local;
++
++    NtQuerySystemTime( &system );
++    if (RtlSystemTimeToLocalTime( &system, &local )) return FALSE;
++    RtlTimeToTimeFields( &local, fields );
++    return TRUE;
++}
++
+ ULONGLONG WINAPI KeQueryPerformanceCounter(LARGE_INTEGER *frequency)
+ {
+     LARGE_INTEGER counter;
+--- a/dlls/hal/hal.spec
++++ b/dlls/hal/hal.spec
+@@ -5,25 +5,32 @@
+ @ stub HalRequestSoftwareInterrupt
+ @ stub HalSystemVectorDispatchEntry
+ @ stdcall -fastcall -arch=i386 KeAcquireInStackQueuedSpinLock(ptr ptr)
+-@ stub KeAcquireInStackQueuedSpinLockRaiseToSynch
+-@ stub KeAcquireQueuedSpinLock
+-@ stub KeAcquireQueuedSpinLockRaiseToSynch
+-@ stub KeAcquireSpinLockRaiseToSynch
++@ stub -arch=i386 KeAcquireInStackQueuedSpinLockRaiseToSynch
++@ stdcall -arch=!i386 KeAcquireInStackQueuedSpinLockRaiseToSynch(ptr ptr) ntoskrnl.exe.KeAcquireInStackQueuedSpinLockRaiseToSynch
++@ stub -arch=i386 KeAcquireQueuedSpinLock
++@ stdcall -arch=!i386 KeAcquireQueuedSpinLock(long) ntoskrnl.exe.KeAcquireQueuedSpinLock
++@ stub -arch=i386 KeAcquireQueuedSpinLockRaiseToSynch
++@ stdcall -arch=!i386 KeAcquireQueuedSpinLockRaiseToSynch(long) ntoskrnl.exe.KeAcquireQueuedSpinLockRaiseToSynch
++@ stub -arch=i386 KeAcquireSpinLockRaiseToSynch
++@ stdcall -arch=!i386 KeAcquireSpinLockRaiseToSynch(ptr) ntoskrnl.exe.KeAcquireSpinLockRaiseToSynch
+ @ stdcall -fastcall -arch=i386 KeReleaseInStackQueuedSpinLock(ptr)
+-@ stub KeReleaseQueuedSpinLock
+-@ stub KeTryToAcquireQueuedSpinLock
+-@ stub KeTryToAcquireQueuedSpinLockRaiseToSynch
++@ stub -arch=i386 KeReleaseQueuedSpinLock
++@ stdcall -arch=!i386 KeReleaseQueuedSpinLock(long long) ntoskrnl.exe.KeReleaseQueuedSpinLock
++@ stub -arch=i386 KeTryToAcquireQueuedSpinLock
++@ stdcall -arch=!i386 KeTryToAcquireQueuedSpinLock(long ptr) ntoskrnl.exe.KeTryToAcquireQueuedSpinLock
++@ stub -arch=i386 KeTryToAcquireQueuedSpinLockRaiseToSynch
++@ stdcall -arch=!i386 KeTryToAcquireQueuedSpinLockRaiseToSynch(long ptr) ntoskrnl.exe.KeTryToAcquireQueuedSpinLockRaiseToSynch
+ @ stdcall -fastcall -arch=i386 KfAcquireSpinLock(ptr)
+ @ stdcall -fastcall -arch=arm,arm64,i386 KfLowerIrql(long)
+ @ stdcall -fastcall -arch=arm,arm64,i386 KfRaiseIrql(long)
+ @ stdcall -fastcall -arch=i386 KfReleaseSpinLock(ptr long)
+-@ stub HalAcquireDisplayOwnership
++@ stdcall HalAcquireDisplayOwnership(ptr)
+ @ stub HalAdjustResourceList
+ @ stub HalAllProcessorsStarted
+-@ stub HalAllocateAdapterChannel
+-@ stub HalAllocateCommonBuffer
+-@ stub HalAllocateCrashDumpRegisters
+-@ stub HalAssignSlotResources
++@ stdcall HalAllocateAdapterChannel(ptr ptr long ptr)
++@ stdcall HalAllocateCommonBuffer(ptr long ptr long)
++@ stdcall HalAllocateCrashDumpRegisters(ptr ptr)
++@ stdcall HalAssignSlotResources(ptr ptr ptr ptr long long long ptr)
+ @ stub HalBeginSystemInterrupt
+ @ stub HalCalibratePerformanceCounter
+ @ stub HalDisableSystemInterrupt
+@@ -31,25 +38,25 @@
+ @ stub HalEnableSystemInterrupt
+ @ stub HalEndSystemInterrupt
+ @ stub HalFlushCommonBuffer
+-@ stub HalFreeCommonBuffer
+-@ stub HalGetAdapter
++@ stdcall HalFreeCommonBuffer(ptr long int64 ptr long)
++@ stdcall HalGetAdapter(ptr ptr)
+ @ stdcall HalGetBusData(long long long ptr long)
+ @ stdcall HalGetBusDataByOffset(long long long ptr long long)
+ @ stub HalGetEnvironmentVariable
+-@ stub HalGetInterruptVector
++@ stdcall HalGetInterruptVector(long long long long ptr ptr)
+ @ stub HalHandleNMI
+ @ stub HalInitSystem
+ @ stub HalInitializeProcessor
+-@ stub HalMakeBeep
++@ stdcall HalMakeBeep(long)
+ @ stub HalProcessorIdle
+ @ stub HalQueryDisplayParameters
+-@ stub HalQueryRealTimeClock
+-@ stub HalReadDmaCounter
++@ stdcall HalQueryRealTimeClock(ptr)
++@ stdcall HalReadDmaCounter(ptr)
+ @ stub HalReportResourceUsage
+ @ stub HalRequestIpi
+ @ stub HalReturnToFirmware
+-@ stub HalSetBusData
+-@ stub HalSetBusDataByOffset
++@ stdcall HalSetBusData(long long long ptr long)
++@ stdcall HalSetBusDataByOffset(long long long ptr long long)
+ @ stub HalSetDisplayParameters
+ @ stub HalSetEnvironmentVariable
+ @ stub HalSetProfileInterval
+@@ -60,33 +67,38 @@
+ @ stub HalStopProfileInterrupt
+ @ stdcall HalTranslateBusAddress(long long int64 ptr ptr)
+ @ stub IoAssignDriveLetters
+-@ stub IoFlushAdapterBuffers
+-@ stub IoFreeAdapterChannel
+-@ stub IoFreeMapRegisters
+-@ stub IoMapTransfer
+-@ stub IoReadPartitionTable
+-@ stub IoSetPartitionInformation
+-@ stub IoWritePartitionTable
+-@ stub KdComPortInUse
++@ stdcall IoFlushAdapterBuffers(ptr ptr ptr ptr long long)
++@ stdcall IoFreeAdapterChannel(ptr)
++@ stdcall IoFreeMapRegisters(ptr ptr long)
++@ stdcall -ret64 IoMapTransfer(ptr ptr ptr ptr ptr long)
++@ stub -arch=i386 IoReadPartitionTable
++@ stdcall -arch=!i386 IoReadPartitionTable(ptr long long ptr) ntoskrnl.exe.IoReadPartitionTable
++@ stub -arch=i386 IoSetPartitionInformation
++@ stdcall -arch=!i386 IoSetPartitionInformation(ptr long long long) ntoskrnl.exe.IoSetPartitionInformation
++@ stub -arch=i386 IoWritePartitionTable
++@ stdcall -arch=!i386 IoWritePartitionTable(ptr long long long ptr) ntoskrnl.exe.IoWritePartitionTable
++@ extern KdComPortInUse
+ @ stdcall -arch=i386 KeAcquireSpinLock(ptr ptr)
+-@ stub KeFlushWriteBuffer
++@ stdcall KeFlushWriteBuffer()
+ @ stdcall -arch=arm,arm64,i386 KeGetCurrentIrql()
+ @ stdcall -arch=x86_64 KeLowerIrql(long) ntoskrnl.exe.KeLowerIrql
+ @ stdcall -ret64 KeQueryPerformanceCounter(ptr)
+-@ stub KeRaiseIrql
+-@ stub KeRaiseIrqlToDpcLevel
+-@ stub KeRaiseIrqlToSynchLevel
++@ stdcall KeRaiseIrql(long ptr)
++@ stub -arch=i386 KeRaiseIrqlToDpcLevel
++@ stdcall -arch=!i386 KeRaiseIrqlToDpcLevel() ntoskrnl.exe.KeRaiseIrqlToDpcLevel
++@ stub -arch=i386 KeRaiseIrqlToSynchLevel
++@ stdcall -arch=!i386 KeRaiseIrqlToSynchLevel()
+ @ stdcall -arch=i386 KeReleaseSpinLock(ptr long)
+ @ stdcall KeStallExecutionProcessor(long)
+-@ stub READ_PORT_BUFFER_UCHAR
+-@ stub READ_PORT_BUFFER_ULONG
+-@ stub READ_PORT_BUFFER_USHORT
++@ stdcall READ_PORT_BUFFER_UCHAR(ptr ptr long)
++@ stdcall READ_PORT_BUFFER_ULONG(ptr ptr long)
++@ stdcall READ_PORT_BUFFER_USHORT(ptr ptr long)
+ @ stdcall -arch=arm,arm64,i386 READ_PORT_UCHAR(ptr)
+ @ stdcall -arch=arm,arm64,i386 READ_PORT_ULONG(ptr)
+-@ stub READ_PORT_USHORT
+-@ stub WRITE_PORT_BUFFER_UCHAR
+-@ stub WRITE_PORT_BUFFER_ULONG
+-@ stub WRITE_PORT_BUFFER_USHORT
++@ stdcall READ_PORT_USHORT(ptr)
++@ stdcall WRITE_PORT_BUFFER_UCHAR(ptr ptr long)
++@ stdcall WRITE_PORT_BUFFER_ULONG(ptr ptr long)
++@ stdcall WRITE_PORT_BUFFER_USHORT(ptr ptr long)
+ @ stdcall -arch=arm,arm64,i386 WRITE_PORT_UCHAR(ptr long)
+ @ stdcall -arch=arm,arm64,i386 WRITE_PORT_ULONG(ptr long)
+-@ stub WRITE_PORT_USHORT
++@ stdcall WRITE_PORT_USHORT(ptr long)

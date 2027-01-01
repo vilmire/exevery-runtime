@@ -1,0 +1,260 @@
+Translate likely shader variants when a shader is created.
+
+With DXMT_PREPARE_SHADERS=1 the variants a draw will most likely ask for are
+translated into DXMT's shader cache up front: a pixel shader's plain variant,
+and a vertex shader with each input layout made from the same input signature.
+Two workers of the lowest priority do it; they are joined before the compile
+pool. A prepared variant is only stored, and its first draw loads it.
+
+The sample mask stays part of a pixel variant's key: airconv uses it as the
+coverage output when the shader writes none.
+
+After Recall's DXMT patches (https://github.com/AsherJN/recall).
+
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -8,10 +8,13 @@
+ #include "dxmt_tasks.hpp"
+ #include "log/log.hpp"
+ #include "sha1/sha1_util.hpp"
++#include "util_env.hpp"
+ #include "../d3d10/d3d10_shader.hpp"
+ #include "../d3d10/d3d10_input_layout.hpp"
+ #include <algorithm>
++#include <cctype>
+ #include <cstring>
++#include <string>
+ #include <shared_mutex>
+ 
+ namespace dxmt {
+@@ -79,6 +82,8 @@
+     MTL_SHADER_REFLECTION reflection_;
+     MTL_SM50_SHADER_ARGUMENT *arguments_info_buffer;
+     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
++    std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> prepared_;
++    dxmt::mutex variants_mutex_;
+ 
+     /* IR lifetime management (d3d11.releaseShaderIR): a copy of the DXBC
+      * blob outlives the parsed IR so that the IR can be rematerialized on
+@@ -130,7 +135,24 @@
+     virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
+       return arguments_info_buffer + reflection_.NumConstantBuffers;
+     };
++    /* Pixel-shader variant fields the translator ignores for this shader are reset, so
++     * variants that would translate to the same code share one entry: the depth-output
++     * switch without an oDepth output, and 8-bit unorm bits for render targets the shader
++     * never writes. The sample mask is never reset: airconv applies it to the shader's
++     * own coverage output and, without one, emits it as the coverage output. */
++    bool writes_depth_ = true;
++    ShaderVariant canonical(ShaderVariant variant) {
++      if (auto ps = std::get_if<ShaderVariantPixel>(&variant)) {
++        if (!writes_depth_)
++          ps->disable_depth_output = false;
++        ps->unorm_output_reg_mask &= reflection_.PSValidRenderTargets;
++      }
++      return variant;
++    }
++
+     virtual CompiledShader *get_shader(ShaderVariant variant) {
++      variant = canonical(variant);
++      std::lock_guard<dxmt::mutex> lock(variants_mutex_);
+       auto c = variants.insert({variant, nullptr});
+       if (c.second) {
+         c.first->second = std::visit(
+@@ -144,6 +166,19 @@
+     }
+     virtual const Sha1Digest &sha1() { return sha1_; };
+ 
++    /* Translates a predicted variant into the shader cache on the low-priority pool, so
++     * its first draw finds it cached instead of waiting for a translation. */
++    void prepare(ShaderVariant variant) {
++      variant = canonical(variant);
++      std::lock_guard<dxmt::mutex> lock(variants_mutex_);
++      if (variants.contains(variant) || prepared_.contains(variant))
++        return;
++      auto task = std::visit([=, this](auto var) { return CreateVariantShader(cache->device, this, var); }, variant);
++      task->SetCacheOnly();
++      cache->prepare_scheduler_.submit(task.get());
++      prepared_.emplace(variant, std::move(task));
++    }
++
+     void store_dxbc(const void *pBytecode, size_t BytecodeLength) {
+       dxbc_ = malloc(BytecodeLength);
+       dxbc_length_ = BytecodeLength;
+@@ -292,6 +327,69 @@
+   // Join workers before destroying the shader and pipeline objects they reference.
+   task_scheduler<ThreadpoolWork *> scheduler_;
+ 
++  // DXMT_PREPARE_SHADERS=1: translate predicted variants when shaders and input layouts
++  // are created (pixel shaders: the plain variant; vertex shaders: each layout created
++  // with their bytecode), on two low-priority workers that never compete with the
++  // time-critical compile pool. Declared after scheduler_, so it is joined first.
++  bool prepare_shaders_ = env::getEnvVar("DXMT_PREPARE_SHADERS") == "1";
++  task_scheduler<ThreadpoolWork *> prepare_scheduler_{2, THREAD_PRIORITY_LOWEST};
++  // A game may create each input layout from one shader's bytecode and then use it with
++  // every vertex shader of the same input signature, so layouts and vertex shaders are
++  // matched by a hash of the DXBC input-signature chunk.
++  std::unordered_map<Sha1Digest, std::vector<ManagedInputLayout>> layouts_by_signature_;
++  std::unordered_map<Sha1Digest, std::vector<CachedSM50Shader *>> vertex_shaders_by_signature_;
++  dxmt::mutex mutex_signatures_;
++
++  /* Whether a pixel shader's output signature declares a depth output; true when the
++   * container cannot be read, which keeps every variant distinct. */
++  static bool WritesDepth(const void *bytecode) {
++    auto dxbc = static_cast<const uint8_t *>(bytecode);
++    if (!dxbc || memcmp(dxbc, "DXBC", 4) != 0)
++      return true;
++    uint32_t total, count;
++    memcpy(&total, dxbc + 24, 4);
++    memcpy(&count, dxbc + 28, 4);
++    for (uint32_t i = 0; i < count && 32 + 4 * i + 4 <= total; i++) {
++      uint32_t offset, size;
++      memcpy(&offset, dxbc + 32 + 4 * i, 4);
++      if (offset + 8 > total)
++        return true;
++      memcpy(&size, dxbc + offset + 4, 4);
++      if (offset + 8 + size > total)
++        return true;
++      if (memcmp(dxbc + offset, "OSGN", 4) && memcmp(dxbc + offset, "OSG1", 4) && memcmp(dxbc + offset, "OSG5", 4))
++        continue;
++      std::string names(reinterpret_cast<const char *>(dxbc + offset + 8), size);
++      for (auto &c : names)
++        c = char(std::toupper(uint8_t(c)));
++      return names.find("SV_DEPTH") != std::string::npos;
++    }
++    return true;
++  }
++
++  static bool InputSignatureDigest(const void *bytecode, Sha1Digest &digest) {
++    auto dxbc = static_cast<const uint8_t *>(bytecode);
++    if (!dxbc || memcmp(dxbc, "DXBC", 4) != 0)
++      return false;
++    uint32_t total, count;
++    memcpy(&total, dxbc + 24, 4);
++    memcpy(&count, dxbc + 28, 4);
++    for (uint32_t i = 0; i < count && 32 + 4 * i + 4 <= total; i++) {
++      uint32_t offset, size;
++      memcpy(&offset, dxbc + 32 + 4 * i, 4);
++      if (offset + 8 > total)
++        return false;
++      memcpy(&size, dxbc + offset + 4, 4);
++      if (offset + 8 + size > total)
++        return false;
++      if (!memcmp(dxbc + offset, "ISGN", 4) || !memcmp(dxbc + offset, "ISG1", 4)) {
++        digest = Sha1HashState::compute(dxbc + offset, size + 8);
++        return true;
++      }
++    }
++    return false;
++  }
++
+   CachedSM50Shader *CreateShader(const void *pBytecode,
+                                  uint32_t BytecodeLength) {
+     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
+@@ -337,6 +435,19 @@
+     if (!managed_shader) {
+       return E_FAIL;
+     }
++    Sha1Digest signature;
++    if (prepare_shaders_ && InputSignatureDigest(pBytecode, signature)) {
++      std::vector<ManagedInputLayout> layouts;
++      {
++        std::lock_guard<dxmt::mutex> lock(mutex_signatures_);
++        auto &shaders = vertex_shaders_by_signature_[signature];
++        if (std::find(shaders.begin(), shaders.end(), managed_shader) == shaders.end())
++          shaders.push_back(managed_shader);
++        layouts = layouts_by_signature_[signature];
++      }
++      for (auto layout : layouts)
++        managed_shader->prepare(ShaderVariantVertex{layout, 0xffffffff, false});
++    }
+     *ppShader =
+         ref(new TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>(device, managed_shader));
+     return S_OK;
+@@ -348,6 +459,9 @@
+     if (!managed_shader) {
+       return E_FAIL;
+     }
++    managed_shader->writes_depth_ = WritesDepth(pBytecode);
++    if (prepare_shaders_)
++      managed_shader->prepare(ShaderVariantPixel{0xffffffff, false, false, 0, 0});
+     *ppShader = ref(new TShaderBase<ID3D11PixelShader, MTLD3D10PixelShader>(device, managed_shader));
+     return S_OK;
+   }
+@@ -421,8 +535,22 @@
+       input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
+                                         std::move(buffer), input_slot_mask));
+     }
+-    *ppInputLayout =
+-        ref(new MTLD3D11InputLayout(device, input_layouts.at(buffer).get()));
++    ManagedInputLayout layout = input_layouts.at(buffer).get();
++    Sha1Digest signature;
++    if (prepare_shaders_ && InputSignatureDigest(pShaderBytecodeWithInputSignature, signature)) {
++      std::vector<CachedSM50Shader *> shaders;
++      {
++        std::lock_guard<dxmt::mutex> lock(mutex_signatures_);
++        auto &layouts = layouts_by_signature_[signature];
++        if (std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
++          layouts.push_back(layout);
++          shaders = vertex_shaders_by_signature_[signature];
++        }
++      }
++      for (auto shader : shaders)
++        shader->prepare(ShaderVariantVertex{layout, 0xffffffff, false});
++    }
++    *ppInputLayout = ref(new MTLD3D11InputLayout(device, layout));
+     return hr;
+   }
+ 
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -68,6 +68,10 @@
+     WMT::Reference<WMT::Error> err;
+     WMT::Reference<WMT::DispatchData> lib_data = shader_->find_cached_variant(variant_digest_);
+ 
++    /* A prepared variant already in the cache needs nothing more. */
++    if (cache_only_ && lib_data != nullptr)
++      return this;
++
+     while (lib_data != nullptr) {
+       auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
+ 
+@@ -98,6 +102,12 @@
+ 
+       SM50GetCompiledBitcode(compile_result, &bitcode);
+       lib_data = WMT::MakeDispatchData(bitcode.Data, bitcode.Size);
++      /* A prepared variant is only stored: its first draw loads it from the cache. */
++      if (cache_only_) {
++        shader_->update_cached_variant(variant_digest_, lib_data);
++        SM50DestroyBitcode(compile_result);
++        return this;
++      }
+       auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
+ 
+       if (err) {
+@@ -124,7 +134,10 @@
+ 
+   void SetIsDone(bool state) { ready_.store(state); }
+ 
++  void SetCacheOnly() final { cache_only_ = true; }
++
+ private:
++  bool cache_only_ = false;
+   SM50_SHADER_COMMON_DATA sm50_common;
+   Proc proc;
+   std::string func_name;
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -217,6 +217,9 @@
+   return false if it's not ready
+    */
+   virtual bool GetShader(MTL_COMPILED_SHADER *pShaderData) = 0;
++  /* Translate into the shader cache only (no Metal function is kept): used to prepare
++   * a predicted variant ahead of its first draw (DXMT_PREPARE_SHADERS). */
++  virtual void SetCacheOnly() {}
+ };
+ 
+ class Shader {

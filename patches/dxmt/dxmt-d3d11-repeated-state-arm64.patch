@@ -1,0 +1,180 @@
+Return early when a call sets the state that is already set.
+
+Setting the same input layout looked the pipeline up again; the same blend and
+depth-stencil states were encoded again and the same vertex and index buffers
+bound again. So did setting no hull, domain or geometry shader, which most
+draws do. Hazards are resolved before the check, and unbinding and renaming
+mark the binding sets dirty, so neither is skipped.
+
+The pipeline also depends on whether the depth-stencil state is enabled
+(without it and a pixel shader there is no rasterization), which took effect
+only with the next input layout. A change of it now asks for a new pipeline.
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 89d81d5..c377b48 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -2383,6 +2383,8 @@ public:
+   IASetInputLayout(ID3D11InputLayout *pInputLayout) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (state_.InputAssembler.InputLayout.ptr() == pInputLayout)
++      return;
+     if (auto expected = com_cast<IMTLD3D11InputLayout>(pInputLayout)) {
+       state_.InputAssembler.InputLayout = expected.ptr();
+     } else {
+@@ -2430,11 +2432,13 @@ public:
+ 
+     auto pBuffer = GetResourceCommon(pIndexBuffer);
+     if (pBuffer && (pBuffer->bindFlags() & D3D11_BIND_INDEX_BUFFER) && ValidateIAHazard(pBuffer)) {
+-      state_.InputAssembler.IndexBuffer = pBuffer;
+-      EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
+-        enc.bindIndexBuffer(forward_rc(buffer));
+-      });
+-    } else {
++      if (state_.InputAssembler.IndexBuffer.ptr() != pBuffer) {
++        state_.InputAssembler.IndexBuffer = pBuffer;
++        EmitST([buffer = state_.InputAssembler.IndexBuffer->buffer()](ArgumentEncodingContext &enc) mutable {
++          enc.bindIndexBuffer(forward_rc(buffer));
++        });
++      }
++    } else if (state_.InputAssembler.IndexBuffer) {
+       state_.InputAssembler.IndexBuffer = nullptr;
+       EmitST([](ArgumentEncodingContext &enc) { enc.bindIndexBuffer({}); });
+     }
+@@ -3448,7 +3452,9 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     bool should_invalidate_pipeline = false;
+-    if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
++    if (state_.OutputMerger.BlendState == pBlendState) {
++      // nothing to replace
++    } else if (auto expected = com_cast<IMTLD3D11BlendState>(pBlendState)) {
+       if (expected.ptr() != state_.OutputMerger.BlendState) {
+         state_.OutputMerger.BlendState = expected.ptr();
+         should_invalidate_pipeline = true;
+@@ -3459,13 +3465,12 @@ public:
+         should_invalidate_pipeline = true;
+       }
+     }
+-    if (BlendFactor) {
++    constexpr FLOAT kDefaultBlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++    if (!BlendFactor)
++      BlendFactor = kDefaultBlendFactor;
++    if (memcmp(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]))) {
+       memcpy(state_.OutputMerger.BlendFactor, BlendFactor, sizeof(float[4]));
+-    } else {
+-      state_.OutputMerger.BlendFactor[0] = 1.0f;
+-      state_.OutputMerger.BlendFactor[1] = 1.0f;
+-      state_.OutputMerger.BlendFactor[2] = 1.0f;
+-      state_.OutputMerger.BlendFactor[3] = 1.0f;
++      dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+     }
+     if (state_.OutputMerger.SampleMask != SampleMask) {
+       state_.OutputMerger.SampleMask = SampleMask;
+@@ -3474,7 +3479,6 @@ public:
+     if (should_invalidate_pipeline) {
+       InvalidateRenderPipeline();
+     }
+-    dirty_state.set(DirtyState::BlendFactorAndStencilRef);
+   }
+   void
+   STDMETHODCALLTYPE
+@@ -3501,10 +3505,23 @@ public:
+   OMSetDepthStencilState(ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+-    if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
+-      state_.OutputMerger.DepthStencilState = expected.ptr();
++    if (state_.OutputMerger.DepthStencilState == pDepthStencilState) {
++      if (state_.OutputMerger.StencilRef == StencilRef)
++        return;
+     } else {
+-      state_.OutputMerger.DepthStencilState = nullptr;
++      auto enabled = [&]() {
++        auto state = state_.OutputMerger.DepthStencilState;
++        return (state ? state : default_depth_stencil_state)->IsEnabled();
++      };
++      bool was_enabled = enabled();
++      if (auto expected = com_cast<IMTLD3D11DepthStencilState>(pDepthStencilState)) {
++        state_.OutputMerger.DepthStencilState = expected.ptr();
++      } else {
++        state_.OutputMerger.DepthStencilState = nullptr;
++      }
++      // The pipeline does not rasterize with neither this nor a pixel shader
++      if (enabled() != was_enabled)
++        InvalidateRenderPipeline();
+     }
+     state_.OutputMerger.StencilRef = StencilRef;
+     dirty_state.set(DirtyState::DepthStencilState);
+@@ -3536,6 +3553,8 @@ public:
+   RSSetState(ID3D11RasterizerState *pRasterizerState) override {
+     std::lock_guard<mutex_t> lock(mutex);
+ 
++    if (state_.Rasterizer.RasterizerState == pRasterizerState)
++      return;
+     if (pRasterizerState) {
+       if (auto expected = com_cast<IMTLD3D11RasterizerState>(pRasterizerState)) {
+         if (state_.Rasterizer.RasterizerState == expected.ptr())
+@@ -3873,12 +3892,17 @@ public:
+ 
+     auto &ShaderStage = state_.ShaderStages[stage];
+ 
++    // Also when there was and will be no shader, as for most draws in the hull, domain and geometry stages
++    if (ShaderStage.Shader ? ShaderStage.ShaderInterface == pShader : !pShader)
++      return;
++
+     if (pShader) {
+       if (auto expected = com_cast<IMTLD3D11Shader>(pShader)) {
+         if (ShaderStage.Shader.ptr() == expected.ptr()) {
+           return;
+         }
+         ShaderStage.Shader = expected.ptr();
++        ShaderStage.ShaderInterface = pShader;
+         ShaderStage.ConstantBuffers.set_dirty();
+         ShaderStage.SRVs.set_dirty();
+         ShaderStage.Samplers.set_dirty();
+@@ -3895,6 +3919,7 @@ public:
+       }
+     } else {
+       ShaderStage.Shader = nullptr;
++      ShaderStage.ShaderInterface = nullptr;
+     }
+ 
+     if (NumClassInstances)
+@@ -4245,14 +4270,13 @@ public:
+         bool replaced = false;
+         auto &entry = VertexBuffers.bind(slot, {pVertexBuffer}, replaced, !pVertexBuffer->hazardsFree());
+         if (!replaced) {
+-          if (pStrides && pStrides[slot - StartSlot] != entry.Stride) {
+-            VertexBuffers.set_dirty(slot);
+-            entry.Stride = pStrides[slot - StartSlot];
+-          }
+-          if (pOffsets && pOffsets[slot - StartSlot] != entry.Offset) {
+-            VertexBuffers.set_dirty(slot);
+-            entry.Offset = pOffsets[slot - StartSlot];
+-          }
++          UINT new_stride = pStrides ? pStrides[slot - StartSlot] : entry.Stride;
++          UINT new_offset = pOffsets ? pOffsets[slot - StartSlot] : entry.Offset;
++          if (new_stride == entry.Stride && new_offset == entry.Offset)
++            continue;
++          VertexBuffers.set_dirty(slot);
++          entry.Stride = new_stride;
++          entry.Offset = new_offset;
+           EmitST([=, offset = entry.Offset,
+                 stride = entry.Stride](ArgumentEncodingContext &enc) mutable {
+             enc.bindVertexBufferOffset(slot, offset, stride);
+diff --git a/src/d3d11/d3d11_context_state.hpp b/src/d3d11/d3d11_context_state.hpp
+index f473d26..0fdabe9 100644
+--- a/src/d3d11/d3d11_context_state.hpp
++++ b/src/d3d11/d3d11_context_state.hpp
+@@ -78,6 +78,9 @@ struct D3D11ShaderStageState {
+   SamplerBindingSet Samplers;
+   ConstantBufferBindingSet ConstantBuffers;
+   Com<IMTLD3D11Shader, false> Shader;
++  /* the pointer Shader was set with, valid as long as Shader is; tells a
++     repeated call without a QueryInterface */
++  IUnknown *ShaderInterface = nullptr;
+ };
+ 
+ struct VERTEX_BUFFER_B {

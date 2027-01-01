@@ -1,0 +1,119 @@
+Leaving a block in the middle gives back its spill slots.
+
+A 32-bit thread that is suspended, or that writes into the code it runs, goes
+from the middle of a block to the dispatcher. If the block kept values on the
+host stack, the stack pointer stayed below them, each time a little lower, until
+the thread died without a word: after some 3,000 suspends of one loop. The tail
+of a block says how much it took now. x64 programs were not affected, as their
+path sets the stack pointer.
+
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -154,6 +154,7 @@
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+   bool IsCodeValidationRead(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const override;
++  uint64_t GetBlockSpillSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+   void ReconstructX87State(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs, uint64_t HostSP) override;
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE,
+                                       uint64_t HostPC) override;
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -92,6 +92,9 @@
+       // Shared-code modification spin-loop futex.
+       uint32_t SpinLockFutex;
+ 
++      // The bytes the block takes from the host stack for its spill slots.
++      uint32_t SpillSize;
++
+       // If this block represents a single guest instruction.
+       bool SingleInst;
+ 
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -215,6 +215,13 @@
+          (CRC & CRC32Mask) == CRC32 && Rm(CRC) == CPU::TMP3.Idx() && Rd(CRC) == CPU::TMP1.Idx();
+ }
+ 
++uint64_t ContextImpl::GetBlockSpillSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  const uint64_t BlockBegin = Thread->CurrentFrame->State.InlineJITBlockHeader;
++  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++  const bool InBlock = InlineHeader && HostPC >= BlockBegin && HostPC < BlockBegin + InlineTail->Size;
++  return InBlock ? InlineTail->SpillSize : 0;
++}
++
+ void ContextImpl::ReconstructX87State(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const __uint128_t* HostVRegs, uint64_t HostSP) {
+   const auto Frame = Thread->CurrentFrame;
+   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1288,6 +1288,8 @@
+     JITRIPEntriesLocation += X87StackMapData.size();
+   }
+ 
++  JITBlockTail.SpillSize = SpillSlots * MaxSpillSlotSize;
++
+   JITBlockTail.NumberOfCarryFormChanges = CarryFormChanges.size();
+   JITBlockTail.OffsetToCarryFormChanges = JITRIPEntriesLocation - JITBlockTailLocation;
+   uint32_t LastCarryFormChange = 0;
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -90,6 +90,15 @@
+   ///< stands in for the fetch of the instruction at the RIP RestoreRIPFromHostPC gives for it.
+   FEX_DEFAULT_VISIBILITY virtual bool IsCodeValidationRead(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) const = 0;
+   /**
++   * @brief The bytes the block at HostPC holds of the host stack for its spill slots.
++   *
++   * @param Thread The thread that runs the block
++   * @param HostPC The host PC inside the JIT
++   *
++   * Code that leaves the block for the dispatcher without its exit has to give them back. 0 outside the current block.
++   */
++  FEX_DEFAULT_VISIBILITY virtual uint64_t GetBlockSpillSize(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  /**
+    * @brief Writes the x87 state that the block at HostPC has not written back yet to the thread state.
+    *
+    * @param Thread The thread getting the state reconstructed
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -720,6 +720,9 @@
+     return false;
+   }
+ 
++  // Before the suspender can change what the thread runs
++  const uint64_t SpillSize = CTX->GetBlockSpillSize(GetTLS().ThreadState(), Context->Pc);
++
+   // Since interrupts only happen at the start of blocks, the reconstructed state should be entirely accurate
+   ReconstructThreadState(Context);
+   FlushThreadStateContext();
+@@ -734,8 +737,10 @@
+   // a context the suspender set may have changed.
+   Context->Fpcr = static_cast<uint32_t>((Context->Fpcr & ~FPCRRoundingBits) | (ReadFPCR() & FPCRRoundingBits));
+ 
+-  // Adjust context to return to the dispatcher, reloading SRA from thread state
++  // Adjust context to return to the dispatcher, reloading SRA from thread state. The dispatcher runs on the stack as it was
++  // before the block took its spill slots.
+   const auto& Config = SignalDelegator->GetConfig();
++  Context->Sp += SpillSize;
+   Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+   Context->X1 = 0; // Set ENTRY_FILL_SRA_SINGLE_INST_REG
+   return true;
+@@ -1382,8 +1387,9 @@
+         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
+                           Thread->CurrentFrame->State.rip, FaultAddress);
+ 
+-        // Adjust context to return to the dispatcher, reloading SRA from thread state
++        // Adjust context to return to the dispatcher, reloading SRA from thread state and giving back the block's spill slots
+         const auto& Config = SignalDelegator->GetConfig();
++        Context->Sp += CTX->GetBlockSpillSize(Thread, Context->Pc);
+         Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+         Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+       } else {
+@@ -1434,6 +1440,7 @@
+     // The thread state is in the frame, so this only has to get back into the dispatcher, as for a suspend. The instruction
+     // had its single step already: as from a context a handler continues with, TF comes back blocked for it.
+     CTX->SetFlagsFromCompactedEFLAGS(Thread, WowContext->EFlags);
++    Context->Sp += CTX->GetBlockSpillSize(Thread, Context->Pc);
+     Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
+     Context->X1 = 0; // Clear ENTRY_FILL_SRA_SINGLE_INST_REG
+     return true;

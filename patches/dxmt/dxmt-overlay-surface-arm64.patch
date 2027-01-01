@@ -1,0 +1,1221 @@
+Keep concurrent settings edits separate and prepare overlay resources off the presentation thread.
+
+--- a/src/winemetal/unix/exevery_render_abi.h
++++ b/src/winemetal/unix/exevery_render_abi.h
+@@ -68,6 +68,12 @@
+ };
+ enum { DXMT_FG_OFF, DXMT_FG_STARTING, DXMT_FG_RUNNING, DXMT_FG_FAILED, DXMT_FG_TOO_SLOW };
+
++static inline bool ov_group_start(int row) {
++  return row == 0 || row == OV_VIEW_ROW || row == OV_FIRST_ITEM_ROW ||
++         row == OV_FIRST_MAC_ROW || row == OV_OPTION_ROW || row == OV_OPTION_ROW + OV_LIMIT ||
++         row == OV_OPTION_ROW + OV_MOUSE || row == OV_OPTION_ROW + OV_WRAPPER;
++}
++
+ struct exevery_overlay_panel {
+   double rendered, shown, mean_ms, low;
+   double guide_ms, peak_ms, p99_ms;
+@@ -91,6 +97,8 @@
+   int temporal_choice, sharpness;
+   bool follows_display_limit, hud_available, hud_visible, visible, summary;
+   char display_input[10];
++  uint64_t favorites;
++  bool confirm_reset, save_failed, adaptive;
+   /* What the game draws at, and the frame given to macOS; 0 when not known. */
+   int render_w, render_h, output_w, output_h;
+   const char *renderer; /* NULL: DXMT */
+@@ -139,7 +147,7 @@
+   void (*overlay_present)(CALayer *, CGImageRef, CGRect);
+ };
+
+-typedef const struct exevery_render_api *(*exevery_render_api_v11_fn)(void);
++typedef const struct exevery_render_api *(*exevery_render_api_v12_fn)(void);
+ typedef void (*exevery_capture_present_v1_fn)(id<MTLCommandBuffer>, id drawable, NSString *directory);
+ #endif
+
+--- a/src/winemetal/unix/frame_generation.c
++++ b/src/winemetal/unix/frame_generation.c
+@@ -57,7 +57,7 @@
+     void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+     if (!module)
+       return;
+-    exevery_render_api_v11_fn get = (exevery_render_api_v11_fn)dlsym(module, "exevery_render_api_v11");
++    exevery_render_api_v12_fn get = (exevery_render_api_v12_fn)dlsym(module, "exevery_render_api_v12");
+     const struct exevery_render_api *candidate = get ? get() : NULL;
+     if (candidate && candidate->fg_create && candidate->fg_destroy && candidate->fg_set_multiplier &&
+         candidate->fg_decide && candidate->fg_account && candidate->fg_plan && candidate->fg_pipelines &&
+--- a/src/winemetal/unix/input_display.h
++++ b/src/winemetal/unix/input_display.h
+@@ -17,6 +17,7 @@
+ /* All three are for the one thread that draws (stats_overlay.c's draw lock).
+    Takes what the app shows now; true when there is something to draw. */
+ __attribute__((visibility("hidden"))) bool dxmt_input_display_update(id<MTLDevice> device, double now);
++__attribute__((visibility("hidden"))) double dxmt_input_display_next_probe(void);
+ /* Draws it with the pipeline and sampler already set on the encoder: a strip of
+    four vertices, the rectangle in vertex buffer 0, the picture in texture 0. */
+ __attribute__((visibility("hidden"))) void dxmt_input_display_draw(id<MTLRenderCommandEncoder> encoder);
+--- a/src/winemetal/unix/input_display.c
++++ b/src/winemetal/unix/input_display.c
+@@ -105,7 +105,7 @@
+
+ bool
+ dxmt_input_display_update(id<MTLDevice> device, double now) {
+-  if (now - id_.looked_at > 0.5 || now < id_.looked_at) {
++  if (now - id_.looked_at >= 0.5 || now < id_.looked_at) {
+     id_.looked_at = now;
+     id_look();
+   }
+@@ -181,3 +181,9 @@
+     [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+   }
+ }
++
++/* Read only by the thread that just updated the map. */
++double
++dxmt_input_display_next_probe(void) {
++  return id_.map ? 0 : id_.looked_at + 0.5;
++}
+--- a/src/winemetal/unix/stats_overlay.c
++++ b/src/winemetal/unix/stats_overlay.c
+@@ -14,6 +14,9 @@
+  * too.
+  */
+ #include <ctype.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#import <GameController/GameController.h>
+ #include <dlfcn.h>
+ #include <math.h>
+ #include <pthread.h>
+@@ -111,6 +114,8 @@
+    Wine shows it to this game alone. Equal to the app's, it is not saved and
+    the game follows the app again. */
+ static atomic_uint ov_app_display_limit;
++static atomic_bool ov_explicit_limit, ov_save_failed, ov_confirm_reset;
++static atomic_uint_fast64_t ov_favorites;
+ static atomic_uint ov_graph_target;
+ static char ov_program[1024];
+ static atomic_bool ov_program_known;
+@@ -273,6 +278,7 @@
+ /* The settings file as last read or written here (modification time and
+    size), so a change made by someone else (the app) is noticed. */
+ static struct timespec ov_cfg_seen_mtime;
++static ino_t ov_cfg_seen_inode;
+ static off_t ov_cfg_seen_size = -1;
+ static atomic_bool ov_mfx_off;
+ static atomic_bool ov_mfx_next;
+@@ -296,7 +302,7 @@
+   int render_w, render_h, output_w, output_h;
+ } ov_sizes;
+ static atomic_uint_fast64_t ov_focused_at;
+-static double ov_status_published_at;
++static _Atomic double ov_status_published_at;
+ static char ov_render_size_key;
+ /* The settings and presentation threads publish one coherent reading:
+    requested and submitted factors in two nibbles, then the monotonic time
+@@ -358,12 +364,20 @@
+ /* ------------------------------------------------------- the settings file */
+
+ static void
+-ov_cfg_note_seen(void) {
++ov_cfg_note_seen(int fd) {
+   struct stat st;
+-  if (ov_cfg_path[0] && stat(ov_cfg_path, &st) == 0) {
++  if ((fd < 0 ? stat(ov_cfg_path, &st) : fstat(fd, &st)) == 0) {
++    ov_cfg_seen_inode = st.st_ino;
+     ov_cfg_seen_mtime = st.st_mtimespec;
+     ov_cfg_seen_size = st.st_size;
+   }
++}
++
++static bool
++ov_cfg_changed(const struct stat *st) {
++  return st->st_ino != ov_cfg_seen_inode || st->st_size != ov_cfg_seen_size ||
++         st->st_mtimespec.tv_sec != ov_cfg_seen_mtime.tv_sec ||
++         st->st_mtimespec.tv_nsec != ov_cfg_seen_mtime.tv_nsec;
+ }
+
+ /* Game limits take effect at launch. A subsequent edit for the next
+@@ -377,7 +391,7 @@
+   if (per_program ? (*end != ':' || !ov_is_program(end + 1)) : (*end != 0))
+     return fallback;
+   if (!fps || fps == 1000)
+-    return 60;
++    return 0;
+   return fps <= 360 ? (unsigned)fps : fallback;
+ }
+
+@@ -386,7 +400,7 @@
+    environment decides them, afterwards the app changes them through this file. */
+ static void
+ ov_cfg_read_game(bool game) {
+-  unsigned graph_rate = game ? 0 : ov_graph_rate(getenv("EXEVERY_MAX_FRAME_RATE"), false, 60);
++  unsigned graph_rate = game ? 0 : ov_graph_rate(getenv("EXEVERY_MAX_FRAME_RATE"), false, 0);
+   if (!game)
+     atomic_store(&ov_graph_target, graph_rate);
+   if (!ov_cfg_path[0])
+@@ -394,10 +408,11 @@
+   FILE *f = fopen(ov_cfg_path, "r");
+   if (!f)
+     return;
+-  ov_cfg_note_seen();
++  ov_cfg_note_seen(fileno(f));
+   char line[1200];
+   unsigned app_limit = atomic_load(&ov_app_display_limit), own_limit = 0;
+   bool own = false, excluded = false;
++  uint64_t favorites = 0;
+   int selected[OV_N_OPTIONS] = {0};
+   unsigned edits = 0;
+   while (fgets(line, sizeof(line), f)) {
+@@ -407,7 +422,11 @@
+       continue;
+     *eq = 0;
+     const char *k = line, *v = eq + 1;
+-    if (!strcmp(k, "pref_no_profile")) {
++    if (!strcmp(k, "favorites")) {
++      char *end;
++      unsigned long long mask = strtoull(v, &end, 10);
++      if (!*end && mask < (1ull << OV_SETTINGS_ROWS)) favorites = mask;
++    } else if (!strcmp(k, "pref_no_profile")) {
+       excluded |= ov_is_program(v);
+     } else if (!strncmp(k, "pref_", 5) || !strncmp(k, "edit_", 5)) {
+       ov_option_read(k, v, selected, &edits);
+@@ -502,6 +521,8 @@
+     atomic_store(&ov_selected[i], selected[i]);
+   atomic_store(&ov_excluded, excluded);
+   ov_apply_latency(edits & (1u << OV_LATENCY) ? selected[OV_LATENCY] : -1);
++  atomic_store(&ov_favorites, favorites);
++  atomic_store(&ov_explicit_limit, own);
+   atomic_store(&ov_app_display_limit, app_limit);
+   atomic_store(&ov_display_limit, own ? own_limit : app_limit);
+ }
+@@ -619,13 +640,20 @@
+                             NSEC_PER_SEC / 10);
+   dispatch_source_set_event_handler(timer, ^{
+     ov_mac_tick();
+-    if ([NSApp isActive])
++    static bool inactive;
++    if ([NSApp isActive]) {
++      if (inactive) {
++        pthread_mutex_lock(&ov_lock);
++        ov_rendered_n = ov_shown_n = 0;
++        pthread_mutex_unlock(&ov_lock);
++      }
++      inactive = false;
+       atomic_store(&ov_focused_at, (uint64_t)time(NULL));
++    } else inactive = true;
+     struct stat st;
+     if (stat(ov_cfg_path, &st) != 0)
+       return;
+-    if (st.st_size == ov_cfg_seen_size && st.st_mtimespec.tv_sec == ov_cfg_seen_mtime.tv_sec &&
+-        st.st_mtimespec.tv_nsec == ov_cfg_seen_mtime.tv_nsec)
++    if (!ov_cfg_changed(&st))
+       return;
+     ov_cfg_read_game(true);
+     atomic_fetch_add(&ov_cfg_version, 1);
+@@ -642,126 +670,169 @@
+   return text;
+ }
+
+-/* Written whole to a temporary file and renamed over the old one, so a
+-   reader never sees half of it. Main thread only. */
++enum { OV_FAVORITE = OV_SETTINGS_ROWS, OV_RESET };
++
+ static bool
+-ov_cfg_write(int option, int next) {
++ov_named_line(const char *value) {
++  const char *name = strchr(value, ':');
++  if (!name || !atomic_load(&ov_program_known) || !ov_program[0])
++    return false;
++  ++name;
++  size_t n = strcspn(name, "\r\n");
++  return n == strlen(ov_program) && !strncasecmp(name, ov_program, n);
++}
++
++/* The core locks this sibling too. The settings inode changes on rename.
++   Never wait behind an app operation on the game's main queue. */
++static int
++ov_begin_edit(void) {
+   if (!ov_cfg_path[0])
++    return -1;
++  char path[sizeof(ov_cfg_path) + 6];
++  snprintf(path, sizeof(path), "%s.lock", ov_cfg_path);
++  int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
++  if (fd < 0)
++    return -1;
++  struct stat st;
++  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || flock(fd, LOCK_EX | LOCK_NB) || stat(ov_cfg_path, &st)) {
++    close(fd);
++    return -1;
++  }
++  if (ov_cfg_changed(&st))
++    ov_cfg_read_game(true);
++  return fd;
++}
++
++/* Copy unrelated settings verbatim. In particular, a game's explicit
++   resolution is independent of whether it matches the environment today. */
++static bool
++ov_cfg_write(int row, int next) {
++  if (!ov_cfg_path[0]) return false;
++  int option = row - OV_OPTION_ROW;
++  bool named = atomic_load(&ov_program_known) && ov_program[0];
++  bool scoped = false;
++  char key[64], value[256] = "";
++  const char *name;
++  if (row == OV_FAVORITE) {
++    name = "favorites";
++    snprintf(value, sizeof(value), "%llu", (unsigned long long)atomic_load(&ov_favorites));
++  } else if (row == OV_RESET) {
++    name = "edit_reset";
++    scoped = true;
++    strcpy(value, "profile");
++  } else if (option >= 0 && option < OV_N_OPTIONS) {
++    snprintf(key, sizeof(key), "edit_%s", ov_options[option].key);
++    name = key;
++    scoped = option <= OV_PICTURE;
++    snprintf(value, sizeof(value), "%s", ov_options[option].values[next]);
++  } else if (row == 0) {
++    name = "frame_generation";
++    snprintf(value, sizeof(value), "%d", dxmt_fg_multiplier());
++  } else if (row == 1) {
++    name = "metalfx_upscaling";
++    strcpy(value, (ov_mfx_live ? !atomic_load(&ov_mfx_off) : atomic_load(&ov_mfx_next)) ? "true" : "false");
++  } else if (row == 2) {
++    name = "metalfx_scale";
++    strcpy(value, ov_mfx_scales[atomic_load(&ov_mfx_scale)]);
++  } else if (row == 3) {
++    name = named ? "program_display_limit" : "display_resolution_limit";
++    scoped = named;
++    ov_display_limit_text(atomic_load(&ov_display_limit), value);
++  } else if (row == OV_TEMPORAL_ROW) {
++    name = "metalfx_temporal";
++    strcpy(value, atomic_load(&ov_temporal_choice) ? "true" : "false");
++  } else if (row == OV_SHARPNESS_ROW) {
++    name = "metalfx_sharpening";
++    strcpy(value, ov_sharpness_keys[atomic_load(&ov_sharpness)]);
++  } else if (row == OV_POSITION_ROW) {
++    name = "position";
++    strcpy(value, ov_corner_keys[atomic_load(&ov_corner)]);
++  } else if (row == OV_SIZE_ROW) {
++    name = "size";
++    strcpy(value, ov_size_keys[atomic_load(&ov_size)]);
++  } else if (row == OV_BACKGROUND_ROW) {
++    name = "background";
++    snprintf(value, sizeof(value), "%d", atomic_load(&ov_bg));
++  } else if (row >= OV_FIRST_MAC_ROW && row < OV_OPTION_ROW) {
++    name = "mac_readings";
++    snprintf(value, sizeof(value), "%u", atomic_load(&ov_mac_mask));
++  } else {
++    name = "items";
++    int mask = atomic_load(&ov_items_on);
++    for (int i = 0; i < OV_N_ITEMS; ++i)
++      if (mask & ov_items[i].bit) {
++        if (*value) strcat(value, ",");
++        strcat(value, ov_items[i].key);
++      }
++  }
++  if (scoped && (!named || strpbrk(ov_program, "\r\n:")))
+     return false;
++  FILE *old = fopen(ov_cfg_path, "r");
++  if (!old) return false;
+   char tmp[sizeof(ov_cfg_path) + 8];
+   snprintf(tmp, sizeof(tmp), "%s.XXXXXX", ov_cfg_path);
+   int fd = mkstemp(tmp);
+-  if (fd < 0)
++  FILE *out = fd >= 0 ? fdopen(fd, "w") : NULL;
++  if (!out) {
++    fclose(old);
++    if (fd >= 0) {
++      close(fd);
++      unlink(tmp);
++    }
+     return false;
+-  FILE *f = fdopen(fd, "w");
+-  if (!f) {
+-    close(fd);
++  }
++  char line[2048];
++  bool failed = false;
++  while (fgets(line, sizeof(line), old)) {
++    size_t n = strlen(line);
++    if (!n || (line[n - 1] != '\n' && !feof(old))) {
++      failed = true;
++      break;
++    }
++    char *eq = strchr(line, '=');
++    if (eq) {
++      *eq = 0;
++      bool ours = (!strcmp(line, name) && (!scoped || ov_named_line(eq + 1))) ||
++                  (row == 1 && !strcmp(line, "metalfx_temporal"));
++      if (row == OV_RESET && ov_named_line(eq + 1))
++        ours |= !strcmp(line, "program_display_limit") || !strcmp(line, "edit_fps") ||
++                !strcmp(line, "edit_queue") || !strcmp(line, "edit_scale") ||
++                !strcmp(line, "pref_queue") || !strcmp(line, "pref_scale") || !strcmp(line, "pref_fps");
++      if (ours) continue;
++      *eq = '=';
++    }
++    fputs(line, out);
++    if (line[n - 1] != '\n') fputc('\n', out);
++  }
++  failed |= ferror(old) != 0;
++  fclose(old);
++  if (row != 3 || !named || !next)
++    fprintf(out, "%s=%s%s%s\n", name, value, scoped ? ":" : "", scoped ? ov_program : "");
++  if (row == 1)
++    fprintf(out, "metalfx_temporal=%s\n", atomic_load(&ov_temporal_choice) ? "true" : "false");
++  failed |= ferror(out) != 0;
++  if (fclose(out) || failed || rename(tmp, ov_cfg_path)) {
+     unlink(tmp);
+     return false;
+   }
+-  /* What this overlay does not set is kept as it is: the other games'
+-     limits, and keys only the app knows. */
+-  static const char *const known[] = {"position", "size", "background", "items", "mac_readings", "frame_generation",
+-                                      "metalfx_upscaling", "metalfx_scale", "metalfx_temporal",
+-                                      "metalfx_sharpening", "display_resolution_limit"};
+-  char *kept = NULL;
+-  size_t kept_size = 0;
+-  FILE *keep = open_memstream(&kept, &kept_size), *old = fopen(ov_cfg_path, "r");
+-  if (!keep || !old) {
+-    if (keep) fclose(keep);
+-    if (old) fclose(old);
+-    free(kept);
+-    fclose(f);
+-    unlink(tmp);
+-    return false;
+-  }
+-  {
+-    char line[1200];
+-    while (fgets(line, sizeof(line), old)) {
+-      char *eq = strchr(line, '=');
+-      if (line[0] == '#' || !eq)
+-        continue;
+-      bool ours = false;
+-      for (size_t i = 0; i < sizeof(known) / sizeof(known[0]) && !ours; i++)
+-        ours = strlen(known[i]) == (size_t)(eq - line) && !strncmp(line, known[i], eq - line);
+-      if (!ours && !strncmp(line, "program_display_limit=", 22)) {
+-        char *name = strchr(eq, ':');
+-        char bare[1200];
+-        snprintf(bare, sizeof(bare), "%s", name ? name + 1 : "");
+-        bare[strcspn(bare, "\r\n")] = 0;
+-        ours = ov_is_program(bare);
+-      }
+-      if (!ours && option >= 0 && !strncmp(line, "edit_", 5) && (size_t)(eq - line) == strlen(ov_options[option].key) + 5 &&
+-          !strncmp(line + 5, ov_options[option].key, eq - line - 5)) {
+-        const char *name = strchr(eq, ':');
+-        if (option > OV_PICTURE) {
+-          ours = true;
+-        } else if (name) {
+-          char bare[1200];
+-          snprintf(bare, sizeof(bare), "%s", name + 1);
+-          bare[strcspn(bare, "\r\n")] = 0;
+-          ours = ov_is_program(bare);
+-        }
+-      }
+-      if (!ours)
+-        fputs(line, keep);
+-    }
+-  }
+-  bool failed = ferror(old) || ferror(keep);
+-  fclose(old);
+-  failed |= fclose(keep) != 0;
+-  int mask = atomic_load(&ov_items_on);
+-  fprintf(f, "# Exevery stats overlay. Also changed in game with the overlay's settings shortcut.\n");
+-  fprintf(f, "position=%s\n", ov_corner_keys[atomic_load(&ov_corner)]);
+-  fprintf(f, "size=%s\n", ov_size_keys[atomic_load(&ov_size)]);
+-  fprintf(f, "background=%d\n", atomic_load(&ov_bg));
+-  fprintf(f, "mac_readings=%u\n", atomic_load(&ov_mac_mask));
+-  fprintf(f, "items=");
+-  bool first = true;
+-  for (int i = 0; i < OV_N_ITEMS; i++)
+-    if (mask & ov_items[i].bit) {
+-      fprintf(f, "%s%s", first ? "" : ",", ov_items[i].key);
+-      first = false;
+-    }
+-  fprintf(f, "\n");
+-  fprintf(f, "frame_generation=%d\n", dxmt_fg_multiplier());
+-  fprintf(f, "metalfx_upscaling=%s\n",
+-          (ov_mfx_live ? !atomic_load(&ov_mfx_off) : atomic_load(&ov_mfx_next)) ? "true" : "false");
+-  fprintf(f, "metalfx_scale=%s\n", ov_mfx_scales[atomic_load(&ov_mfx_scale)]);
+-  int temporal = atomic_load(&ov_temporal_choice);
+-  fprintf(f, "metalfx_temporal=%s\n", temporal < 0 ? "auto" : temporal ? "true" : "false");
+-  fprintf(f, "metalfx_sharpening=%s\n", ov_sharpness_keys[atomic_load(&ov_sharpness)]);
+-  unsigned limit = atomic_load(&ov_display_limit), app_limit = atomic_load(&ov_app_display_limit);
+-  bool named = atomic_load(&ov_program_known) && ov_program[0];
+-  if (!named) /* no way to tell the game apart: the app's limit, as before */
+-    atomic_store(&ov_app_display_limit, app_limit = limit);
+-  char text[16];
+-  fprintf(f, "display_resolution_limit=%s\n", ov_display_limit_text(app_limit, text));
+-  if (named && limit != app_limit)
+-    fprintf(f, "program_display_limit=%s:%s\n", ov_display_limit_text(limit, text), ov_program);
+-  if (kept)
+-    fputs(kept, f);
+-  if (option >= 0) {
+-    if (kept_size && kept[kept_size - 1] != '\n')
+-      fputc('\n', f);
+-    fprintf(f, "edit_%s=%s", ov_options[option].key, ov_options[option].values[next]);
+-    if (option <= OV_PICTURE)
+-      fprintf(f, ":%s", ov_program);
+-    fputc('\n', f);
+-  }
+-  free(kept);
+-  failed |= ferror(f) != 0;
+-  if (fclose(f) || failed || rename(tmp, ov_cfg_path)) {
+-    unlink(tmp);
+-    return false;
+-  }
+-  ov_cfg_note_seen();
++  ov_cfg_note_seen(-1);
++  if (row == 3) {
++    atomic_store(&ov_explicit_limit, named && !next);
++    if (!named) atomic_store(&ov_app_display_limit, atomic_load(&ov_display_limit));
++  }
+   return true;
+ }
+
+ /* One step of a settings row: left (-1) or right / return (+1). */
+ static void
+-ov_settings_change(int row, int dir) {
++ov_change_locked(int row, int dir) {
++  if (row == OV_FAVORITE || row == OV_RESET) {
++    if (row == OV_RESET && !ov_option_available(OV_FPS)) return;
++    if (row == OV_FAVORITE) atomic_fetch_xor(&ov_favorites, 1ull << atomic_load(&ov_settings_row));
++    if (!ov_cfg_write(row, 0)) atomic_store(&ov_save_failed, true);
++    if (row == OV_RESET && !atomic_load(&ov_save_failed)) ov_cfg_read_game(true);
++    return;
++  }
+   if (row >= OV_OPTION_ROW && row < OV_SETTINGS_ROWS) {
+     int i = row - OV_OPTION_ROW;
+     if (!ov_option_available(i))
+@@ -770,12 +841,12 @@
+     while (ov_options[i].values[count])
+       ++count;
+     int next = current < 0 ? (dir > 0 ? 0 : count - 1) : (current + count + dir) % count;
+-    if (ov_cfg_write(i, next)) {
++    if (ov_cfg_write(row, next)) {
+       atomic_store(&ov_selected[i], next);
+       if (i == OV_LATENCY)
+         ov_apply_latency(next);
+       atomic_fetch_add(&ov_cfg_version, 1);
+-    }
++    } else atomic_store(&ov_save_failed, true);
+     return;
+   }
+   if (row == 0) {
+@@ -810,11 +881,14 @@
+       current++;
+     if (current == OV_N_DISPLAY_LIMITS && dir > 0)
+       current = -1;
++    bool found = false;
+     for (int i = current + dir; i >= 0 && i < OV_N_DISPLAY_LIMITS; i += dir)
+       if (ov_display_limit_available(ov_display_limits[i])) {
+         atomic_store(&ov_display_limit, ov_display_limits[i]);
++        found = true;
+         break;
+       }
++    if (!found) return;
+   } else if (row == OV_TEMPORAL_ROW) {
+     int temporal = atomic_load(&ov_temporal_choice);
+     bool spatial = ov_mfx_live ? !atomic_load(&ov_mfx_off) : atomic_load(&ov_mfx_next);
+@@ -859,8 +933,39 @@
+     atomic_store(&ov_items_on, mask);
+   } else
+     return;
+-  ov_cfg_write(-1, 0);
++  if (!ov_cfg_write(row, 0)) atomic_store(&ov_save_failed, true);
+   atomic_fetch_add(&ov_cfg_version, 1);
++}
++
++static void
++ov_settings_change(int row, int dir) {
++  if (row == OV_VIEW_ROW || row == OV_APPLE_ROW) {
++    ov_change_locked(row, dir);
++    return;
++  }
++  if (!ov_cfg_path[0]) {
++    ov_change_locked(row, dir);
++    return;
++  }
++  int lock = ov_begin_edit();
++  atomic_store(&ov_save_failed, lock < 0);
++  if (lock < 0) return;
++  ov_change_locked(row, dir);
++  if (atomic_load(&ov_save_failed)) ov_cfg_read_game(true);
++  close(lock);
++}
++
++static void
++ov_set_limit(unsigned limit, bool inherit) {
++  int lock = ov_begin_edit();
++  atomic_store(&ov_save_failed, lock < 0);
++  if (lock < 0) return;
++  unsigned old = atomic_exchange(&ov_display_limit, inherit ? atomic_load(&ov_app_display_limit) : limit);
++  if (!ov_cfg_write(3, inherit)) {
++    atomic_store(&ov_display_limit, old);
++    atomic_store(&ov_save_failed, true);
++  }
++  close(lock);
+ }
+
+ static void
+@@ -875,6 +980,7 @@
+ static bool
+ ov_display_edit_key(NSEvent *event) {
+   bool save = false;
++  unsigned limit = 0;
+   pthread_mutex_lock(&ov_display_edit_lock);
+   bool editing = ov_display_editing;
+   if (editing) {
+@@ -883,9 +989,7 @@
+     case 36: /* return */
+     case 76: /* keypad enter */
+       if (!event.isARepeat) {
+-        unsigned limit;
+         if (ov_parse_display_limit(ov_display_input, &limit) && ov_display_limit_available(limit)) {
+-          atomic_store(&ov_display_limit, limit);
+           ov_display_editing = false;
+           save = true;
+         } else {
+@@ -920,7 +1024,7 @@
+   }
+   pthread_mutex_unlock(&ov_display_edit_lock);
+   if (save)
+-    ov_cfg_write(-1, 0);
++    ov_set_limit(limit, false);
+   return editing;
+ }
+
+@@ -935,6 +1039,86 @@
+ }
+
+ static void
++ov_jump(int dir, bool favorite) {
++  uint64_t mask = atomic_load(&ov_favorites);
++  int row = atomic_load(&ov_settings_row);
++  for (int i = 0; i < OV_SETTINGS_ROWS; ++i) {
++    row = (row + OV_SETTINGS_ROWS + dir) % OV_SETTINGS_ROWS;
++    if (favorite ? (mask & (1ull << row)) != 0 : ov_group_start(row)) {
++      atomic_store(&ov_settings_row, row);
++      break;
++    }
++  }
++}
++
++/* Keyboard and controller share menu actions. Never inject key events. */
++static bool
++ov_navigate(unsigned short key, bool repeat) {
++  int row = atomic_load(&ov_settings_row);
++  if (key != 51 && atomic_exchange(&ov_confirm_reset, false) && key == 53)
++    return true;
++  switch (key) {
++  case 3: /* F */
++    if (!repeat) ov_settings_change(OV_FAVORITE, 1);
++    break;
++  case 48: /* tab */
++    ov_jump(1, false);
++    break;
++  case 33:
++    ov_jump(-1, false);
++    break;
++  case 30:
++    ov_jump(1, false);
++    break;
++  case 38: /* J */
++    ov_jump(1, true);
++    break;
++  case 51:
++    if (repeat) break;
++    if (row == 3 && atomic_load(&ov_program_known) && ov_program[0]) {
++      ov_set_limit(0, true);
++    } else if (row == OV_OPTION_ROW + OV_FPS && ov_option_available(OV_FPS)) {
++      if (atomic_exchange(&ov_confirm_reset, true)) {
++        atomic_store(&ov_confirm_reset, false);
++        ov_settings_change(OV_RESET, 1);
++      }
++    }
++    break;
++  case 116:
++    atomic_store(&ov_settings_row, row >= 12 ? row - 12 : 0);
++    break;
++  case 121:
++    atomic_store(&ov_settings_row, MIN(row + 12, OV_SETTINGS_ROWS - 1));
++    break;
++  case 126:
++  case 125:
++    atomic_store(&ov_settings_row, (row + OV_SETTINGS_ROWS + (key == 125 ? 1 : -1)) % OV_SETTINGS_ROWS);
++    break;
++  case 123:
++  case 124:
++  case 49:
++    if (!repeat || key != 49) ov_settings_change(row, key == 123 ? -1 : 1);
++    break;
++  case 53:
++    atomic_store(&ov_settings_open, false);
++    break;
++  default:
++    return false;
++  }
++  return true;
++}
++
++static unsigned short
++ov_pad_action(unsigned previous, unsigned pressed) {
++  /* D-pad, A/B, bumpers, X/Y. Ignore chords and held controls. */
++  static const unsigned short keys[] = {126, 125, 123, 124, 49, 53, 33, 30, 3, 38};
++  if (!previous && pressed && !(pressed & (pressed - 1)))
++    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
++      if (pressed == (1u << i)) return keys[i];
++  return 0xffff;
++}
++
++static void
+ ov_settings_key(NSEvent *e) {
+   if (ov_display_edit_key(e)) {
+     atomic_fetch_add(&ov_cfg_version, 1);
+@@ -943,51 +1127,18 @@
+   NSEventModifierFlags mods = e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption |
+                                                  NSEventModifierFlagCommand | NSEventModifierFlagShift);
+   int row = atomic_load(&ov_settings_row);
+-  switch (e.keyCode) {
+-  case 51: /* delete outside the editor restores the environment's limit */
+-    if (row == 3 && !e.isARepeat && atomic_load(&ov_program_known) && ov_program[0]) {
+-      atomic_store(&ov_display_limit, atomic_load(&ov_app_display_limit));
+-      ov_cfg_write(-1, 0);
+-    }
+-    break;
+-  case 116: /* page up */
+-    atomic_store(&ov_settings_row, row >= 12 ? row - 12 : 0);
+-    break;
+-  case 121: /* page down */
+-    atomic_store(&ov_settings_row, MIN(row + 12, OV_SETTINGS_ROWS - 1));
+-    break;
+-  case 126: /* up */
+-    atomic_store(&ov_settings_row, (row + OV_SETTINGS_ROWS - 1) % OV_SETTINGS_ROWS);
+-    break;
+-  case 125: /* down */
+-    atomic_store(&ov_settings_row, (row + 1) % OV_SETTINGS_ROWS);
+-    break;
+-  case 123: /* left */
+-    ov_settings_change(row, -1);
+-    break;
+-  case 36:  /* return */
+-  case 76:  /* keypad enter */
+-    if (row == 3) {
+-      if (!e.isARepeat)
+-        ov_start_display_edit();
+-      break;
+-    }
+-    __attribute__((fallthrough));
+-  case 124: /* right */
+-  case 49:  /* space */
+-    if (!e.isARepeat || e.keyCode == 124)
+-      ov_settings_change(row, +1);
+-    break;
+-  case 53: /* escape */
+-    atomic_store(&ov_settings_open, false);
+-    ov_swallow_up = e.keyCode;
+-    break;
+-  default:
+-    if (ov_settings_shortcut(e.keyCode, mods) && !e.isARepeat) {
+-      atomic_store(&ov_settings_open, false);
+-      ov_swallow_up = e.keyCode;
+-    }
+-    break;
++  unsigned short key = e.keyCode;
++  if (key == 48 && (mods & NSEventModifierFlagShift)) key = 33;
++  if (key == 36 || key == 76) {
++    if (!e.isARepeat) {
++      if (row == 3) ov_start_display_edit();
++      else ov_navigate(49, false);
++    }
++  } else if (ov_settings_shortcut(key, mods) && !e.isARepeat) {
++    ov_navigate(53, false);
++    ov_swallow_up = key;
++  } else if (ov_navigate(key, e.isARepeat) && key == 53) {
++    ov_swallow_up = key;
+   }
+   atomic_fetch_add(&ov_cfg_version, 1);
+ }
+@@ -999,6 +1150,90 @@
+   if (mods != ov_key_mods)
+     return false;
+   return e.keyCode == ov_key_code;
++}
++
++/* Use winebus's short menu lease. An active Studio lease takes precedence.
++   Poll only for an open card, waiting for neutral and the winebus echo. */
++static dispatch_source_t ov_pad_timer;
++static void
++ov_pad_start(void) {
++  if (ov_pad_timer || !getenv("EXEVERY_GAMEPAD_LAYOUT")) return;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_LAZY | RTLD_LOCAL);
++  });
++  Class gc = NSClassFromString(@"GCController");
++  if (!gc || ![gc controllers].count) return;
++  char path[1024];
++  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
++  if (!n || n > sizeof(path) - sizeof("/app.exevery.controller-v1")) return;
++  strcat(path, "/app.exevery.controller-v1");
++  int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
++  if (fd < 0) return;
++  struct stat st;
++  _Atomic uint64_t *lease = MAP_FAILED;
++  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1 &&
++      !(st.st_mode & 077) && st.st_size == 16)
++    lease = mmap(NULL, 16, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  close(fd);
++  if (lease == MAP_FAILED) return;
++  __block uint64_t mine = 0, closing = 0;
++  __block unsigned previous = ~0u;
++  __block bool acknowledged = false;
++  ov_pad_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++  if (!ov_pad_timer) {
++    munmap(lease, 16);
++    return;
++  }
++  dispatch_source_set_timer(ov_pad_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 30, NSEC_PER_MSEC * 4);
++  dispatch_source_set_event_handler(ov_pad_timer, ^{
++    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    uint64_t current = atomic_load(lease);
++    bool active = [NSApp isActive] && atomic_load(&ov_settings_open);
++    unsigned pressed = 0;
++    bool moved = false;
++    for (GCController *controller in [gc controllers]) {
++      GCExtendedGamepad *p = controller.extendedGamepad;
++      if (!p) continue;
++      GCControllerButtonInput *keys[] = {p.dpad.up, p.dpad.down, p.dpad.left, p.dpad.right, p.buttonA,
++                                         p.buttonB, p.leftShoulder, p.rightShoulder, p.buttonX, p.buttonY};
++      for (unsigned i = 0; i < 10; ++i)
++        if (keys[i].isPressed) pressed |= 1u << i;
++      moved |= p.leftTrigger.isPressed || p.rightTrigger.isPressed || p.buttonMenu.isPressed ||
++               p.buttonOptions.isPressed || p.leftThumbstickButton.isPressed || p.rightThumbstickButton.isPressed ||
++               fabs(p.leftThumbstick.xAxis.value) > 0.25 || fabs(p.leftThumbstick.yAxis.value) > 0.25 ||
++               fabs(p.rightThumbstick.xAxis.value) > 0.25 || fabs(p.rightThumbstick.yAxis.value) > 0.25;
++    }
++    if (!active && !closing) closing = now;
++    if (!active && mine && (pressed || moved) && now - closing < NSEC_PER_SEC) active = true;
++    if (!active || (current != mine && (current >> 1) > now)) {
++      if (mine) atomic_compare_exchange_strong(lease, &mine, 0);
++      dispatch_source_cancel(ov_pad_timer);
++      dispatch_release(ov_pad_timer);
++      ov_pad_timer = NULL;
++      munmap(lease, 16);
++      return;
++    }
++    if (closing && atomic_load(&ov_settings_open) && [NSApp isActive]) closing = 0;
++    if (mine && (mine >> 1) <= now) {
++      acknowledged = false;
++      previous = ~0u;
++    }
++    if (!mine && (pressed || moved)) return;
++    if (mine && atomic_load(lease + 1) == mine) acknowledged = true;
++    if (!mine || (mine >> 1) < now + 500 * NSEC_PER_MSEC) {
++      uint64_t next = ((now + NSEC_PER_SEC) << 1) | 1;
++      if (!atomic_compare_exchange_strong(lease, &current, next)) return;
++      mine = next;
++    }
++    unsigned short key = ov_pad_action(previous, pressed);
++    previous = pressed;
++    if (acknowledged && !closing && !moved && !ov_display_editing && key != 0xffff) {
++      ov_navigate(key, false);
++      atomic_fetch_add(&ov_cfg_version, 1);
++    }
++  });
++  dispatch_resume(ov_pad_timer);
+ }
+
+ static void
+@@ -1028,7 +1263,10 @@
+                                               ov_swallow_up = e.keyCode;
+                                               if (!e.isARepeat) {
+                                                 atomic_store(&ov_settings_row, 0);
++                                                atomic_store(&ov_confirm_reset, false);
++                                                atomic_store(&ov_save_failed, false);
+                                                 atomic_store(&ov_settings_open, true);
++                                                ov_pad_start();
+                                                 atomic_fetch_add(&ov_cfg_version, 1);
+                                               }
+                                               return nil;
+@@ -1115,10 +1353,19 @@
+
+ void
+ dxmt_overlay_frame_rendered(void) {
+-  if (!ov_on())
+-    return;
++  static atomic_bool skipped;
++  if (!ov_on()) return;
++  if (atomic_load(&ov_state) == OV_HIDDEN && !atomic_load(&ov_settings_open)) {
++    if (!atomic_load_explicit(&skipped, memory_order_relaxed))
++      atomic_store_explicit(&skipped, true, memory_order_relaxed);
++    return;
++  }
+   double now = CACurrentMediaTime();
+   pthread_mutex_lock(&ov_lock);
++  if (atomic_load_explicit(&skipped, memory_order_relaxed)) {
++    ov_rendered_n = ov_shown_n = 0;
++    atomic_store_explicit(&skipped, false, memory_order_relaxed);
++  }
+   ov_rendered[ov_rendered_n++ % OV_RING] = now;
+   pthread_mutex_unlock(&ov_lock);
+ }
+@@ -1267,6 +1514,7 @@
+     if (now - b > 5)
+       break;
+     double a = ov_rendered[(ov_rendered_n - 1 - i) % OV_RING];
++    if (now - a > 5) break;
+     if (b > a)
+       v->gaps_ms[v->n_gaps++] = (b - a) * 1000;
+   }
+@@ -1279,7 +1527,25 @@
+   bool graph = v->full && (v->items & OV_ITEM_GRAPH);
+   if (graph) {
+     unsigned target = atomic_load(&ov_graph_target);
+-    v->guide_ms = 1000.0 / (target ? target : 60);
++    if (target) {
++      v->guide_ms = 1000.0 / target;
++    } else {
++      /* A game-controlled cadence has no declared budget. Sample across
++         the window so an isolated long frame cannot set its own threshold. */
++      double sample[15];
++      unsigned n = v->n_gaps < 15 ? v->n_gaps : 15;
++      for (unsigned i = 0; i < n; ++i) {
++        double gap = v->gaps_ms[i * v->n_gaps / n];
++        unsigned j = i;
++        while (j && gap < sample[j - 1]) {
++          sample[j] = sample[j - 1];
++          --j;
++        }
++        sample[j] = gap;
++      }
++      v->guide_ms = n ? sample[n / 2] : 1000.0 / 60;
++      v->adaptive = true;
++    }
+   }
+   if (!v->n_gaps)
+     return;
+@@ -1364,8 +1630,28 @@
+
+ /* ------------------------------------------------------------- drawing */
+
++static pthread_mutex_t ov_draw_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static double
++ov_cached_gpu(double now) {
++  static _Atomic double value = -1;
++  static atomic_bool pending;
++  static double requested;
++  if (now - requested >= 1.0 && !atomic_exchange(&pending, true)) {
++    requested = now;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++      @autoreleasepool {
++        atomic_store(&value, ov_gpu());
++        atomic_store(&pending, false);
++      }
++    });
++  }
++  return atomic_load(&value);
++}
++
+ static struct {
+-  int state, version;
++  int state, version, target_h;
++  bool layer;
+   bool settings;
+   double built_at;
+   id<MTLTexture> tex[OV_TEXTURES];
+@@ -1388,14 +1674,11 @@
+      "  return t.sample(s, in.uv);\n"
+      "}\n";
+
+-static bool
+-ov_pipeline(id<MTLDevice> device, MTLPixelFormat format) {
+-  if (ov_draw.pso && ov_draw.pso_format == format)
+-    return true;
++static id<MTLRenderPipelineState>
++ov_make_pipeline(id<MTLDevice> device, MTLPixelFormat format) {
+   NSError *err = nil;
+   id<MTLLibrary> lib = [device newLibraryWithSource:ov_shader options:nil error:&err];
+-  if (!lib)
+-    return false;
++  if (!lib) return nil;
+   id<MTLFunction> vs = [lib newFunctionWithName:@"ov_vs"], fs = [lib newFunctionWithName:@"ov_fs"];
+   MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+   d.vertexFunction = vs;
+@@ -1406,25 +1689,64 @@
+   d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+   d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+   d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+-  [ov_draw.pso release];
+-  ov_draw.pso = [device newRenderPipelineStateWithDescriptor:d error:&err];
+-  ov_draw.pso_format = format;
++  id<MTLRenderPipelineState> result = [device newRenderPipelineStateWithDescriptor:d error:&err];
+   [d release];
+   [vs release];
+   [fs release];
+   [lib release];
+-  if (!ov_draw.sampler) {
+-    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+-    sd.minFilter = MTLSamplerMinMagFilterLinear;
+-    sd.magFilter = MTLSamplerMinMagFilterLinear;
+-    ov_draw.sampler = [device newSamplerStateWithDescriptor:sd];
+-    [sd release];
+-  }
+-  return ov_draw.pso != nil;
+-}
+-
+-/* The existing heartbeat reuses the last panel snapshot. A hidden panel
+-   installs no presentation callback and has no measured display rate. */
++  return result;
++}
++
++/* The worker never holds the presentation lock while compiling. The cache
++   owns two formats, enough for a switch between SDR and HDR. */
++static bool
++ov_pipeline(id<MTLDevice> device, MTLPixelFormat format) {
++  static struct {
++    id<MTLRenderPipelineState> state;
++    MTLPixelFormat format;
++  } cache[2];
++  static bool pending;
++  static unsigned slot;
++  static double retry;
++  if (ov_draw.pso && ov_draw.pso.device == device && ov_draw.pso_format == format)
++    return true;
++  for (int i = 0; i < 2; i++) {
++    if (cache[i].state.device != device || cache[i].format != format) continue;
++    if (ov_draw.sampler.device != device) {
++      MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
++      sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
++      [ov_draw.sampler release];
++      ov_draw.sampler = [device newSamplerStateWithDescriptor:sd];
++      [sd release];
++      if (!ov_draw.sampler) return false;
++    }
++    [ov_draw.pso release];
++    ov_draw.pso = [cache[i].state retain];
++    ov_draw.pso_format = format;
++    return true;
++  }
++  if (!pending && CACurrentMediaTime() >= retry) {
++    pending = true;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++      @autoreleasepool {
++        id<MTLRenderPipelineState> state = ov_make_pipeline(device, format);
++        pthread_mutex_lock(&ov_draw_lock);
++        if (state) {
++          [cache[slot].state release];
++          cache[slot].state = state;
++          cache[slot].format = format;
++          slot ^= 1;
++        } else {
++          retry = CACurrentMediaTime() + 2;
++        }
++        pending = false;
++        pthread_mutex_unlock(&ov_draw_lock);
++      }
++    });
++  }
++  return false;
++}
++
+ static struct ov_rates {
+   double at;
+   unsigned rendered, shown, graph_id;
+@@ -1446,7 +1768,7 @@
+   v->rendered = ov_rate(ov_rendered, ov_rendered_n, now, 1.0);
+   v->shown = ov_rate(ov_shown, ov_shown_n, now, 1.0);
+   ov_collect_times(v, now);
+-  unsigned graph_id = v->full && (v->items & OV_ITEM_GRAPH) && v->n_gaps ? ++ov_graph_id : 0;
++  unsigned graph_id = v->full && (v->items & OV_ITEM_GRAPH) && v->n_gaps ? (++ov_graph_id & 0x7fffff) : 0;
+   ov_recent_rates = (struct ov_rates){now, (unsigned)v->rendered, (unsigned)v->shown, graph_id};
+   v->mfx = ov_scale.at > 0 && now - ov_scale.at < 1.0;
+   v->mfx_temporal = ov_scale.temporal;
+@@ -1462,14 +1784,17 @@
+   ov_frame_times(v);
+   if (graph_id && v->p99_ms > 0 && v->p99_ms <= 6553.5) {
+     uint64_t tenths = (uint64_t)(v->p99_ms * 10 + 0.5);
+-    atomic_store_explicit(&ov_recent_graph, (uint64_t)graph_id << 32 | tenths << 16 | v->hitches,
++    uint64_t guide = (uint64_t)fmax(1, fmin(360, 1000.0 / v->guide_ms + 0.5));
++    /* One atomic snapshot: guide, generation, P99, adaptive flag and count. */
++    atomic_store_explicit(&ov_recent_graph, guide << 55 | (uint64_t)graph_id << 32 |
++                          tenths << 16 | (uint64_t)v->adaptive << 15 | v->hitches,
+                           memory_order_relaxed);
+   }
+ }
+
+ /* Snapshot the panel's inputs; the runtime draws the retained bitmap. */
+ static bool
+-ov_build(id<MTLDevice> device, int state, int target_h, double now) {
++ov_build(id<MTLDevice> device, int state, int target_h, double now, bool layer) {
+   if (!ov_render_api)
+     return false;
+   @autoreleasepool {
+@@ -1480,6 +1805,9 @@
+         .size = atomic_load(&ov_size),
+         .bg = atomic_load(&ov_bg),
+         .settings_row = atomic_load(&ov_settings_row),
++        .save_failed = atomic_load(&ov_save_failed),
++        .confirm_reset = atomic_load(&ov_confirm_reset),
++        .favorites = atomic_load(&ov_favorites),
+         .target_h = target_h,
+         .mfx_live = ov_mfx_live,
+         .mfx_off = atomic_load(&ov_mfx_off),
+@@ -1503,7 +1831,7 @@
+       panel.hud_available = ov_hud_cycle;
+       panel.hud_visible = state == OV_DETAIL || atomic_load(&ov_hud_on);
+       panel.follows_display_limit = atomic_load(&ov_program_known) && ov_program[0] &&
+-                                    limit == atomic_load(&ov_app_display_limit);
++                                    !atomic_load(&ov_explicit_limit);
+       panel.display_width = OV_DISPLAY_WIDTH(limit);
+       panel.display_height = OV_DISPLAY_HEIGHT(limit);
+       pthread_mutex_lock(&ov_display_edit_lock);
+@@ -1520,7 +1848,7 @@
+     }
+     if (panel.full && (panel.items & OV_ITEM_LOAD)) {
+       panel.cpu = ov_cpu(now);
+-      panel.gpu = ov_gpu();
++      panel.gpu = ov_cached_gpu(now);
+     }
+     if (panel.full && (panel.items & OV_ITEM_ENGINE))
+       panel.device_name = device.name.UTF8String;
+@@ -1531,9 +1859,19 @@
+     if (!ctx)
+       return false;
+     int w = (int)CGBitmapContextGetWidth(ctx), h = (int)CGBitmapContextGetHeight(ctx);
++    if (layer) {
++      CGImageRef image = CGBitmapContextCreateImage(ctx);
++      CGContextRelease(ctx);
++      if (!image) return false;
++      CGImageRelease(ov_draw.image);
++      ov_draw.image = image;
++      ov_draw.w = w;
++      ov_draw.h = h;
++      return true;
++    }
+     int slot = ov_draw.next;
+     id<MTLTexture> t = ov_draw.tex[slot];
+-    if (!t || (int)t.width != w || (int)t.height != h) {
++    if (!t || t.device != device || (int)t.width != w || (int)t.height != h) {
+       MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                    width:w
+                                                                                   height:h
+@@ -1543,12 +1881,14 @@
+       [t release];
+       t = ov_draw.tex[slot] = [device newTextureWithDescriptor:d];
+     }
++    if (!t) {
++      CGContextRelease(ctx);
++      return false;
++    }
+     [t replaceRegion:MTLRegionMake2D(0, 0, w, h)
+          mipmapLevel:0
+            withBytes:CGBitmapContextGetData(ctx)
+          bytesPerRow:w * 4];
+-    CGImageRelease(ov_draw.image);
+-    ov_draw.image = CGBitmapContextCreateImage(ctx);
+     CGContextRelease(ctx);
+     ov_draw.cur = slot;
+     ov_draw.next = (slot + 1) % OV_TEXTURES;
+@@ -1728,6 +2068,8 @@
+   if (!ov_cfg_path[0] || width <= 0 || height <= 0)
+     return;
+   double now = CACurrentMediaTime();
++  if (now - atomic_load_explicit(&ov_status_published_at, memory_order_relaxed) < 1.0)
++    return;
+   pthread_mutex_lock(&ov_lock);
+   if (now - ov_status_published_at < 1.0) {
+     pthread_mutex_unlock(&ov_lock);
+@@ -1769,10 +2111,11 @@
+       fprintf(file, ",\"render_fps\":%u,\"display_fps\":%u", rates.rendered, rates.shown);
+       if (rates.graph_id) {
+         uint64_t graph = atomic_load_explicit(&ov_recent_graph, memory_order_relaxed);
+-        if ((graph >> 32) == rates.graph_id) {
+-          unsigned target = atomic_load_explicit(&ov_graph_target, memory_order_relaxed);
++        if (((graph >> 32) & 0x7fffff) == rates.graph_id) {
++          unsigned target = graph >> 55;
++          if (graph & (1u << 15)) fputs(",\"graph_adaptive\":true", file);
+           fprintf(file, ",\"graph_target\":%u,\"p99_tenths_ms\":%u,\"hitches\":%u",
+-                  target ? target : 60, (unsigned)(graph >> 16) & 65535, (unsigned)graph & 65535);
++                  target ? target : 60, (unsigned)(graph >> 16) & 65535, (unsigned)graph & 511);
+         }
+       }
+     }
+@@ -1838,23 +2181,30 @@
+   /* One drawing thread at a time: DXMT's encoder thread, or frame
+      generation's worker. Its own pool: DXMT's thread may have none, and
+      the pass descriptor and encoder below are autoreleased. */
+-  static pthread_mutex_t draw_lock = PTHREAD_MUTEX_INITIALIZER;
++  /* With no input map, discovery itself runs only twice a second. */
++  static _Atomic double probe_at;
++  if (!panel && CACurrentMediaTime() < atomic_load_explicit(&probe_at, memory_order_relaxed))
++    return;
+   @autoreleasepool {
+-  pthread_mutex_lock(&draw_lock);
++  pthread_mutex_lock(&ov_draw_lock);
+   double now = CACurrentMediaTime();
+   id<MTLDevice> device = target.device;
+   int version = atomic_load(&ov_cfg_version);
+   double every = state == OV_SUMMARY && !settings ? 0.5 : 0.25; /* the graph moves */
+   bool input = dxmt_input_display_update(device, now);
+-  if (panel && (state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
++  atomic_store_explicit(&probe_at, dxmt_input_display_next_probe(), memory_order_relaxed);
++  if (panel && (ov_draw.layer || ov_draw.target_h != (int)pic.h || ov_draw.tex[ov_draw.cur].device != device ||
++       state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
+        now - ov_draw.built_at > every || !ov_draw.tex[ov_draw.cur]) &&
+-      ov_build(device, state, (int)pic.h, now)) {
++      ov_build(device, state, (int)pic.h, now, false)) {
++    ov_draw.layer = false;
++    ov_draw.target_h = (int)pic.h;
+     ov_draw.state = state;
+     ov_draw.settings = settings;
+     ov_draw.version = version;
+     ov_draw.built_at = now;
+   }
+-  panel = panel && ov_draw.tex[ov_draw.cur];
++  panel = panel && !ov_draw.layer && ov_draw.tex[ov_draw.cur].device == device;
+   if ((panel || input) && ov_pipeline(device, target.pixelFormat)) {
+     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+     rp.colorAttachments[0].texture = target;
+@@ -1879,7 +2229,7 @@
+     }
+     [enc endEncoding];
+   }
+-  pthread_mutex_unlock(&draw_lock);
++  pthread_mutex_unlock(&ov_draw_lock);
+   }
+ }
+
+@@ -1928,23 +2278,24 @@
+     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+       ov_frame_shown(d.presentedTime);
+     }];
+-    static pthread_mutex_t build_lock = PTHREAD_MUTEX_INITIALIZER;
+-    pthread_mutex_lock(&build_lock);
++    pthread_mutex_lock(&ov_draw_lock);
+     double now = CACurrentMediaTime();
+     int version = atomic_load(&ov_cfg_version);
+     double every = state == OV_SUMMARY && !settings ? 0.5 : 0.25;
+     id<MTLDevice> device = layer.device ? layer.device : target.device;
+-    if ((state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
++    if ((!ov_draw.layer || ov_draw.target_h != th || state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
+          now - ov_draw.built_at > every || !ov_draw.image) &&
+-        device && ov_build(device, state, th, now)) {
++        device && ov_build(device, state, th, now, true)) {
++      ov_draw.layer = true;
++      ov_draw.target_h = th;
+       ov_draw.state = state;
+       ov_draw.settings = settings;
+       ov_draw.version = version;
+       ov_draw.built_at = now;
+     }
+-    CGImageRef image = ov_draw.image ? CGImageRetain(ov_draw.image) : NULL;
++    CGImageRef image = ov_draw.layer && ov_draw.image ? CGImageRetain(ov_draw.image) : NULL;
+     int w = ov_draw.w, h = ov_draw.h, corner = atomic_load(&ov_corner);
+-    pthread_mutex_unlock(&build_lock);
++    pthread_mutex_unlock(&ov_draw_lock);
+     if (!image)
+       return;
+     /* The panel is built in drawable pixels; the layer is laid out in points. */

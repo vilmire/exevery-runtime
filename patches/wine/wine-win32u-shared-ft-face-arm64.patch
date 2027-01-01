@@ -1,0 +1,323 @@
+win32u: Share one parsed FreeType face between fonts of the same file.
+
+Every size, character set and style a program selected parsed the font file
+again, and enumerating a face parsed it twice more. Fonts made from the same
+face now share it, each with its own size and character map, and the last 32
+unused faces are kept.
+
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -4064,8 +4064,11 @@
+     }
+ 
+     info->unk = 0;
++    /* font_lock: fonts made from the same face share the backend's face */
++    pthread_mutex_lock( &font_lock );
+     if (!physdev->font->scalable || !font_funcs->get_char_width_info( physdev->font, info ))
+         info->lsb = info->rsb = 0;
++    pthread_mutex_unlock( &font_lock );
+ 
+     return TRUE;
+ }
+@@ -4077,13 +4080,18 @@
+ static DWORD font_GetFontData( PHYSDEV dev, DWORD table, DWORD offset, void *buf, DWORD size )
+ {
+     struct font_physdev *physdev = get_font_dev( dev );
++    DWORD ret;
+ 
+     if (!physdev->font)
+     {
+         dev = GET_NEXT_PHYSDEV( dev, pGetFontData );
+         return dev->funcs->pGetFontData( dev, table, offset, buf, size );
+     }
+-    return font_funcs->get_font_data( physdev->font, table, offset, buf, size );
++    /* font_lock: fonts made from the same face share the backend's face */
++    pthread_mutex_lock( &font_lock );
++    ret = font_funcs->get_font_data( physdev->font, table, offset, buf, size );
++    pthread_mutex_unlock( &font_lock );
++    return ret;
+ }
+ 
+ 
+@@ -4134,7 +4142,10 @@
+         return dev->funcs->pGetFontUnicodeRanges( dev, glyphset );
+     }
+ 
++    /* font_lock: fonts made from the same face share the backend's face */
++    pthread_mutex_lock( &font_lock );
+     num_ranges = font_funcs->get_unicode_ranges( physdev->font, glyphset );
++    pthread_mutex_unlock( &font_lock );
+     size = offsetof( GLYPHSET, ranges[num_ranges] );
+     if (glyphset)
+     {
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -57,6 +57,7 @@
+ #include FT_MODULE_H
+ #include FT_WINFONTS_H
+ #include FT_LCD_FILTER_H
++#include FT_SIZES_H
+ #endif /* HAVE_FT2BUILD_H */
+ 
+ #include "ntstatus.h"
+@@ -123,6 +124,10 @@
+ MAKE_FUNCPTR(FT_Vector_Length);
+ MAKE_FUNCPTR(FT_Vector_Transform);
+ MAKE_FUNCPTR(FT_Vector_Unit);
++/* optional: without them every font object parses its own face */
++static FT_Error (*pFT_New_Size)(FT_Face, FT_Size *);
++static FT_Error (*pFT_Done_Size)(FT_Size);
++static FT_Error (*pFT_Activate_Size)(FT_Size);
+ 
+ #ifdef SONAME_LIBFONTCONFIG
+ #include <fontconfig/fontconfig.h>
+@@ -201,15 +206,29 @@
+     FT_Pos size, x_ppem, y_ppem;
+ } My_FT_Bitmap_Size;
+ 
++struct shared_ft_face;
++
+ struct font_private_data
+ {
+     FT_Face ft_face;
+     struct font_mapping *mapping;
++    struct shared_ft_face *shared;  /* set when ft_face is shared with other fonts */
++    FT_Size size;                   /* this font's size on a shared face */
++    FT_CharMap charmap;             /* this font's charmap on a shared face */
+ };
+ 
++/* A font object on a shared face has its own size and charmap; they are made
++ * the face's current ones whenever the font uses it (font_lock is held). */
+ static inline FT_Face get_ft_face( struct gdi_font *font )
+ {
+-    return ((struct font_private_data *)font->private)->ft_face;
++    struct font_private_data *data = font->private;
++
++    if (data->shared)
++    {
++        if (data->ft_face->size != data->size) pFT_Activate_Size( data->size );
++        data->ft_face->charmap = data->charmap;
++    }
++    return data->ft_face;
+ }
+ 
+ struct font_mapping
+@@ -1502,6 +1521,12 @@
+     LOAD_FUNCPTR(FT_Vector_Unit)
+ #undef LOAD_FUNCPTR
+ 
++    pFT_New_Size = dlsym( ft_handle, "FT_New_Size" );
++    pFT_Done_Size = dlsym( ft_handle, "FT_Done_Size" );
++    pFT_Activate_Size = dlsym( ft_handle, "FT_Activate_Size" );
++    if (!pFT_New_Size || !pFT_Done_Size || !pFT_Activate_Size)
++        pFT_New_Size = NULL, pFT_Done_Size = NULL, pFT_Activate_Size = NULL;
++
+     if(pFT_Init_FreeType(&library) != 0) {
+         ERR("Can't init FreeType library\n");
+ 	dlclose(ft_handle);
+@@ -1684,6 +1709,111 @@
+     }
+ }
+ 
++/* Every font object (each size, charset and style a program asks for) used
++ * to parse its file's face again with FT_New_Memory_Face, and a face was
++ * parsed up to twice more just to enumerate it.  A program listing the
++ * installed fonts and selecting each of them (Qt reads every face's names
++ * this way) parsed hundreds of faces several times on its interface thread.
++ * Font objects made from the same face of the same mapped file now share one
++ * parsed FT_Face, each with its own FT_Size and charmap.  The last few faces
++ * nothing uses any more are kept, so a face enumerated and then selected, or
++ * selected again in another charset, is not parsed again.
++ * All of this runs with font_lock held. */
++struct shared_ft_face
++{
++    struct list          entry;      /* most recently used first */
++    unsigned int         refcount;   /* font objects using it */
++    struct font_mapping *mapping;    /* holds a reference of its own */
++    UINT                 face_index;
++    FT_Face              ft_face;
++    FT_CharMap           charmap;    /* the charmap FreeType chose when it opened the face */
++};
++
++static struct list shared_ft_faces = LIST_INIT( shared_ft_faces );
++static unsigned int unused_shared_ft_faces;
++#define MAX_UNUSED_SHARED_FT_FACES 32
++
++static void free_shared_ft_face( struct shared_ft_face *shared )
++{
++    list_remove( &shared->entry );
++    pFT_Done_Face( shared->ft_face );
++    unmap_font_file( shared->mapping );
++    free( shared );
++}
++
++static void release_shared_ft_face( struct shared_ft_face *shared )
++{
++    struct list *ptr, *prev;
++
++    if (--shared->refcount) return;
++    if (++unused_shared_ft_faces <= MAX_UNUSED_SHARED_FT_FACES) return;
++
++    for (ptr = list_tail( &shared_ft_faces ); ptr; ptr = prev)
++    {
++        struct shared_ft_face *victim = LIST_ENTRY( ptr, struct shared_ft_face, entry );
++
++        prev = list_prev( &shared_ft_faces, ptr );
++        if (victim->refcount) continue;
++        free_shared_ft_face( victim );
++        unused_shared_ft_faces--;
++        break;
++    }
++}
++
++/* Gives the font its own size and charmap on the shared face of its file. */
++static BOOL load_shared_ft_face( struct font_private_data *data, UINT face_index )
++{
++    struct font_mapping *mapping = data->mapping;
++    struct shared_ft_face *shared, *found = NULL;
++    FT_Face ft_face;
++    FT_Size size;
++
++    LIST_FOR_EACH_ENTRY( shared, &shared_ft_faces, struct shared_ft_face, entry )
++    {
++        if (shared->mapping != mapping || shared->face_index != face_index) continue;
++        found = shared;
++        break;
++    }
++
++    if (found)
++    {
++        if (!found->refcount++) unused_shared_ft_faces--;
++        list_remove( &found->entry );
++        list_add_head( &shared_ft_faces, &found->entry );
++    }
++    else
++    {
++        if (pFT_New_Memory_Face( library, mapping->data, mapping->size, face_index, &ft_face )) return FALSE;
++        /* only the sfnt driver is known to keep everything size-dependent in FT_Size */
++        if (!FT_IS_SFNT( ft_face ) || !(found = malloc( sizeof(*found) )))
++        {
++            data->ft_face = ft_face;
++            return TRUE;
++        }
++        found->refcount = 1;
++        found->mapping = mapping;
++        mapping->refcount++;
++        found->face_index = face_index;
++        found->ft_face = ft_face;
++        found->charmap = ft_face->charmap;
++        list_add_head( &shared_ft_faces, &found->entry );
++    }
++
++    if (pFT_New_Size( found->ft_face, &size ))
++    {
++        release_shared_ft_face( found );
++        return FALSE;
++    }
++    data->shared = found;
++    data->ft_face = found->ft_face;
++    data->size = size;
++    /* start from the charmap a newly opened face would have */
++    data->charmap = found->charmap;
++    pFT_Activate_Size( size );
++    found->ft_face->charmap = data->charmap;
++    return TRUE;
++}
++
+ static int load_VDMX(struct gdi_font *font, int height);
+ 
+ /*************************************************************
+@@ -1693,7 +1823,12 @@
+ {
+     struct font_private_data *data = font->private;
+ 
+-    if (data->ft_face) pFT_Done_Face( data->ft_face );
++    if (data->shared)
++    {
++        pFT_Done_Size( data->size );
++        release_shared_ft_face( data->shared );
++    }
++    else if (data->ft_face) pFT_Done_Face( data->ft_face );
+     if (data->mapping) unmap_font_file( data->mapping );
+     free( data );
+ }
+@@ -2101,9 +2236,16 @@
+         data_size = font->data_size;
+     }
+ 
+-    if (pFT_New_Memory_Face( library, data_ptr, data_size, font->face_index, &ft_face )) return FALSE;
+-
+-    data->ft_face = ft_face;
++    if (data->mapping && pFT_New_Size)
++    {
++        if (!load_shared_ft_face( data, font->face_index )) return FALSE;
++        ft_face = data->ft_face;
++    }
++    else
++    {
++        if (pFT_New_Memory_Face( library, data_ptr, data_size, font->face_index, &ft_face )) return FALSE;
++        data->ft_face = ft_face;
++    }
+     font->scalable = FT_IS_SCALABLE( ft_face );
+     if (!font->fs.fsCsb[0]) get_fontsig( ft_face, &font->fs );
+     if (!font->ntmFlags) font->ntmFlags = get_ntm_flags( ft_face );
+@@ -2135,8 +2277,10 @@
+         font->ppem = height;
+     }
+ 
++    get_ft_face( font );  /* load_VDMX read through it; keep this font's size current */
+     pFT_Set_Pixel_Sizes( ft_face, width, height );
+     pick_charmap( ft_face, font->charset );
++    data->charmap = ft_face->charmap;
+     return TRUE;
+ }
+ 
+@@ -2430,7 +2574,7 @@
+     if (freetype_set_outline_text_metrics(incoming_font) &&
+         !(incoming_font->otm.otmTextMetrics.tmPitchAndFamily & TMPF_FIXED_PITCH)) {
+         UINT avg_advance;
+-        em_scale = pFT_MulDiv(incoming_font->ppem, 1 << 16, get_ft_face(incoming_font)->units_per_EM);
++        em_scale = pFT_MulDiv(incoming_font->ppem, 1 << 16, incoming_font->otm.otmEMSquare);
+         avg_advance = pFT_MulFix(incoming_font->ntmAvgWidth, em_scale);
+         fixed_pitch_full = (avg_advance > 0 &&
+                             (base_advance + 63) >> 6 ==
+@@ -3193,6 +3337,7 @@
+         /* TODO: Are we supposed to clip the width as well...? */
+         /* metrics.width = min( metrics.width, ptm->tmMaxCharWidth << 6 ); */
+     }
++    get_ft_face( font );  /* the base font may share this face */
+ 
+     bbox = get_transformed_bbox( &metrics, matrices );
+     compute_metrics( font, bbox, &metrics, tategaki, vertical_metrics, matrices, lpgm, abc );
+@@ -3271,10 +3416,11 @@
+  */
+ static BOOL freetype_set_bitmap_text_metrics( struct gdi_font *font )
+ {
+-    FT_Face ft_face = get_ft_face( font );
++    FT_Face ft_face;
+     FT_WinFNT_HeaderRec winfnt_header;
+ 
+     if (font->otm.otmSize) return TRUE;  /* already set */
++    ft_face = get_ft_face( font );
+     font->otm.otmSize = offsetof( OUTLINETEXTMETRICW, otmFiller );
+ 
+ #define TM font->otm.otmTextMetrics
+@@ -3349,7 +3495,7 @@
+  */
+ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font )
+ {
+-    FT_Face ft_face = get_ft_face( font );
++    FT_Face ft_face;
+     UINT needed;
+     TT_OS2 *pOS2;
+     TT_HoriHeader *pHori;
+@@ -3362,6 +3508,7 @@
+ 
+     if (!font->scalable) return FALSE;
+     if (font->otm.otmSize) return TRUE;  /* already set */
++    ft_face = get_ft_face( font );
+ 
+     /* note: we store actual pointers in the names instead of offsets,
+        they are fixed up when returned to the app */

@@ -1,0 +1,211 @@
+services: Host an x64 kernel driver in an x64 (ARM64EC) winedevice.
+
+services.exe starts every kernel and file system driver in winedevice.exe,
+which was built for aarch64 only. The loader of that native process refuses an
+x64 .sys file.
+
+- winedevice.exe is built as ARM64X, as dpnsvr already is.
+- On ARM64, services.exe reads the PE machine of the driver image. An x64
+  driver gets a driver host of its own, started with
+  PROC_THREAD_ATTRIBUTE_MACHINE_TYPE = AMD64, so that it runs as an ARM64EC
+  process and FEX translates the driver. An image that cannot be read goes to
+  the native host.
+
+Windows on ARM64 never loads an x64 kernel driver. The driver host is a
+user-mode process, so that limit does not apply here.
+
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 0830a75..e452c9c 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -820,7 +820,48 @@ static DWORD get_service_binary_path(const struct service_entry *service_entry,
+     return ERROR_SUCCESS;
+ }
+ 
+-static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCHAR **path, BOOL *is_wow64)
++#ifdef __aarch64__
++/* The machine of a driver image, or 0 when it cannot be read. */
++static USHORT get_driver_machine(const WCHAR *image_path)
++{
++    WCHAR windir[MAX_PATH], *full = NULL;
++    const WCHAR *p = image_path;
++    IMAGE_DOS_HEADER dos;
++    DWORD sig = 0, read;
++    IMAGE_FILE_HEADER fh;
++    USHORT machine = 0;
++    HANDLE file;
++
++    if (!wcsncmp(p, L"\\??\\", 4)) p += 4;
++    else if (!wcsnicmp(p, L"\\SystemRoot\\", 12) ||
++             RtlDetermineDosPathNameType_U(p) == RtlPathTypeRelative)
++    {
++        if (!wcsnicmp(p, L"\\SystemRoot\\", 12)) p += 12;
++        GetWindowsDirectoryW(windir, MAX_PATH);
++        if (!(full = malloc((wcslen(windir) + wcslen(p) + 2) * sizeof(WCHAR)))) return 0;
++        swprintf(full, wcslen(windir) + wcslen(p) + 2, L"%s\\%s", windir, p);
++        p = full;
++    }
++
++    file = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, 0);
++    if (file != INVALID_HANDLE_VALUE)
++    {
++        if (ReadFile(file, &dos, sizeof(dos), &read, NULL) && read == sizeof(dos) &&
++            dos.e_magic == IMAGE_DOS_SIGNATURE &&
++            SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
++            ReadFile(file, &sig, sizeof(sig), &read, NULL) && sig == IMAGE_NT_SIGNATURE &&
++            ReadFile(file, &fh, sizeof(fh), &read, NULL) && read == sizeof(fh))
++            machine = fh.Machine;
++        CloseHandle(file);
++    }
++    TRACE("%s: machine %04x\n", debugstr_w(p), machine);
++    free(full);
++    return machine;
++}
++#endif
++
++static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCHAR **path, BOOL *is_wow64,
++                                        USHORT *machine)
+ {
+     WCHAR system_dir[MAX_PATH];
+     DWORD type;
+@@ -832,6 +873,14 @@ static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCH
+     else
+         *is_wow64 = service_entry->is_wow64;
+ 
++    *machine = 0;
++#ifdef __aarch64__
++    /* An x64 driver cannot load into a native ARM64 driver host. winedevice is
++     * ARM64X, so start a separate host as x64 (ARM64EC) for it. */
++    if (!*is_wow64 && get_driver_machine(*path) == IMAGE_FILE_MACHINE_AMD64)
++        *machine = IMAGE_FILE_MACHINE_AMD64;
++#endif
++
+     GetSystemDirectoryW(system_dir, MAX_PATH);
+     free(*path);
+     if (!(*path = malloc(wcslen(system_dir) * sizeof(WCHAR) + sizeof(L"\\winedevice.exe"))))
+@@ -842,7 +891,8 @@ static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCH
+     return ERROR_SUCCESS;
+ }
+ 
+-static struct process_entry *get_winedevice_process(struct service_entry *service_entry, WCHAR *path, BOOL is_wow64)
++static struct process_entry *get_winedevice_process(struct service_entry *service_entry, WCHAR *path, BOOL is_wow64,
++                                                    USHORT machine)
+ {
+     struct service_entry *winedevice_entry;
+ 
+@@ -856,6 +906,7 @@ static struct process_entry *get_winedevice_process(struct service_entry *servic
+         if (!winedevice_entry->process) continue;
+ 
+         if (winedevice_entry->is_wow64 != is_wow64) continue;
++        if (winedevice_entry->machine != machine) continue;
+         if (!winedevice_entry->config.lpBinaryPathName) continue;
+         if (lstrcmpW(winedevice_entry->config.lpBinaryPathName, path)) continue;
+ 
+@@ -869,7 +920,7 @@ static struct process_entry *get_winedevice_process(struct service_entry *servic
+ }
+ 
+ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *path, BOOL is_wow64,
+-                                    struct service_entry **entry)
++                                    USHORT machine, struct service_entry **entry)
+ {
+     static WCHAR name[ARRAY_SIZE(L"Winedevice") + 10]; /* lstrlenW("4294967295") */
+     static DWORD current = 0;
+@@ -887,6 +938,7 @@ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *
+         return err;
+ 
+     (*entry)->is_wow64                  = is_wow64;
++    (*entry)->machine                   = machine;
+     (*entry)->config.dwServiceType      = SERVICE_WIN32_OWN_PROCESS;
+     (*entry)->config.dwStartType        = SERVICE_DEMAND_START;
+     (*entry)->status.dwServiceType      = (*entry)->config.dwServiceType;
+@@ -919,6 +971,9 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+     PROCESS_INFORMATION pi;
+     STARTUPINFOW si;
+     BOOL is_wow64 = FALSE;
++    USHORT machine = 0;
++    STARTUPINFOEXW six;
++    SIZE_T attr_size = 0;
+     HANDLE token;
+     WCHAR *path;
+     DWORD err;
+@@ -952,20 +1007,20 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+         struct service_entry *winedevice_entry;
+         WCHAR *group;
+ 
+-        if ((err = get_winedevice_binary_path(service_entry, &path, &is_wow64)))
++        if ((err = get_winedevice_binary_path(service_entry, &path, &is_wow64, &machine)))
+         {
+             service_unlock(service_entry);
+             free(path);
+             return err;
+         }
+ 
+-        if ((process = get_winedevice_process(service_entry, path, is_wow64)))
++        if ((process = get_winedevice_process(service_entry, path, is_wow64, machine)))
+         {
+             free(path);
+             goto found;
+         }
+ 
+-        err = add_winedevice_service(service_entry, path, is_wow64, &winedevice_entry);
++        err = add_winedevice_service(service_entry, path, is_wow64, machine, &winedevice_entry);
+         free(path);
+         if (err != ERROR_SUCCESS)
+         {
+@@ -1056,7 +1111,33 @@ found:
+     process->use_count++;
+     service_unlock(service_entry);
+ 
+-    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
++    if (service_entry->machine)
++    {
++        /* a driver host for a driver of another machine (x64 on ARM64) */
++        memset(&six, 0, sizeof(six));
++        six.StartupInfo = si;
++        six.StartupInfo.cb = sizeof(six);
++        InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
++        six.lpAttributeList = malloc(attr_size);
++        if (six.lpAttributeList && InitializeProcThreadAttributeList(six.lpAttributeList, 1, 0, &attr_size) &&
++            UpdateProcThreadAttribute(six.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MACHINE_TYPE,
++                                      &service_entry->machine, sizeof(service_entry->machine), NULL, NULL))
++        {
++            WINE_TRACE("starting %s as machine %04x\n", wine_dbgstr_w(path), service_entry->machine);
++            r = CreateProcessW(NULL, path, NULL, NULL, FALSE,
++                               CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
++                               environment, NULL, &six.StartupInfo, &pi);
++            DeleteProcThreadAttributeList(six.lpAttributeList);
++        }
++        else
++        {
++            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++            r = FALSE;
++        }
++        free(six.lpAttributeList);
++    }
++    else
++        r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
+     free(path);
+     if (!r)
+     {
+diff --git a/programs/services/services.h b/programs/services/services.h
+index 1d9dbfd..0ac163b 100644
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -63,6 +63,7 @@ struct service_entry
+     BOOL force_shutdown;
+     BOOL marked_for_delete;
+     BOOL is_wow64;
++    USHORT machine;  /* driver host: machine to start winedevice as, 0 = native */
+     BOOL delayed_autostart;
+     struct list handles;
+ };
+diff --git a/programs/winedevice/Makefile.in b/programs/winedevice/Makefile.in
+index 622fb1d..76127e9 100644
+--- a/programs/winedevice/Makefile.in
++++ b/programs/winedevice/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = winedevice.exe
++ENABLE_ARCHS = $(PE_ARCHS)
+ IMPORTS   = advapi32 ntoskrnl
+ 
+ EXTRADLLFLAGS = -mwindows -municode

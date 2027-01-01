@@ -1,0 +1,404 @@
+cryptnet: Implement time valid objects and cancelling a retrieval.
+
+CRLs are fetched, kept while they are valid and flushed. A callback of the caller can
+end a retrieval that takes too long.
+
+diff --git a/dlls/cryptnet/cryptnet.spec b/dlls/cryptnet/cryptnet.spec
+--- a/dlls/cryptnet/cryptnet.spec
++++ b/dlls/cryptnet/cryptnet.spec
+@@ -3,13 +3,13 @@
+ @ stub CryptnetWlxLogoffEvent
+ @ stub LdapProvOpenStore
+ @ stub CryptCancelAsyncRetrieval
+-@ stub CryptFlushTimeValidObject
++@ stdcall CryptFlushTimeValidObject(str ptr ptr long ptr)
+ @ stdcall CryptGetObjectUrl(str ptr long ptr ptr ptr ptr ptr)
+-@ stub CryptGetTimeValidObject
+-@ stub CryptInstallCancelRetrieval
++@ stdcall CryptGetTimeValidObject(str ptr ptr ptr long long ptr ptr ptr)
++@ stdcall CryptInstallCancelRetrieval(ptr ptr long ptr)
+ @ stdcall CryptRetrieveObjectByUrlA(str str long long ptr ptr ptr ptr ptr)
+ @ stdcall CryptRetrieveObjectByUrlW(wstr str long long ptr ptr ptr ptr ptr)
+-@ stub CryptUninstallCancelRetrieval
++@ stdcall CryptUninstallCancelRetrieval(long ptr)
+ @ stdcall -private DllRegisterServer()
+ @ stdcall -private DllUnregisterServer()
+ @ stub I_CryptNetEnumUrlCacheEntry
+diff --git a/dlls/cryptnet/cryptnet_main.c b/dlls/cryptnet/cryptnet_main.c
+--- a/dlls/cryptnet/cryptnet_main.c
++++ b/dlls/cryptnet/cryptnet_main.c
+@@ -599,8 +599,88 @@
+     }
+     TRACE("returning %d\n", ret);
+     return ret;
++}
++
++/* The functions that a thread has installed to give up its retrievals. */
++struct cancel_retrieval
++{
++    struct cancel_retrieval *next;
++    PFN_CRYPT_CANCEL_RETRIEVAL func;
++    void *arg;
++};
++
++static DWORD cancel_tls = TLS_OUT_OF_INDEXES;
++
++static BOOL WINAPI init_cancel_tls(INIT_ONCE *once, void *param, void **context)
++{
++    return (cancel_tls = TlsAlloc()) != TLS_OUT_OF_INDEXES;
++}
++
++/***********************************************************************
++ *    CryptInstallCancelRetrieval (CRYPTNET.@)
++ */
++BOOL WINAPI CryptInstallCancelRetrieval(PFN_CRYPT_CANCEL_RETRIEVAL pfnCancel,
++ const void *pvArg, DWORD dwFlags, void *pvReserved)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    struct cancel_retrieval *cancel;
++
++    TRACE("(%p, %p, %08lx, %p)\n", pfnCancel, pvArg, dwFlags, pvReserved);
++
++    if (!pfnCancel)
++    {
++        SetLastError(E_INVALIDARG);
++        return FALSE;
++    }
++    if (!InitOnceExecuteOnce(&once, init_cancel_tls, NULL, NULL)) return FALSE;
++    if (!(cancel = CryptMemAlloc(sizeof(*cancel))))
++    {
++        SetLastError(ERROR_OUTOFMEMORY);
++        return FALSE;
++    }
++    cancel->next = TlsGetValue(cancel_tls);
++    cancel->func = pfnCancel;
++    cancel->arg = (void *)pvArg;
++    TlsSetValue(cancel_tls, cancel);
++    return TRUE;
+ }
+ 
++/***********************************************************************
++ *    CryptUninstallCancelRetrieval (CRYPTNET.@)
++ */
++BOOL WINAPI CryptUninstallCancelRetrieval(DWORD dwFlags, void *pvReserved)
++{
++    struct cancel_retrieval *cancel = NULL;
++
++    TRACE("(%08lx, %p)\n", dwFlags, pvReserved);
++
++    if (cancel_tls != TLS_OUT_OF_INDEXES) cancel = TlsGetValue(cancel_tls);
++    if (!cancel)
++    {
++        SetLastError(E_UNEXPECTED);
++        return FALSE;
++    }
++    TlsSetValue(cancel_tls, cancel->next);
++    CryptMemFree(cancel);
++    return TRUE;
++}
++
++static BOOL retrieval_cancelled(void)
++{
++    struct cancel_retrieval *cancel;
++
++    if (cancel_tls == TLS_OUT_OF_INDEXES) return FALSE;
++    for (cancel = TlsGetValue(cancel_tls); cancel; cancel = cancel->next)
++    {
++        if (cancel->func(0, cancel->arg))
++        {
++            SetLastError(ERROR_CANCELLED);
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
+ struct InetContext
+ {
+     HANDLE event;
+@@ -629,6 +709,31 @@
+     return context;
+ }
+ 
++/* Waits for the end of a request, and lets the caller give it up meanwhile. */
++static BOOL wait_for_request(struct InetContext *context)
++{
++    const DWORD step = 100;
++    DWORD wait, left = context->timeout;
++
++    for (;;)
++    {
++        wait = min(left, step);
++        if (WaitForSingleObject(context->event, wait) != WAIT_TIMEOUT) break;
++        if (retrieval_cancelled()) return FALSE;
++        if (left != INFINITE && !(left -= wait))
++        {
++            SetLastError(ERROR_TIMEOUT);
++            return FALSE;
++        }
++    }
++    if (context->error)
++    {
++        SetLastError(context->error);
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
+  struct InetContext *context, PCRYPT_BLOB_ARRAY pObject,
+  PCRYPT_RETRIEVE_AUX_INFO pAuxInfo)
+@@ -638,6 +743,11 @@
+     BOOL ret;
+ 
+     do {
++        if (retrieval_cancelled())
++        {
++            ret = FALSE;
++            break;
++        }
+         if ((ret = InternetQueryDataAvailable(hHttp, &bytesAvailable, 0, 0)))
+         {
+             if (bytesAvailable)
+@@ -658,13 +768,7 @@
+                     {
+                         if (GetLastError() == ERROR_IO_PENDING)
+                         {
+-                            if (WaitForSingleObject(context->event,
+-                             context->timeout) == WAIT_TIMEOUT)
+-                                SetLastError(ERROR_TIMEOUT);
+-                            else if (context->error)
+-                                SetLastError(context->error);
+-                            else
+-                                ret = TRUE;
++                            ret = wait_for_request(context);
+                         }
+                     }
+                     if (ret)
+@@ -679,11 +783,7 @@
+         }
+         else if (GetLastError() == ERROR_IO_PENDING)
+         {
+-            if (WaitForSingleObject(context->event, context->timeout) ==
+-             WAIT_TIMEOUT)
+-                SetLastError(ERROR_TIMEOUT);
+-            else
+-                ret = TRUE;
++            ret = wait_for_request(context);
+         }
+     } while (ret && bytesAvailable);
+     if (ret)
+@@ -914,21 +1014,13 @@
+                      (DWORD_PTR)context);
+                     if (!ret && GetLastError() == ERROR_IO_PENDING)
+                     {
+-                        if (WaitForSingleObject(context->event,
+-                         context->timeout) == WAIT_TIMEOUT)
+-                            SetLastError(ERROR_TIMEOUT);
+-                        else
+-                            ret = TRUE;
++                        ret = wait_for_request(context);
+                     }
+                     if (ret &&
+                      !(ret = HttpEndRequestW(hHttp, NULL, 0, (DWORD_PTR)context)) &&
+                      GetLastError() == ERROR_IO_PENDING)
+                     {
+-                        if (WaitForSingleObject(context->event,
+-                         context->timeout) == WAIT_TIMEOUT)
+-                            SetLastError(ERROR_TIMEOUT);
+-                        else
+-                            ret = TRUE;
++                        ret = wait_for_request(context);
+                     }
+                     if (ret)
+                         ret = CRYPT_DownloadObject(dwRetrievalFlags, hHttp,
+@@ -1485,6 +1577,8 @@
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
++    if (retrieval_cancelled())
++        return FALSE;
+     ret = CRYPT_GetRetrieveFunction(pszURL, &retrieve, &hRetrieve);
+     if (ret)
+         ret = CRYPT_GetCreateFunction(pszObjectOid, &create, &hCreate);
+@@ -2397,3 +2491,180 @@
+     TRACE("returning %d (%08lx)\n", !error, error);
+     return !error;
+ }
++
++/* The addresses of the revocation list that an object names. */
++static CRYPT_URL_ARRAY *get_crl_urls(const char *oid, const void *object)
++{
++    const CERT_CONTEXT *cert = object;
++    const CRL_CONTEXT *crl = object;
++    CRL_ISSUING_DIST_POINT *point = NULL;
++    CRYPT_URL_ARRAY *urls = NULL;
++    const CERT_EXTENSION *ext = NULL;
++    CRL_DIST_POINTS_INFO points;
++    CRL_DIST_POINT dist_point;
++    CRYPT_DATA_BLOB blob = { 0 };
++    DWORD size;
++
++    switch (LOWORD(oid))
++    {
++    case LOWORD(TIME_VALID_OID_GET_CRL):
++        if (!(ext = CertFindExtension(szOID_ISSUING_DIST_POINT, crl->pCrlInfo->cExtension, crl->pCrlInfo->rgExtension)))
++            break;
++        /* one point, where the others have a list */
++        if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ISSUING_DIST_POINT, ext->Value.pbData, ext->Value.cbData,
++         CRYPT_DECODE_ALLOC_FLAG, NULL, &point, &size)) return NULL;
++        memset(&dist_point, 0, sizeof(dist_point));
++        dist_point.DistPointName = point->DistPointName;
++        points.cDistPoint = 1;
++        points.rgDistPoint = &dist_point;
++        if (!CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CRL_DIST_POINTS, &points, CRYPT_ENCODE_ALLOC_FLAG, NULL,
++         &blob.pbData, &blob.cbData))
++        {
++            LocalFree(point);
++            return NULL;
++        }
++        LocalFree(point);
++        break;
++    case LOWORD(TIME_VALID_OID_GET_CRL_FROM_CERT):
++        ext = CertFindExtension(szOID_CRL_DIST_POINTS, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension);
++        break;
++    case LOWORD(TIME_VALID_OID_GET_FRESHEST_CRL_FROM_CERT):
++        ext = CertFindExtension(szOID_FRESHEST_CRL, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension);
++        break;
++    case LOWORD(TIME_VALID_OID_GET_FRESHEST_CRL_FROM_CRL):
++        ext = CertFindExtension(szOID_FRESHEST_CRL, crl->pCrlInfo->cExtension, crl->pCrlInfo->rgExtension);
++        break;
++    }
++    if (!ext)
++    {
++        SetLastError(CRYPT_E_NOT_FOUND);
++        return NULL;
++    }
++    if (CRYPT_GetUrlFromCRLDistPointsExt(blob.pbData ? &blob : &ext->Value, NULL, &size, NULL, NULL) &&
++     (urls = CryptMemAlloc(size)) &&
++     !CRYPT_GetUrlFromCRLDistPointsExt(blob.pbData ? &blob : &ext->Value, urls, &size, NULL, NULL))
++    {
++        CryptMemFree(urls);
++        urls = NULL;
++    }
++    LocalFree(blob.pbData);
++    if (urls && !urls->cUrl)
++    {
++        CryptMemFree(urls);
++        urls = NULL;
++        SetLastError(CRYPT_E_NOT_FOUND);
++    }
++    return urls;
++}
++
++static BOOL is_crl_usable(const CRL_CONTEXT *crl, const CERT_CONTEXT *issuer, FILETIME *valid_for, DWORD flags)
++{
++    if (!(flags & CRYPT_DONT_CHECK_TIME_VALIDITY) && CertVerifyCRLTimeValidity(valid_for, crl->pCrlInfo))
++    {
++        SetLastError(CRYPT_E_NOT_FOUND);
++        return FALSE;
++    }
++    return !issuer || CryptVerifyCertificateSignature(0, crl->dwCertEncodingType, crl->pbCrlEncoded,
++     crl->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo);
++}
++
++/***********************************************************************
++ *    CryptGetTimeValidObject (CRYPTNET.@)
++ */
++BOOL WINAPI CryptGetTimeValidObject(LPCSTR pszTimeValidOid, void *pvPara,
++ PCCERT_CONTEXT pIssuer, LPFILETIME pftValidFor, DWORD dwFlags, DWORD dwTimeout,
++ void **ppvObject, PCRYPT_CREDENTIALS pCredentials, void *pvReserved)
++{
++    static const DWORD sources[] = { CRYPT_CACHE_ONLY_RETRIEVAL, CRYPT_WIRE_ONLY_RETRIEVAL };
++    DWORD i, j, error = CRYPT_E_NOT_FOUND;
++    CRYPT_URL_ARRAY *urls;
++    const CRL_CONTEXT *crl;
++    BOOL ret = FALSE;
++
++    TRACE("(%s, %p, %p, %p, %08lx, %ld, %p, %p, %p)\n", debugstr_a(pszTimeValidOid),
++     pvPara, pIssuer, pftValidFor, dwFlags, dwTimeout, ppvObject, pCredentials, pvReserved);
++
++    if (ppvObject) *ppvObject = NULL;
++    if (!pvPara)
++    {
++        SetLastError(E_INVALIDARG);
++        return FALSE;
++    }
++    if (!IS_INTOID(pszTimeValidOid) || !pszTimeValidOid ||
++     LOWORD(pszTimeValidOid) > LOWORD(TIME_VALID_OID_GET_FRESHEST_CRL_FROM_CRL))
++    {
++        SetLastError(ERROR_FILE_NOT_FOUND);
++        return FALSE;
++    }
++    if (pszTimeValidOid == TIME_VALID_OID_GET_CTL)
++    {
++        FIXME("not implemented for trust lists\n");
++        SetLastError(CRYPT_E_NOT_FOUND);
++        return FALSE;
++    }
++    if (!(urls = get_crl_urls(pszTimeValidOid, pvPara))) return FALSE;
++
++    /* a list that is kept but too old is retrieved again */
++    for (i = 0; !ret && i < ARRAY_SIZE(sources); i++)
++    {
++        if ((dwFlags & sources[!i])) continue;
++        for (j = 0; !ret && j < urls->cUrl; j++)
++        {
++            if (!CryptRetrieveObjectByUrlW(urls->rgwszUrl[j], CONTEXT_OID_CRL, dwFlags | sources[i],
++             dwTimeout, (void **)&crl, NULL, pCredentials, NULL, NULL))
++            {
++                if (i) error = GetLastError();
++                continue;
++            }
++            if ((ret = is_crl_usable(crl, pIssuer, pftValidFor, dwFlags)) && ppvObject)
++                *ppvObject = (void *)crl;
++            else
++            {
++                if (!ret) error = GetLastError();
++                CertFreeCRLContext(crl);
++            }
++        }
++    }
++    CryptMemFree(urls);
++    if (!ret) SetLastError(error);
++    TRACE("returning %d\n", ret);
++    return ret;
++}
++
++/***********************************************************************
++ *    CryptFlushTimeValidObject (CRYPTNET.@)
++ */
++BOOL WINAPI CryptFlushTimeValidObject(LPCSTR pszFlushTimeValidOid, void *pvPara,
++ PCCERT_CONTEXT pIssuer, DWORD dwFlags, void *pvReserved)
++{
++    CRYPT_URL_ARRAY *urls;
++    BOOL ret = FALSE;
++    DWORD i;
++
++    TRACE("(%s, %p, %p, %08lx, %p)\n", debugstr_a(pszFlushTimeValidOid), pvPara,
++     pIssuer, dwFlags, pvReserved);
++
++    if (!pvPara)
++    {
++        SetLastError(E_INVALIDARG);
++        return FALSE;
++    }
++    /* the numbers are those of CryptGetTimeValidObject */
++    if (!IS_INTOID(pszFlushTimeValidOid) || !pszFlushTimeValidOid ||
++     LOWORD(pszFlushTimeValidOid) > LOWORD(TIME_VALID_OID_FLUSH_FRESHEST_CRL_FROM_CRL))
++    {
++        SetLastError(ERROR_FILE_NOT_FOUND);
++        return FALSE;
++    }
++    if (pszFlushTimeValidOid == TIME_VALID_OID_FLUSH_CTL)
++    {
++        FIXME("not implemented for trust lists\n");
++        SetLastError(CRYPT_E_NOT_FOUND);
++        return FALSE;
++    }
++    if (!(urls = get_crl_urls(pszFlushTimeValidOid, pvPara))) return FALSE;
++    for (i = 0; i < urls->cUrl; i++)
++        if (DeleteUrlCacheEntryW(urls->rgwszUrl[i])) ret = TRUE;
++    CryptMemFree(urls);
++    return ret;
++}

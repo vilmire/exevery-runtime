@@ -1,0 +1,249 @@
+server, ntdll: Report the CPU times of another process's threads on macOS.
+
+Only the server holds their Mach thread ports, so get_thread_times returns the
+times.
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index f0d37fa..4e3d01d 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2135,12 +2135,8 @@ BOOL get_thread_times(int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time, LA
+         struct proc_taskinfo info;
+         static unsigned long long frequency;
+ 
+-        if (unix_tid != -1)
+-        {
+-            static int once;
+-            if (!once++) FIXME("thread times of another process are not available on this platform\n");
+-            return FALSE;
+-        }
++        /* its threads' times come from the server (get_thread_times) */
++        if (unix_tid != -1) return FALSE;
+         if (proc_pidinfo( unix_pid, PROC_PIDTASKINFO, 0, &info, sizeof(info) ) != sizeof(info)) return FALSE;
+         /* The totals count ticks of the hardware timebase, hw.tbfrequency per
+          * second. Not mach_timebase_info: in a translated process that describes
+@@ -2366,8 +2362,8 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+     {
+         /* same layout as THREAD_CYCLE_TIME_INFORMATION */
+         PROCESS_CYCLE_TIME_INFORMATION cycles = { 0 };
+-        LARGE_INTEGER kernel = {{0}}, user = {{0}};
+-        int unix_pid = -1, unix_tid = -1;
++        LARGE_INTEGER kernel = {{0}}, user = {{0}}, server_kernel = {{0}}, server_user = {{0}};
++        int unix_pid = -1, unix_tid = -1, cpu_times = 0;
+ 
+         if (length != sizeof(cycles)) return STATUS_INFO_LENGTH_MISMATCH;
+         SERVER_START_REQ( get_thread_times )
+@@ -2377,12 +2373,20 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+             {
+                 unix_pid = reply->unix_pid;
+                 unix_tid = reply->unix_tid;
++                cpu_times = reply->cpu_times;
++                server_kernel.QuadPart = reply->kernel_time;
++                server_user.QuadPart = reply->user_time;
+             }
+         }
+         SERVER_END_REQ;
+         if (status) return status;
+         if (unix_pid == -1 || unix_tid == -1 || !get_thread_times( unix_pid, unix_tid, &kernel, &user ))
+-            return STATUS_NOT_SUPPORTED;
++        {
++            /* a thread of another process, whose times only the server can read */
++            if (!cpu_times) return STATUS_NOT_SUPPORTED;
++            kernel = server_kernel;
++            user = server_user;
++        }
+         cycles.AccumulatedCycles = cpu_time_to_cycles( &kernel, &user );
+         if (!get_cycle_frequency()) return STATUS_NOT_SUPPORTED;
+         if (data) memcpy( data, &cycles, sizeof(cycles) );
+@@ -2393,7 +2397,8 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+     case ThreadTimes:
+     {
+         KERNEL_USER_TIMES kusrt;
+-        int unix_pid, unix_tid;
++        LARGE_INTEGER server_kernel = {{0}}, server_user = {{0}};
++        int unix_pid, unix_tid, cpu_times = 0;
+ 
+         SERVER_START_REQ( get_thread_times )
+         {
+@@ -2405,6 +2410,9 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+                 kusrt.ExitTime.QuadPart = reply->exit_time;
+                 unix_pid = reply->unix_pid;
+                 unix_tid = reply->unix_tid;
++                cpu_times = reply->cpu_times;
++                server_kernel.QuadPart = reply->kernel_time;
++                server_user.QuadPart = reply->user_time;
+             }
+         }
+         SERVER_END_REQ;
+@@ -2415,6 +2423,13 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+             kusrt.KernelTime.QuadPart = kusrt.UserTime.QuadPart = 0;
+             if (unix_pid != -1 && unix_tid != -1)
+                 ret = get_thread_times( unix_pid, unix_tid, &kusrt.KernelTime, &kusrt.UserTime );
++            if (!ret && cpu_times)
++            {
++                /* a thread of another process, whose times only the server can read */
++                kusrt.KernelTime = server_kernel;
++                kusrt.UserTime = server_user;
++                ret = TRUE;
++            }
+             if (!ret && handle == GetCurrentThread())
+             {
+                 /* fall back to process times */
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index b072015..255320a 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1429,6 +1429,10 @@ struct get_thread_times_reply
+     timeout_t    exit_time;
+     int          unix_pid;
+     int          unix_tid;
++    timeout_t    kernel_time;
++    timeout_t    user_time;
++    int          cpu_times;
++    char __pad_52[4];
+ };
+ 
+ 
+@@ -7760,6 +7764,6 @@ union generic_reply
+     struct alias_process_memory_reply alias_process_memory_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 977
++#define SERVER_PROTOCOL_VERSION 978
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/mach.c b/server/mach.c
+index f2955d4..fc22ef5 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -179,6 +179,27 @@ void init_thread_context( struct thread *thread )
+ {
+ }
+ 
++/* CPU times of a thread, from its Mach thread port. A process can name only
++ * its own threads' ports; the server can take any thread's from its task. */
++int get_thread_cpu_times( struct thread *thread, timeout_t *kernel_time, timeout_t *user_time )
++{
++    thread_basic_info_data_t info;
++    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++    mach_msg_type_name_t type;
++    mach_port_t port, process_port = get_process_port( thread->process );
++    kern_return_t ret;
++
++    if (thread->unix_pid == -1 || thread->unix_tid == -1 || !process_port ||
++        mach_port_extract_right( process_port, thread->unix_tid, MACH_MSG_TYPE_COPY_SEND, &port, &type ))
++        return 0;
++    ret = thread_info( port, THREAD_BASIC_INFO, (thread_info_t)&info, &count );
++    mach_port_deallocate( mach_task_self(), port );
++    if (ret) return 0;
++    *kernel_time = (timeout_t)info.system_time.seconds * TICKS_PER_SEC + info.system_time.microseconds * 10;
++    *user_time = (timeout_t)info.user_time.seconds * TICKS_PER_SEC + info.user_time.microseconds * 10;
++    return 1;
++}
++
+ /* retrieve the thread x86 registers */
+ void get_thread_context( struct thread *thread, struct context_data *context, unsigned int flags )
+ {
+diff --git a/server/procfs.c b/server/procfs.c
+index d644bf9..b57d4c3 100644
+--- a/server/procfs.c
++++ b/server/procfs.c
+@@ -125,6 +125,12 @@ int send_thread_signal( struct thread *thread, int sig )
+     return (ret == sizeof(kill));
+ }
+ 
++/* the client reads thread times from /proc where procfs is used */
++int get_thread_cpu_times( struct thread *thread, timeout_t *kernel_time, timeout_t *user_time )
++{
++    return 0;
++}
++
+ /* sharing another process's pages is not implemented with procfs */
+ int alias_process_memory( struct process *process, client_ptr_t addr, mem_size_t size )
+ {
+diff --git a/server/protocol.def b/server/protocol.def
+index 0f3aa75..4cb0fad 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1348,6 +1348,9 @@ typedef volatile struct
+     timeout_t    exit_time;     /* thread exit time */
+     int          unix_pid;      /* thread native pid */
+     int          unix_tid;      /* thread native pid */
++    timeout_t    kernel_time;   /* time spent in kernel mode, when cpu_times is set */
++    timeout_t    user_time;     /* time spent in user mode, when cpu_times is set */
++    int          cpu_times;     /* the server could read the thread's CPU times */
+ @END
+ 
+ 
+diff --git a/server/ptrace.c b/server/ptrace.c
+index 66003b3..43d25da 100644
+--- a/server/ptrace.c
++++ b/server/ptrace.c
+@@ -470,6 +470,12 @@ static int read_process_memory_ptrace( struct thread *thread, client_ptr_t ptr,
+     return !len;
+ }
+ 
++/* the client reads thread times from /proc where ptrace is used */
++int get_thread_cpu_times( struct thread *thread, timeout_t *kernel_time, timeout_t *user_time )
++{
++    return 0;
++}
++
+ /* sharing another process's pages is not implemented with ptrace */
+ int alias_process_memory( struct process *process, client_ptr_t addr, mem_size_t size )
+ {
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 3c49a87..dea2f1c 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -893,7 +893,10 @@ C_ASSERT( offsetof(struct get_thread_times_reply, creation_time) == 8 );
+ C_ASSERT( offsetof(struct get_thread_times_reply, exit_time) == 16 );
+ C_ASSERT( offsetof(struct get_thread_times_reply, unix_pid) == 24 );
+ C_ASSERT( offsetof(struct get_thread_times_reply, unix_tid) == 28 );
+-C_ASSERT( sizeof(struct get_thread_times_reply) == 32 );
++C_ASSERT( offsetof(struct get_thread_times_reply, kernel_time) == 32 );
++C_ASSERT( offsetof(struct get_thread_times_reply, user_time) == 40 );
++C_ASSERT( offsetof(struct get_thread_times_reply, cpu_times) == 48 );
++C_ASSERT( sizeof(struct get_thread_times_reply) == 56 );
+ C_ASSERT( offsetof(struct set_thread_info_request, handle) == 12 );
+ C_ASSERT( offsetof(struct set_thread_info_request, priority) == 16 );
+ C_ASSERT( offsetof(struct set_thread_info_request, base_priority) == 20 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 6f617d5..fff458d 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -304,6 +304,9 @@ static void dump_get_thread_times_reply( const struct get_thread_times_reply *re
+     dump_timeout( ", exit_time=", &req->exit_time );
+     fprintf( stderr, ", unix_pid=%d", req->unix_pid );
+     fprintf( stderr, ", unix_tid=%d", req->unix_tid );
++    dump_timeout( ", kernel_time=", &req->kernel_time );
++    dump_timeout( ", user_time=", &req->user_time );
++    fprintf( stderr, ", cpu_times=%d", req->cpu_times );
+ }
+ 
+ static void dump_set_thread_info_request( const struct set_thread_info_request *req )
+diff --git a/server/thread.c b/server/thread.c
+index b04ac23..400eb2e 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -1937,6 +1937,8 @@ DECL_HANDLER(get_thread_times)
+         reply->exit_time      = thread->exit_time;
+         reply->unix_pid       = thread->unix_pid;
+         reply->unix_tid       = thread->unix_tid;
++        reply->cpu_times      = thread->state != TERMINATED &&
++                                get_thread_cpu_times( thread, &reply->kernel_time, &reply->user_time );
+ 
+         release_object( thread );
+     }
+diff --git a/server/thread.h b/server/thread.h
+index b42800e..254cffc 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -148,6 +148,7 @@ extern int resume_thread( struct thread *thread );
+ extern void sigchld_callback(void);
+ extern void init_thread_context( struct thread *thread );
+ extern void get_thread_context( struct thread *thread, struct context_data *context, unsigned int flags );
++extern int get_thread_cpu_times( struct thread *thread, timeout_t *kernel_time, timeout_t *user_time );
+ extern void set_thread_context( struct thread *thread, const struct context_data *context, unsigned int flags );
+ extern int send_thread_signal( struct thread *thread, int sig );
+ 

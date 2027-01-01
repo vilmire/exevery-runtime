@@ -1,0 +1,470 @@
+Keep the frame limit in sync with available and outstanding permits.
+
+D3D11 needs no semaphore for an ordinary swap chain. D3D12 still uses
+one to bound queued frames, but a nonblocking present must be able to
+decline before touching the back buffer. Retain the completion object
+until the queue finishes using it.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/src/util/util_frame_latency.hpp
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#pragma once
++
++#include <atomic>
++#include <dxgi1_3.h>
++#include "thread.hpp"
++
++namespace dxmt {
++
++// The application can wait on a duplicate of the semaphore at any time.
++// Keep that object stable across changes to the frame limit.
++class FrameLatency {
++  const bool waitable_;
++  HANDLE semaphore_;
++  std::atomic<UINT> limit_;
++  mutex lock_;
++  UINT pending_reductions_ = 0;
++
++public:
++  FrameLatency(bool waitable, UINT limit)
++      : waitable_(waitable), semaphore_(CreateSemaphore(nullptr, limit, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr)),
++        limit_(limit) {}
++
++  ~FrameLatency() {
++    if (semaphore_)
++      CloseHandle(semaphore_);
++  }
++
++  HANDLE duplicate() const {
++    HANDLE result = nullptr;
++    HANDLE process = GetCurrentProcess();
++    if (!waitable_ || !semaphore_ ||
++        !DuplicateHandle(process, semaphore_, process, &result, 0, FALSE, DUPLICATE_SAME_ACCESS))
++      return nullptr;
++    return result;
++  }
++
++  UINT limit() const { return limit_.load(std::memory_order_relaxed); }
++
++  HRESULT setLimit(UINT next) {
++    if (!waitable_)
++      return DXGI_ERROR_INVALID_CALL;
++    if (!next || next > DXGI_MAX_SWAP_CHAIN_BUFFERS)
++      return E_INVALIDARG;
++    if (!semaphore_)
++      return E_FAIL;
++    std::lock_guard<mutex> guard(lock_);
++    UINT old = limit();
++    if (next < old) {
++      // Withdraw free permits now. A permit already in use must be
++      // withdrawn at completion, never by blocking the caller here.
++      UINT remaining = old - next;
++      while (remaining && WaitForSingleObject(semaphore_, 0) == WAIT_OBJECT_0)
++        --remaining;
++      pending_reductions_ += remaining;
++    } else if (next > old) {
++      UINT increase = next - old;
++      if (increase > pending_reductions_) {
++        if (!ReleaseSemaphore(semaphore_, increase - pending_reductions_, nullptr))
++          return E_FAIL;
++        pending_reductions_ = 0;
++      } else {
++        pending_reductions_ -= increase;
++      }
++    }
++    limit_.store(next, std::memory_order_relaxed);
++    return S_OK;
++  }
++
++  // Only D3D12 chains without an application wait handle wait in Present.
++  HRESULT acquire(bool nonblocking) const {
++    DWORD result = WaitForSingleObject(semaphore_, nonblocking ? 0 : INFINITE);
++    if (result == WAIT_OBJECT_0)
++      return S_OK;
++    if (result == WAIT_TIMEOUT && nonblocking)
++      return DXGI_ERROR_WAS_STILL_DRAWING;
++    return E_FAIL;
++  }
++
++  void complete() {
++    if (!waitable_) {
++      ReleaseSemaphore(semaphore_, 1, nullptr);
++      return;
++    }
++    std::lock_guard<mutex> guard(lock_);
++    if (pending_reductions_)
++      --pending_reductions_;
++    else if (semaphore_)
++      ReleaseSemaphore(semaphore_, 1, nullptr);
++  }
++};
++
++} // namespace dxmt
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -17,6 +17,7 @@
+ #include "util_env.hpp"
+ #include "util_frame_pace.hpp"
+ #include "util_refresh_rate.hpp"
++#include "util_frame_latency.hpp"
+ #include "util_string.hpp"
+ #include "util_win32_compat.h"
+ #include "util_hotpatch.h"
+@@ -258,12 +259,9 @@
+                                  pDevice->GetDXMTDevice().queue().cmd_library,
+                                  1.0f, desc_.SampleDesc.Count, is_d3d10 ? 10 : 11));
+
+-    frame_latency = kSwapchainLatency;
+-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
+-                                         DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+-
+-    // without this flag, there is still a DXGIDevice level of frame latency control
++    // The device queue already limits ordinary swap chains.
+     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
++      frame_latency_ = std::make_unique<FrameLatency>(true, kSwapchainLatency);
+       frame_latency_fence_ = std::make_unique<CpuFence>();
+     }
+
+@@ -336,7 +334,6 @@
+       device_context_->WaitUntilGPUIdle();
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+-    CloseHandle(present_semaphore_);
+   };
+
+   HRESULT
+@@ -1159,6 +1156,7 @@
+
+   SyncFrameState SyncFrame(uint64_t current_frame_id) {
+     if (frame_latency_fence_) {
++      const auto frame_latency = frame_latency_->limit();
+       if (current_frame_id > frame_latency)
+         frame_latency_fence_->wait(current_frame_id - frame_latency);
+       return SyncFrameState(current_frame_id, frame_latency_fence_.get());
+@@ -1228,7 +1226,8 @@
+       ](ArgumentEncodingContext &ctx) mutable {
+         if (!upscaled) {
+           ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
+-          ReleaseSemaphore(present_semaphore_, 1, nullptr);
++          if (frame_latency_)
++            frame_latency_->complete();
+           this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+           return;
+         }
+@@ -1240,7 +1239,8 @@
+         scaler_info.output_height = upscaled->height();
+         ctx.upscale(backbuffer, upscaled, scaler);
+         ctx.present(upscaled, presenter, vsync_duration, state.metadata);
+-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
++        if (frame_latency_)
++          frame_latency_->complete();
+         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+       });
+     } else {
+@@ -1250,7 +1250,8 @@
+         backbuffer = backbuffer_->texture()
+       ](ArgumentEncodingContext &ctx) mutable {
+         ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
+-        ReleaseSemaphore(present_semaphore_, 1, nullptr);
++        if (frame_latency_)
++          frame_latency_->complete();
+         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+       });
+     }
+@@ -1406,39 +1407,17 @@
+   };
+
+   HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE SetMaximumFrameLatency(UINT max_latency) override {
+-    if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+-      return E_INVALIDARG;
+-    }
+-    if (max_latency > frame_latency) {
+-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency,
+-                       nullptr);
+-    }
+-    frame_latency = max_latency;
+-
+-    return S_OK;
++    return frame_latency_ ? frame_latency_->setLimit(max_latency) : DXGI_ERROR_INVALID_CALL;
+   };
+
+   HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE GetMaximumFrameLatency(UINT *max_latency) override {
+-    if (max_latency) {
+-      *max_latency = frame_latency;
+-    }
++    if (max_latency)
++      *max_latency = frame_latency_ ? frame_latency_->limit() : kSwapchainLatency;
+     return S_OK;
+   };
+
+   HANDLE STDMETHODCALLTYPE DXMT_HOTPATCHABLE GetFrameLatencyWaitableObject() override {
+-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+-      return nullptr;
+-    }
+-
+-    HANDLE result = nullptr;
+-    HANDLE processHandle = GetCurrentProcess();
+-
+-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle,
+-                         &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+-      return nullptr;
+-    }
+-
+-    return result;
++    return frame_latency_ ? frame_latency_->duplicate() : nullptr;
+   };
+
+   HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
+@@ -1537,13 +1516,12 @@
+   Com<D3D11ResourceCommon, false> backbuffer_;
+   std::vector<Com<D3D11ResourceCommon, false>> extra_backbuffers_;
+   Com<D3D11ResourceCommon, false> rotation_buffer_;
+-  HANDLE present_semaphore_;
++  std::unique_ptr<FrameLatency> frame_latency_;
+   std::unique_ptr<CpuFence> frame_latency_fence_;
+   HWND hWnd;
+   HMONITOR monitor_;
+   Com<IDXGIOutput1> target_;
+   wsi::DXMTWindowState window_state_;
+-  uint32_t frame_latency;
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   RefreshRate refresh_rate_;
+   FramePace frame_pace_;
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -19,7 +19,7 @@
+ #pragma once
+ #include <atomic>
+ #include <memory>
+-namespace dxmt { class Sampler; }
++namespace dxmt { class Sampler; class FrameLatency; }
+ #include "d3d12.h"
+ #include "d3d12_command_encoder.hpp"
+ #include "d3d12_descriptor_heap.hpp"
+@@ -93,7 +93,7 @@
+      image, which is presented instead */
+   virtual HRESULT Present(
+       Presenter *presenter, ID3D12Resource *backbuffer, WMT::Texture upscaled, const Rc<SpatialScaler> &scaler,
+-      HANDLE hLantecyWaitable, double after
++      const std::shared_ptr<FrameLatency> &latency, double after
+   ) = 0;
+ };
+
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -19,6 +19,7 @@
+ #include "com/com_guid.hpp"
+ #include "com/com_pointer.hpp"
+ #include "d3d12_device.hpp"
++#include "util_frame_latency.hpp"
+ #include "d3d12_profile.hpp"
+ #include "d3d12_fence.hpp"
+ #include "d3d12_reserved.hpp"
+@@ -136,7 +137,7 @@
+   WMT::Reference<WMT::Object> pool{};
+   WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+   std::vector<WMT::Reference<WMT::Buffer>> visibility_buffers{};
+-  std::vector<HANDLE> semaphores{};
++  std::vector<std::shared_ptr<FrameLatency>> frame_completions{};
+   std::vector<CommittedSignal> signals{};
+   bool signals_follow = false; // on the resolve queue
+   // of the ExecuteCommandLists() whose lists it holds (DeferredRelease)
+@@ -173,7 +174,7 @@
+   WMT::Reference<WMT::Texture> upscaled{};
+   Rc<SpatialScaler> scaler{};
+   std::unique_ptr<Presenter::PresentState> present_state{};
+-  HANDLE semaphore{};
++  std::shared_ptr<FrameLatency> latency{};
+   double present_after = 0;
+   uint64_t presented = 0; // profile::ticks()
+   // TileMapping
+@@ -220,7 +221,7 @@
+   struct InflightCommandBuffer {
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     std::vector<WMT::Reference<WMT::Buffer>> visibility_buffers;
+-    std::vector<HANDLE> semaphores;
++    std::vector<std::shared_ptr<FrameLatency>> frame_completions;
+     std::vector<CommittedSignal> signals;
+     std::vector<uint64_t> tickets;
+     small_vector<WMT::Reference<WMT::CounterSampleBuffer>, 1> timestamp_buffers;
+@@ -551,8 +552,8 @@
+           signal.event.signalValue(signal.physical);
+         signal.fence->observe();
+       }
+-      for (auto semaphore : done.semaphores)
+-        ReleaseSemaphore(semaphore, 1, nullptr);
++      for (const auto &latency : done.frame_completions)
++        latency->complete();
+       device_->deferred_release.completed(done.tickets);
+     }
+   }
+@@ -699,7 +700,7 @@
+       InflightCommandBuffer work;
+       work.cmdbuf = std::move(batch.cmdbuf);
+       work.visibility_buffers = std::move(batch.visibility_buffers);
+-      work.semaphores = std::move(batch.semaphores);
++      work.frame_completions = std::move(batch.frame_completions);
+       work.timestamp_value = timestamp_value;
+       work.work_value = work_value;
+       {
+@@ -718,7 +719,7 @@
+     {
+       std::lock_guard<dxmt::mutex> lock(inflight_mutex_);
+       inflight_.push_back(
+-          {std::move(batch.cmdbuf), std::move(batch.visibility_buffers), std::move(batch.semaphores),
++          {std::move(batch.cmdbuf), std::move(batch.visibility_buffers), std::move(batch.frame_completions),
+            std::move(batch.signals), std::move(batch.tickets), std::move(batch.timestamp_buffers)}
+       );
+     }
+@@ -952,7 +953,7 @@
+   HRESULT
+   Present(
+       Presenter *presenter, ID3D12Resource *backbuffer, WMT::Texture upscaled, const Rc<SpatialScaler> &scaler,
+-      HANDLE hLantecyWaitable, double after
++      const std::shared_ptr<FrameLatency> &latency, double after
+   ) {
+     QueueOp op{QueueOp::Type::Present};
+     op.presenter = presenter;
+@@ -960,7 +961,7 @@
+     op.upscaled = upscaled;
+     op.scaler = scaler;
+     op.present_state = std::make_unique<Presenter::PresentState>(presenter->synchronizeLayerProperties());
+-    op.semaphore = hLantecyWaitable;
++    op.latency = latency;
+     op.present_after = after;
+     op.presented = profile::ticks();
+     Submit(std::move(op));
+@@ -1189,8 +1190,7 @@
+       cmdbuf.presentDrawableAfterMinimumDuration(drawable, op.present_after);
+     else
+       cmdbuf.presentDrawable(drawable);
+-    if (op.semaphore)
+-      batch.semaphores.push_back(op.semaphore);
++    batch.frame_completions.push_back(std::move(op.latency));
+   }
+
+   /**
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -30,6 +30,7 @@
+ #include "util_hotpatch.h"
+ #include "util_frame_pace.hpp"
+ #include "util_refresh_rate.hpp"
++#include "util_frame_latency.hpp"
+ #include "config/config.hpp"
+ #include <cfloat>
+
+@@ -141,12 +142,10 @@
+   DXGI_SWAP_CHAIN_DESC1 desc_;
+   D3D12_RESOURCE_DESC backbuffer_desc_;
+   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
+-  HANDLE present_semaphore_;
+-  std::unique_ptr<CpuFence> frame_latency_fence_;
++  std::shared_ptr<FrameLatency> frame_latency_;
+   WMT::Object native_view_;
+   WMT::MetalLayer layer_weak_;
+   Rc<Presenter> presenter;
+-  uint32_t frame_latency;
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   HUDState hud;
+   RefreshRate refresh_rate_;
+@@ -221,18 +220,9 @@
+
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, 1.0f, desc_.SampleDesc.Count, 12));
+
+-    // A swap chain with a waitable object leaves the waiting to the
+-    // application; Present() of one without waits for a frame to complete
+-    // when kSwapchainLatencyNotWaitable are queued, as DXGI's does. The queue
+-    // presents on its own thread, so nothing else would hold the application
+-    // back.
+-    frame_latency = (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ? kSwapchainLatency
+-                                                                                      : kSwapchainLatencyNotWaitable;
+-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+-
+-    if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+-      frame_latency_fence_ = std::make_unique<CpuFence>();
+-    }
++    // A queued completion can outlive the swap chain.
++    bool waitable = desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
++    frame_latency_ = std::make_shared<FrameLatency>(waitable, waitable ? kSwapchainLatency : kSwapchainLatencyNotWaitable);
+
+     if (desc_.Width == 0 || desc_.Height == 0) {
+       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
+@@ -284,7 +274,6 @@
+       Canvas(kCanvasLeave, desc_.Width, desc_.Height);
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+-    CloseHandle(present_semaphore_);
+   };
+
+   HRESULT
+@@ -902,13 +891,20 @@
+
+     if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+       profile::Scope profile_scope(profile::Phase::WaitPresent);
+-      WaitForSingleObject(present_semaphore_, INFINITE);
++      hr = frame_latency_->acquire(PresentFlags & DXGI_PRESENT_DO_NOT_WAIT);
++      if (FAILED(hr))
++        return hr;
+     }
+
+     PollUpscaling();
+
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), upscaled_, scaler_, present_semaphore_, vsync_duration);
++    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), upscaled_, scaler_, frame_latency_, vsync_duration);
++    if (FAILED(hr)) {
++      if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
++        frame_latency_->complete();
++      return hr;
++    }
+
+     presentation_count_ += 1;
+
+@@ -964,39 +960,19 @@
+
+   HRESULT STDMETHODCALLTYPE
+   SetMaximumFrameLatency(UINT max_latency) override {
+-    if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+-      return E_INVALIDARG;
+-    }
+-    if (max_latency > frame_latency) {
+-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency, nullptr);
+-    }
+-    frame_latency = max_latency;
+-
+-    return S_OK;
++    return frame_latency_->setLimit(max_latency);
+   };
+
+   HRESULT STDMETHODCALLTYPE
+   GetMaximumFrameLatency(UINT *max_latency) override {
+-    if (max_latency) {
+-      *max_latency = frame_latency;
+-    }
++    if (max_latency)
++      *max_latency = frame_latency_->limit();
+     return S_OK;
+   };
+
+   HANDLE STDMETHODCALLTYPE
+   GetFrameLatencyWaitableObject() override {
+-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+-      return nullptr;
+-    }
+-
+-    HANDLE result = nullptr;
+-    HANDLE processHandle = GetCurrentProcess();
+-
+-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+-      return nullptr;
+-    }
+-
+-    return result;
++    return frame_latency_->duplicate();
+   };
+
+   HRESULT STDMETHODCALLTYPE

@@ -1,0 +1,362 @@
+ntoskrnl: have the processor execute vector loads from the kernel's shared pages.
+
+A load from KUSER_SHARED_DATA at its kernel address faults and is emulated. AVX
+loads were not, because the upper halves of the YMM registers are not in the
+context, and of the SSE instructions only moves and bit operations were. Now the
+thread goes on in a copy of the instruction whose operand is a copy of the data,
+and which jumps back to the next instruction. That covers all SSE, AVX and AVX2
+loads but gathers, and BMI, popcnt, movbe and crc32.
+
+For ARM64 code, ld2 to ld4 and the forms with one lane or ld1r to ld4r are
+emulated too.
+
+An upper half that the same translated block wrote before the fault is only kept
+with FEX's option PreciseVectorState.
+
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -1092,14 +1092,15 @@
+  * Drivers read them with whatever instruction their compiler chose, so the
+  * loads compilers and copy loops use are served: moves with and
+  * without extension, arithmetic and comparisons with a memory operand,
+- * conditional moves, string moves, and SSE moves and bit operations. AVX loads are not: the upper
+- * halves of the registers are not in the context. */
++ * conditional moves, string moves, and SSE moves and bit operations. The processor
++ * itself executes the other vector instructions, on a copy of the data. */
+ 
+ #define EFL_CF 0x001
+ #define EFL_PF 0x004
+ #define EFL_AF 0x010
+ #define EFL_ZF 0x040
+ #define EFL_SF 0x080
++#define EFL_TF 0x100
+ #define EFL_DF 0x400
+ #define EFL_OF 0x800
+ #define EFL_ARITHMETIC (EFL_CF | EFL_PF | EFL_AF | EFL_ZF | EFL_SF | EFL_OF)
+@@ -1172,7 +1173,7 @@
+     return ret ^ (cond & 1);
+ }
+ 
+-/* reads up to 16 bytes of a shared page */
++/* reads up to 32 bytes of a shared page */
+ static BOOL read_shared( CONTEXT *context, const BYTE *data, unsigned int size, void *buffer )
+ {
+     SIZE_T offset = data - user_shared_data;
+@@ -1287,9 +1288,190 @@
+     if (!size || !read_shared( context, data, size, &value )) return FALSE;
+     *reg = value;
+     return TRUE;
++}
++
++/* Copies of load instructions for the processor to execute, see execute_on_copy(). The value follows the
++ * code at a fixed distance, far enough that writing it does not count as a change of the code. */
++#define LOAD_COPIES      128
++#define LOAD_COPY_SIZE   128
++#define LOAD_COPY_VALUES 0x10000
++
++struct load_copy_value
++{
++    BYTE value[LOAD_COPY_SIZE - 16];
++    BYTE busy;  /* cleared by the copy after the load */
++};
++
++static struct
++{
++    RTL_SRWLOCK lock;
++    BYTE       *base;
++    ULONG       clock;
++    struct { ULONG thread, used; } user[LOAD_COPIES];
++} load_copies = { RTL_SRWLOCK_INIT };
++
++/* caller holds the lock */
++static BYTE *get_load_copy( const BYTE *code, unsigned int size )
++{
++    ULONG i, best = LOAD_COPIES, thread = GetCurrentThreadId();
++    BYTE *ptr;
++
++    if (!load_copies.base)
++    {
++        load_copies.base = VirtualAlloc( NULL, LOAD_COPY_VALUES + LOAD_COPIES * LOAD_COPY_SIZE,
++                                         MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE );
++        if (!load_copies.base) return NULL;
++    }
++    for (i = 0; i < LOAD_COPIES; i++)
++    {
++        ptr = load_copies.base + i * LOAD_COPY_SIZE;
++        if (*(volatile BYTE *)&((struct load_copy_value *)(ptr + LOAD_COPY_VALUES))->busy) continue;
++        if (load_copies.user[i].thread == thread && !memcmp( ptr, code, size )) break;
++        /* else the one that was not used for the longest time */
++        if (best == LOAD_COPIES ||
++            load_copies.clock - load_copies.user[i].used > load_copies.clock - load_copies.user[best].used) best = i;
++    }
++    if (i == LOAD_COPIES)
++    {
++        if (best == LOAD_COPIES) return NULL;
++        i = best;
++        ptr = load_copies.base + i * LOAD_COPY_SIZE;
++        memcpy( ptr, code, size );
++        NtFlushInstructionCache( NtCurrentProcess(), ptr, size );
++        load_copies.user[i].thread = thread;
++    }
++    load_copies.user[i].used = ++load_copies.clock;
++    return ptr;
+ }
+ 
++/* Has the processor itself execute a load, on a copy of the data: the thread goes on in a copy of the
++ * instruction that has its operand there, which then jumps to the next instruction. This is for the many
++ * vector instructions; those with a VEX prefix also change the upper halves of the YMM registers, which are not
++ * in the context.
++ *
++ * prefix are the bytes before the mod/rm byte as the copy has them, without address size and segment and with
++ * a mod/rm that needs no further register. size is the most the instruction can read. */
++static BOOL execute_on_copy( EXCEPTION_RECORD *rec, CONTEXT *context, const BYTE *prefix, unsigned int prefix_size,
++                             BYTE *modrm, int long_addr, int rex, int segprefix, unsigned int size, unsigned int imm_len )
++{
++    unsigned int offset = modrm - (BYTE *)context->Rip, pos;
++    struct load_copy_value *value;
++    BYTE code[64], buffer[32], *data, *copy;
++    DWORD64 next;
++    int len, disp;
++
++    if (REGMODRM_MOD( *modrm, rex ) == 3) return FALSE;
++    if (context->EFlags & EFL_TF) return FALSE;  /* the trap would come in the copy */
++    data = INSTR_GetOperandAddr( context, modrm, offset + imm_len, long_addr, rex, segprefix, &len );
++    if (rec->ExceptionInformation[1] - (ULONG_PTR)data >= size) return FALSE;
++    if (!read_shared( context, data, size, buffer )) return FALSE;
++
++    memcpy( code, prefix, prefix_size );
++    pos = prefix_size;
++    code[pos++] = (*modrm & 0x38) | 5;  /* relative to rip */
++    disp = LOAD_COPY_VALUES + ((ULONG_PTR)data & 31) - (pos + sizeof(disp) + imm_len);
++    memcpy( code + pos, &disp, sizeof(disp) );
++    pos += sizeof(disp);
++    memcpy( code + pos, modrm + len, imm_len );
++    pos += imm_len;
++    code[pos++] = 0xc6;  /* movb $0,busy(%rip) */
++    code[pos++] = 0x05;
++    disp = LOAD_COPY_VALUES + offsetof( struct load_copy_value, busy ) - (pos + sizeof(disp) + 1);
++    memcpy( code + pos, &disp, sizeof(disp) );
++    pos += sizeof(disp);
++    code[pos++] = 0;
++    code[pos++] = 0xff;  /* jmp *0(%rip) */
++    code[pos++] = 0x25;
++    memset( code + pos, 0, sizeof(disp) );
++    pos += sizeof(disp);
++    next = context->Rip + offset + len + imm_len;
++    memcpy( code + pos, &next, sizeof(next) );
++    pos += sizeof(next);
++
++    RtlAcquireSRWLockExclusive( &load_copies.lock );
++    if ((copy = get_load_copy( code, pos )))
++    {
++        value = (struct load_copy_value *)(copy + LOAD_COPY_VALUES);
++        memcpy( value->value + ((ULONG_PTR)data & 31), buffer, size );  /* aligned as the original */
++        value->busy = 1;
++    }
++    RtlReleaseSRWLockExclusive( &load_copies.lock );
++    if (!copy) return FALSE;
++    TRACE( "load of %p at %p runs at %p\n", data, (void *)context->Rip, copy );
++    context->Rip = (ULONG_PTR)copy;
++    return TRUE;
++}
++
++/* the SSE and MMX instructions with opcode 0f xx that load or compute from memory, but for those of
++ * emulate_sse_load(); and those of the bit counting instructions */
++static BOOL is_vector_load( BYTE opcode, BYTE prefix )
++{
++    switch (opcode)
++    {
++    case 0x12: case 0x16: /* movddup, movsldup, movshdup */
++        return prefix > 0x66;
++    case 0x6e: case 0x6f: /* MMX moves */
++        return !prefix;
++    case 0xb8: /* popcnt */
++        return prefix == 0xf3;
++    case 0x14: case 0x15: case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x70: case 0x74: case 0x75:
++    case 0x76: case 0x7c: case 0x7d: case 0xbc: case 0xbd: case 0xc2: case 0xc4: case 0xc6:
++        return TRUE;
++    case 0x54: case 0x55: case 0x56: case 0x57:
++        return FALSE;
++    case 0xdb: case 0xdf: case 0xeb: case 0xef: /* the MMX ones */
++        return !prefix;
++    case 0xd6: case 0xd7: case 0xe7: case 0xf0: case 0xf7: case 0xff:
++        return FALSE;
++    }
++    return (opcode >= 0x51 && opcode < 0x6e) || opcode >= 0xd0;
++}
++
++static unsigned int vector_imm_len( unsigned int map, BYTE opcode )
++{
++    if (map == 1) return opcode == 0x70 || opcode == 0xc2 || opcode == 0xc4 || opcode == 0xc6;
++    return map == 3;
++}
++
+ /* insn follows the prefixes */
++static BOOL emulate_vector_load( EXCEPTION_RECORD *rec, CONTEXT *context, BYTE *insn, int long_op, int long_addr,
++                                 int rex, int segprefix, BYTE rep )
++{
++    unsigned int map = insn[1] == 0x38 ? 2 : insn[1] == 0x3a ? 3 : 1, size = 0;
++    BYTE *opcode = insn + (map == 1 ? 1 : 2), copy[8];
++
++    if (map == 1 && !is_vector_load( *opcode, rep ? rep : long_op ? 0 : 0x66 )) return FALSE;
++    if (!long_op) copy[size++] = 0x66;
++    if (rep) copy[size++] = rep;
++    if (rex) copy[size++] = rex & ~(REX_X | REX_B);
++    memcpy( copy + size, insn, opcode + 1 - insn );
++    size += opcode + 1 - insn;
++    return execute_on_copy( rec, context, copy, size, opcode + 1, long_addr, rex, segprefix, 16, vector_imm_len( map, *opcode ));
++}
++
++/* insn is the VEX prefix */
++static BOOL emulate_vex_load( EXCEPTION_RECORD *rec, CONTEXT *context, BYTE *insn, int long_addr, int segprefix )
++{
++    unsigned int map = 1, rex = 0, size = 3;
++    BYTE copy[4];
++
++    /* the bits for the registers are inverted; REX_R is not needed, that register stays */
++    memcpy( copy, insn, sizeof(copy) );
++    if (insn[0] == 0xc4)
++    {
++        size = 4;
++        map = insn[1] & 0x1f;
++        if (!(insn[1] & 0x40)) rex |= REX_X;
++        if (!(insn[1] & 0x20)) rex |= REX_B;
++        copy[1] |= 0x60;
++        if (!map || map > 3) return FALSE;
++        if (map == 2 && insn[3] >= 0x90 && insn[3] <= 0x93) return FALSE;  /* vgather has many addresses */
++    }
++    return execute_on_copy( rec, context, copy, size, insn + size, long_addr, rex, segprefix,
++                            (insn[size - 2] & 4) ? 32 : 16, vector_imm_len( map, insn[size - 1] ));
++}
++
++/* insn follows the prefixes */
+ static DWORD emulate_load( EXCEPTION_RECORD *rec, CONTEXT *context, BYTE *insn, int prefixlen, int long_op, int long_addr,
+                            int rex, int segprefix, BYTE rep )
+ {
+@@ -1315,6 +1497,11 @@
+         }
+     }
+ 
++    if (insn[0] == 0xc4 || insn[0] == 0xc5)
++        return emulate_vex_load( rec, context, insn, long_addr, segprefix ) ? ExceptionContinueExecution : ExceptionContinueSearch;
++    if (two && emulate_vector_load( rec, context, insn, long_op, long_addr, rex, segprefix, rep ))
++        return ExceptionContinueExecution;
++
+     if (REGMODRM_MOD( modrm, rex ) == 3) return ExceptionContinueSearch;
+     data = INSTR_GetOperandAddr( context, insn + two + 1, prefixlen + two + 1, long_addr, rex, segprefix, &len );
+     len += two + 1;  /* where an immediate operand is */
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -9530,7 +9530,84 @@
+     memcpy( v_reg( context, reg ), value, 16 );
+     return TRUE;
+ }
++
++/* ld1 to ld4 with whole registers, and with one lane or ld1r to ld4r */
++static BOOL load_structures( CONTEXT *context, DWORD insn )
++{
++    unsigned int rt = insn & 0x1f, rn = (insn >> 5) & 0x1f, rm = (insn >> 16) & 0x1f, opcode = (insn >> 12) & 0xf;
++    unsigned int size = 1 << ((insn >> 10) & 3), width = (insn & 0x40000000) ? 16 : 8;  /* of an element, of a register */
++    unsigned int lane = 0, repeat = 1, structs = 1, regs, total, i, j;
++    BOOL single = !!(insn & 0x01000000), post_index = !!(insn & 0x00800000), replicate = FALSE;
++    ULONG64 *base = base_reg( context, rn ), *index = NULL;
++    BYTE data[64], value[4][16] = {{0}};
++    ULONG_PTR addr;
+ 
++    if (!post_index && rm) return FALSE;
++    if (!single)
++    {
++        if (insn & 0x00200000) return FALSE;
++        switch (opcode)
++        {
++        case 0x0: structs = 4; break;
++        case 0x2: repeat = 4; break;
++        case 0x4: structs = 3; break;
++        case 0x6: repeat = 3; break;
++        case 0x7: break;
++        case 0x8: structs = 2; break;
++        case 0xa: repeat = 2; break;
++        default: return FALSE;
++        }
++        if (structs > 1 && size == 8 && width == 8) return FALSE;
++    }
++    else
++    {
++        structs = ((opcode & 2) | ((insn >> 21) & 1)) + 1;
++        lane = (insn >> 30 & 1) << 3 | ((insn >> 10) & 7);  /* Q:S:size, the byte offset */
++        switch (opcode >> 2)
++        {
++        case 0: size = 1; break;
++        case 1: if (lane & 1) return FALSE; size = 2; break;
++        case 2:
++            if (!(lane & 1)) { if (lane & 2) return FALSE; size = 4; }
++            else { if (lane & 6) return FALSE; size = 8; lane &= 8; }
++            break;
++        case 3: if (insn & 0x1000) return FALSE; replicate = TRUE; break;
++        }
++    }
++
++    regs = structs * repeat;
++    total = single ? structs * size : regs * width;
++    if (post_index && rm != 31 && !(index = base_reg( context, rm ))) return FALSE;
++    for (i = 0; i < regs; i++) if (!v_reg( context, (rt + i) & 31 )) return FALSE;
++    if (!base) return FALSE;
++    addr = *base;
++    if (addr - KERNEL_SHARED_DATA > 0x1000 - total) return FALSE;
++    copy_shared_data( data, addr, total );
++
++    if (!single)
++    {
++        for (i = 0; i < regs * width / size; i++)
++        {
++            /* consecutive elements go to the registers of a structure in turn */
++            unsigned int reg = structs > 1 ? i % structs : i * size / width;
++            unsigned int offset = structs > 1 ? i / structs * size : i * size % width;
++            memcpy( value[reg] + offset, data + i * size, size );
++        }
++    }
++    else for (i = 0; i < structs; i++)
++    {
++        if (replicate) for (j = 0; j < width; j += size) memcpy( value[i] + j, data + i * size, size );
++        else
++        {
++            memcpy( value[i], v_reg( context, (rt + i) & 31 ), 16 );
++            memcpy( value[i] + lane, data + i * size, size );
++        }
++    }
++    for (i = 0; i < regs; i++) memcpy( v_reg( context, (rt + i) & 31 ), value[i], 16 );
++    if (post_index) *base = addr + (index ? *index : total);
++    return TRUE;
++}
++
+ BOOL emulate_shared_data_load( EXCEPTION_RECORD *record, CONTEXT *context )
+ {
+     ULONG_PTR addr = record->ExceptionInformation[1];
+@@ -9552,25 +9629,9 @@
+         if (addr - KERNEL_SHARED_DATA + size > 0x1000) return FALSE;
+         if (!load_shared_data( context, rt, addr, size, FALSE, FALSE, FALSE )) return FALSE;
+     }
+-    else if ((insn & 0xbfff0000) == 0x0c400000 || (insn & 0xbfe00000) == 0x0cc00000)  /* ld1 of one to four registers */
++    else if ((insn & 0xbe400000) == 0x0c400000)  /* ld1 to ld4 */
+     {
+-        unsigned int i, count, rm = (insn >> 16) & 0x1f;
+-        BOOL write_back = !!(insn & 0x00800000);
+-
+-        switch ((insn >> 12) & 0xf)
+-        {
+-        case 0x7: count = 1; break;
+-        case 0xa: count = 2; break;
+-        case 0x6: count = 3; break;
+-        case 0x2: count = 4; break;
+-        default: return FALSE;  /* ld2, ld3 and ld4 */
+-        }
+-        size = (insn & 0x40000000) ? 16 : 8;
+-        if (addr - KERNEL_SHARED_DATA + count * size > 0x1000) return FALSE;
+-        if (write_back && (!base_reg( context, rn ) || (rm != 31 && !base_reg( context, rm )))) return FALSE;
+-        for (i = 0; i < count; i++) if (!v_reg( context, (rt + i) & 0x1f )) return FALSE;
+-        for (i = 0; i < count; i++) load_shared_data( context, (rt + i) & 0x1f, addr + i * size, size, TRUE, FALSE, FALSE );
+-        if (write_back) *base_reg( context, rn ) += rm == 31 ? count * size : *base_reg( context, rm );
++        if (!load_structures( context, insn )) return FALSE;
+     }
+     else if ((insn & 0x3a000000) == 0x28000000 && (insn & 0x00400000))  /* ldp, ldnp, ldpsw */
+     {

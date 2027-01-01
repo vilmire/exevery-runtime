@@ -1,0 +1,676 @@
+A debugging capture of one frame's render passes (DXMT_D3D12_PASS_DUMP).
+
+Logs every pipeline with its shader hashes and render target state. On a
+trigger file it reads back the color and depth attachments that each render
+pass of the next frame stores, with the pipelines, draws and events of the
+pass. Nothing changes without the variable.
+
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 2a8dd84..705f145 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include "dxmt_texture.hpp"
++#include "d3d12_frame_dump.hpp"
+ #include "util_svector.hpp"
+ #include <cstdint>
+ 
+@@ -39,6 +40,9 @@ enum class EncoderType {
+ struct EncoderData {
+   EncoderType type;
+   EncoderData *next = nullptr;
++  /* DXMT_D3D12_PASS_DUMP only */
++  framedump::EncoderDebug *dbg = nullptr;
++  ~EncoderData() { delete dbg; }
+ };
+ 
+ struct ClearEncoderData : EncoderData {
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 5f4fa14..66c4e90 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -314,6 +314,7 @@ public:
+ 
+   void
+   ResetState(ID3D12PipelineState *pInitialPipelineState) {
++    dump_events_.clear();
+     resource_heap_va_ = 0;
+     sampler_heap_va_ = 0;
+     std::fill(std::begin(placeholder_formats_), std::end(placeholder_formats_), WMTPixelFormatInvalid);
+@@ -889,9 +890,31 @@ public:
+       dirty_state_.clr(DirtyState::StencilRef);
+     }
+ 
++    if (auto d = DumpDebug()) {
++      if (d->psos.empty() || d->psos.back() != (const void *)pso_graphics_.ptr())
++        d->psos.push_back(pso_graphics_.ptr());
++      d->draws++;
++    }
+     return status;
+   }
+ 
++  /* DXMT_D3D12_PASS_DUMP: what the current pass records for the dump */
++  std::vector<std::string> dump_events_;
++  framedump::EncoderDebug *
++  DumpDebug() {
++    if (!framedump::enabled() || !allocator_->encoder_current)
++      return nullptr;
++    auto e = allocator_->encoder_current;
++    if (!e->dbg) {
++      e->dbg = new framedump::EncoderDebug;
++      for (auto &ev : dump_events_) {
++        e->dbg->events += ev;
++        e->dbg->events += '/';
++      }
++    }
++    return e->dbg;
++  }
++
+   struct DXMT_DRAW_DYNAMIC_IB_ARGUMENTS {
+     UINT VertexOrIndexCountPerInstance;
+     UINT InstanceCount;
+@@ -1887,6 +1910,11 @@ public:
+     }
+ 
+     EncodeComputeBindings(SkipResourceBinding);
++    if (auto d = DumpDebug()) {
++      if (d->psos.empty() || d->psos.back() != (const void *)pso_compute_.ptr())
++        d->psos.push_back(pso_compute_.ptr());
++      d->dispatches++;
++    }
+     return true;
+   }
+ 
+@@ -3806,16 +3834,37 @@ public:
+     predicate_latch_ = Cell.address;
+   };
+ 
++  static std::string
++  DumpEventName(UINT Metadata, const void *data, UINT size) {
++    std::string name;
++    if (!data)
++      return name;
++    if (Metadata == 0) {
++      auto w = (const wchar_t *)data;
++      for (unsigned i = 0; i < size / 2 && w[i]; i++)
++        name += (w[i] >= 32 && w[i] < 127) ? (char)w[i] : '?';
++    } else {
++      auto c = (const unsigned char *)data;
++      for (unsigned i = 0; i < size; i++)
++        if (c[i] >= 32 && c[i] < 127)
++          name += (char)c[i];
++    }
++    if (name.size() > 64)
++      name.resize(64);
++    return name;
++  }
++
+   void STDMETHODCALLTYPE SetMarker(UINT Metadata, const void *data, UINT size) {
+-    // TODO: no-op for now, like BeginEvent()
+   };
+ 
+   void STDMETHODCALLTYPE BeginEvent(UINT Metadata, const void *data, UINT size) {
+-    // TODO: no-op for now
++    if (framedump::enabled() && dump_events_.size() < 16)
++      dump_events_.push_back(DumpEventName(Metadata, data, size));
+   };
+ 
+   void STDMETHODCALLTYPE EndEvent() {
+-    // TODO: no-op for now
++    if (framedump::enabled() && !dump_events_.empty())
++      dump_events_.pop_back();
+   };
+ 
+   void STDMETHODCALLTYPE ExecuteIndirect(
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index bc2f2b4..32bc5cf 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -24,6 +24,8 @@
+ #include "d3d12_pageable.hpp"
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
++#include "d3d12_frame_dump.hpp"
++#include "dxmt_format.hpp"
+ #include "util_env.hpp"
+ #include <atomic>
+ #include <deque>
+@@ -107,6 +109,14 @@ struct SubmissionBatch {
+   uint32_t timestamp_samples_used = kTimestampSamplesPerBuffer;
+   std::vector<PendingTimestamp> pending_timestamps{};
+   std::vector<WMT::Reference<WMT::CommandBuffer>> preceding{};
++  /* DXMT_D3D12_PASS_DUMP: attachments read back, written once it completes */
++  struct PendingDump {
++    WMT::Reference<WMT::Buffer> buffer;
++    void *contents;
++    uint64_t length;
++    std::string path;
++  };
++  std::vector<PendingDump> dumps{};
+ };
+ 
+ struct QueueOp {
+@@ -402,6 +412,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       }
+       break;
+     case QueueOp::Type::Present:
++      framedump::on_present();
+       Begin(batch);
+       EncodePresent(batch, op);
+       Flush(batch);
+@@ -439,6 +450,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     for (auto &preceding : batch.preceding)
+       preceding.commit();
+     batch.cmdbuf.commit();
++    if (!batch.dumps.empty()) {
++      batch.cmdbuf.waitUntilCompleted();
++      for (auto &dump : batch.dumps) {
++        if (FILE *f = fopen(dump.path.c_str(), "wb")) {
++          fwrite(dump.contents, 1, dump.length, f);
++          fclose(f);
++        }
++      }
++      batch.dumps.clear();
++    }
+     for (auto &signal : batch.signals)
+       signal.fence->signalCommitted(QueueId(), signal.physical, signal.value);
+     {
+@@ -681,6 +702,193 @@ public:
+   }
+ 
+ private:
++  static std::string
++  DumpHex(const void *p) {
++    char buf[32];
++    snprintf(buf, sizeof(buf), "%llx", (unsigned long long)(uintptr_t)p);
++    return buf;
++  }
++
++  static std::string
++  DumpAttachment(const TextureViewRef &view, unsigned level, unsigned slice, unsigned plane, int load, int store) {
++    if (!view)
++      return "-";
++    auto tex = view.texture();
++    std::string s = "tex=" + DumpHex((void *)tex.handle) + " fmt=" + std::to_string(tex.pixelFormat()) + " " +
++                    std::to_string(tex.width()) + "x" + std::to_string(tex.height()) + "x" +
++                    std::to_string(tex.depth()) + " lvl=" + std::to_string(level) + " sl=" + std::to_string(slice) +
++                    " pl=" + std::to_string(plane) + " load=" + std::to_string(load) +
++                    " store=" + std::to_string(store);
++    if (view->allocation) {
++      if (view->allocation->flags().test(TextureAllocationFlag::Memoryless))
++        s += " MEMORYLESS";
++      if (view->allocation->descriptor)
++        s += " ms=" + std::to_string(view->allocation->descriptor->sampleCount()) +
++             " res=" + DumpHex(view->allocation->descriptor);
++    }
++    return s;
++  }
++
++  uint32_t
++  DumpDescribe(EncoderData *current) {
++    uint32_t index = framedump::next_pass_index();
++    std::string line = "P" + std::to_string(index) + " ";
++    switch (current->type) {
++    case EncoderType::Null: line += "null"; break;
++    case EncoderType::Clear: {
++      auto data = static_cast<ClearEncoderData *>(current);
++      line += "clear dsv=" + std::to_string(data->clear_dsv) + " " +
++              DumpAttachment(data->attachment, 0, 0, data->depth_plane, 2, 1);
++      if (!data->clear_dsv)
++        line += " color=" + std::to_string(data->color.r) + "," + std::to_string(data->color.g) + "," +
++                std::to_string(data->color.b) + "," + std::to_string(data->color.a);
++      else
++        line += " depth=" + std::to_string(data->depth_stencil.first) + " stencil=" +
++                std::to_string(data->depth_stencil.second);
++      break;
++    }
++    case EncoderType::Render: {
++      auto data = static_cast<RenderEncoderData *>(current);
++      line += "render rtc=" + std::to_string(data->render_target_count) + " size=" +
++              std::to_string(data->render_target_width) + "x" + std::to_string(data->render_target_height);
++      framedump::frame_log(line);
++      for (unsigned i = 0; i < 8; i++) {
++        auto &c = data->colors[i];
++        if (!c.attachment && !data->color_formats[i])
++          continue;
++        framedump::frame_log(
++            "  c" + std::to_string(i) + " pf=" + std::to_string(data->color_formats[i]) + " " +
++            DumpAttachment(c.attachment, c.level, c.slice, c.depth_plane, c.load_action, c.store_action) +
++            (c.resolve_attachment ? " RESOLVE" : "")
++        );
++      }
++      if (data->depth.attachment)
++        framedump::frame_log(
++            "  d " + DumpAttachment(
++                         data->depth.attachment, data->depth.level, data->depth.slice, data->depth.depth_plane,
++                         data->depth.load_action, data->depth.store_action
++                     ) +
++            " clear=" + std::to_string(data->depth.clear_depth) + " ro=" + std::to_string(data->dsv_readonly_flags)
++        );
++      if (data->stencil.attachment)
++        framedump::frame_log(
++            "  s load=" + std::to_string(data->stencil.load_action) +
++            " store=" + std::to_string(data->stencil.store_action)
++        );
++      line.clear();
++      break;
++    }
++    case EncoderType::Blit: line += "blit"; break;
++    case EncoderType::Compute: line += "compute"; break;
++    case EncoderType::Resolve: line += "resolve"; break;
++    case EncoderType::OcclusionQueryResolve: line += "occlusion-resolve"; break;
++    case EncoderType::TimestampQuery: line += "timestamp"; break;
++    case EncoderType::AccelerationStructure: line += "accel"; break;
++    }
++    if (!line.empty())
++      framedump::frame_log(line);
++    if (auto d = current->dbg) {
++      std::string l = "  draws=" + std::to_string(d->draws) + " dispatches=" + std::to_string(d->dispatches) +
++                      " ev=" + d->events + " psos=";
++      for (auto p : d->psos)
++        l += std::to_string((uintptr_t)p) + ",";
++      framedump::frame_log(l);
++    }
++    return index;
++  }
++
++  void
++  DumpRenderPass(SubmissionBatch &batch, RenderEncoderData *data, uint32_t index) {
++    WMT::BlitCommandEncoder encoder{};
++    bool open = false;
++    for (unsigned i = 0; i < 9; i++) {
++      TextureViewRef view;
++      unsigned level, slice, plane;
++      WMTStoreAction store;
++      if (i < 8) {
++        auto &c = data->colors[i];
++        if (c.resolve_attachment)
++          continue;
++        view = c.attachment;
++        level = c.level;
++        slice = c.slice;
++        plane = c.depth_plane;
++        store = c.store_action;
++      } else {
++        view = data->depth.attachment;
++        level = data->depth.level;
++        slice = data->depth.slice;
++        plane = data->depth.depth_plane;
++        store = data->depth.store_action;
++      }
++      if (!view || store != WMTStoreActionStore || !view->allocation)
++        continue;
++      if (view->allocation->flags().test(TextureAllocationFlag::Memoryless))
++        continue;
++      if (view->allocation->descriptor && view->allocation->descriptor->sampleCount() > 1)
++        continue;
++      auto tex = view.texture();
++      auto format = tex.pixelFormat();
++      uint16_t options = WMTBlitOptionNone;
++      uint32_t bpp;
++      if (i == 8) {
++        if (format == WMTPixelFormatDepth32Float)
++          bpp = 4;
++        else if (format == WMTPixelFormatDepth32Float_Stencil8) {
++          bpp = 4;
++          options = WMTBlitOptionDepthFromDepthStencil;
++        } else if (format == WMTPixelFormatDepth16Unorm)
++          bpp = 2;
++        else
++          continue;
++      } else {
++        bpp = MTLGetTexelSize(format);
++        if (!bpp || bpp > 16)
++          continue;
++      }
++      uint32_t width = std::max<uint64_t>(1, tex.width() >> level);
++      uint32_t height = std::max<uint64_t>(1, tex.height() >> level);
++      if ((uint64_t)width * height > 4096ull * 4096ull)
++        continue;
++      uint64_t length = (uint64_t)width * height * bpp;
++      if (!framedump::reserve_bytes(length))
++        continue;
++      WMTBufferInfo info{};
++      info.length = length;
++      info.options = WMTResourceStorageModeShared;
++      auto buffer = device_->GetMTLDevice().newBuffer(info);
++      if (!buffer)
++        continue;
++      if (!open) {
++        encoder = batch.cmdbuf.blitCommandEncoder();
++        encoder.waitForFence(fence_);
++        open = true;
++      }
++      wmtcmd_blit_copy_from_texture_to_buffer_withblitoption cmd{};
++      cmd.type = WMTBlitCommandCopyFromTextureToBufferWithBlitOption;
++      cmd.next.set(nullptr);
++      cmd.src = tex.handle;
++      cmd.slice = slice;
++      cmd.level = level;
++      cmd.options = options;
++      cmd.origin = {0, 0, plane};
++      cmd.size = {width, height, 1};
++      cmd.dst = buffer.handle;
++      cmd.offset = 0;
++      cmd.bytes_per_row = width * bpp;
++      cmd.bytes_per_image = width * height * bpp;
++      encoder.encodeCommands((const wmtcmd_blit_nop *)&cmd);
++      std::string name = framedump::capture_dir() + "p" + std::to_string(index) + (i < 8 ? "_c" + std::to_string(i) : std::string("_d")) +
++                         "_f" + std::to_string(format) + "_" + std::to_string(width) + "x" + std::to_string(height) +
++                         "_" + DumpHex((void *)tex.handle) + ".raw";
++      batch.dumps.push_back({std::move(buffer), info.memory.get(), length, std::move(name)});
++    }
++    if (open) {
++      encoder.updateFence(fence_);
++      encoder.endEncoding();
++    }
++  }
++
+   void
+   EncodePresent(SubmissionBatch &batch, QueueOp &op) {
+     auto &cmdbuf = batch.cmdbuf;
+@@ -713,7 +921,11 @@ private:
+       visibility_buffer = device_->GetMTLDevice().newBuffer(info);
+     }
+     EncoderData *current = list.entry;
++    bool dumping = framedump::capturing();
++    if (dumping)
++      framedump::frame_log("LIST queue=" + std::to_string((uintptr_t)this) + " type=" + std::to_string(desc_.Type));
+     while (current) {
++      uint32_t dump_index = dumping ? DumpDescribe(current) : 0;
+       switch (current->type) {
+       case EncoderType::Null:
+         break;
+@@ -818,6 +1030,8 @@ private:
+         encoder.encodeCommands(&data->cmd_head);
+         encoder.updateFence(fence_, WMTRenderStageFragment);
+         encoder.endEncoding();
++        if (dumping)
++          DumpRenderPass(batch, data, dump_index);
+         break;
+       }
+       case EncoderType::Blit: {
+diff --git a/src/d3d12/d3d12_frame_dump.cpp b/src/d3d12/d3d12_frame_dump.cpp
+new file mode 100644
+index 0000000..89b548a
+--- /dev/null
++++ b/src/d3d12/d3d12_frame_dump.cpp
+@@ -0,0 +1,140 @@
++#include "d3d12_frame_dump.hpp"
++#include "sha1/sha1_util.hpp"
++#include "thread.hpp"
++#include "util_env.hpp"
++#include "log/log.hpp"
++#include <atomic>
++#include <mutex>
++#include <unordered_set>
++#include <windows.h>
++
++namespace dxmt::framedump {
++
++static const std::string &
++dir_() {
++  static const std::string d = env::getEnvVar("DXMT_D3D12_PASS_DUMP");
++  return d;
++}
++
++bool
++enabled() {
++  static const bool e = !dir_().empty();
++  return e;
++}
++
++const std::string &
++dir() {
++  return dir_();
++}
++
++static dxmt::mutex g_mutex;
++static FILE *g_pso_log = nullptr;
++static std::unordered_set<std::string> g_dumped;
++
++void
++log_pso(const std::string &line) {
++  std::lock_guard<dxmt::mutex> lock(g_mutex);
++  if (!g_pso_log) {
++    CreateDirectoryA(dir().c_str(), nullptr);
++    g_pso_log = fopen((dir() + "\\psos.txt").c_str(), "a");
++    if (!g_pso_log)
++      return;
++  }
++  fputs(line.c_str(), g_pso_log);
++  fputc('\n', g_pso_log);
++  fflush(g_pso_log);
++}
++
++std::string
++dump_shader(const void *code, size_t length) {
++  if (!code || !length)
++    return "-";
++  auto digest = Sha1HashState::compute(code, length);
++  static const char hex[] = "0123456789abcdef";
++  std::string name;
++  for (unsigned i = 0; i < sizeof(digest.data); i++) {
++    name += hex[digest.data[i] >> 4];
++    name += hex[digest.data[i] & 15];
++  }
++  std::lock_guard<dxmt::mutex> lock(g_mutex);
++  if (g_dumped.insert(name).second) {
++    std::string folder = dir() + "\\sh";
++    CreateDirectoryA(dir().c_str(), nullptr);
++    CreateDirectoryA(folder.c_str(), nullptr);
++    std::string path = folder + "\\" + name + ".dxil";
++    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
++      if (FILE *f = fopen(path.c_str(), "wb")) {
++        fwrite(code, 1, length, f);
++        fclose(f);
++      }
++    }
++  }
++  return name;
++}
++
++static std::atomic<bool> g_capturing = false;
++static std::string g_capture_dir;
++static FILE *g_frame_log = nullptr;
++static std::atomic<uint32_t> g_pass_index = 0;
++static std::atomic<uint64_t> g_bytes = 0;
++static uint32_t g_capture_count = 0;
++static constexpr uint64_t kMaxBytes = 900ull << 20;
++
++void
++on_present() {
++  if (!enabled())
++    return;
++  std::lock_guard<dxmt::mutex> lock(g_mutex);
++  if (g_capturing) {
++    g_capturing = false;
++    if (g_frame_log) {
++      fputs("END\n", g_frame_log);
++      fclose(g_frame_log);
++      g_frame_log = nullptr;
++    }
++    WARN("framedump: captured ", g_pass_index.load(), " passes, ", g_bytes.load() >> 20, " MiB");
++    return;
++  }
++  std::string trigger = dir() + "\\trigger";
++  if (GetFileAttributesA(trigger.c_str()) == INVALID_FILE_ATTRIBUTES)
++    return;
++  DeleteFileA(trigger.c_str());
++  g_capture_dir = dir() + "\\frame-" + std::to_string(++g_capture_count) + "\\";
++  CreateDirectoryA(g_capture_dir.c_str(), nullptr);
++  g_frame_log = fopen((g_capture_dir + "passes.txt").c_str(), "w");
++  g_pass_index = 0;
++  g_bytes = 0;
++  g_capturing = true;
++  WARN("framedump: capturing a frame into ", g_capture_dir);
++}
++
++bool
++capturing() {
++  return enabled() && g_capturing.load(std::memory_order_relaxed);
++}
++
++const std::string &
++capture_dir() {
++  return g_capture_dir;
++}
++
++uint32_t
++next_pass_index() {
++  return g_pass_index++;
++}
++
++void
++frame_log(const std::string &line) {
++  std::lock_guard<dxmt::mutex> lock(g_mutex);
++  if (!g_frame_log)
++    return;
++  fputs(line.c_str(), g_frame_log);
++  fputc('\n', g_frame_log);
++}
++
++bool
++reserve_bytes(uint64_t bytes) {
++  return (g_bytes += bytes) <= kMaxBytes;
++}
++
++} // namespace dxmt::framedump
+diff --git a/src/d3d12/d3d12_frame_dump.hpp b/src/d3d12/d3d12_frame_dump.hpp
+new file mode 100644
+index 0000000..efd2550
+--- /dev/null
++++ b/src/d3d12/d3d12_frame_dump.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++
++/* Debugging aid: DXMT_D3D12_PASS_DUMP=<Windows folder>.
++
++   - Every pipeline created is logged to <folder>\psos.txt with the SHA-1 of
++     its shaders, whose bytecode goes to <folder>\sh\<sha1>.dxil.
++   - When <folder>\trigger exists at a Present, it is deleted and the next
++     frame (up to the next Present) is captured into <folder>\frame-<n>\:
++     passes.txt describes each pass (attachments, pipelines, draws) and the
++     color attachments a render pass stores are read back after it ends,
++     raw, one file per attachment. */
++
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++namespace dxmt::framedump {
++
++struct EncoderDebug {
++  std::string events;
++  std::vector<const void *> psos;
++  uint32_t draws = 0;
++  uint32_t dispatches = 0;
++};
++
++bool enabled();
++const std::string &dir();
++
++/* Logs a line to psos.txt */
++void log_pso(const std::string &line);
++/* Writes the bytecode once, returns its SHA-1 */
++std::string dump_shader(const void *code, size_t length);
++
++/* Called by the queue that presents, before the present is encoded */
++void on_present();
++/* Whether the frame being encoded is captured */
++bool capturing();
++/* The capture's folder (with trailing backslash) and a pass counter */
++const std::string &capture_dir();
++uint32_t next_pass_index();
++void frame_log(const std::string &line);
++/* Bytes read back so far in this capture; capture stops reading past a cap */
++bool reserve_bytes(uint64_t bytes);
++
++} // namespace dxmt::framedump
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 8e7b9f0..3da349c 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -22,6 +22,7 @@
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_pipeline.hpp"
+ #include "d3d12_pipeline_cache.hpp"
++#include "d3d12_frame_dump.hpp"
+ #include "log/log.hpp"
+ #include <string>
+ 
+@@ -136,6 +137,11 @@ CreateComputePipelineState(
+   HRESULT hr = pso->Initialize(pDesc);
+   if (FAILED(hr))
+     return hr;
++  if (framedump::enabled())
++    framedump::log_pso(
++        "C " + std::to_string((uintptr_t)(MTLD3D12ComputePipelineState *)pso.ptr()) +
++        " cs=" + framedump::dump_shader(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength)
++    );
+   pso->cache_key_ = key;
+   pso->library_key = D3D12ComputePipelineLibraryKey(pDesc);
+   return pso->QueryInterface(riid, ppPipelineState);
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 0a35d73..4565629 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -20,6 +20,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_pipeline.hpp"
++#include "d3d12_frame_dump.hpp"
+ #include "d3d12_pipeline_cache.hpp"
+ #include "dxmt_format.hpp"
+ #include "com/com_object.hpp"
+@@ -2455,6 +2456,35 @@ CreateGraphicsPipelineState(
+   HRESULT hr = pso->Initialize(pDesc);
+   if (FAILED(hr))
+     return hr;
++  if (framedump::enabled()) {
++    std::string line = "G " + std::to_string((uintptr_t)(MTLD3D12GraphicsPipelineState *)pso.ptr());
++    line += " vs=" + framedump::dump_shader(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength);
++    line += " ps=" + framedump::dump_shader(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
++    if (pDesc->GS.pShaderBytecode)
++      line += " gs=" + framedump::dump_shader(pDesc->GS.pShaderBytecode, pDesc->GS.BytecodeLength);
++    if (pDesc->HS.pShaderBytecode)
++      line += " hs=" + framedump::dump_shader(pDesc->HS.pShaderBytecode, pDesc->HS.BytecodeLength);
++    if (pDesc->DS.pShaderBytecode)
++      line += " ds=" + framedump::dump_shader(pDesc->DS.pShaderBytecode, pDesc->DS.BytecodeLength);
++    line += " nrt=" + std::to_string(pDesc->NumRenderTargets) + " psout=" + std::to_string(ps_output_mask);
++    line += " dsv=" + std::to_string(pDesc->DSVFormat) + " rt=";
++    for (unsigned i = 0; i < pDesc->NumRenderTargets && i < 8; i++) {
++      auto &b = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
++      line += std::to_string(pDesc->RTVFormats[i]) + ":" + std::to_string(pso->color_formats[i]) + ":wm" +
++              std::to_string(b.RenderTargetWriteMask) + ":be" + std::to_string(b.BlendEnable) + ":" +
++              std::to_string(b.SrcBlend) + "," + std::to_string(b.DestBlend) + "," + std::to_string(b.BlendOp) + "," +
++              std::to_string(b.SrcBlendAlpha) + "," + std::to_string(b.DestBlendAlpha) + "," +
++              std::to_string(b.BlendOpAlpha) + ";";
++    }
++    line += " depth=" + std::to_string(pDesc->DepthStencilState.DepthEnable) + "," +
++            std::to_string(pDesc->DepthStencilState.DepthWriteMask) + "," +
++            std::to_string(pDesc->DepthStencilState.DepthFunc) +
++            " stencil=" + std::to_string(pDesc->DepthStencilState.StencilEnable) +
++            " a2c=" + std::to_string(pDesc->BlendState.AlphaToCoverageEnable) +
++            " samples=" + std::to_string(pDesc->SampleDesc.Count) +
++            " cull=" + std::to_string(pDesc->RasterizerState.CullMode);
++    framedump::log_pso(line);
++  }
+   pso->cache_key_ = key;
+   pso->library_key = library_key;
+   return pso->QueryInterface(riid, ppPipelineState);
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index a55bc4d..6e65af9 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -27,6 +27,7 @@ d3d12_src = [
+   'd3d12_state_object.cpp',
+   'd3d12_swapchain.cpp',
+   'd3d12_texture.cpp',
++  'd3d12_frame_dump.cpp',
+   '../d3d10/d3d10_blob.cpp',
+ ]
+ 

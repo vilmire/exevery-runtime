@@ -1,0 +1,192 @@
+server: Keep a file's security descriptor in an extended attribute.
+
+Unix permission bits cannot hold an arbitrary ACL, so a DACL a program had
+written read back as one rebuilt from the mode. The stored descriptor is used
+only while the file's permission bits and owner are still those recorded with
+it; after a chmod or chown from outside Windows the mode wins.
+
+--- a/server/file.h
++++ b/server/file.h
+@@ -170,6 +170,8 @@
+ extern void file_set_error(void);
+ extern struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group );
+ extern mode_t sd_to_mode( const struct security_descriptor *sd, const struct sid *owner );
++extern struct security_descriptor *get_xattr_sd( int unix_fd, mode_t mode, uid_t uid );
++extern void set_xattr_sd( int unix_fd, const struct security_descriptor *sd, mode_t mode, uid_t uid );
+ extern int is_file_executable( const char *name );
+ 
+ /* file mapping functions */
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -101,6 +101,7 @@
+ #include "handle.h"
+ #include "process.h"
+ #include "request.h"
++#include "security.h"
+ 
+ #include "winternl.h"
+ #include "winioctl.h"
+@@ -2462,8 +2463,79 @@
+     errno = ENOSYS;
+     return -1;
+ #endif
++}
++
++/* A file's Windows security descriptor, as the application last wrote
++ * it, is kept in an extended attribute next to the Unix mode it produced.
++ * Unix permission bits cannot hold an arbitrary ACL, so without this a DACL
++ * written with SetSecurityInfo reads back as whatever mode_to_sd() rebuilds
++ * from the mode: other SIDs, the protected flag and explicit ACEs are lost,
++ * and applications that write a DACL and verify it
++ * fail for good. The stored descriptor is only trusted
++ * while the file's permission bits and owner are still the ones recorded with
++ * it; a chmod/chown from outside Windows invalidates it and the mode wins. */
++
++#define XATTR_SD XATTR_USER_PREFIX "wine.sd"
++#define XATTR_SD_VERSION 1
++#define XATTR_SD_MODE_MASK (S_IRWXU|S_IRWXG|S_IRWXO)
++#define XATTR_SD_MAX_SIZE 65536
++
++struct xattr_sd_header
++{
++    unsigned int version;
++    unsigned int mode;
++    unsigned int uid;
++};
++
++static data_size_t sd_total_len( const struct security_descriptor *sd )
++{
++    return sizeof(*sd) + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
++}
++
++struct security_descriptor *get_xattr_sd( int unix_fd, mode_t mode, uid_t uid )
++{
++    struct xattr_sd_header header;
++    struct security_descriptor *sd = NULL;
++    char *buffer;
++    int size;
++
++    size = xattr_fget( unix_fd, XATTR_SD, NULL, 0 );
++    if (size <= (int)sizeof(header) || size > XATTR_SD_MAX_SIZE) return NULL;
++    if (!(buffer = malloc( size ))) return NULL;
++    if (xattr_fget( unix_fd, XATTR_SD, buffer, size ) == size)
++    {
++        memcpy( &header, buffer, sizeof(header) );
++        if (header.version == XATTR_SD_VERSION &&
++            header.mode == (unsigned int)(mode & XATTR_SD_MODE_MASK) &&
++            header.uid == (unsigned int)uid &&
++            sd_is_valid( (const struct security_descriptor *)(buffer + sizeof(header)),
++                         size - sizeof(header) ))
++            sd = memdup( buffer + sizeof(header), size - sizeof(header) );
++    }
++    free( buffer );
++    return sd;
+ }
+ 
++void set_xattr_sd( int unix_fd, const struct security_descriptor *sd, mode_t mode, uid_t uid )
++{
++    struct xattr_sd_header header;
++    data_size_t len;
++    char *buffer;
++
++    if (!sd) return;
++    len = sd_total_len( sd );
++    if (sizeof(header) + len > XATTR_SD_MAX_SIZE) return;
++    if (!(buffer = malloc( sizeof(header) + len ))) return;
++    header.version = XATTR_SD_VERSION;
++    header.mode = mode & XATTR_SD_MODE_MASK;
++    header.uid = uid;
++    memcpy( buffer, &header, sizeof(header) );
++    memcpy( buffer + sizeof(header), sd, len );
++    /* best effort: a volume without extended attributes keeps the old behaviour */
++    xattr_fset( unix_fd, XATTR_SD, buffer, sizeof(header) + len );
++    free( buffer );
++}
++
+ static void set_reparse_point( struct fd *fd, struct async *async )
+ {
+     char *reparse_name;
+--- a/server/file.c
++++ b/server/file.c
+@@ -404,9 +404,10 @@
+         (st.st_uid == file->uid))
+         return obj->sd;
+ 
+-    sd = mode_to_sd( st.st_mode,
+-                     security_unix_uid_to_sid( st.st_uid ),
+-                     token_get_primary_group( current->process->token ));
++    if (!(sd = get_xattr_sd( unix_fd, st.st_mode, st.st_uid )))
++        sd = mode_to_sd( st.st_mode,
++                         security_unix_uid_to_sid( st.st_uid ),
++                         token_get_primary_group( current->process->token ));
+     if (!sd) return obj->sd;
+ 
+     file->mode = st.st_mode;
+@@ -510,6 +511,9 @@
+ 
+     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+ 
++    /* start from the descriptor the file has now, so fields not being set keep it */
++    file_get_sd( obj );
++
+     if (set_info & OWNER_SECURITY_INFORMATION)
+     {
+         owner = sd_get_owner( sd );
+@@ -542,6 +546,15 @@
+             return 0;
+         }
+     }
++
++    /* keep what was written, tied to the mode it left the file with */
++    if (!default_set_sd( obj, sd, set_info )) return 0;
++    if (fstat( unix_fd, &st ) != -1)
++    {
++        file->mode = st.st_mode;
++        file->uid = st.st_uid;
++        set_xattr_sd( unix_fd, obj->sd, st.st_mode, st.st_uid );
++    }
+     return 1;
+ }
+ 
+--- a/server/change.c
++++ b/server/change.c
+@@ -349,9 +349,10 @@
+         (st.st_uid == dir->uid))
+         return obj->sd;
+ 
+-    sd = mode_to_sd( st.st_mode,
+-                     security_unix_uid_to_sid( st.st_uid ),
+-                     token_get_primary_group( current->process->token ));
++    if (!(sd = get_xattr_sd( unix_fd, st.st_mode, st.st_uid )))
++        sd = mode_to_sd( st.st_mode,
++                         security_unix_uid_to_sid( st.st_uid ),
++                         token_get_primary_group( current->process->token ));
+     if (!sd) return obj->sd;
+ 
+     dir->mode = st.st_mode;
+@@ -376,6 +377,9 @@
+ 
+     if (unix_fd == -1 || fstat( unix_fd, &st ) == -1) return 1;
+ 
++    /* start from the descriptor the directory has now, so fields not being set keep it */
++    dir_get_sd( obj );
++
+     if (set_info & OWNER_SECURITY_INFORMATION)
+     {
+         owner = sd_get_owner( sd );
+@@ -406,6 +410,15 @@
+             return 0;
+         }
+     }
++
++    /* keep what was written, tied to the mode it left the directory with */
++    if (!default_set_sd( obj, sd, set_info )) return 0;
++    if (fstat( unix_fd, &st ) != -1)
++    {
++        dir->mode = st.st_mode;
++        dir->uid = st.st_uid;
++        set_xattr_sd( unix_fd, obj->sd, st.st_mode, st.st_uid );
++    }
+     return 1;
+ }
+ 

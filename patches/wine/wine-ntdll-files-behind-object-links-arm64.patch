@@ -1,0 +1,511 @@
+ntdll: Open files behind links of the object namespace.
+
+ntdll finds the files of a DOS path through the dosdevices directory of the
+prefix only. A drive that DefineDosDevice makes for a folder (subst), the name
+of a volume (\\?\Volume{...}\) and with it a folder where a volume is mounted
+are symbolic links in the server and have no directory there, so nothing below
+them opened.
+
+If dosdevices has nothing for the first part of a name, its definition is now
+read from the server and put in its place: another DOS path, or the device of a
+volume, which stands for the drive that is linked to it. This goes on until a
+directory is found, at most as often as for reparse points; the rest of the
+name is checked for ".." after each step as before. Files have the name they
+have without the link, as on Windows. A name whose drive exists costs nothing
+more, and nothing is remembered, so that a removed definition ends at once.
+A missing drive is ERROR_PATH_NOT_FOUND.
+
+A program keeps the name it was started with, also if that leads through a
+link. Current directories and modules on a volume without a drive letter get
+the \\?\ prefix, without which their names mean something else.
+GetVolumePathName no longer goes above a root that a link leads to.
+
+--- a/dlls/kernelbase/volume.c
++++ b/dlls/kernelbase/volume.c
+@@ -942,6 +942,7 @@
+                     SetLastError( ERROR_OUTOFMEMORY );
+                     return FALSE;
+                 }
++                if (nt_name.Length <= 7 * sizeof(WCHAR)) break;  /* it leads to a root */
+             }
+         }
+ 
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -616,6 +616,20 @@
+         }
+     }
+     return NULL;
++}
++
++
++/* compare the full name of a module with an NT name without its prefix */
++static BOOL is_module_name( const UNICODE_STRING *name, const LDR_DATA_TABLE_ENTRY *mod )
++{
++    UNICODE_STRING full = mod->FullDllName;
++
++    if (full.Length > 4 * sizeof(WCHAR) && !wcsncmp( full.Buffer, L"\\\\?\\", 4 ))
++    {
++        full.Buffer += 4;
++        full.Length -= 4 * sizeof(WCHAR);
++    }
++    return RtlEqualUnicodeString( name, &full, TRUE );
+ }
+ 
+ 
+@@ -634,14 +648,14 @@
+     name.Length -= 4 * sizeof(WCHAR);  /* for \??\ prefix */
+     name.Buffer += 4;
+ 
+-    if (cached_modref && RtlEqualUnicodeString( &name, &cached_modref->ldr.FullDllName, TRUE ))
++    if (cached_modref && is_module_name( &name, &cached_modref->ldr ))
+         return cached_modref;
+ 
+     mark = &NtCurrentTeb()->Peb->LdrData->InLoadOrderModuleList;
+     for (entry = mark->Flink; entry != mark; entry = entry->Flink)
+     {
+         LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD(entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+-        if (RtlEqualUnicodeString( &name, &mod->FullDllName, TRUE ))
++        if (is_module_name( &name, mod ))
+         {
+             cached_modref = CONTAINING_RECORD(mod, WINE_MODREF, ldr);
+             return cached_modref;
+@@ -1546,7 +1560,7 @@
+     wm->CheckSum          = nt->OptionalHeader.CheckSum;
+     wm->ldr.TimeDateStamp = nt->FileHeader.TimeDateStamp;
+ 
+-    if (!(buffer = RtlAllocateHeap( GetProcessHeap(), 0, nt_name->Length - 3 * sizeof(WCHAR) )))
++    if (!(buffer = RtlAllocateHeap( GetProcessHeap(), 0, nt_name->Length + sizeof(WCHAR) )))
+     {
+         RtlFreeHeap( GetProcessHeap(), 0, wm );
+         return NULL;
+@@ -1566,6 +1580,12 @@
+         buffer[0] = '\\';
+         memcpy( buffer + 1, nt_name->Buffer + 7 /* \??\UNC prefix */, nt_name->Length - 7 * sizeof(WCHAR) );
+         buffer[nt_name->Length/sizeof(WCHAR) - 6] = 0;
++    }
++    else if (nt_name->Length >= 6 * sizeof(WCHAR) && nt_name->Buffer[5] != ':')
++    {
++        memcpy( buffer, nt_name->Buffer, nt_name->Length );
++        buffer[nt_name->Length/sizeof(WCHAR)] = 0;
++        buffer[1] = '\\';  /* no drive, change \??\ to \\?\ */
+     }
+     else
+     {
+--- a/dlls/ntdll/path.c
++++ b/dlls/ntdll/path.c
+@@ -1039,6 +1039,13 @@
+         size -= 2;
+         *ptr = '\\';
+     }
++    /* and one that does not start with a drive to \\?\ */
++    else if (size < 2 || ptr[1] != ':')
++    {
++        ptr -= 4;
++        size += 4;
++        ptr[1] = '\\';
++    }
+ 
+     RtlAcquirePebLock();
+     if (NtCurrentTeb()->Tib.SubSystemTib)  /* FIXME: hack */
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -3757,14 +3757,147 @@
+ }
+ 
+ 
+-/******************************************************************************
+- *           nt_to_unix_file_name_no_root
++/* from MSDN */
++#define MAXIMUM_REPARSE_COUNT 63
++
++
++static NTSTATUS join_names( const WCHAR *start, ULONG start_len, const WCHAR *rest, ULONG rest_len, UNICODE_STRING *ret )
++{
++    ULONG total = (start_len + rest_len) * sizeof(WCHAR);
++    if (total + sizeof(WCHAR) > 0xfffe) return STATUS_OBJECT_NAME_INVALID;  /* a UNICODE_STRING's limit */
++    if (!(ret->Buffer = malloc( total + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    memcpy( ret->Buffer, start, start_len * sizeof(WCHAR) );
++    memcpy( ret->Buffer + start_len, rest, rest_len * sizeof(WCHAR) );
++    ret->Buffer[start_len + rest_len] = 0;
++    ret->Length = total;
++    ret->MaximumLength = total + sizeof(WCHAR);
++    return STATUS_SUCCESS;
++}
++
++
++/* get the target of an object symbolic link, the buffer must be freed by the caller */
++static NTSTATUS read_object_symlink( const WCHAR *name, ULONG len, UNICODE_STRING *target )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING link;
++    NTSTATUS status;
++    HANDLE handle;
++    ULONG size = MAX_PATH * sizeof(WCHAR);
++
++    link.Buffer = (WCHAR *)name;
++    link.Length = link.MaximumLength = len * sizeof(WCHAR);
++    InitializeObjectAttributes( &attr, &link, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if ((status = NtOpenSymbolicLinkObject( &handle, SYMBOLIC_LINK_QUERY, &attr ))) return status;
++
++    for (;;)
++    {
++        target->Length = 0;
++        target->MaximumLength = min( size, 0xfffe );
++        if (!(target->Buffer = malloc( target->MaximumLength ))) status = STATUS_NO_MEMORY;
++        else status = NtQuerySymbolicLinkObject( handle, target, &size );
++        if (!status) break;
++        free( target->Buffer );
++        target->Buffer = NULL;
++        if (status != STATUS_BUFFER_TOO_SMALL || size <= target->MaximumLength) break;
++    }
++    NtClose( handle );
++    return status;
++}
++
++
++/* find the drive that is linked to the volume device a name starts with; returns the length of the device name */
++static ULONG find_volume_drive( const WCHAR *name, ULONG len, WCHAR *letter )
++{
++    static const WCHAR volumeW[] = {'\\','D','e','v','i','c','e','\\','H','a','r','d','d','i','s','k','V','o','l','u','m','e'};
++    WCHAR drive[] = {'\\','?','?','\\','A',':'};
++    UNICODE_STRING target;
++    struct stat st;
++    char *path;
++    ULONG dev;
++    BOOL found = FALSE;
++
++    if (len <= ARRAY_SIZE(volumeW) || wcsnicmp( name, volumeW, ARRAY_SIZE(volumeW) )) return 0;
++    for (dev = ARRAY_SIZE(volumeW); dev < len && name[dev] != '\\'; dev++) ;
++    if (dev == len) return 0;  /* the device itself */
++
++    if (asprintf( &path, "%s/dosdevices/a:", config_dir ) == -1) return 0;
++    for (drive[4] = 'A'; drive[4] <= 'Z' && !found; drive[4]++)
++    {
++        /* only a drive that has a Unix directory leads to files */
++        path[strlen(path) - 2] = drive[4] - 'A' + 'a';
++        if (stat( path, &st )) continue;
++        if (read_object_symlink( drive, ARRAY_SIZE(drive), &target )) continue;
++        found = target.Length == dev * sizeof(WCHAR) && !wcsnicmp( target.Buffer, name, dev );
++        free( target.Buffer );
++        if (found) *letter = drive[4];
++    }
++    free( path );
++    return found ? dev : 0;
++}
++
++
++/******************************************************************************
++ *           follow_dos_device
++ *
++ * Replace the DOS device at the start of a name by its definition in the object
++ * namespace, if that leads to files: another DOS path (a substituted drive), or
++ * the device of a volume (a volume name). link_len is the length of the name up
++ * to the end of the DOS device.
+  */
+-static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+-                                              char **unix_name_ret, UINT disposition,
+-                                              BOOL open_reparse, unsigned int reparse_count )
++static BOOL follow_dos_device( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name, ULONG link_len )
+ {
++    const WCHAR *name = attr->ObjectName->Buffer, *rest = name + link_len;
++    ULONG rest_len = attr->ObjectName->Length / sizeof(WCHAR) - link_len, len, dev;
++    WCHAR drive[] = {'\\','?','?','\\','A',':'};
++    UNICODE_STRING target, joined;
++    NTSTATUS status;
++
++    if (read_object_symlink( name, link_len, &target )) return FALSE;
++
++    /* a single backslash between the target and the rest */
++    len = target.Length / sizeof(WCHAR);
++    if (rest_len > 1 && rest[1] == '\\')
++    {
++        rest++;
++        rest_len--;
++    }
++    if (rest_len && len && target.Buffer[len - 1] == '\\') len--;
++    status = join_names( target.Buffer, len, rest, rest_len, &joined );
++    free( target.Buffer );
++    if (status) return FALSE;
++
++    if (!get_dos_prefix_len( &joined ))
++    {
++        UNICODE_STRING device = joined;
++
++        status = STATUS_BAD_DEVICE_TYPE;
++        if ((dev = find_volume_drive( device.Buffer, device.Length / sizeof(WCHAR), &drive[4] )))
++            status = join_names( drive, ARRAY_SIZE(drive), device.Buffer + dev,
++                                 device.Length / sizeof(WCHAR) - dev, &joined );
++        free( device.Buffer );
++        if (status) return FALSE;
++    }
++
++    TRACE( "%s -> %s\n", debugstr_us(attr->ObjectName), debugstr_us(&joined) );
++    free( nt_name->Buffer );
++    *nt_name = joined;
++    attr->ObjectName = nt_name;
++    return TRUE;
++}
++
++
++/******************************************************************************
++ *           dos_path_to_unix_file_name
++ *
++ * Helper for nt_to_unix_file_name_no_root. If the DOS device has no link in the
++ * dosdevices directory, link_len is set to the length of the name up to its end.
++ */
++static NTSTATUS dos_path_to_unix_file_name( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
++                                            char **unix_name_ret, UINT disposition,
++                                            BOOL open_reparse, unsigned int reparse_count, ULONG *link_len )
++{
+     static const WCHAR unixW[] = {'u','n','i','x'};
++    static const WCHAR pipeW[] = {'p','i','p','e',0};
+     static const WCHAR invalid_charsW[] = { INVALID_NT_CHARS, 0 };
+ 
+     NTSTATUS status = STATUS_SUCCESS;
+@@ -3772,10 +3905,11 @@
+     const WCHAR *name;
+     struct stat st;
+     char *unix_name;
+-    int pos, ret, name_len, unix_len, prefix_len;
++    int pos, ret, name_len, unix_len, prefix_len, root_len;
+     WCHAR prefix[MAX_DIR_ENTRY_LEN + 1];
+     BOOLEAN is_unix = FALSE;
+ 
++    *link_len = 0;
+     name     = attr->ObjectName->Buffer;
+     name_len = attr->ObjectName->Length / sizeof(WCHAR);
+ 
+@@ -3808,6 +3942,8 @@
+     prefix_len = pos;
+     prefix[prefix_len] = 0;
+ 
++    if (prefix[0] == '.' && (!prefix[1] || (prefix[1] == '.' && !prefix[2]))) return STATUS_OBJECT_NAME_INVALID;
++
+     unix_len = name_len * 3 + MAX_DIR_ENTRY_LEN + 3;
+     unix_len += strlen(config_dir) + sizeof("/dosdevices/");
+     if (!(unix_name = malloc( unix_len ))) return STATUS_NO_MEMORY;
+@@ -3826,9 +3962,12 @@
+     {
+         unix_name[pos + ret] = 0;
+         *unix_name_ret = unix_name;
+-        return get_dos_device( unix_name_ret, pos );
++        if (prefix_len == 2 && prefix[1] == ':' && !stat( unix_name, &st )) return STATUS_BAD_DEVICE_TYPE;
++        if ((status = get_dos_device( unix_name_ret, pos ))) *link_len = nt_pos + prefix_len;
++        return status;
+     }
+     pos += ret;
++    root_len = pos;
+ 
+     /* check if prefix exists (except for DOS drives to avoid extra stat calls) */
+ 
+@@ -3846,6 +3985,8 @@
+             if (!is_unix)
+             {
+                 free( unix_name );
++                /* pipes are opened often and never lead to files */
++                if (wcscmp( prefix, pipeW )) *link_len = nt_pos + prefix_len;
+                 return STATUS_BAD_DEVICE_TYPE;
+             }
+             pos = 0;  /* fall back to unix root */
+@@ -3854,10 +3995,22 @@
+ 
+     prefix_len++;  /* skip initial backslash */
+     if (name_len > prefix_len && name[prefix_len] == '\\') prefix_len++;  /* allow a second backslash */
+-    nt_pos += prefix_len;
+ 
+-    status = lookup_unix_name( AT_FDCWD, attr, nt_name, nt_pos, &unix_name, unix_len,
++    status = lookup_unix_name( AT_FDCWD, attr, nt_name, nt_pos + prefix_len, &unix_name, unix_len,
+                                pos, disposition, open_reparse, is_unix, reparse_count );
++    if (status != STATUS_SUCCESS && prefix[1] == ':' && !prefix[2])
++    {
++        /* not found, or yet to be created: is there a directory for the drive? */
++        char prev = unix_name[root_len];
++
++        unix_name[root_len] = 0;
++        if (stat( unix_name, &st ))
++        {
++            *link_len = nt_pos + 2;
++            if (status != STATUS_OBJECT_NAME_INVALID) status = STATUS_OBJECT_PATH_NOT_FOUND;
++        }
++        unix_name[root_len] = prev;
++    }
+     if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
+     {
+         *unix_name_ret = unix_name;
+@@ -3867,6 +4020,33 @@
+         free( unix_name );
+     }
+     return status;
++}
++
++
++/******************************************************************************
++ *           nt_to_unix_file_name_no_root
++ */
++static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
++                                              char **unix_name_ret, UINT disposition,
++                                              BOOL open_reparse, unsigned int reparse_count )
++{
++    NTSTATUS status;
++    ULONG link_len;
++
++    for (;;)
++    {
++        *unix_name_ret = NULL;
++        status = dos_path_to_unix_file_name( attr, nt_name, unix_name_ret, disposition,
++                                             open_reparse, reparse_count, &link_len );
++        if (!link_len || !follow_dos_device( attr, nt_name, link_len )) return status;
++        free( *unix_name_ret );
++        if (reparse_count++ >= MAXIMUM_REPARSE_COUNT)
++        {
++            WARN( "too many links\n" );
++            *unix_name_ret = NULL;
++            return STATUS_REPARSE_POINT_NOT_RESOLVED;
++        }
++    }
+ }
+ 
+ 
+@@ -4008,10 +4188,6 @@
+     *p = 0;
+     return path;
+ }
+-
+-
+-/* from MSDN */
+-#define MAXIMUM_REPARSE_COUNT 63
+ 
+ 
+ static NTSTATUS resolve_absolute_reparse_point( const WCHAR *target, unsigned int target_len,
+@@ -4414,86 +4590,38 @@
+  *
+  * nt_name.Buffer and unix_name must be freed by caller in all cases.
+  */
+-static NTSTATUS join_names( const WCHAR *start, ULONG start_len, const WCHAR *rest, ULONG rest_len, UNICODE_STRING *ret )
+-{
+-    ULONG total = (start_len + rest_len) * sizeof(WCHAR);
+-
+-    if (total + sizeof(WCHAR) > 0xfffe) return STATUS_OBJECT_NAME_INVALID;  /* a UNICODE_STRING's limit */
+-    if (!(ret->Buffer = malloc( total + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
+-    memcpy( ret->Buffer, start, start_len * sizeof(WCHAR) );
+-    memcpy( ret->Buffer + start_len, rest, rest_len * sizeof(WCHAR) );
+-    ret->Buffer[start_len + rest_len] = 0;
+-    ret->Length = total;
+-    ret->MaximumLength = total + sizeof(WCHAR);
+-    return STATUS_SUCCESS;
+-}
+-
+ /* A native name whose first component is an object symbolic link to a DOS
+  * path (\SystemRoot -> \??\C:\windows): the name with the link followed, as
+  * Windows' object manager follows it on the way to the file system. */
+ static NTSTATUS follow_root_symlink( const OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redirected )
+ {
+-    static const WCHAR dos_prefixW[] = {'\\','?','?','\\'};
+     const WCHAR *name = attr->ObjectName->Buffer;
+-    ULONG len = attr->ObjectName->Length / sizeof(WCHAR), comp, ret_len;
+-    OBJECT_ATTRIBUTES link_attr;
+-    UNICODE_STRING link, target;
+-    WCHAR target_buf[MAX_PATH];
+-    NTSTATUS status;
+-    HANDLE handle;
++    ULONG len = attr->ObjectName->Length / sizeof(WCHAR), comp;
++    UNICODE_STRING target;
++    NTSTATUS status = STATUS_BAD_DEVICE_TYPE;
+ 
+     if (attr->RootDirectory || len < 2 || name[0] != '\\') return STATUS_BAD_DEVICE_TYPE;
++    if (get_dos_prefix_len( attr->ObjectName )) return STATUS_BAD_DEVICE_TYPE;  /* already followed */
+     for (comp = 1; comp < len && name[comp] != '\\'; comp++) ;
+     if (comp == len) return STATUS_BAD_DEVICE_TYPE;
+ 
+-    link.Buffer = (WCHAR *)name;
+-    link.Length = link.MaximumLength = comp * sizeof(WCHAR);
+-    InitializeObjectAttributes( &link_attr, &link, OBJ_CASE_INSENSITIVE, 0, NULL );
+-    if (NtOpenSymbolicLinkObject( &handle, SYMBOLIC_LINK_QUERY, &link_attr )) return STATUS_BAD_DEVICE_TYPE;
+-    target.Buffer = target_buf;
+-    target.Length = 0;
+-    target.MaximumLength = sizeof(target_buf);
+-    status = NtQuerySymbolicLinkObject( handle, &target, &ret_len );
+-    NtClose( handle );
+-    if (status || target.Length < sizeof(dos_prefixW) ||
+-        wcsnicmp( target.Buffer, dos_prefixW, ARRAY_SIZE(dos_prefixW) ))
+-        return STATUS_BAD_DEVICE_TYPE;
+-
+-    return join_names( target.Buffer, target.Length / sizeof(WCHAR), name + comp, len - comp, redirected );
++    if (read_object_symlink( name, comp, &target )) return STATUS_BAD_DEVICE_TYPE;
++    if (get_dos_prefix_len( &target ))
++        status = join_names( target.Buffer, target.Length / sizeof(WCHAR), name + comp, len - comp, redirected );
++    free( target.Buffer );
++    return status;
+ }
+ 
+ /* A name that starts with the device of a volume (\Device\HarddiskVolume1\...):
+  * the same with the drive letter that is linked to the device. */
+ static NTSTATUS follow_volume_device( const OBJECT_ATTRIBUTES *attr, UNICODE_STRING *redirected )
+ {
+-    static const WCHAR volumeW[] = {'\\','D','e','v','i','c','e','\\','H','a','r','d','d','i','s','k','V','o','l','u','m','e'};
+-    const WCHAR *name = attr->ObjectName->Buffer;
+-    ULONG len = attr->ObjectName->Length / sizeof(WCHAR), dev, ret_len;
+-    WCHAR drive[] = {'\\','?','?','\\','A',':',0}, target_buf[MAX_PATH];
+-    OBJECT_ATTRIBUTES link_attr;
+-    UNICODE_STRING link, target;
+-    NTSTATUS status;
+-    HANDLE handle;
++    const WCHAR *name = attr->ObjectName->Buffer;
++    ULONG len = attr->ObjectName->Length / sizeof(WCHAR), dev;
++    WCHAR drive[] = {'\\','?','?','\\','A',':'};
+ 
+-    if (attr->RootDirectory || len <= ARRAY_SIZE(volumeW) || wcsnicmp( name, volumeW, ARRAY_SIZE(volumeW) ))
+-        return STATUS_BAD_DEVICE_TYPE;
+-    for (dev = ARRAY_SIZE(volumeW); dev < len && name[dev] != '\\'; dev++) ;
+-    if (dev == len) return STATUS_BAD_DEVICE_TYPE;  /* the device itself */
+-
+-    init_unicode_string( &link, drive );
+-    InitializeObjectAttributes( &link_attr, &link, OBJ_CASE_INSENSITIVE, 0, NULL );
+-    for (drive[4] = 'A'; drive[4] <= 'Z'; drive[4]++)
+-    {
+-        if (NtOpenSymbolicLinkObject( &handle, SYMBOLIC_LINK_QUERY, &link_attr )) continue;
+-        target.Buffer = target_buf;
+-        target.Length = 0;
+-        target.MaximumLength = sizeof(target_buf);
+-        status = NtQuerySymbolicLinkObject( handle, &target, &ret_len );
+-        NtClose( handle );
+-        if (!status && target.Length == dev * sizeof(WCHAR) && !wcsnicmp( target.Buffer, name, dev ))
+-            return join_names( drive, 6, name + dev, len - dev, redirected );
+-    }
+-    return STATUS_BAD_DEVICE_TYPE;
++    if (attr->RootDirectory || !(dev = find_volume_drive( name, len, &drive[4] ))) return STATUS_BAD_DEVICE_TYPE;
++    return join_names( drive, ARRAY_SIZE(drive), name + dev, len - dev, redirected );
+ }
+ 
+ NTSTATUS get_nt_and_unix_names( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nt_name,
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -262,6 +262,16 @@
+         return STATUS_INVALID_IMAGE_WIN_16;
+     }
+     return STATUS_INVALID_IMAGE_NOT_MZ;
++}
++
++
++static BOOL is_dos_name( const UNICODE_STRING *name )
++{
++    static const WCHAR prefixW[] = {'\\','?','?','\\'};
++    static const WCHAR unixW[] = {'\\','?','?','\\','u','n','i','x'};
++
++    if (name->Length <= sizeof(unixW) || memcmp( name->Buffer, prefixW, sizeof(prefixW) )) return FALSE;
++    return !!memcmp( name->Buffer, unixW, sizeof(unixW) );
+ }
+ 
+ 
+@@ -788,7 +798,9 @@
+         if (is_arm64ec() && pe_info.is_hybrid && machine == IMAGE_FILE_MACHINE_ARM64)
+             machine = main_image_info.Machine;
+     }
+-    if (!(startup_info = create_startup_info( attr.ObjectName, process_flags, params, &pe_info, &startup_info_size )))
++    /* a program keeps the name it was started with, also if that leads through a link */
++    if (!(startup_info = create_startup_info( is_dos_name( &path ) ? &path : attr.ObjectName,
++                                              process_flags, params, &pe_info, &startup_info_size )))
+         goto done;
+     env_size = get_env_size( params, &winedebug );
+ 

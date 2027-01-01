@@ -1,0 +1,249 @@
+Expire GPU load readings and support controller changes while the settings card is open.
+
+--- a/src/winemetal/unix/stats_overlay.c
++++ b/src/winemetal/unix/stats_overlay.c
+@@ -1152,8 +1152,121 @@
+   return e.keyCode == ov_key_code;
+ }
+
+-/* Use winebus's short menu lease. An active Studio lease takes precedence.
+-   Poll only for an open card, waiting for neutral and the winebus echo. */
++/* Acquire the shared gate only while an extended controller is available.
++   The mapping can appear after the settings card has opened. */
++static _Atomic uint64_t *
++ov_pad_map(void) {
++  char path[1024];
++  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
++  if (!n || n > sizeof(path) - sizeof("/app.exevery.controller-v1")) return NULL;
++  strcat(path, "/app.exevery.controller-v1");
++  int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
++  if (fd < 0) return NULL;
++  struct stat st;
++  _Atomic uint64_t *lease = MAP_FAILED;
++  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1 &&
++      !(st.st_mode & 077) && st.st_size == 16)
++    lease = mmap(NULL, 16, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  close(fd);
++  return lease == MAP_FAILED ? NULL : lease;
++}
++
++struct ov_pad {
++  _Atomic uint64_t *lease;
++  uint64_t mine, acknowledged_until, closing;
++  unsigned previous;
++  NSArray *controllers;
++  bool fast;
++};
++
++static void
++ov_pad_release(struct ov_pad *pad) {
++  if (pad->lease) {
++    /* Studio can replace our word at any time. Never clear its lease. */
++    uint64_t expected = pad->mine;
++    if (expected) atomic_compare_exchange_strong(pad->lease, &expected, 0);
++    munmap(pad->lease, 16);
++    pad->lease = NULL;
++  }
++  pad->mine = pad->acknowledged_until = 0;
++  pad->previous = ~0u;
++}
++
++enum ov_pad_rate { OV_PAD_STOP, OV_PAD_IDLE, OV_PAD_POLL };
++
++/* Main queue only. Wait for neutral and a new winebus echo after any
++   interruption, including a hot swap with no disconnected tick in between. */
++static enum ov_pad_rate
++ov_pad_step(struct ov_pad *pad, uint64_t now, bool active, NSArray *controllers, bool connected,
++            unsigned pressed, bool moved) {
++  bool open = atomic_load(&ov_settings_open);
++  if (open) pad->closing = 0;
++  else if (!pad->closing) pad->closing = now;
++
++  if (controllers != pad->controllers && ![controllers isEqualToArray:pad->controllers]) {
++    [pad->controllers release];
++    pad->controllers = [controllers copy];
++    ov_pad_release(pad);
++  }
++  bool down = pressed || moved;
++  bool drain = !open && pad->mine && down && now - pad->closing < NSEC_PER_SEC;
++  if (!connected || (!open && !drain) || (!active && !drain)) {
++    ov_pad_release(pad);
++    return open ? OV_PAD_IDLE : OV_PAD_STOP;
++  }
++  if (!pad->lease) pad->lease = ov_pad_map();
++  if (!pad->lease) return OV_PAD_IDLE;
++  uint64_t current = atomic_load(pad->lease);
++  if (current != pad->mine || (current >> 1) <= now) {
++    pad->mine = pad->acknowledged_until = 0;
++    pad->previous = ~0u;
++    if (!open) return OV_PAD_STOP;
++    if ((current >> 1) > now) return OV_PAD_IDLE;
++  }
++  if (!pad->mine && down) return OV_PAD_POLL;
++  if (pad->mine && atomic_load(pad->lease + 1) == pad->mine)
++    pad->acknowledged_until = pad->mine >> 1;
++  if (!pad->mine || (pad->mine >> 1) < now + 500 * NSEC_PER_MSEC) {
++    uint64_t next = ((now + NSEC_PER_SEC) << 1) | 1;
++    if (!atomic_compare_exchange_strong(pad->lease, &current, next)) {
++      pad->mine = pad->acknowledged_until = 0;
++      pad->previous = ~0u;
++      return open ? OV_PAD_IDLE : OV_PAD_STOP;
++    }
++    pad->mine = next;
++  }
++  unsigned short key = ov_pad_action(pad->previous, pressed);
++  pad->previous = pressed;
++  if (open && now < pad->acknowledged_until && !moved && !ov_display_editing &&
++      key != 0xffff && atomic_load(pad->lease) == pad->mine) {
++    ov_navigate(key, false);
++    atomic_fetch_add(&ov_cfg_version, 1);
++  }
++  return OV_PAD_POLL;
++}
++
++static bool
++ov_pad_read(NSArray *controllers, unsigned *buttons, bool *other) {
++  unsigned pressed = 0;
++  bool moved = false, connected = false;
++  for (GCController *controller in controllers) {
++    GCExtendedGamepad *p = controller.extendedGamepad;
++    if (!p) continue;
++    connected = true;
++    GCControllerButtonInput *keys[] = {p.dpad.up, p.dpad.down, p.dpad.left, p.dpad.right, p.buttonA,
++                                       p.buttonB, p.leftShoulder, p.rightShoulder, p.buttonX, p.buttonY};
++    for (unsigned i = 0; i < 10; ++i)
++      if (keys[i].isPressed) pressed |= 1u << i;
++    moved |= p.leftTrigger.isPressed || p.rightTrigger.isPressed || p.buttonMenu.isPressed ||
++             p.buttonOptions.isPressed || p.leftThumbstickButton.isPressed || p.rightThumbstickButton.isPressed ||
++             fabs(p.leftThumbstick.xAxis.value) > 0.25 || fabs(p.leftThumbstick.yAxis.value) > 0.25 ||
++             fabs(p.rightThumbstick.xAxis.value) > 0.25 || fabs(p.rightThumbstick.yAxis.value) > 0.25;
++  }
++  *buttons = pressed;
++  *other = moved;
++  return connected;
++}
++
+ static dispatch_source_t ov_pad_timer;
+ static void
+ ov_pad_start(void) {
+@@ -1163,74 +1276,28 @@
+     dlopen("/System/Library/Frameworks/GameController.framework/GameController", RTLD_LAZY | RTLD_LOCAL);
+   });
+   Class gc = NSClassFromString(@"GCController");
+-  if (!gc || ![gc controllers].count) return;
+-  char path[1024];
+-  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
+-  if (!n || n > sizeof(path) - sizeof("/app.exevery.controller-v1")) return;
+-  strcat(path, "/app.exevery.controller-v1");
+-  int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+-  if (fd < 0) return;
+-  struct stat st;
+-  _Atomic uint64_t *lease = MAP_FAILED;
+-  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1 &&
+-      !(st.st_mode & 077) && st.st_size == 16)
+-    lease = mmap(NULL, 16, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-  close(fd);
+-  if (lease == MAP_FAILED) return;
+-  __block uint64_t mine = 0, closing = 0;
+-  __block unsigned previous = ~0u;
+-  __block bool acknowledged = false;
++  if (!gc) return;
+   ov_pad_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+-  if (!ov_pad_timer) {
+-    munmap(lease, 16);
+-    return;
+-  }
++  if (!ov_pad_timer) return;
++  __block struct ov_pad pad = {.fast = true};
+   dispatch_source_set_timer(ov_pad_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 30, NSEC_PER_MSEC * 4);
+   dispatch_source_set_event_handler(ov_pad_timer, ^{
+     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+-    uint64_t current = atomic_load(lease);
+-    bool active = [NSApp isActive] && atomic_load(&ov_settings_open);
+-    unsigned pressed = 0;
+-    bool moved = false;
+-    for (GCController *controller in [gc controllers]) {
+-      GCExtendedGamepad *p = controller.extendedGamepad;
+-      if (!p) continue;
+-      GCControllerButtonInput *keys[] = {p.dpad.up, p.dpad.down, p.dpad.left, p.dpad.right, p.buttonA,
+-                                         p.buttonB, p.leftShoulder, p.rightShoulder, p.buttonX, p.buttonY};
+-      for (unsigned i = 0; i < 10; ++i)
+-        if (keys[i].isPressed) pressed |= 1u << i;
+-      moved |= p.leftTrigger.isPressed || p.rightTrigger.isPressed || p.buttonMenu.isPressed ||
+-               p.buttonOptions.isPressed || p.leftThumbstickButton.isPressed || p.rightThumbstickButton.isPressed ||
+-               fabs(p.leftThumbstick.xAxis.value) > 0.25 || fabs(p.leftThumbstick.yAxis.value) > 0.25 ||
+-               fabs(p.rightThumbstick.xAxis.value) > 0.25 || fabs(p.rightThumbstick.yAxis.value) > 0.25;
+-    }
+-    if (!active && !closing) closing = now;
+-    if (!active && mine && (pressed || moved) && now - closing < NSEC_PER_SEC) active = true;
+-    if (!active || (current != mine && (current >> 1) > now)) {
+-      if (mine) atomic_compare_exchange_strong(lease, &mine, 0);
++    NSArray *controllers = [gc controllers];
++    unsigned pressed;
++    bool moved;
++    bool connected = ov_pad_read(controllers, &pressed, &moved);
++    enum ov_pad_rate rate = ov_pad_step(&pad, now, [NSApp isActive], controllers, connected, pressed, moved);
++    if (rate == OV_PAD_STOP) {
++      ov_pad_release(&pad);
++      [pad.controllers release];
+       dispatch_source_cancel(ov_pad_timer);
+       dispatch_release(ov_pad_timer);
+       ov_pad_timer = NULL;
+-      munmap(lease, 16);
+-      return;
+-    }
+-    if (closing && atomic_load(&ov_settings_open) && [NSApp isActive]) closing = 0;
+-    if (mine && (mine >> 1) <= now) {
+-      acknowledged = false;
+-      previous = ~0u;
+-    }
+-    if (!mine && (pressed || moved)) return;
+-    if (mine && atomic_load(lease + 1) == mine) acknowledged = true;
+-    if (!mine || (mine >> 1) < now + 500 * NSEC_PER_MSEC) {
+-      uint64_t next = ((now + NSEC_PER_SEC) << 1) | 1;
+-      if (!atomic_compare_exchange_strong(lease, &current, next)) return;
+-      mine = next;
+-    }
+-    unsigned short key = ov_pad_action(previous, pressed);
+-    previous = pressed;
+-    if (acknowledged && !closing && !moved && !ov_display_editing && key != 0xffff) {
+-      ov_navigate(key, false);
+-      atomic_fetch_add(&ov_cfg_version, 1);
++    } else if (pad.fast != (rate == OV_PAD_POLL)) {
++      pad.fast = rate == OV_PAD_POLL;
++      uint64_t interval = pad.fast ? NSEC_PER_SEC / 30 : NSEC_PER_SEC / 2;
++      dispatch_source_set_timer(ov_pad_timer, dispatch_time(DISPATCH_TIME_NOW, interval), interval, interval / 8);
+     }
+   });
+   dispatch_resume(ov_pad_timer);
+@@ -1634,19 +1701,25 @@
+
+ static double
+ ov_cached_gpu(double now) {
+-  static _Atomic double value = -1;
++  /* Publish the request time and integer percent together. A slow driver
++     read must not turn an expired sample into a fresh one on completion. */
++  static _Atomic uint64_t sample;
+   static atomic_bool pending;
+-  static double requested;
+-  if (now - requested >= 1.0 && !atomic_exchange(&pending, true)) {
++  static double requested = -1;
++  uint64_t ms = (uint64_t)(now * 1000);
++  if ((now - requested >= 1.0 || now < requested) && !atomic_exchange(&pending, true)) {
+     requested = now;
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+       @autoreleasepool {
+-        atomic_store(&value, ov_gpu());
++        double value = ov_gpu();
++        uint64_t result = value >= 0 && value <= 100 ? (ms << 8) | ((unsigned)value + 1) : 0;
++        atomic_store(&sample, result);
+         atomic_store(&pending, false);
+       }
+     });
+   }
+-  return atomic_load(&value);
++  uint64_t result = atomic_load(&sample);
++  return result && ms - (result >> 8) < 2000 ? (int)(result & 255) - 1 : -1;
+ }
+
+ static struct {

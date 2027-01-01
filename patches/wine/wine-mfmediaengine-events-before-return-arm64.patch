@@ -1,0 +1,287 @@
+mfmediaengine: a method's events are sent before it returns
+
+While another thread was sending, the events of a method, SEEKING of
+SetCurrentTime() for one, came after it had returned, where programs and
+Wine's tests expect them before. The caller now waits for them, and sends them
+itself when the sender does not get on, which it may not while it waits for a
+lock of the caller.
+
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -143,6 +143,7 @@ struct media_engine_event
+     DWORD event;
+     DWORD_PTR param1;
+     DWORD param2;
++    ULONG number;
+ };
+ 
+ struct media_engine
+@@ -219,7 +220,10 @@ struct media_engine
+         struct media_engine_event *items;
+         size_t count;
+         size_t capacity;
+-        BOOL sending;
++        DWORD sender;                   /* thread that sends, 0 if none */
++        ULONG queued;                   /* number of the last event queued */
++        ULONG sending;                  /* number of the event the sender is at, 0 if none */
++        CONDITION_VARIABLE progress;
+     } events;
+     /* Changes with every new source, to tell what belongs to a replaced one. */
+     unsigned int source_generation;
+@@ -245,35 +249,74 @@ static void media_engine_queue_event(struct media_engi
+     item->event = event;
+     item->param1 = param1;
+     item->param2 = param2;
++    item->number = ++engine->events.queued;
+ }
+ 
+ /* Called without cs. One thread at a time sends. What is queued meanwhile, also by the application from within
+- * EventNotify, is sent by that thread when the present call returns. */
+-static void media_engine_send_events(struct media_engine *engine)
++ * EventNotify, is sent by that thread when the present call returns. A method of the engine passes wait, as its
++ * events are due before it returns. */
++static void media_engine_send_events(struct media_engine *engine, BOOL wait)
+ {
++    DWORD thread = GetCurrentThreadId();
+     struct media_engine_event event;
++    ULONG last;
++    ULONGLONG now, end;
+ 
+     EnterCriticalSection(&engine->cs);
+-    if (engine->events.sending || !engine->events.count)
++    if (!engine->events.count && !engine->events.sending)
+     {
+         LeaveCriticalSection(&engine->cs);
+         return;
+     }
+-    engine->events.sending = TRUE;
+     /* The application may release the engine in EventNotify. */
+     IMFMediaEngineEx_AddRef(&engine->IMFMediaEngineEx_iface);
+ 
+-    while (engine->events.count)
++    if (engine->events.sender && engine->events.sender != thread && wait)
+     {
+-        event = engine->events.items[0];
+-        memmove(engine->events.items, engine->events.items + 1,
+-                --engine->events.count * sizeof(*engine->events.items));
+-        LeaveCriticalSection(&engine->cs);
+-        IMFMediaEngineNotify_EventNotify(engine->callback, event.event, event.param1, event.param2);
+-        EnterCriticalSection(&engine->cs);
++        last = engine->events.queued;
++        end = GetTickCount64() + 100;
++
++        while (engine->events.sender)
++        {
++            if ((engine->flags & FLAGS_ENGINE_SHUT_DOWN)
++                    || ((!engine->events.count || (LONG)(engine->events.items[0].number - last) > 0)
++                    && (!engine->events.sending || (LONG)(engine->events.sending - last) > 0)))
++                break;
++
++            if ((now = GetTickCount64()) >= end)
++            {
++                /* The sender may wait for a lock that the caller holds. Go on in its place. */
++                engine->events.sender = 0;
++                engine->events.sending = 0;
++                break;
++            }
++            SleepConditionVariableCS(&engine->events.progress, &engine->cs, end - now);
++        }
+     }
+ 
+-    engine->events.sending = FALSE;
++    if (!engine->events.sender && engine->events.count)
++    {
++        engine->events.sender = thread;
++
++        while (engine->events.sender == thread && engine->events.count)
++        {
++            event = engine->events.items[0];
++            memmove(engine->events.items, engine->events.items + 1,
++                    --engine->events.count * sizeof(*engine->events.items));
++            engine->events.sending = event.number;
++            LeaveCriticalSection(&engine->cs);
++            IMFMediaEngineNotify_EventNotify(engine->callback, event.event, event.param1, event.param2);
++            EnterCriticalSection(&engine->cs);
++            if (engine->events.sender == thread)
++                engine->events.sending = 0;
++            WakeAllConditionVariable(&engine->events.progress);
++        }
++
++        if (engine->events.sender == thread)
++            engine->events.sender = 0;
++        WakeAllConditionVariable(&engine->events.progress);
++    }
++
+     LeaveCriticalSection(&engine->cs);
+     IMFMediaEngineEx_Release(&engine->IMFMediaEngineEx_iface);
+ }
+@@ -1064,7 +1107,7 @@ static HRESULT WINAPI media_engine_session_events_Invo
+             media_engine_queue_event(engine, event_type == MEBufferingStarted ?
+                     MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED : MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED, 0, 0);
+             LeaveCriticalSection(&engine->cs);
+-            media_engine_send_events(engine);
++            media_engine_send_events(engine, FALSE);
+             break;
+         case MESessionTopologyStatus:
+         {
+@@ -1105,7 +1148,7 @@ static HRESULT WINAPI media_engine_session_events_Invo
+ 
+                 /* Sent before the state goes on, unless another thread is sending. */
+                 LeaveCriticalSection(&engine->cs);
+-                media_engine_send_events(engine);
++                media_engine_send_events(engine, FALSE);
+                 EnterCriticalSection(&engine->cs);
+ 
+                 if (!(engine->flags & FLAGS_ENGINE_SHUT_DOWN) && generation == engine->source_generation)
+@@ -1116,7 +1159,7 @@ static HRESULT WINAPI media_engine_session_events_Invo
+                     media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 0);
+ 
+                     LeaveCriticalSection(&engine->cs);
+-                    media_engine_send_events(engine);
++                    media_engine_send_events(engine, FALSE);
+                     EnterCriticalSection(&engine->cs);
+ 
+                     if (generation == engine->source_generation && engine->flags & FLAGS_ENGINE_SCRUBBING)
+@@ -1138,7 +1181,7 @@ static HRESULT WINAPI media_engine_session_events_Invo
+                 media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 0);
+                 media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
+                 LeaveCriticalSection(&engine->cs);
+-                media_engine_send_events(engine);
++                media_engine_send_events(engine, FALSE);
+                 EnterCriticalSection(&engine->cs);
+                 /* A seek asked for since replaces the one that waits. */
+                 if (isfinite(engine->next_seek) && !(engine->flags & FLAGS_ENGINE_SHUT_DOWN))
+@@ -1148,7 +1191,7 @@ static HRESULT WINAPI media_engine_session_events_Invo
+             if (!(engine->flags & FLAGS_ENGINE_SCRUBBING))
+                 media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 0);
+             LeaveCriticalSection(&engine->cs);
+-            media_engine_send_events(engine);
++            media_engine_send_events(engine, FALSE);
+             break;
+         case MESessionEnded:
+             EnterCriticalSection(&engine->cs);
+@@ -1164,7 +1207,7 @@ static HRESULT WINAPI media_engine_session_events_Invo
+                 media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 0);
+             }
+             LeaveCriticalSection(&engine->cs);
+-            media_engine_send_events(engine);
++            media_engine_send_events(engine, FALSE);
+             break;
+ 
+         case MEEndOfPresentationSegment:
+@@ -1260,7 +1303,7 @@ static HRESULT WINAPI media_engine_sink_events_Invoke(
+     }
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, FALSE);
+ 
+     return S_OK;
+ }
+@@ -1733,7 +1776,7 @@ static HRESULT WINAPI media_engine_load_handler_Invoke
+     }
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, FALSE);
+ 
+     /* The extension is the application's, so it is not called with cs held. */
+     if (engine->extension)
+@@ -1805,7 +1848,7 @@ static HRESULT WINAPI media_engine_load_handler_Invoke
+     }
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, FALSE);
+ 
+     return S_OK;
+ }
+@@ -2034,7 +2077,7 @@ static HRESULT media_engine_load_source(struct media_e
+     }
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     if (create)
+     {
+@@ -2297,7 +2340,7 @@ static HRESULT WINAPI media_engine_SetCurrentTime(IMFM
+         hr = media_engine_set_current_time(engine, time);
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }
+@@ -2367,7 +2410,7 @@ static HRESULT WINAPI media_engine_SetDefaultPlaybackR
+         media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
+     }
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }
+@@ -2402,7 +2445,7 @@ static HRESULT WINAPI media_engine_SetPlaybackRate(IMF
+         media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
+     }
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }
+@@ -2559,7 +2602,7 @@ static HRESULT WINAPI media_engine_Play(IMFMediaEngine
+     }
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }
+@@ -2593,7 +2636,7 @@ static HRESULT WINAPI media_engine_Pause(IMFMediaEngin
+     }
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }
+@@ -2628,7 +2671,7 @@ static HRESULT WINAPI media_engine_SetMuted(IMFMediaEn
+         media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
+     }
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }
+@@ -2664,7 +2707,7 @@ static HRESULT WINAPI media_engine_SetVolume(IMFMediaE
+         media_engine_queue_event(engine, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
+     }
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }
+@@ -2767,6 +2810,7 @@ static HRESULT WINAPI media_engine_Shutdown(IMFMediaEn
+         /* No event is sent once this returns. One that is being sent is not waited for: the application may
+          * call Shutdown() holding the lock that EventNotify waits for. */
+         engine->events.count = 0;
++        WakeAllConditionVariable(&engine->events.progress);
+         media_engine_clear_presentation(engine);
+         /* critical section can not be held during shutdown, as shut down requires all pending
+          * callbacks to complete, and some callbacks require this cs */
+@@ -3722,7 +3766,7 @@ static HRESULT WINAPI media_engine_SetCurrentTimeEx(IM
+         hr = media_engine_set_current_time(engine, seektime);
+ 
+     LeaveCriticalSection(&engine->cs);
+-    media_engine_send_events(engine);
++    media_engine_send_events(engine, TRUE);
+ 
+     return hr;
+ }

@@ -1,0 +1,120 @@
+Clear call-ret stacks without recommitting 4 MiB each time.
+
+When code a thread holds is invalidated, FEX clears the thread's whole 4 MiB
+call-ret stack. On Windows that decommits and recommits it, for every thread
+whose lookup cache held a dropped block. With a JIT that rewrites its code in
+place this happens constantly.
+
+- The stack is reserved, not committed, at thread start.
+  CallRetStack::HandleAccessViolation commits a zeroed page on the first access
+  to it and sets InternalThreadState::CallRetStackDirty.
+- InternalThreadState::ClearCallRetStack() decommits only a stack that
+  committed a page since it was last cleared. Outside Windows it is
+  VirtualDontNeed as before.
+
+A page committed by another thread's fault between the flag and the decommit is
+decommitted as well and faults again, so no cleared entry survives.
+
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -8,6 +8,7 @@
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/vector.h>
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <shared_mutex>
+@@ -114,6 +115,23 @@
+   // The low address of the call-ret stack allocation (not including guard pages)
+   void* CallRetStackBase {};
+ 
++  // Windows: the call-ret stack is committed a page at a time, on the access violation its first use of a page raises
++  // (FEX::Windows::CallRetStack). Set when a page was committed since the stack was last cleared, so clearing an unused
++  // stack costs nothing. Clearing used to decommit and recommit all CALLRET_STACK_SIZE bytes of every thread's stack
++  // on every invalidation that dropped a cached block, which Wine on macOS ARM64 pays with an mprotect of the whole range.
++  std::atomic<bool> CallRetStackDirty {false};
++
++  // Drops every cached return address. Windows decommits only a stack that was used; the next use of a page commits it.
++  void ClearCallRetStack() {
++#ifdef _WIN32
++    if (CallRetStackDirty.exchange(false)) {
++      FEXCore::Allocator::VirtualDontNeed(CallRetStackBase, CALLRET_STACK_SIZE, false);
++    }
++#else
++    FEXCore::Allocator::VirtualDontNeed(CallRetStackBase, CALLRET_STACK_SIZE);
++#endif
++  }
++
+   uintptr_t JITGuardPage {};
+   uint64_t JITGuardOverflowArgument {};
+   FEXCore::UncheckedLongJump::JumpBuf RestartJump;
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -695,7 +695,7 @@
+     auto lk = Thread->LookupCache->AcquireWriteLock();
+     Thread->LookupCache->ClearCache(lk);
+   }
+-  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++  Thread->ClearCallRetStack();
+ }
+ 
+ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
+@@ -1350,7 +1350,7 @@
+   Thread->FrontendDecoder->ResetExecutableRangeCache();
+   if (Thread->LookupCache->InvalidateCacheBlock(BlockEntry)) {
+     // A return address cached for the block would go back into its code
+-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Thread->ClearCallRetStack();
+   }
+ }
+ 
+@@ -1365,7 +1365,7 @@
+     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+ 
+     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Thread->ClearCallRetStack();
+   }
+ }
+ 
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -843,7 +843,7 @@
+                                                                                                "doesn't match up!\n");
+   // Bring CodeBuffer up to date
+   if (auto Prev = CheckCodeBufferUpdate()) {
+-    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    ThreadState->ClearCallRetStack();
+     auto lk = ThreadState->LookupCache->AcquireWriteLock();
+     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+   }
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -31,7 +31,7 @@
+                                         FEXCore::Allocator::THPControl::Disable);
+ 
+   Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
+-  ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
++  // Committed a page at a time by HandleAccessViolation, see InternalThreadState::CallRetStackDirty
+ 
+   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+ }
+@@ -43,6 +43,17 @@
+ 
+ bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t& CallRetSPReg) {
+   auto CallRetStackInfo = GetInfoThread(Thread);
++  const uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
++  if (Address >= Base && Address < Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE) {
++    // First use of a page since the stack was last cleared (or ever): commit it, zeroed, and retry the access
++    void* Page = reinterpret_cast<void*>(Address & FEXCore::Utils::FEX_PAGE_MASK);
++    MEMORY_BASIC_INFORMATION Info;
++    if (::VirtualQuery(Page, &Info, sizeof(Info)) && Info.State != MEM_COMMIT &&
++        ::VirtualAlloc(Page, FEXCore::Utils::FEX_PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE)) {
++      Thread->CallRetStackDirty.store(true);
++      return true;
++    }
++  }
+   if (Address >= CallRetStackInfo.AllocationBase && Address < CallRetStackInfo.AllocationEnd) {
+     LogMan::Msg::DFmt("Call-ret stack inbalance: {:X}", Address);
+     CallRetSPReg = CallRetStackInfo.DefaultLocation;

@@ -1,0 +1,186 @@
+Tell a fault in mtld3d.so from one elsewhere by its address range.
+
+The crash handler asked dladdr on every fault, which waits for dyld's loader
+lock. Faults are routine under FEX, so every faulting thread waited while
+another loaded a large library. The handler now records the image's address
+range when it is installed, compares against it, and hands a fault elsewhere
+back without a report.
+
+diff --git a/unix/unix/src/crash.rs b/unix/unix/src/crash.rs
+index 17a680e..cd16495 100644
+--- a/unix/unix/src/crash.rs
++++ b/unix/unix/src/crash.rs
+@@ -127,6 +127,12 @@ static PREV: [PrevDisposition; 4] = [
+ /// reads the atomic.
+ static WINE_CURRENT_TEB: AtomicUsize = AtomicUsize::new(0);
+ 
++/// First byte of our own image in memory, set once by [`install`]; 0 until then.
++static OUR_IMAGE_START: AtomicUsize = AtomicUsize::new(0);
++
++/// One past the last byte of our own image's segments, set with [`OUR_IMAGE_START`].
++static OUR_IMAGE_END: AtomicUsize = AtomicUsize::new(0);
++
+ // macOS interfaces absent or deprecated in libc, provided by libSystem.
+ unsafe extern "C" {
+     fn mach_vm_read_overwrite(
+@@ -196,6 +202,7 @@ pub fn install() {
+     }
+ 
+     resolve_wine_current_teb();
++    resolve_our_image_range();
+ 
+     install_signal_handler(libc::SIGSEGV);
+     install_signal_handler(libc::SIGBUS);
+@@ -226,6 +233,107 @@ fn install_signal_handler(signo: libc::c_int) {
+     }
+ }
+ 
++/// Record where our own image lies, so the handler can tell a fault in it from
++/// one elsewhere by comparing addresses.
++///
++/// `dladdr` takes dyld's loader lock, and on an arm64 host the x86 emulator
++/// faults as part of ordinary work: asking `dladdr` on every fault made each
++/// faulting thread, the interface thread included, wait for seconds while
++/// another thread loaded a large library. The range is read once here, from
++/// the Mach-O header `dladdr` names for the handler itself: from the header to
++/// the end of the furthest segment, at the image's slide.
++fn resolve_our_image_range() {
++    /// `LC_SEGMENT_64` from `<mach-o/loader.h>`.
++    const LC_SEGMENT_64: u32 = 0x19;
++    /// `MH_MAGIC_64` from `<mach-o/loader.h>`.
++    const MH_MAGIC_64: u32 = 0xfeed_facf;
++    /// Size of `struct mach_header_64`.
++    const HEADER_SIZE: usize = 32;
++
++    let Some(info) = dladdr_info(handler as *const () as usize as u64) else {
++        return;
++    };
++    let header = info.dli_fbase as usize;
++    if header == 0 {
++        return;
++    }
++    let read_u32 = |addr: usize| -> u32 {
++        // SAFETY: `addr` lies within the Mach-O header and load commands of an
++        // image dyld has mapped; both are part of the image's `__TEXT` segment.
++        unsafe { ptr::read_unaligned(addr as *const u32) }
++    };
++    let read_u64 = |addr: usize| -> u64 {
++        // SAFETY: as for `read_u32`.
++        unsafe { ptr::read_unaligned(addr as *const u64) }
++    };
++    if read_u32(header) != MH_MAGIC_64 {
++        return;
++    }
++    let ncmds = read_u32(header + 16);
++    let sizeofcmds = read_u32(header + 20) as usize;
++    let commands_end = header + HEADER_SIZE + sizeofcmds;
++
++    // `__TEXT` holds the header, so its file offset is 0 and its vmaddr is
++    // where the header sits before the slide.
++    let mut text_vmaddr = None;
++    let mut highest_end = 0u64;
++    let mut command = header + HEADER_SIZE;
++    for _ in 0..ncmds {
++        if command + 8 > commands_end {
++            return;
++        }
++        let cmd = read_u32(command);
++        let cmdsize = read_u32(command + 4) as usize;
++        if cmdsize < 8 || command + cmdsize > commands_end {
++            return;
++        }
++        if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
++            // segment_command_64: vmaddr at 24, vmsize at 32, fileoff at 40,
++            // filesize at 48, initprot at 60.
++            let vmaddr = read_u64(command + 24);
++            let vmsize = read_u64(command + 32);
++            let fileoff = read_u64(command + 40);
++            let filesize = read_u64(command + 48);
++            let initprot = read_u32(command + 60);
++            // A `__PAGEZERO`-style guard maps nothing and is no part of the image.
++            if initprot != 0 {
++                if fileoff == 0 && filesize != 0 {
++                    text_vmaddr = Some(vmaddr);
++                }
++                highest_end = highest_end.max(vmaddr.saturating_add(vmsize));
++            }
++        }
++        command += cmdsize;
++    }
++    let Some(text_vmaddr) = text_vmaddr else {
++        return;
++    };
++    let Some(length) = highest_end.checked_sub(text_vmaddr) else {
++        return;
++    };
++    let Ok(length) = usize::try_from(length) else {
++        return;
++    };
++    let Some(end) = header.checked_add(length) else {
++        return;
++    };
++    OUR_IMAGE_END.store(end, Ordering::Relaxed);
++    OUR_IMAGE_START.store(header, Ordering::Release);
++}
++
++/// Whether `addr` lies in our own image, by the range [`install`] recorded.
++///
++/// `None` when no range was recorded, for the caller to fall back on `dladdr`.
++fn in_our_image(addr: u64) -> Option<bool> {
++    let start = OUR_IMAGE_START.load(Ordering::Acquire);
++    if start == 0 {
++        return None;
++    }
++    let end = OUR_IMAGE_END.load(Ordering::Relaxed);
++    let addr = usize::try_from(addr).ok()?;
++    Some(addr >= start && addr < end)
++}
++
+ /// Resolve Wine's `NtCurrentTeb` into [`WINE_CURRENT_TEB`].
+ ///
+ /// `ntdll.so` publishes it into the process's global symbol space, and the
+@@ -277,15 +385,17 @@ fn wine_serves_this_thread() -> bool {
+ 
+ /// True when the faulting instruction is in our own `.so`.
+ ///
+-/// The ownership test for a memory fault, and one `dladdr` is cheap enough for
+-/// a signal handler. It fails closed: a PC we cannot decode reads as not-ours,
++/// The ownership test for a memory fault: an address comparison against the
++/// range [`install`] recorded, never a `dladdr`, which waits on dyld's loader
++/// lock (see [`resolve_our_image_range`]); `dladdr` only when no range could be
++/// recorded. It fails closed: a PC we cannot decode reads as not-ours,
+ /// so the fault goes back to its owner rather than terminating the process. A
+ /// fault taken inside a system framework we called (Metal, `AppKit`) is likewise
+ /// not ours by this rule; Wine reports that one as a guest exception instead of
+ /// our crumb dump, which is the price of staying out of the emulator's way.
+ fn fault_is_ours(ctx: *mut c_void) -> bool {
+     let pc = fault_pc(ctx);
+-    pc != 0 && dladdr_is_ours(pc)
++    pc != 0 && in_our_image(pc).unwrap_or_else(|| dladdr_is_ours(pc))
+ }
+ 
+ /// Hand a signal back to whoever owned it before us.
+@@ -344,17 +454,20 @@ extern "C" fn handler(signo: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut
+         // one, is what a report would name. Report this one in full instead
+         // and end the process below.
+         let terminal = !wine_serves_this_thread();
+-        // The report writes through `write(2)` and may create the log, and
+-        // the interrupted code resumes once the fault is handed back: it
++        // The interrupted code resumes once the fault is handed back: it
+         // finds `errno` as it left it.
+         let errno = Errno::save();
+-        report_foreign_fault(signo, ctx, terminal);
+         if !terminal {
++            // Handed back unreported: naming the image takes `dladdr`, which
++            // waits on dyld's loader lock, and on an arm64 host the emulator
++            // takes faults like this one all the time. Its owner reports it
++            // if it is not recovered.
+             errno.restore();
+             forward_to_previous(signo, info, ctx);
+             errno.restore();
+             return;
+         }
++        report_foreign_fault(signo, ctx, terminal);
+         // SAFETY: write(2) is async-signal-safe; the descriptor is the log file's or fd 2.
+         unsafe {
+             let _ = libc::write(

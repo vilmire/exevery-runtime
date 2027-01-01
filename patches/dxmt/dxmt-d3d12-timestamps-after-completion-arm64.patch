@@ -1,0 +1,102 @@
+Resolve timestamps once the command buffer that took them has completed.
+
+They were resolved behind an event that their own command buffer signals before
+it completes, so the last query of a list usually read zero. The completion
+thread signals now.
+
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index b55ad3f..6425056 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -133,12 +133,10 @@ struct SubmissionBatch {
+   std::vector<uint64_t> tickets{};
+   unsigned list_count = 0;
+   /* Timestamp queries (MTLD3D12CommandQueueImpl::EncodeTimestampQuery): the
+-     sample buffers in use, the samples waiting to be resolved and the command
+-     buffers that took them, committed before cmdbuf */
++     sample buffers in use and the samples waiting to be resolved */
+   small_vector<WMT::Reference<WMT::CounterSampleBuffer>, 1> timestamp_buffers{};
+   uint32_t timestamp_samples_used = kTimestampSamplesPerBuffer;
+   std::vector<PendingTimestamp> pending_timestamps{};
+-  std::vector<WMT::Reference<WMT::CommandBuffer>> preceding{};
+   /* DXMT_D3D12_PASS_DUMP: attachments read back, written once it completes */
+   struct PendingDump {
+     WMT::Reference<WMT::Buffer> buffer;
+@@ -197,6 +195,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     std::vector<CommittedSignal> signals;
+     std::vector<uint64_t> tickets;
+     small_vector<WMT::Reference<WMT::CounterSampleBuffer>, 1> timestamp_buffers;
++    uint64_t timestamp_value = 0; // to signal timestamp_event_ with, once complete
+   };
+   dxmt::mutex inflight_mutex_;
+   dxmt::condition_variable inflight_cond_;
+@@ -223,13 +222,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   A sample is not readable by the GPU when its pass ends, only once its command buffer has completed: resolved in the
+   same command buffer it reads back as zero more often than not. So the samples are resolved into the query heaps in
+-  a new command buffer that waits for the one that took them. Only ResolveQueryData reads a timestamp query heap, and
++  a new command buffer, which waits until the completion thread has seen the one that took them complete: an event
++  signalled by a command buffer itself is signalled before it completes. Only ResolveQueryData reads a timestamp query heap, and
+   it does so in a blit pass, so the split is made before the next blit pass or at the end of the submission, not for
+   every query.
+   */
+-  WMT::Reference<WMT::Event> timestamp_event_;
+-  /* ExecuteCommandLists() and the submission thread both encode */
+-  std::atomic<uint64_t> timestamp_event_value_ = 0;
++  WMT::Reference<WMT::SharedEvent> timestamp_event_;
++  uint64_t timestamp_event_value_ = 0; // the submission thread's
+ 
+   void
+   EncodeTimestampQuery(SubmissionBatch &inflight, TimestampQueryEncoderData *data) {
+@@ -315,14 +314,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       profile::split_command_buffer(inflight.profile, inflight.cmdbuf);
+       profile::begin_other_pass(inflight.profile, "timestamp_resolve", false);
+     }
+-    /* The command buffer that took the samples is committed before this
+-       batch's last one, which is the one tracked for completion and which
+-       waits for it (Flush()). Nothing is committed here: ExecuteCommandLists()
+-       encodes on the application's thread, and command buffers have to be
+-       committed in queue order by the submission thread. */
+     uint64_t value = ++timestamp_event_value_;
+-    inflight.cmdbuf.encodeSignalEvent(timestamp_event_, value);
+-    inflight.preceding.push_back(std::move(inflight.cmdbuf));
++    inflight.cmdbuf.commit();
++    {
++      InflightCommandBuffer sampled;
++      sampled.cmdbuf = std::move(inflight.cmdbuf);
++      sampled.timestamp_value = value;
++      std::lock_guard<dxmt::mutex> lock(inflight_mutex_);
++      inflight_.push_back(std::move(sampled));
++    }
++    inflight_cond_.notify_all();
+     inflight.cmdbuf = queue_.commandBuffer();
+     inflight.cmdbuf.encodeWaitForEvent(timestamp_event_, value);
+ 
+@@ -364,6 +365,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+         inflight_.pop_front();
+       }
+       inflight_cond_.notify_all();
++      // also when it failed: what waits must go on
++      if (done.timestamp_value)
++        timestamp_event_.signalValue(done.timestamp_value);
+       for (auto &signal : done.signals) {
+         // A failed command buffer still lets what waits on its signals go
+         if (failed)
+@@ -492,8 +496,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       return;
+     ResolvePendingTimestamps(batch);
+     profile::Scope profile_scope(profile::Phase::Commit);
+-    for (auto &preceding : batch.preceding)
+-      preceding.commit();
+     batch.cmdbuf.commit();
+     if (batch.profile)
+       profile::commit_batch(batch.profile, batch.cmdbuf);
+@@ -575,7 +577,7 @@ public:
+     timestamp_dummy_buffer_ = metal_device.newBuffer(dummy_info);
+     if (!timestamp_dummy_buffer_)
+       return E_OUTOFMEMORY;
+-    timestamp_event_ = metal_device.newEvent();
++    timestamp_event_ = metal_device.newSharedEvent();
+     if (!timestamp_event_)
+       return E_OUTOFMEMORY;
+ 

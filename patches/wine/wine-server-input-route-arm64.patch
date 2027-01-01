@@ -1,0 +1,1257 @@
+server, ntoskrnl: Let keys and mouse input pass the drivers above the class drivers.
+
+kbdclass.sys and mouclass.sys exist once a driver that is not Wine's starts.
+As long as another driver is attached to one of them, the server hands the
+Mac's input to the driver host and queues what comes back; without one input
+takes the way it always took. A driver that holds input for two seconds, or
+whose host ends, is passed by: what waited is queued at once and keys that are
+down for the program and no longer for the user are released.
+
+diff --git a/dlls/ntoskrnl.exe/input_drivers.h b/dlls/ntoskrnl.exe/input_drivers.h
+new file mode 100644
+index 0000000..40520d0
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/input_drivers.h
+@@ -0,0 +1,137 @@
++/* The keyboard and mouse drivers of this host and the server's routes for
++ * their input. Included in ntoskrnl.c. SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "wine/input_route.h"
++
++typedef void (WINAPI *input_stack_changed_t)( DEVICE_OBJECT *device );
++
++static struct
++{
++    input_stack_changed_t changed;
++    HANDLE                event;
++    unsigned int          id;
++} input_routes[WINE_INPUT_DEVICES];
++
++/* a device was attached to or detached from this one */
++static void notify_stack_changed( DEVICE_OBJECT *device )
++{
++    unsigned int i;
++
++    for (i = 0; i < WINE_INPUT_DEVICES; i++)
++    {
++        input_stack_changed_t changed = InterlockedCompareExchangePointer( (void **)&input_routes[i].changed, NULL, NULL );
++        if (changed) changed( device );
++    }
++}
++
++/* A class driver registers for changes of device stacks, and opens the route
++ * of its input through this host while a driver is attached to its own. */
++NTSTATUS WINAPI __wine_set_input_route( ULONG device, void *changed, ULONG state, ULONG failed )
++{
++    NTSTATUS status;
++
++    if (device >= WINE_INPUT_DEVICES) return STATUS_INVALID_PARAMETER;
++    if (state == WINE_INPUT_ROUTE_REGISTER)
++    {
++        InterlockedExchangePointer( (void **)&input_routes[device].changed, changed );
++        return STATUS_SUCCESS;
++    }
++    if (!input_routes[device].event)
++    {
++        HANDLE event;
++
++        if ((status = NtCreateEvent( &event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))) return status;
++        if (InterlockedCompareExchangePointer( &input_routes[device].event, event, NULL )) NtClose( event );
++    }
++    SERVER_START_REQ( set_input_route )
++    {
++        req->device = device;
++        req->state  = state;
++        req->failed = failed;
++        req->id     = input_routes[device].id;
++        req->event  = wine_server_obj_handle( input_routes[device].event );
++        if (!(status = wine_server_call( req )) && state == WINE_INPUT_ROUTE_OPEN) input_routes[device].id = reply->id;
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/* Waits for input of the keyboard or mouse. *count is the room for it, then its number. */
++NTSTATUS WINAPI __wine_get_input_events( ULONG device, struct wine_input_event *events, ULONG *count )
++{
++    ULONG max = *count;
++    NTSTATUS status;
++
++    if (device >= WINE_INPUT_DEVICES) return STATUS_INVALID_PARAMETER;
++    for (;;)
++    {
++        SERVER_START_REQ( get_input_route_events )
++        {
++            req->device = device;
++            req->id     = input_routes[device].id;
++            wine_server_set_reply( req, events, max * sizeof(*events) );
++            status = wine_server_call( req );
++            *count = wine_server_reply_size( reply ) / sizeof(*events);
++        }
++        SERVER_END_REQ;
++        if (status || *count) return status;
++        if ((status = NtWaitForSingleObject( input_routes[device].event, FALSE, NULL ))) return status;
++    }
++}
++
++/* Hands on the input that came through; with none it asks if the route is still open. */
++NTSTATUS WINAPI __wine_put_input_events( ULONG device, const struct wine_input_event *events, ULONG count )
++{
++    NTSTATUS status;
++
++    if (device >= WINE_INPUT_DEVICES) return STATUS_INVALID_PARAMETER;
++    SERVER_START_REQ( put_input_route_events )
++    {
++        req->device = device;
++        req->id     = input_routes[device].id;
++        wine_server_add_data( req, events, count * sizeof(*events) );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/* Windows starts the drivers of keyboard and mouse before those that attach to
++ * them. They come with Exevery's kernel modules; without them there is no stack.
++ * Their service keys are volatile, so an environment is left as it was. */
++static void load_input_drivers(void)
++{
++    static const WCHAR *const names[] = { L"exkbdprt", L"Kbdclass", L"exmouprt", L"Mouclass" };
++    static LONG loaded;
++    WCHAR buffer[128];
++    unsigned int i;
++
++    if (InterlockedExchange( &loaded, 1 )) return;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        UNICODE_STRING name;
++        NTSTATUS status;
++        HKEY key;
++        DWORD value;
++
++        swprintf( buffer, ARRAY_SIZE(buffer), L"System\\CurrentControlSet\\Services\\%s", names[i] );
++        if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, buffer, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, &value ))
++            return;
++        if (value == REG_CREATED_NEW_KEY)
++        {
++            value = SERVICE_KERNEL_DRIVER;
++            RegSetValueExW( key, L"Type", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++            value = SERVICE_SYSTEM_START;
++            RegSetValueExW( key, L"Start", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++            value = SERVICE_ERROR_NORMAL;
++            RegSetValueExW( key, L"ErrorControl", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++        }
++        RegCloseKey( key );
++        swprintf( buffer, ARRAY_SIZE(buffer), L"\\Driver\\%s", names[i] );
++        RtlInitUnicodeString( &name, buffer );
++        if ((status = IoCreateDriver( &name, init_driver )))
++        {
++            WARN( "%s not started: %#lx\n", debugstr_us(&name), status );
++            return;
++        }
++    }
++}
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index e2e23be..46ff9ab 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2064,11 +2064,14 @@ DEVICE_OBJECT* WINAPI IoGetAttachedDevice( DEVICE_OBJECT *device )
+     return result;
+ }
+ 
++static void notify_stack_changed( DEVICE_OBJECT *device );
++
+ void WINAPI IoDetachDevice( DEVICE_OBJECT *device )
+ {
+     if (device->AttachedDevice)
+         device->AttachedDevice->DeviceObjectExtension->AttachedTo = NULL;
+     device->AttachedDevice = NULL;
++    notify_stack_changed( device );
+ }
+ 
+ /***********************************************************************
+@@ -2082,6 +2085,7 @@ PDEVICE_OBJECT WINAPI IoAttachDeviceToDeviceStack( DEVICE_OBJECT *source,
+     target->AttachedDevice = source;
+     source->DeviceObjectExtension->AttachedTo = target;
+     source->StackSize = target->StackSize + 1;
++    notify_stack_changed( target );
+     return target;
+ }
+ 
+@@ -6491,10 +6495,19 @@ void WINAPI ProbeForWrite(void *address, SIZE_T length, ULONG alignment)
+ /***********************************************************************
+  *           IoAttachDevice  (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI IoAttachDevice(DEVICE_OBJECT *source, UNICODE_STRING *target, DEVICE_OBJECT *attached)
++NTSTATUS WINAPI IoAttachDevice( DEVICE_OBJECT *source, UNICODE_STRING *target, DEVICE_OBJECT **attached )
+ {
+-    FIXME("(%p, %s, %p): stub\n", source, debugstr_us(target), attached);
+-    return STATUS_NOT_IMPLEMENTED;
++    DEVICE_OBJECT *device;
++    FILE_OBJECT *file;
++    NTSTATUS status;
++
++    TRACE( "(%p, %s, %p)\n", source, debugstr_us(target), attached );
++
++    *attached = NULL;
++    if ((status = IoGetDeviceObjectPointer( target, FILE_READ_ATTRIBUTES, &file, &device ))) return status;
++    *attached = IoAttachDeviceToDeviceStack( source, device );
++    ObDereferenceObject( file );
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+@@ -9032,6 +9045,8 @@ static const char *exevery_find_import( HMODULE module )
+     return NULL;
+ }
+ 
++#include "input_drivers.h"
++
+ /* Called before a driver's entry point: makes the module's routines ready
+  * (see exevery_thunks.h). Wine's own drivers need none of them, so a system
+  * without other drivers never loads the module. */
+@@ -9051,6 +9066,7 @@ static NTSTATUS exevery_prepare_driver( HMODULE module, const WCHAR *name, BOOL
+     {
+         exevery_unavailable = FALSE;
+         exevery_thunks_resolve_all();
++        load_input_drivers();
+         return STATUS_SUCCESS;
+     }
+     exevery_unavailable = TRUE;
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 0778153..66170dc 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -2192,7 +2192,10 @@
+ @ cdecl wine_ntoskrnl_main_loop(long)
+ @ cdecl wine_enumerate_root_devices(wstr)
+ 
++@ stdcall __wine_get_input_events(long ptr ptr)
++@ stdcall __wine_put_input_events(long ptr long)
+ @ stdcall __wine_set_file_filter(ptr long)
++@ stdcall __wine_set_input_route(long ptr long long)
+ @ stdcall PsGetProcessProtection(ptr) __exevery_PsGetProcessProtection
+ 
+ @ stdcall PsGetThreadExitStatus(ptr) __exevery_PsGetThreadExitStatus
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 1844744..34f853b 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1132,6 +1132,7 @@ SOURCES = \
+ 	wine/hid.h \
+ 	wine/http.h \
+ 	wine/iaccessible2.idl \
++	wine/input_route.h \
+ 	wine/irot.idl \
+ 	wine/irpcss.idl \
+ 	wine/itss.idl \
+diff --git a/include/wine/input_route.h b/include/wine/input_route.h
+new file mode 100644
+index 0000000..5a68aaf
+--- /dev/null
++++ b/include/wine/input_route.h
+@@ -0,0 +1,26 @@
++/* Keys and mouse input on their way through a driver host. SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef __WINE_INPUT_ROUTE_H
++#define __WINE_INPUT_ROUTE_H
++#define WINE_INPUT_KEYBOARD 0
++#define WINE_INPUT_MOUSE    1
++#define WINE_INPUT_DEVICES  2
++struct wine_input_event
++{
++    unsigned short code;   /* keyboard: scan code set 1; mouse: MOUSE_* button flags of ntddmou.h */
++    unsigned short flags;  /* WINE_KEY_* */
++    int            data;   /* wheel */
++    int            x;      /* motion since the last event */
++    int            y;
++    unsigned int   id;     /* of what the user did; 0: a driver made it */
++};
++/* WINE_KEY_E0 stands for the prefix, except that Num Lock has it and Pause has
++ * not, as in the lparam of a key message */
++#define WINE_KEY_UP 1
++#define WINE_KEY_E0 2
++/* __wine_set_input_route */
++#define WINE_INPUT_ROUTE_CLOSE    0
++#define WINE_INPUT_ROUTE_OPEN     1
++#define WINE_INPUT_ROUTE_REGISTER 2  /* only the callback */
++#define WINE_INPUT_ROUTE_STOP     3  /* no more input is taken; what was taken can come back until the route is closed */
++#define WINE_INPUT_ROUTE_MAX_EVENTS 32
++#endif
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index dd83290..7d3ab03 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6776,6 +6776,54 @@ struct delete_driver_reply
+ };
+ 
+ 
++
++struct set_input_route_request
++{
++    struct request_header __header;
++    int             device;
++    int             state;
++    int             failed;
++    unsigned int    id;
++    obj_handle_t    event;
++};
++struct set_input_route_reply
++{
++    struct reply_header __header;
++    unsigned int    id;
++    char __pad_12[4];
++};
++
++
++
++struct get_input_route_events_request
++{
++    struct request_header __header;
++    int             device;
++    unsigned int    id;
++    char __pad_20[4];
++};
++struct get_input_route_events_reply
++{
++    struct reply_header __header;
++    /* VARARG(events,bytes); */
++};
++
++
++
++struct put_input_route_events_request
++{
++    struct request_header __header;
++    int             device;
++    unsigned int    id;
++    /* VARARG(events,bytes); */
++    char __pad_20[4];
++};
++struct put_input_route_events_reply
++{
++    struct reply_header __header;
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -7125,6 +7173,9 @@ enum request
+     REQ_stop_lifecycle,
+     REQ_create_driver,
+     REQ_delete_driver,
++    REQ_set_input_route,
++    REQ_get_input_route_events,
++    REQ_put_input_route_events,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -7479,6 +7530,9 @@ union generic_request
+     struct stop_lifecycle_request stop_lifecycle_request;
+     struct create_driver_request create_driver_request;
+     struct delete_driver_request delete_driver_request;
++    struct set_input_route_request set_input_route_request;
++    struct get_input_route_events_request get_input_route_events_request;
++    struct put_input_route_events_request put_input_route_events_request;
+ };
+ union generic_reply
+ {
+@@ -7831,8 +7885,11 @@ union generic_reply
+     struct stop_lifecycle_reply stop_lifecycle_reply;
+     struct create_driver_reply create_driver_reply;
+     struct delete_driver_reply delete_driver_reply;
++    struct set_input_route_reply set_input_route_reply;
++    struct get_input_route_events_reply get_input_route_events_reply;
++    struct put_input_route_events_reply put_input_route_events_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 984
++#define SERVER_PROTOCOL_VERSION 985
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/input_route.h b/server/input_route.h
+new file mode 100644
+index 0000000..4eef84b
+--- /dev/null
++++ b/server/input_route.h
+@@ -0,0 +1,551 @@
++/* Keys and mouse input that pass through the keyboard or mouse drivers of a
++ * driver host before any program sees them. Included in queue.c. Without a
++ * route nothing here runs. SPDX-License-Identifier: LGPL-2.1-or-later */
++#include "wine/input_route.h"
++
++#define ROUTE_DEADLINE    (-2 * TICKS_PER_SEC)    /* for input to be taken and its callbacks to return */
++#define ROUTE_MAX_GIVEN   256
++#define MOUSE_BUTTONS     5
++
++struct route_event
++{
++    struct list             entry;
++    struct desktop         *desktop;
++    user_handle_t           win;
++    union hw_input          input;
++    bool                    rawinput;
++    struct wine_input_event event;   /* what the drivers see */
++    POINT                   raw[1];
++};
++
++struct input_route
++{
++    struct process      *owner;           /* the driver host; NULL: no route */
++    struct event        *event;           /* set while input waits */
++    unsigned int         id;              /* number of this route */
++    struct list          waiting;
++    struct list          given;
++    unsigned int         given_count;
++    int                  stopping;        /* no more is given */
++    unsigned int         last_event;
++    int                  busy;            /* the host has not come back from the last input */
++    struct timeout_user *deadline;
++    struct desktop      *desktop;         /* of the last input */
++    user_handle_t        win;
++};
++static struct input_route input_routes[WINE_INPUT_DEVICES] =
++{
++    { .waiting = LIST_INIT( input_routes[0].waiting ), .given = LIST_INIT( input_routes[0].given ) },
++    { .waiting = LIST_INIT( input_routes[1].waiting ), .given = LIST_INIT( input_routes[1].given ) },
++};
++static unsigned short route_vkey[0x200];              /* what the user driver said a scan code is */
++static unsigned char  route_key_state[0x200];         /* 0: not seen, 1: down, 2: up */
++static unsigned char  route_button_state[MOUSE_BUTTONS];
++static unsigned short made_key[0x200];                /* what drivers have pressed themselves, as vkeys */
++static unsigned char  made_button[MOUSE_BUTTONS];
++static POINT          route_mouse_pos;                /* where the last mouse input puts the pointer */
++
++/* the key at a place of a US keyboard, for a scan code that no key had yet */
++static unsigned short route_us_vkey( unsigned short scan )
++{
++    static const unsigned char keys[0x59] =
++    {
++        0, VK_ESCAPE, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', VK_OEM_MINUS, VK_OEM_PLUS, VK_BACK, VK_TAB,
++        'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', VK_OEM_4, VK_OEM_6, VK_RETURN, VK_LCONTROL, 'A', 'S',
++        'D', 'F', 'G', 'H', 'J', 'K', 'L', VK_OEM_1, VK_OEM_7, VK_OEM_3, VK_LSHIFT, VK_OEM_5, 'Z', 'X', 'C', 'V',
++        'B', 'N', 'M', VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_2, VK_RSHIFT, VK_MULTIPLY, VK_LMENU, VK_SPACE, VK_CAPITAL,
++        VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_PAUSE, VK_SCROLL,
++        VK_HOME, VK_UP, VK_PRIOR, VK_SUBTRACT, VK_LEFT, VK_CLEAR, VK_RIGHT, VK_ADD, VK_END, VK_DOWN, VK_NEXT,
++        VK_INSERT, VK_DELETE, 0, 0, VK_OEM_102, VK_F11, VK_F12
++    };
++
++    switch (scan)
++    {
++    case 0x11c: return VK_RETURN;
++    case 0x11d: return VK_RCONTROL;
++    case 0x135: return VK_DIVIDE;
++    case 0x137: return VK_SNAPSHOT;
++    case 0x138: return VK_RMENU;
++    case 0x145: return VK_NUMLOCK;
++    case 0x147: return VK_HOME;
++    case 0x148: return VK_UP;
++    case 0x149: return VK_PRIOR;
++    case 0x14b: return VK_LEFT;
++    case 0x14d: return VK_RIGHT;
++    case 0x14f: return VK_END;
++    case 0x150: return VK_DOWN;
++    case 0x151: return VK_NEXT;
++    case 0x152: return VK_INSERT;
++    case 0x153: return VK_DELETE;
++    case 0x15b: return VK_LWIN;
++    case 0x15c: return VK_RWIN;
++    case 0x15d: return VK_APPS;
++    }
++    if (scan >= ARRAY_SIZE(keys)) return 0;
++    if (scan >= 0x47 && scan <= 0x53 && scan != 0x4a && scan != 0x4e) return keys[scan] | KBDNUMPAD;
++    return keys[scan];
++}
++
++/* passes on input that has been through the route, or does not need to */
++static void deliver_route_event( struct desktop *desktop, user_handle_t win, const union hw_input *input,
++                                 const POINT *raw, bool rawinput )
++{
++    if (input->type == INPUT_MOUSE)
++        queue_mouse_message( desktop, win, input, IMO_HARDWARE, NULL, rawinput, raw, true );
++    else
++        queue_keyboard_message( desktop, win, input, IMO_HARDWARE, NULL, KEY_FROM_DRIVER );
++}
++
++static void free_route_event( struct route_event *event )
++{
++    list_remove( &event->entry );
++    release_object( event->desktop );
++    free( event );
++}
++
++static void close_input_route( struct input_route *route, const char *reason );
++
++static void route_deadline( void *private )
++{
++    struct input_route *route = private;
++
++    route->deadline = NULL;
++    close_input_route( route, "does not answer" );
++}
++
++static void set_route_deadline( struct input_route *route, int restart )
++{
++    int wanted = route->busy || !list_empty( &route->waiting );
++
++    if (route->deadline && (restart || !wanted))
++    {
++        remove_timeout_user( route->deadline );
++        route->deadline = NULL;
++    }
++    if (wanted && !route->deadline) route->deadline = add_timeout_user( ROUTE_DEADLINE, route_deadline, route );
++}
++
++/* keys and buttons that are up by now but whose release got lost on the way,
++ * and those that a driver pressed instead of others */
++static void release_routed_keys( struct desktop *desktop )
++{
++    unsigned int scan;
++
++    for (scan = 0; scan < ARRAY_SIZE(route_key_state); scan++)
++    {
++        union hw_input input = {0};
++        unsigned short vkey = made_key[scan] ? made_key[scan] : route_vkey[scan];
++
++        made_key[scan] = 0;
++        if (route_key_state[scan] == 1 || !(desktop->shared->keystate[vkey & 0xff] & 0x80)) continue;
++        input.kbd.type  = INPUT_KEYBOARD;
++        input.kbd.vkey  = vkey;
++        input.kbd.scan  = scan & 0xff;
++        input.kbd.flags = KEYEVENTF_KEYUP | (scan & 0x100 ? KEYEVENTF_EXTENDEDKEY : 0);
++        deliver_route_event( desktop, 0, &input, NULL, false );
++    }
++}
++
++static void release_routed_buttons( struct desktop *desktop )
++{
++    static const struct { unsigned char vkey; unsigned short flag, data; } buttons[MOUSE_BUTTONS] =
++    {
++        { VK_LBUTTON, MOUSEEVENTF_LEFTUP }, { VK_RBUTTON, MOUSEEVENTF_RIGHTUP }, { VK_MBUTTON, MOUSEEVENTF_MIDDLEUP },
++        { VK_XBUTTON1, MOUSEEVENTF_XUP, XBUTTON1 }, { VK_XBUTTON2, MOUSEEVENTF_XUP, XBUTTON2 },
++    };
++    unsigned int i;
++
++    for (i = 0; i < MOUSE_BUTTONS; i++)
++    {
++        union hw_input input = {0};
++
++        if (route_button_state[i] == 1 || (!route_button_state[i] && !made_button[i])) continue;
++        made_button[i] = 0;
++        if (!(desktop->shared->keystate[buttons[i].vkey] & 0x80)) continue;
++        input.mouse.type  = INPUT_MOUSE;
++        input.mouse.flags = buttons[i].flag;
++        input.mouse.data  = buttons[i].data;
++        deliver_route_event( desktop, 0, &input, NULL, false );
++    }
++}
++
++/* Ends the route. Input no driver has seen goes on by the direct path. */
++static void close_input_route( struct input_route *route, const char *reason )
++{
++    struct list waiting = LIST_INIT( waiting );
++    struct process *owner = route->owner;
++    struct route_event *event, *next;
++    struct desktop *desktop = route->desktop;
++    int mouse = route == &input_routes[WINE_INPUT_MOUSE];
++
++    if (!owner) return;
++    if (reason) fprintf( stderr, "wineserver: a %s driver %s; input takes the direct path again\n",
++                         mouse ? "mouse" : "keyboard", reason );
++
++    route->owner = NULL;
++    route->desktop = NULL;
++    route->stopping = 0;
++    route->busy = 0;
++    list_move_tail( &waiting, &route->waiting );
++    set_route_deadline( route, 1 );
++    LIST_FOR_EACH_ENTRY_SAFE( event, next, &route->given, struct route_event, entry )
++    {
++        if (!desktop) desktop = (struct desktop *)grab_object( event->desktop );
++        free_route_event( event );
++    }
++    route->given_count = 0;
++    set_event( route->event );  /* so that who waits for input learns of it */
++    release_object( route->event );
++    route->event = NULL;
++
++    LIST_FOR_EACH_ENTRY_SAFE( event, next, &waiting, struct route_event, entry )
++    {
++        deliver_route_event( event->desktop, event->win, &event->input, event->raw, event->rawinput );
++        free_route_event( event );
++    }
++    if (desktop)
++    {
++        if (mouse) release_routed_buttons( desktop );
++        else release_routed_keys( desktop );
++        release_object( desktop );
++    }
++    release_object( owner );
++}
++
++void input_route_process_exit( struct process *process )
++{
++    unsigned int i;
++
++    for (i = 0; i < WINE_INPUT_DEVICES; i++)
++        if (input_routes[i].owner == process) close_input_route( &input_routes[i], "ended with its driver host" );
++}
++
++/* Takes input into the route; returns 0 if there is no memory for it. */
++static int add_route_event( struct input_route *route, struct desktop *desktop, user_handle_t win,
++                            const union hw_input *input, const struct wine_input_event *seen,
++                            const POINT *raw, unsigned int raw_count, bool rawinput )
++{
++    struct route_event *event;
++
++    if (!(event = mem_alloc( offsetof( struct route_event, raw[max( raw_count, 1 )] )))) return 0;
++    event->desktop  = (struct desktop *)grab_object( desktop );
++    event->win      = win;
++    event->input    = *input;
++    event->rawinput = rawinput;
++    event->event    = *seen;
++    if (!++route->last_event) route->last_event = 1;
++    event->event.id = route->last_event;
++    if (raw_count) memcpy( event->raw, raw, raw_count * sizeof(*raw) );
++    list_add_tail( &route->waiting, &event->entry );
++    if (!route->stopping) set_event( route->event );
++    set_route_deadline( route, 0 );
++    return 1;
++}
++
++static int is_modifier_vkey( unsigned char vkey )
++{
++    return (vkey >= VK_LSHIFT && vkey <= VK_RMENU) || (vkey >= VK_SHIFT && vkey <= VK_MENU) ||
++           vkey == VK_LWIN || vkey == VK_RWIN;
++}
++
++/* Returns 0 if a key has to go the direct way: one without a scan code cannot
++ * come from a keyboard driver. */
++static int route_keyboard_input( struct desktop *desktop, user_handle_t win, const union hw_input *input, int repeat )
++{
++    unsigned short scan = input->kbd.scan & 0xff;
++    int up = !!(input->kbd.flags & KEYEVENTF_KEYUP);
++    struct wine_input_event seen = {0};
++    union hw_input key = *input;
++
++    if (!scan || (input->kbd.flags & KEYEVENTF_UNICODE)) return 0;
++    seen.code  = scan;
++    seen.flags = (up ? WINE_KEY_UP : 0) | (input->kbd.flags & KEYEVENTF_EXTENDEDKEY ? WINE_KEY_E0 : 0);
++    if (input->kbd.flags & KEYEVENTF_EXTENDEDKEY) scan |= 0x100;
++
++    /* The user driver compares modifiers with the key state, which is behind
++     * while keys are on their way, and may tell the same change again. */
++    if (!repeat && is_modifier_vkey( input->kbd.vkey ) && route_key_state[scan] == 1 + up) return 1;
++
++    if (!key.kbd.time) key.kbd.time = get_tick_count();
++    if (!add_route_event( &input_routes[WINE_INPUT_KEYBOARD], desktop, win, &key, &seen, NULL, 0, false )) return 0;
++    route_key_state[scan] = 1 + up;
++    route_vkey[scan] = input->kbd.vkey;
++    return 1;
++}
++
++/* A driver sees motion, as from a mouse; the pointer still goes where the Mac
++ * has it if the driver leaves the motion as it is. */
++static int route_mouse_input( struct desktop *desktop, user_handle_t win, const union hw_input *input,
++                              const POINT *raw, bool rawinput )
++{
++    struct wine_input_event seen = {0};
++    union hw_input mouse = *input;
++    unsigned int i, flags = input->mouse.flags;
++    POINT pos = route_mouse_pos;
++
++    /* the flags of ntddmou.h have the order of MOUSEEVENTF_*, without the motion */
++    seen.code = (flags >> 1) & 0x3f;
++    if (flags & (MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP))
++    {
++        int up = !!(flags & MOUSEEVENTF_XUP);
++        if (input->mouse.data & XBUTTON1) seen.code |= 0x40 << up;
++        if (input->mouse.data & XBUTTON2) seen.code |= 0x100 << up;
++    }
++    if (flags & MOUSEEVENTF_WHEEL) seen.code |= 0x400;
++    if (flags & MOUSEEVENTF_HWHEEL) seen.code |= 0x800;
++    if (seen.code & 0xc00) seen.data = (short)input->mouse.data;
++
++    if (flags & MOUSEEVENTF_MOVE)
++    {
++        if (flags & MOUSEEVENTF_ABSOLUTE)
++        {
++            pos.x = input->mouse.x;
++            pos.y = input->mouse.y;
++        }
++        else
++        {
++            pos.x += input->mouse.x;
++            pos.y += input->mouse.y;
++        }
++    }
++    if (rawinput)
++    {
++        for (i = 0; i < input->mouse.raw_count; i++)
++        {
++            seen.x += raw[i].x;
++            seen.y += raw[i].y;
++        }
++    }
++    else
++    {
++        seen.x = pos.x - route_mouse_pos.x;
++        seen.y = pos.y - route_mouse_pos.y;
++    }
++
++    if (!mouse.mouse.time) mouse.mouse.time = get_tick_count();
++    if (!add_route_event( &input_routes[WINE_INPUT_MOUSE], desktop, win, &mouse, &seen,
++                          raw, input->mouse.raw_count, rawinput )) return 0;
++    route_mouse_pos = pos;
++    for (i = 0; i < MOUSE_BUTTONS; i++)
++    {
++        if (seen.code & (1 << (2 * i))) route_button_state[i] = 1;
++        if (seen.code & (2 << (2 * i))) route_button_state[i] = 2;
++    }
++    return 1;
++}
++
++static struct input_route *get_input_route( int device, unsigned int id )
++{
++    struct input_route *route;
++
++    if (device < 0 || device >= WINE_INPUT_DEVICES)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return NULL;
++    }
++    route = &input_routes[device];
++    if (route->owner && route->owner == current->process && route->id == id) return route;
++    set_error( STATUS_PORT_DISCONNECTED );
++    return NULL;
++}
++
++/* open or close the route through the current process */
++DECL_HANDLER(set_input_route)
++{
++    struct input_route *route;
++    struct desktop *desktop;
++    struct event *event;
++
++    if (!current->process->is_driver_host)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return;
++    }
++    if (req->state != WINE_INPUT_ROUTE_OPEN)
++    {
++        if (!(route = get_input_route( req->device, req->id ))) return;
++        if (req->state == WINE_INPUT_ROUTE_STOP)
++        {
++            route->stopping = 1;
++            set_event( route->event );
++        }
++        else close_input_route( route, req->failed ? "keeps a read" : NULL );
++        return;
++    }
++    if (req->device < 0 || req->device >= WINE_INPUT_DEVICES)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    route = &input_routes[req->device];
++    if (route->owner)
++    {
++        set_error( STATUS_DEVICE_BUSY );
++        return;
++    }
++    if (!(event = get_event_obj( current->process, req->event, EVENT_MODIFY_STATE ))) return;
++    route->owner = (struct process *)grab_object( current->process );
++    route->event = event;
++    route->win = 0;
++    if (req->device == WINE_INPUT_KEYBOARD)
++    {
++        memset( route_key_state, 0, sizeof(route_key_state) );
++        memset( route_vkey, 0, sizeof(route_vkey) );
++        memset( made_key, 0, sizeof(made_key) );
++    }
++    else
++    {
++        memset( route_button_state, 0, sizeof(route_button_state) );
++        memset( made_button, 0, sizeof(made_button) );
++        if ((desktop = get_hardware_input_desktop( 0 )))
++        {
++            route_mouse_pos.x = desktop->shared->cursor.x;
++            route_mouse_pos.y = desktop->shared->cursor.y;
++            release_object( desktop );
++        }
++        clear_error();
++    }
++    reset_event( event );
++    reply->id = ++route->id;
++}
++
++/* the input that waits; asking again means that the one before is dealt with */
++DECL_HANDLER(get_input_route_events)
++{
++    struct wine_input_event events[WINE_INPUT_ROUTE_MAX_EVENTS];
++    unsigned int count = 0, max = min( get_reply_max_size() / sizeof(events[0]), ARRAY_SIZE(events) );
++    struct input_route *route;
++    struct route_event *event, *next;
++
++    if (!(route = get_input_route( req->device, req->id ))) return;
++    if (route->stopping)
++    {
++        route->busy = 0;
++        set_error( STATUS_PORT_DISCONNECTED );
++        return;
++    }
++
++    LIST_FOR_EACH_ENTRY_SAFE( event, next, &route->waiting, struct route_event, entry )
++    {
++        if (count == max) break;
++        events[count++] = event->event;
++        list_remove( &event->entry );
++        list_add_tail( &route->given, &event->entry );
++        route->given_count++;
++    }
++    while (route->given_count > ROUTE_MAX_GIVEN)
++    {
++        free_route_event( LIST_ENTRY( list_head( &route->given ), struct route_event, entry ));
++        route->given_count--;
++    }
++    if (list_empty( &route->waiting )) reset_event( route->event );
++    route->busy = count > 0;
++    set_route_deadline( route, 1 );
++    set_reply_data( events, count * sizeof(events[0]) );
++}
++
++/* input that a driver made or changed */
++static int make_route_input( int device, const struct wine_input_event *event, union hw_input *input )
++{
++    unsigned short scan;
++    unsigned int i;
++
++    memset( input, 0, sizeof(*input) );
++    if (device == WINE_INPUT_KEYBOARD)
++    {
++        scan = (event->code & 0xff) | (event->flags & WINE_KEY_E0 ? 0x100 : 0);
++        input->kbd.type  = INPUT_KEYBOARD;
++        input->kbd.vkey  = route_vkey[scan] ? route_vkey[scan] : route_us_vkey( scan );
++        input->kbd.scan  = scan & 0xff;
++        input->kbd.flags = (event->flags & WINE_KEY_UP ? KEYEVENTF_KEYUP : 0) |
++                           (scan & 0x100 ? KEYEVENTF_EXTENDEDKEY : 0);
++        made_key[scan] = event->flags & WINE_KEY_UP ? 0 : input->kbd.vkey;
++        return input->kbd.vkey != 0;
++    }
++    input->mouse.type  = INPUT_MOUSE;
++    input->mouse.x     = event->x;
++    input->mouse.y     = event->y;
++    input->mouse.flags = (event->code & 0x3f) << 1;
++    if (event->x || event->y) input->mouse.flags |= MOUSEEVENTF_MOVE;
++    for (i = 0; i < MOUSE_BUTTONS; i++)
++    {
++        if (event->code & (1 << (2 * i))) made_button[i] = 1;
++        if (event->code & (2 << (2 * i))) made_button[i] = 0;
++    }
++    /* one message has room for the wheel or for the extra buttons, not for both */
++    if (event->code & 0x400) input->mouse.flags |= MOUSEEVENTF_WHEEL;
++    else if (event->code & 0x800) input->mouse.flags |= MOUSEEVENTF_HWHEEL;
++    if (event->code & 0xc00) input->mouse.data = event->data;
++    else
++    {
++        if (event->code & 0x140) input->mouse.flags |= MOUSEEVENTF_XDOWN;
++        if (event->code & 0x280) input->mouse.flags |= MOUSEEVENTF_XUP;
++        if (event->code & 0x0c0) input->mouse.data |= XBUTTON1;
++        if (event->code & 0x300) input->mouse.data |= XBUTTON2;
++    }
++    return input->mouse.flags != 0;
++}
++
++/* input that came out at the top of the driver stack */
++DECL_HANDLER(put_input_route_events)
++{
++    const struct wine_input_event *events = get_req_data();
++    unsigned int i, count = get_req_data_size() / sizeof(events[0]);
++    struct input_route *route;
++    struct route_event *event, *next;
++
++    if (!(route = get_input_route( req->device, req->id ))) return;
++
++    for (i = 0; i < count && route->owner; i++)
++    {
++        struct route_event *found = NULL;
++        struct desktop *desktop;
++        union hw_input input;
++        POINT raw;
++
++        LIST_FOR_EACH_ENTRY( event, &route->given, struct route_event, entry )
++        {
++            if (!events[i].id || event->event.id != events[i].id) continue;
++            found = event;
++            break;
++        }
++        if (found)
++        {
++            if (route->desktop) release_object( route->desktop );
++            route->desktop = (struct desktop *)grab_object( found->desktop );
++            route->win = found->win;
++            /* what was before it has been kept by a driver */
++            LIST_FOR_EACH_ENTRY_SAFE( event, next, &route->given, struct route_event, entry )
++            {
++                if (event == found) break;
++                free_route_event( event );
++                route->given_count--;
++            }
++            if (memcmp( &found->event, &events[i], sizeof(events[i]) ))  /* changed */
++            {
++                free_route_event( found );
++                route->given_count--;
++                found = NULL;
++            }
++        }
++        if (!found)
++        {
++            if (!make_route_input( req->device, &events[i], &input )) continue;
++            if (!route->desktop && !(route->desktop = get_hardware_input_desktop( 0 ))) continue;
++            raw.x = events[i].x;
++            raw.y = events[i].y;
++            if (req->device == WINE_INPUT_MOUSE) input.mouse.raw_count = 1;
++            desktop = (struct desktop *)grab_object( route->desktop );
++            deliver_route_event( desktop, route->win, &input, &raw, true );
++            release_object( desktop );
++            continue;
++        }
++
++        list_remove( &found->entry );
++        list_init( &found->entry );
++        route->given_count--;
++        deliver_route_event( found->desktop, found->win, &found->input, found->raw, found->rawinput );
++        free_route_event( found );
++    }
++    clear_error();
++}
+diff --git a/server/process.c b/server/process.c
+index cfbd364..a4925fd 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1005,6 +1005,7 @@ static void process_killed( struct process *process )
+ {
+     assert( list_empty( &process->thread_list ));
+     process->end_time = current_time;
++    input_route_process_exit( process );
+     close_process_desktop( process );
+     process->winstation = 0;
+     process->desktop = 0;
+diff --git a/server/protocol.def b/server/protocol.def
+index 4ae2da4..27465aa 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4609,3 +4609,32 @@ enum inproc_sync_type
+     obj_handle_t manager;         /* handle to the device manager */
+     client_ptr_t driver;          /* pointer to the driver */
+ @END
++
++
++/* Open or close the route of keys or mouse input through the drivers of this driver host */
++@REQ(set_input_route)
++    int             device;    /* WINE_INPUT_* */
++    int             state;     /* WINE_INPUT_ROUTE_* */
++    int             failed;    /* closed because a driver does not answer */
++    unsigned int    id;        /* the route to close */
++    obj_handle_t    event;     /* set while input waits */
++@REPLY
++    unsigned int    id;        /* the route opened */
++@END
++
++
++/* Get the input for the port driver */
++@REQ(get_input_route_events)
++    int             device;
++    unsigned int    id;
++@REPLY
++    VARARG(events,bytes);      /* struct wine_input_event array */
++@END
++
++
++/* Hand on the input read from the class driver */
++@REQ(put_input_route_events)
++    int             device;
++    unsigned int    id;
++    VARARG(events,bytes);
++@END
+diff --git a/server/queue.c b/server/queue.c
+index 9e31c17..684e4c0 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -2184,9 +2184,19 @@ static void dispatch_rawinput_message( struct desktop *desktop, const struct raw
+         queue_rawinput_message( desktop, process, raw_msg );
+ }
+ 
++#define KEY_FROM_DRIVER 2  /* 'repeat' of a key that has been through the drivers */
++static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, const union hw_input *input,
++                                   unsigned int origin, struct msg_queue *sender, int repeat );
++static int queue_mouse_message( struct desktop *desktop, user_handle_t win, const union hw_input *input,
++                                unsigned int origin, struct msg_queue *sender, bool rawinput,
++                                const POINT *raw, bool from_driver );
++static struct desktop *get_hardware_input_desktop( user_handle_t win );
++#include "input_route.h"
++
+ /* queue a hardware message for a mouse event */
+ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, const union hw_input *input,
+-                                unsigned int origin, struct msg_queue *sender, bool rawinput )
++                                unsigned int origin, struct msg_queue *sender, bool rawinput,
++                                const POINT *raw, bool from_driver )
+ {
+     static const POINT empty_raw = {0};
+ 
+@@ -2201,7 +2211,6 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
+     unsigned int i, time = get_tick_count(), flags;
+     struct hw_msg_source source = { IMDT_MOUSE, origin };
+     lparam_t wparam = input->mouse.data << 16;
+-    const POINT *raw = &empty_raw;
+     int wait = 0, x, y;
+ 
+     static const unsigned int messages[] =
+@@ -2221,12 +2230,11 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
+         WM_MOUSEHWHEEL   /* 0x1000 = MOUSEEVENTF_HWHEEL */
+     };
+ 
+-    if (input->mouse.raw_count != get_req_data_size() / sizeof(*raw))
+-    {
+-        set_error( STATUS_INVALID_PARAMETER );
+-        return 0;
+-    }
+-    if (input->mouse.raw_count) raw = get_req_data();
++    /* a driver is attached to the mouse: it comes first */
++    if (input_routes[WINE_INPUT_MOUSE].owner && origin == IMO_HARDWARE && !from_driver &&
++        route_mouse_input( desktop, win, input, raw, rawinput )) return 0;
++
++    if (!input->mouse.raw_count) raw = &empty_raw;
+ 
+     SHARED_WRITE_BEGIN( desktop_shm, desktop_shm_t )
+     {
+@@ -2322,9 +2330,6 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
+     return wait;
+ }
+ 
+-static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, const union hw_input *input,
+-                                   unsigned int origin, struct msg_queue *sender, int repeat );
+-
+ static void key_repeat_timeout( void *private )
+ {
+     struct desktop *desktop = private;
+@@ -2341,6 +2346,27 @@ static void stop_key_repeat( struct desktop *desktop )
+     memset( &desktop->key_repeat.input, 0, sizeof(desktop->key_repeat.input) );
+ }
+ 
++/* stop, start or go on with the auto-repeat for a key of the keyboard */
++static void update_key_repeat( struct desktop *desktop, user_handle_t win, const union hw_input *input, int repeat )
++{
++    /* if the repeat key is released, stop auto-repeating */
++    if (((input->kbd.flags & KEYEVENTF_KEYUP) &&
++         (input->kbd.scan == desktop->key_repeat.input.kbd.scan)))
++    {
++        stop_key_repeat( desktop );
++    }
++    /* if a key is down, start or continue auto-repeating */
++    if (!(input->kbd.flags & KEYEVENTF_KEYUP) && desktop->key_repeat.enable)
++    {
++        timeout_t timeout = repeat ? desktop->key_repeat.period : desktop->key_repeat.delay;
++        desktop->key_repeat.input = *input;
++        desktop->key_repeat.input.kbd.time = 0;
++        desktop->key_repeat.win = win;
++        if (desktop->key_repeat.timeout) remove_timeout_user( desktop->key_repeat.timeout );
++        desktop->key_repeat.timeout = add_timeout_user( timeout, key_repeat_timeout, desktop );
++    }
++}
++
+ /* queue a hardware message for a keyboard event */
+ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, const union hw_input *input,
+                                    unsigned int origin, struct msg_queue *sender, int repeat )
+@@ -2357,6 +2383,14 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
+     BOOL unicode = input->kbd.flags & KEYEVENTF_UNICODE;
+     int wait;
+ 
++    /* a driver is attached to the keyboard: it comes first */
++    if (input_routes[WINE_INPUT_KEYBOARD].owner && origin == IMO_HARDWARE && repeat != KEY_FROM_DRIVER &&
++        route_keyboard_input( desktop, win, input, repeat ))
++    {
++        update_key_repeat( desktop, win, input, repeat );
++        return 0;
++    }
++
+     if (!(time = input->kbd.time)) time = get_tick_count();
+ 
+     switch (vkey)
+@@ -2446,25 +2480,7 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
+         }
+     }
+ 
+-    if (origin == IMO_HARDWARE)
+-    {
+-        /* if the repeat key is released, stop auto-repeating */
+-        if (((input->kbd.flags & KEYEVENTF_KEYUP) &&
+-             (input->kbd.scan == desktop->key_repeat.input.kbd.scan)))
+-        {
+-            stop_key_repeat( desktop );
+-        }
+-        /* if a key is down, start or continue auto-repeating */
+-        if (!(input->kbd.flags & KEYEVENTF_KEYUP) && desktop->key_repeat.enable)
+-        {
+-            timeout_t timeout = repeat ? desktop->key_repeat.period : desktop->key_repeat.delay;
+-            desktop->key_repeat.input = *input;
+-            desktop->key_repeat.input.kbd.time = 0;
+-            desktop->key_repeat.win = win;
+-            if (desktop->key_repeat.timeout) remove_timeout_user( desktop->key_repeat.timeout );
+-            desktop->key_repeat.timeout = add_timeout_user( timeout, key_repeat_timeout, desktop );
+-        }
+-    }
++    if (origin == IMO_HARDWARE && repeat != KEY_FROM_DRIVER) update_key_repeat( desktop, win, input, repeat );
+ 
+     if (!unicode && (foreground = get_foreground_thread( desktop, win )))
+     {
+@@ -3266,7 +3282,12 @@ DECL_HANDLER(send_hardware_message)
+     switch (req->input.type)
+     {
+     case INPUT_MOUSE:
+-        wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender, rawinput );
++        if (req->input.mouse.raw_count != get_req_data_size() / sizeof(POINT))
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            break;
++        }
++        wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender, rawinput, get_req_data(), false );
+         break;
+     case INPUT_KEYBOARD:
+         wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, 0 );
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 70655c8..4c762ce 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -354,6 +354,9 @@ DECL_HANDLER(set_process_display_view);
+ DECL_HANDLER(stop_lifecycle);
+ DECL_HANDLER(create_driver);
+ DECL_HANDLER(delete_driver);
++DECL_HANDLER(set_input_route);
++DECL_HANDLER(get_input_route_events);
++DECL_HANDLER(put_input_route_events);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -705,6 +708,9 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_stop_lifecycle,
+     (req_handler)req_create_driver,
+     (req_handler)req_delete_driver,
++    (req_handler)req_set_input_route,
++    (req_handler)req_get_input_route_events,
++    (req_handler)req_put_input_route_events,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -2638,3 +2644,18 @@ C_ASSERT( sizeof(struct create_driver_request) == 32 );
+ C_ASSERT( offsetof(struct delete_driver_request, manager) == 12 );
+ C_ASSERT( offsetof(struct delete_driver_request, driver) == 16 );
+ C_ASSERT( sizeof(struct delete_driver_request) == 24 );
++C_ASSERT( offsetof(struct set_input_route_request, device) == 12 );
++C_ASSERT( offsetof(struct set_input_route_request, state) == 16 );
++C_ASSERT( offsetof(struct set_input_route_request, failed) == 20 );
++C_ASSERT( offsetof(struct set_input_route_request, id) == 24 );
++C_ASSERT( offsetof(struct set_input_route_request, event) == 28 );
++C_ASSERT( sizeof(struct set_input_route_request) == 32 );
++C_ASSERT( offsetof(struct set_input_route_reply, id) == 8 );
++C_ASSERT( sizeof(struct set_input_route_reply) == 16 );
++C_ASSERT( offsetof(struct get_input_route_events_request, device) == 12 );
++C_ASSERT( offsetof(struct get_input_route_events_request, id) == 16 );
++C_ASSERT( sizeof(struct get_input_route_events_request) == 24 );
++C_ASSERT( sizeof(struct get_input_route_events_reply) == 8 );
++C_ASSERT( offsetof(struct put_input_route_events_request, device) == 12 );
++C_ASSERT( offsetof(struct put_input_route_events_request, id) == 16 );
++C_ASSERT( sizeof(struct put_input_route_events_request) == 24 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 94d6c57..1fb94b2 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3882,6 +3882,38 @@ static void dump_delete_driver_request( const struct delete_driver_request *req
+     dump_uint64( ", driver=", &req->driver );
+ }
+ 
++static void dump_set_input_route_request( const struct set_input_route_request *req )
++{
++    fprintf( stderr, " device=%d", req->device );
++    fprintf( stderr, ", state=%d", req->state );
++    fprintf( stderr, ", failed=%d", req->failed );
++    fprintf( stderr, ", id=%08x", req->id );
++    fprintf( stderr, ", event=%04x", req->event );
++}
++
++static void dump_set_input_route_reply( const struct set_input_route_reply *req )
++{
++    fprintf( stderr, " id=%08x", req->id );
++}
++
++static void dump_get_input_route_events_request( const struct get_input_route_events_request *req )
++{
++    fprintf( stderr, " device=%d", req->device );
++    fprintf( stderr, ", id=%08x", req->id );
++}
++
++static void dump_get_input_route_events_reply( const struct get_input_route_events_reply *req )
++{
++    dump_varargs_bytes( " events=", cur_size );
++}
++
++static void dump_put_input_route_events_request( const struct put_input_route_events_request *req )
++{
++    fprintf( stderr, " device=%d", req->device );
++    fprintf( stderr, ", id=%08x", req->id );
++    dump_varargs_bytes( ", events=", cur_size );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -4233,6 +4265,9 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_stop_lifecycle_request,
+     (dump_func)dump_create_driver_request,
+     (dump_func)dump_delete_driver_request,
++    (dump_func)dump_set_input_route_request,
++    (dump_func)dump_get_input_route_events_request,
++    (dump_func)dump_put_input_route_events_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4584,6 +4619,9 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     NULL,
+     NULL,
+     NULL,
++    (dump_func)dump_set_input_route_reply,
++    (dump_func)dump_get_input_route_events_reply,
++    NULL,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4935,6 +4973,9 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "stop_lifecycle",
+     "create_driver",
+     "delete_driver",
++    "set_input_route",
++    "get_input_route_events",
++    "put_input_route_events",
+ };
+ 
+ static const struct
+@@ -5023,6 +5064,7 @@ static const struct
+     { "KEY_DELETED",                 STATUS_KEY_DELETED },
+     { "MAPPED_FILE_SIZE_ZERO",       STATUS_MAPPED_FILE_SIZE_ZERO },
+     { "MORE_ENTRIES",                STATUS_MORE_ENTRIES },
++    { "MORE_PROCESSING_REQUIRED",    STATUS_MORE_PROCESSING_REQUIRED },
+     { "MUTANT_NOT_OWNED",            STATUS_MUTANT_NOT_OWNED },
+     { "NAME_TOO_LONG",               STATUS_NAME_TOO_LONG },
+     { "NETWORK_BUSY",                STATUS_NETWORK_BUSY },
+diff --git a/server/user.h b/server/user.h
+index e7e91bd..bab5f5e 100644
+--- a/server/user.h
++++ b/server/user.h
+@@ -113,6 +113,7 @@ extern void add_desktop_hook_count( struct desktop *desktop, struct thread *thre
+ 
+ /* queue functions */
+ 
++extern void input_route_process_exit( struct process *process );
+ extern void free_msg_queue( struct thread *thread );
+ extern struct hook_table *get_queue_hooks( struct thread *thread );
+ extern void set_queue_hooks( struct thread *thread, struct hook_table *hooks );

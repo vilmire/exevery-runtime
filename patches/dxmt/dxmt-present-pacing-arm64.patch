@@ -1,0 +1,110 @@
+Start a frame later when the GPU is the limit (dxgi.presentPacing).
+
+A program at the frame latency limit reads its input, prepares a frame and then
+waits for the GPU. Part of that wait is now slept before the frame, so the
+input in it is newer at the same frame rate. DXMT_PRESENT_PACING=0/1 overrides
+the option.
+
+After Recall's present pacing (https://github.com/AsherJN/recall).
+
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -20,6 +20,8 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
++#include <chrono>
+ 
+ #include "Metal.hpp"
+ #include "dxmt_allocation.hpp"
+@@ -177,6 +179,56 @@
+   uint64_t frame_count = 0;
+   uint32_t max_latency_limit_ = 16;
+   uint32_t max_latency_ = 3;
++
++  // dxgi.presentPacing: when the GPU is the limit, a game at the frame latency limit waits
++  // here with its input already read for the next frame. Sleeping part of that wait before the
++  // frame starts lets it read input later for the same frame rate. The sleep is the 10th
++  // percentile of the recent frames' slack (how long the game would have waited without
++  // sleeping) less a margin, so a lighter frame than usual costs the GPU only a short gap.
++  static constexpr int64_t kPacingMarginUs = 1000, kPacingMaxUs = 8000, kPacingHitchUs = 25000;
++  static constexpr unsigned kPacingSlackRing = 96, kPacingMinFrames = 32, kPacingFenceRing = 64;
++  bool pacing_enabled_ = false;
++  std::array<int64_t, kPacingSlackRing> pacing_slack_us_{};
++  unsigned pacing_slack_count_ = 0;
++  int64_t pacing_sleep_us_ = 0, pacing_last_sleep_us_ = 0;
++  // When the finish thread signalled each frame, to tell how late the game arrived.
++  std::array<std::atomic<int64_t>, kPacingFenceRing> pacing_signal_us_{};
++
++  static int64_t
++  PacingMicros(clock::time_point time) {
++    return std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
++  }
++
++  // The slack of the frame that just reached the fence: what it waited plus what it slept
++  // before it started or, when it came after the fence (the GPU may have been idle), its sleep
++  // less how late it was.
++  void
++  PaceNextFrame(clock::time_point arrived, int64_t wait_us, uint64_t fence) {
++    int64_t signaled_us = pacing_signal_us_[fence % kPacingFenceRing].load(std::memory_order_acquire);
++    int64_t late_us = signaled_us ? std::max<int64_t>(PacingMicros(arrived) - signaled_us, 0) : 0;
++    if (wait_us > kPacingHitchUs) {
++      pacing_slack_count_ = 0; // a hitch says nothing about the next frames: start over
++    } else {
++      pacing_slack_us_[pacing_slack_count_++ % kPacingSlackRing] =
++          late_us ? pacing_last_sleep_us_ - late_us : pacing_last_sleep_us_ + wait_us;
++    }
++    pacing_sleep_us_ = 0;
++    if (pacing_slack_count_ >= kPacingMinFrames) {
++      unsigned n = std::min(pacing_slack_count_, kPacingSlackRing);
++      auto sorted = pacing_slack_us_;
++      std::nth_element(sorted.begin(), sorted.begin() + n / 10, sorted.begin() + n);
++      pacing_sleep_us_ = std::clamp<int64_t>(sorted[n / 10] - kPacingMarginUs, 0, kPacingMaxUs);
++    }
++    pacing_last_sleep_us_ = 0;
++    if (pacing_sleep_us_ <= 200)
++      return;
++    auto start = clock::now(), until = start + std::chrono::microseconds(pacing_sleep_us_);
++    if (pacing_sleep_us_ > 1500)
++      std::this_thread::sleep_for(std::chrono::microseconds(pacing_sleep_us_ - 1200));
++    while (clock::now() < until) {}
++    // What it really slept: the timer can end past the deadline.
++    pacing_last_sleep_us_ = PacingMicros(clock::now()) - PacingMicros(start);
++  }
+ 
+   // Failed command buffers. The GPU recovers from a hang or fault, but after repeated ones macOS
+   // revokes the process's GPU access and ignores its work until it restarts: that is logged once,
+@@ -301,6 +353,8 @@
+       frame_latency_fence_.wait(frame_count - max_latency_);
+       auto t1 = clock::now();
+       statistics.at(frame_count).present_latency_interval += (t1 - t0);
++      if (pacing_enabled_)
++        PaceNextFrame(t0, PacingMicros(t1) - PacingMicros(t0), frame_count - max_latency_);
+     }
+     statistics.at(frame_count).latency = max_latency_;
+   }
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -70,6 +70,10 @@
+     max_latency_limit_ = 2;
+   }
+   max_latency_ = std::min(max_latency_, max_latency_limit_);
++  // DXMT_PRESENT_PACING=0/1 stands in for the option, to compare both with one dxmt.conf.
++  auto pacing_override = env::getEnvVar("DXMT_PRESENT_PACING");
++  pacing_enabled_ = pacing_override.empty() ? Config::getInstance().getOption<bool>("dxgi.presentPacing", false)
++                                            : pacing_override == "1";
+   for (unsigned i = 0; i < kCommandChunkCount; i++) {
+     auto &chunk = chunks[i];
+     chunk.queue = this;
+@@ -234,6 +238,10 @@
+       }
+     }
+ 
++    if (chunk.signal_frame_latency_fence_ != ~0ull && pacing_enabled_)
++      pacing_signal_us_[chunk.signal_frame_latency_fence_ % kPacingFenceRing].store(
++          PacingMicros(clock::now()), std::memory_order_release
++      );
+     if (chunk.signal_frame_latency_fence_ != ~0ull)
+       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+ 

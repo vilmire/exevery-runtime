@@ -1,0 +1,245 @@
+kk: Keep a shader's Metal source compressed.
+
+A shader keeps its Metal source for as long as it lives: every pipeline made
+from the shader compiles it again, and the pipeline cache stores it. The text
+runs to megabytes for a large shader, and an application with thousands of them
+held gigabytes of it.
+
+The text is now compressed (LZFSE, the system's libcompression) once it has
+been made or read from the cache, and unpacked for the moment a pipeline is
+compiled or the shader is serialised. The cache format does not change.
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -19,6 +19,7 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/ns_process_info.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
++#include <compression.h>
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+ #include "nir_builder.h"
+@@ -1364,11 +1365,62 @@
+    return NULL;
+ }
+ 
++/* Replaces the text with a compressed copy. The text stays as it is if it
++ * does not compress. */
+ static void
++kk_msl_pack(struct msl_compile_data *data)
++{
++   if (data->code == NULL || data->packed != NULL)
++      return;
++   size_t length = strlen(data->code) + 1;
++   if (length < 4096 || length > UINT32_MAX)
++      return;
++   void *packed = malloc(length);
++   if (packed == NULL)
++      return;
++   size_t size = compression_encode_buffer(packed, length,
++                                           (const uint8_t *)data->code, length,
++                                           NULL, COMPRESSION_LZFSE);
++   if (size == 0 || size >= length - length / 8) {
++      free(packed);
++      return;
++   }
++   void *fitted = realloc(packed, size);
++   data->packed = fitted ? fitted : packed;
++   data->packed_size = size;
++   data->code_length = length;
++   ralloc_free(data->code);
++   data->code = NULL;
++}
++
++/* The text, for reading. *unpacked is NULL or a buffer the caller frees once
++ * it is done with the text. NULL if the text cannot be had. */
++static const char *
++kk_msl_code(const struct msl_compile_data *data, char **unpacked)
++{
++   *unpacked = NULL;
++   if (data->packed == NULL)
++      return data->code;
++   char *code = malloc(data->code_length);
++   if (code == NULL)
++      return NULL;
++   size_t length = compression_decode_buffer((uint8_t *)code, data->code_length,
++                                             data->packed, data->packed_size,
++                                             NULL, COMPRESSION_LZFSE);
++   if (length != data->code_length) {
++      free(code);
++      return NULL;
++   }
++   *unpacked = code;
++   return code;
++}
++
++static void
+ kk_msl_free(struct msl_compile_data *data)
+ {
+    ralloc_free((void *)data->entrypoint_name);
+    ralloc_free((void *)data->code);
++   free(data->packed);
+ }
+ 
+ static void
+@@ -1410,14 +1462,12 @@
+       /* Serialization data. */
+       u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
+          struct msl_compile_data *data = &shader->msl_data[i];
+-         ralloc_free((void *)data->entrypoint_name);
+-         ralloc_free((void *)data->code);
++         kk_msl_free(data);
+       }
+    }
+ 
+    struct msl_compile_data *data = &shader->msl_data[shader->info.stage];
+-   ralloc_free((void *)data->entrypoint_name);
+-   ralloc_free((void *)data->code);
++   kk_msl_free(data);
+ 
+    kk_msl_free(&shader->gs_main);
+    kk_msl_free(&shader->gs_count);
+@@ -1828,6 +1878,7 @@
+       mesa_logi("%s\n", data->code);
+ 
+    ralloc_free(nir);
++   kk_msl_pack(data);
+ }
+ 
+ static bool
+@@ -2133,9 +2184,14 @@
+ {
+    struct kk_physical_device *pdev = kk_device_physical(device);
+ 
+-   mtl_library *library = mtl_new_library(
+-      device->mtl_compiler_handle, data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, false);
++   char *unpacked;
++   const char *code = kk_msl_code(data, &unpacked);
++   mtl_library *library =
++      code ? mtl_new_library(device->mtl_compiler_handle, code,
++                             pdev->info.msl_version, MTL_MATH_MODE_FAST,
++                             MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, false)
++           : NULL;
++   free(unpacked);
+    if (library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -2255,7 +2311,12 @@
+ static void
+ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
+ {
+-   dst->code = ralloc_strdup(NULL, src->code);
++   dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
++   dst->packed = NULL;
++   dst->packed_size = src->packed_size;
++   dst->code_length = src->code_length;
++   if (src->packed && (dst->packed = malloc(src->packed_size)))
++      memcpy(dst->packed, src->packed, src->packed_size);
+    dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
+ }
+ 
+@@ -2395,9 +2456,14 @@
+       raster_stages ? util_last_bit(raster_stages) - 1u : MESA_SHADER_VERTEX;
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+    /* The vertex function's position is [[invariant]] */
+-   mtl_library *vertex_library = mtl_new_library(
+-      device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, true);
++   char *unpacked;
++   const char *code = kk_msl_code(vs_data, &unpacked);
++   mtl_library *vertex_library =
++      code ? mtl_new_library(device->mtl_compiler_handle, code,
++                             pdev->info.msl_version, MTL_MATH_MODE_FAST,
++                             MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, true)
++           : NULL;
++   free(unpacked);
+    if (vertex_library == NULL)
+       return NULL;
+ 
+@@ -2405,9 +2471,13 @@
+       mtl_new_library_function_descriptor(vertex_library,
+                                           vs_data->entrypoint_name);
+ 
+-   mtl_library *fragment_library = mtl_new_library(
+-      device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, false);
++   code = kk_msl_code(fs_data, &unpacked);
++   mtl_library *fragment_library =
++      code ? mtl_new_library(device->mtl_compiler_handle, code,
++                             pdev->info.msl_version, MTL_MATH_MODE_FAST,
++                             MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, false)
++           : NULL;
++   free(unpacked);
+    if (fragment_library == NULL)
+       goto destroy_vertex;
+    mtl_function_descriptor *fragment_function =
+@@ -3252,12 +3322,19 @@
+ static void
+ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
+ {
++   char *unpacked;
++   const char *code = kk_msl_code(data, &unpacked);
++   if (code == NULL) {
++      blob->out_of_memory = true;
++      return;
++   }
+    uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
+-   uint32_t code_length = strlen(data->code) + 1;
++   uint32_t code_length = strlen(code) + 1;
+    blob_write_uint32(blob, entrypoint_length);
+    blob_write_uint32(blob, code_length);
+    blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
+-   blob_write_bytes(blob, data->code, code_length);
++   blob_write_bytes(blob, code, code_length);
++   free(unpacked);
+ }
+ 
+ static bool
+@@ -3306,6 +3383,11 @@
+    if (blob->overrun)
+       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+ 
++   /* The text must end where the cache says it does. */
++   if (code_length == 0 || data->code[code_length - 1] != 0)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   kk_msl_pack(data);
++
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -153,9 +153,18 @@
+    };
+ };
+ 
++/* A shader's Metal source. It is needed again for every pipeline made from
++ * the shader and for the pipeline cache, so it lives as long as the shader
++ * does. It is text of up to several megabytes, and an application with a few
++ * thousand shaders holds gigabytes of it, so
++ * it is kept compressed (packed, packed_size; code is NULL then) and unpacked
++ * for the moment it is read: see kk_msl_code. */
+ struct msl_compile_data {
+    char *code;
+    char *entrypoint_name;
++   void *packed;
++   uint32_t packed_size;
++   uint32_t code_length; /* with the terminator */
+ };
+ 
+ struct kk_shader {
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -166,7 +166,7 @@
+     inc_include,
+     inc_src,
+   ],
+-  dependencies : [kk_deps],
++  dependencies : [kk_deps, cc.find_library('compression')],
+   gnu_symbol_visibility : 'hidden',
+ )
+ 

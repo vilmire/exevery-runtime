@@ -1,0 +1,210 @@
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -1426,7 +1426,151 @@ static NTSTATUS create_logical_proc_info(void)
+ }
+ 
+ #elif defined(__APPLE__)
++
++/* The kinds of cores of the Mac, which differ in speed and caches. macOS calls them performance levels, level 0
++ * the fastest, and names each processor's kind in the device tree by the first letter of the level's name. */
++#define MAX_PERF_LEVELS 4
++
++static struct
++{
++    unsigned int count;                     /* 0 if the Mac does not say which processor is of which level */
++    BYTE         level[MAXIMUM_PROCESSORS]; /* of each logical processor */
++    struct
++    {
++        char   type;                        /* first letter of the name */
++        UINT64 l1i, l1d, l2, cpus_per_l2;
++    } info[MAX_PERF_LEVELS];
++} host_cores;
++
++static BOOL get_level_value( unsigned int level, const char *name, UINT64 *value )
++{
++    char buffer[48];
++    size_t size = sizeof(*value);
++
++    *value = 0;
++    snprintf( buffer, sizeof(buffer), "hw.perflevel%u.%s", level, name );
++    return !sysctlbyname( buffer, value, &size, NULL, 0 ) && *value;
++}
++
++static BOOL get_entry_number( io_registry_entry_t entry, CFStringRef key, UINT *ret )
++{
++    CFTypeRef value = IORegistryEntryCreateCFProperty( entry, key, kCFAllocatorDefault, 0 );
++    SInt32 number = 0;
++    BOOL ok = value && CFGetTypeID( value ) == CFNumberGetTypeID() &&
++              CFNumberGetValue( value, kCFNumberSInt32Type, &number ) && number >= 0;
++
++    if (value) CFRelease( value );
++    *ret = number;
++    return ok;
++}
++
++static void init_host_cores(void)
++{
++    UINT64 levels = 0;
++    size_t size = sizeof(levels);
++    unsigned int i, found = 0;
++    io_registry_entry_t cpus, cpu;
++    io_iterator_t iter;
++
++    if (sysctlbyname( "hw.nperflevels", &levels, &size, NULL, 0 )) return;
++    levels &= 0xffffffff;
++    if (!levels || levels > MAX_PERF_LEVELS) return;
++    for (i = 0; i < levels; i++)
++    {
++        char name[48], value[32] = "";
++
++        size = sizeof(value) - 1;
++        snprintf( name, sizeof(name), "hw.perflevel%u.name", i );
++        if (sysctlbyname( name, value, &size, NULL, 0 )) return;
++        host_cores.info[i].type = value[0];
++        if (!get_level_value( i, "l1icachesize", &host_cores.info[i].l1i ) ||
++            !get_level_value( i, "l1dcachesize", &host_cores.info[i].l1d ) ||
++            !get_level_value( i, "l2cachesize", &host_cores.info[i].l2 ) ||
++            !get_level_value( i, "cpusperl2", &host_cores.info[i].cpus_per_l2 )) return;
++    }
++
++    memset( host_cores.level, 0xff, sizeof(host_cores.level) );
++    if (!(cpus = IORegistryEntryFromPath( 0, "IODeviceTree:/cpus" ))) return;
++    if (!IORegistryEntryGetChildIterator( cpus, "IODeviceTree", &iter ))
++    {
++        while ((cpu = IOIteratorNext( iter )))
++        {
++            CFTypeRef type = IORegistryEntryCreateCFProperty( cpu, CFSTR("cluster-type"), kCFAllocatorDefault, 0 );
++            UINT id;
++
++            if (type && CFGetTypeID( type ) == CFDataGetTypeID() && CFDataGetLength( type ) &&
++                get_entry_number( cpu, CFSTR("logical-cpu-id"), &id ) && id < MAXIMUM_PROCESSORS)
++            {
++                for (i = 0; i < levels; i++)
++                {
++                    if (host_cores.info[i].type != *CFDataGetBytePtr( type )) continue;
++                    host_cores.level[id] = i;
++                    break;
++                }
++            }
++            if (type) CFRelease( type );
++            IOObjectRelease( cpu );
++        }
++        IOObjectRelease( iter );
++    }
++    IOObjectRelease( cpus );
++
++    while (found < MAXIMUM_PROCESSORS && host_cores.level[found] != 0xff) found++;
++    if (found < cpu_count) return;
++    host_cores.count = levels;
++}
++
++static void get_host_cores(void)
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once( &once, init_host_cores );
++}
++
++/* Every processor is a core of its own here. Cores of one level share a level 2 cache in groups. */
++static NTSTATUS create_host_core_info(void)
++{
++    ULONG_PTR all_cpus_mask = 0, group = 0;
++    unsigned int i, j, level, group_end = 0;
++
++    for (i = 0; i < cpu_count; i++)
++    {
++        CACHE_DESCRIPTOR cache = { .Level = 1, .Associativity = 8, .LineSize = 0x40 };
++        ULONG_PTR mask = (ULONG_PTR)1 << i;
++        UINT64 line = 0;
++        size_t size = sizeof(line);
++
++        level = host_cores.level[i];
++        if (!sysctlbyname( "hw.cachelinesize", &line, &size, NULL, 0 ) && line) cache.LineSize = line;
++
++        if (i == group_end)
++        {
++            for (j = i; j < cpu_count && j - i < host_cores.info[level].cpus_per_l2; j++)
++                if (host_cores.level[j] != level) break;
++            group_end = j;
++            for (group = 0, j = i; j < group_end; j++) group |= (ULONG_PTR)1 << j;
++        }
++
++        all_cpus_mask |= mask;
++        if (!logical_proc_info_add_by_id( RelationProcessorPackage, 0, mask ) ||
++            !logical_proc_info_add_by_id( RelationProcessorCore, i, mask )) return STATUS_NO_MEMORY;
++
++        cache.Type = CacheInstruction;
++        cache.Size = host_cores.info[level].l1i;
++        if (!logical_proc_info_add_cache( mask, &cache )) return STATUS_NO_MEMORY;
++        cache.Type = CacheData;
++        cache.Size = host_cores.info[level].l1d;
++        if (!logical_proc_info_add_cache( mask, &cache )) return STATUS_NO_MEMORY;
++        cache.Level = 2;
++        cache.Type = CacheUnified;
++        cache.Size = host_cores.info[level].l2;
++        if (!logical_proc_info_add_cache( group, &cache )) return STATUS_NO_MEMORY;
++    }
+ 
++    if (!logical_proc_info_add_numa_node( all_cpus_mask, 0 )) return STATUS_NO_MEMORY;
++    logical_proc_info_add_group( cpu_count, all_cpus_mask );
++    return STATUS_SUCCESS;
++}
++
+ /* for 'data', max_len is the array count. for 'dataex', max_len is in bytes */
+ static NTSTATUS create_logical_proc_info(void)
+ {
+@@ -1438,6 +1582,9 @@ static NTSTATUS create_logical_proc_info(void)
+     size_t size;
+     unsigned int p, i, j, k;
+ 
++    get_host_cores();
++    if (host_cores.count) return create_host_core_info();
++
+     lcpu_no = cpu_count;
+ 
+     size = sizeof(pkgs_no);
+@@ -2928,7 +3075,35 @@ static ULONG get_acpi_table_size( unsigned int index )
+     if (!index) return sizeof(struct acpi_fadt);
+     return offsetof( struct acpi_madt, processors[min( cpu_count, 255 )] );
+ }
++
++#ifdef __APPLE__
++/* The emulator numbers the processors so that the ones sharing a cache have numbers that differ in the low bits
++ * only, as CPUID says they do; the table of the processors must give the same numbers. */
++static unsigned int get_apic_id( unsigned int cpu )
++{
++    unsigned int first = 0, next = 0, size, align;
+ 
++    get_host_cores();
++    if (!host_cores.count) return cpu;
++
++    for (;;)
++    {
++        for (size = 1; first + size < cpu_count && size < host_cores.info[host_cores.level[first]].cpus_per_l2; size++)
++            if (host_cores.level[first + size] != host_cores.level[first]) break;
++        for (align = 1; align < size; align *= 2) /* nothing */;
++        next = (next + align - 1) & ~(align - 1);
++        if (cpu < first + size) return next + (cpu - first);
++        next += size;
++        first += size;
++    }
++}
++#else
++static unsigned int get_apic_id( unsigned int cpu )
++{
++    return cpu;
++}
++#endif
++
+ static void create_acpi_table( unsigned int index, void *buffer )
+ {
+     struct acpi_header *header = buffer;
+@@ -2961,7 +3136,8 @@ static void create_acpi_table( unsigned int index, voi
+         for (i = 0; i < min( cpu_count, 255 ); i++)
+         {
+             madt->processors[i].length = sizeof(madt->processors[i]);
+-            madt->processors[i].processor_uid = madt->processors[i].apic_id = i;
++            madt->processors[i].processor_uid = i;
++            madt->processors[i].apic_id = get_apic_id( i );
+             madt->processors[i].flags = 1;  /* enabled */
+         }
+     }

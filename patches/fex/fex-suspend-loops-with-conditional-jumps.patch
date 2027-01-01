@@ -1,0 +1,214 @@
+A thread in a loop of conditional jumps can be suspended.
+
+Translated code looks for a suspend at the entry of a block and before a jump
+back that is not conditional. A loop that ends with a conditional jump back,
+which is most of them, was never left: SuspendThread followed by
+GetThreadContext waited until the loop ended by itself. Such a jump looks for
+one first now: a load and a branch that isn't taken. The rest is out of the
+way.
+
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -255,11 +255,8 @@
+   PendingTargetLabel = JumpTarget(Op->TargetBlock);
+ }
+ 
+-DEF_OP(CondJump) {
+-  auto Op = IROp->C<IR::IROp_CondJump>();
+-
+-  auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
+-
++template<typename T>
++void Arm64JITCore::EmitCondJump(const IR::IROp_CondJump* Op, T* TrueTargetLabel) {
+   if (Op->FromNZCV) {
+     b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
+   } else {
+@@ -287,6 +284,36 @@
+     } else {
+       LOGMAN_THROW_A_FMT(false, "CondJump expected simple condition");
+     }
++  }
++}
++
++template void Arm64JITCore::EmitCondJump<ARMEmitter::ForwardLabel>(const IR::IROp_CondJump* Op, ARMEmitter::ForwardLabel* TrueTargetLabel);
++
++DEF_OP(CondJump) {
++  auto Op = IROp->C<IR::IROp_CondJump>();
++
++  const auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
++  const auto GuestEntryOffset = IR->GetOp<IR::IROp_CodeBlock>(Op->TrueBlock)->GuestEntryOffset;
++#ifdef _WIN32
++  constexpr bool HasSuspendDoorbell = true;
++#else
++  constexpr bool HasSuspendDoorbell = false;
++#endif
++  const bool ChecksInterrupts = HasSuspendDoorbell || CTX->Config.NeedsPendingInterruptFaultCheck;
++
++  if (TrueTargetLabel->Backward.Location && GuestEntryOffset != IR::NoGuestEntry && ChecksInterrupts) {
++    auto& Check = PendingLoopChecks.emplace_back(PendingLoopCheck {.Op = Op, .Target = TrueTargetLabel, .GuestEntryOffset = GuestEntryOffset});
++    if (CTX->Config.NeedsPendingInterruptFaultCheck) {
++      b_OrRestart(&Check.Label);
++    } else {
++      // Keeps the way round the loop at one taken branch.
++      ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
++      cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &Check.Label);
++      EmitCondJump(Op, TrueTargetLabel);
++    }
++    (void)Bind(&Check.Exit);
++  } else {
++    EmitCondJump(Op, TrueTargetLabel);
+   }
+ 
+   PendingTargetLabel = JumpTarget(Op->FalseBlock);
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -812,6 +812,38 @@
+ #endif
+ }
+ 
++void Arm64JITCore::EmitLoopChecks() {
++  if (PendingLoopChecks.empty()) {
++    return;
++  }
++
++  // They are out of the way of the loop's exit.
++  if (PendingTargetLabel) {
++    if (PendingTargetLabel->Backward.Location) {
++      EmitSuspendInterruptCheck();
++    }
++    b_OrRestart(PendingTargetLabel);
++    PendingTargetLabel = nullptr;
++  }
++
++  for (auto& Check : PendingLoopChecks) {
++    ARMEmitter::ForwardLabel Taken {};
++    BindOrRestart(&Check.Label);
++    EmitCondJump(Check.Op, &Taken);
++    b_OrRestart(&Check.Exit);
++    BindOrRestart(&Taken);
++    // The guest state is the one at the start of the target here.
++    RecordCarryForm(true);
++    if (X87StackMapCount) {
++      RecordUnknownX87StackMap();
++    }
++    DebugData->GuestOpcodes.push_back({Check.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    EmitSuspendInterruptCheck();
++    b_OrRestart(Check.Target);
++  }
++  PendingLoopChecks.clear();
++}
++
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+@@ -898,6 +930,7 @@
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  PendingLoopChecks.clear();
+   X87PCWideBinops.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+@@ -1142,6 +1175,8 @@
+       }
+       X87PCCopyStart = nullptr;
+     }
++
++    EmitLoopChecks();
+ 
+     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -168,6 +168,8 @@
+   uint64_t X87StackMapOffset {};
+   X87StackMapState X87StackMapLast {};
+   bool X87StackMapLastUnknown {};
++  // From here on the context holds the x87 state.
++  void RecordUnknownX87StackMap();
+   bool X87StackMapReduced {};
+ 
+   FEXCore::Context::ContextImpl* CTX {};
+@@ -188,6 +190,22 @@
+   }
+ 
+   fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
++
++  // Conditional jumps back to the start of a guest instruction, which look for a
++  // suspend on their way: a loop has no other place that would. The rest of each,
++  // for when there is one, follows out of the way. It jumps as the jump does, or
++  // goes on behind it, at Exit.
++  struct PendingLoopCheck {
++    const IR::IROp_CondJump* Op;
++    ARMEmitter::BiDirectionalLabel* Target;
++    uint32_t GuestEntryOffset;
++    ARMEmitter::ForwardLabel Label {};
++    ARMEmitter::BackwardLabel Exit {};
++  };
++  fextl::vector<PendingLoopCheck> PendingLoopChecks;
++  void EmitLoopChecks();
++  template<typename T>
++  void EmitCondJump(const IR::IROp_CondJump* Op, T* TrueTargetLabel);
+ 
+   struct PendingJumpThunk {
+     uint64_t CallerAddress;
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -54,6 +54,20 @@
+   RecordCarryForm(IROp->C<IR::IROp_CarryForm>()->Inverted);
+ }
+ 
++void Arm64JITCore::RecordUnknownX87StackMap() {
++  if (X87StackMapLastUnknown) {
++    return;
++  }
++  const uint64_t HostOffset = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
++  std::array<uint8_t, 10> Entry;
++  size_t Size = FEXCore::Utils::vl64::Encode(Entry.data(), (HostOffset - X87StackMapOffset) / 4);
++  Entry[Size++] = X87StackMapUnknown;
++  X87StackMapData.insert(X87StackMapData.end(), Entry.begin(), Entry.begin() + Size);
++  X87StackMapOffset = HostOffset;
++  X87StackMapCount++;
++  X87StackMapLastUnknown = true;
++}
++
+ DEF_OP(X87StackMap) {
+   // metadata, see JITCodeTail
+   const auto Op = IROp->C<IR::IROp_X87StackMap>();
+@@ -68,12 +82,7 @@
+   };
+ 
+   if (Op->Unknown) {
+-    if (!X87StackMapLastUnknown) {
+-      size_t Size = FEXCore::Utils::vl64::Encode(Entry.data(), (HostOffset - X87StackMapOffset) / 4);
+-      Entry[Size++] = X87StackMapUnknown;
+-      Append(Size);
+-      X87StackMapLastUnknown = true;
+-    }
++    RecordUnknownX87StackMap();
+     return;
+   }
+ 
+--- a/FEXCore/Source/Interface/IR/IR.h
++++ b/FEXCore/Source/Interface/IR/IR.h
+@@ -665,6 +665,9 @@
+ };
+ 
+ class IRListView;
++// GuestEntryOffset of a code block in the middle of a guest instruction
++static constexpr uint32_t NoGuestEntry = ~0U;
++
+ class IREmitter;
+ 
+ template<typename Type>
+--- a/FEXCore/Source/Interface/IR/IREmitter.cpp
++++ b/FEXCore/Source/Interface/IR/IREmitter.cpp
+@@ -160,7 +160,7 @@
+ IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertAfter) {
+   auto OldCursor = GetWriteCursor();
+ 
+-  auto CodeNode = CreateCodeNode();
++  auto CodeNode = CreateCodeNode(false, NoGuestEntry);
+ 
+   if (insertAfter) {
+     LinkCodeBlocks(insertAfter, CodeNode);

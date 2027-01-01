@@ -1,0 +1,186 @@
+winebus.sys: Pause controller input while the Exevery menu is open.
+
+The menu reads the controllers itself. Meanwhile a program sees every control
+released, and the current state is read again when the menu closes.
+
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -96,6 +96,7 @@
+ #include "wine/debug.h"
+ 
+ #include "unix_private.h"
++#include "controller_mode.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ #ifdef __APPLE__
+@@ -173,7 +174,7 @@
+         uint32_t reportID, uint8_t *report, CFIndex report_length)
+ {
+     struct unix_device *iface = (struct unix_device *)context;
+-    bus_event_queue_input_report(&event_queue, iface, report, report_length);
++    if (!controller_mode(1)) bus_event_queue_input_report(&event_queue, iface, report, report_length);
+ }
+ 
+ static void iohid_device_destroy(struct unix_device *iface)
+@@ -563,6 +564,7 @@
+ {
+     TRACE("args %p\n", args);
+ 
++    controller_mode_init();
+     options = args;
+ 
+     if (!(hid_manager = IOHIDManagerCreate(kCFAllocatorDefault, 0L)))
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -57,6 +57,7 @@
+ #include "wine/unixlib.h"
+ 
+ #include "unix_private.h"
++#include "controller_mode.h"
+ #include "gamepad_layout.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+@@ -409,6 +410,7 @@
+     return STATUS_SUCCESS;
+ }
+ 
++static BOOL menu_active;
+ static const char *layout_path;
+ static struct pad_layout layout;
+ static struct pad_desktop *desktop;
+@@ -877,7 +879,8 @@
+     struct pad_state out;
+     int i;
+ 
+-    pad_layout_apply(&layout, &impl->pad, &out);
++    if (menu_active) memset(&out, 0, sizeof(out));
++    else pad_layout_apply(&layout, &impl->pad, &out);
+     for (i = 0; i < PAD_BUTTON_COUNT; i++) hid_device_set_button(iface, report_button[i], out.button[i]);
+     hid_device_set_hatswitch_x(iface, 0, out.button[PAD_RIGHT] - out.button[PAD_LEFT]);
+     hid_device_set_hatswitch_y(iface, 0, out.button[PAD_DOWN] - out.button[PAD_UP]);
+@@ -893,7 +896,7 @@
+     struct sdl_device *impl;
+ 
+     if (!desktop) return;
+-    if (pad_layout_uses_desktop(&layout))
++    if (!menu_active && pad_layout_uses_desktop(&layout))
+     {
+         LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
+         {
+@@ -996,6 +999,7 @@
+     struct unix_device *iface = &impl->unix_device;
+     struct hid_device_state *state = &iface->hid_device_state;
+ 
++    if (controller_mode(1)) return FALSE;
+     if (impl->sdl_controller) return TRUE; /* use controller events instead */
+ 
+     switch (event->type)
+@@ -1054,6 +1058,7 @@
+             if (event->caxis.axis < PAD_AXIS_COUNT) impl->pad.axis[event->caxis.axis] = event->caxis.value;
+         }
+         else if (event->cbutton.button < PAD_BUTTON_COUNT) impl->pad.button[event->cbutton.button] = !!event->cbutton.state;
++        if (menu_active) return FALSE;
+         set_report_from_layout(impl);
+         bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
+         update_desktop();
+@@ -1365,6 +1370,7 @@
+     pSDL_JoystickEventState(SDL_ENABLE);
+     pSDL_GameControllerEventState(SDL_ENABLE);
+ 
++    controller_mode_init();
+     if ((layout_path = getenv("EXEVERY_GAMEPAD_LAYOUT")) && !*layout_path) layout_path = NULL;
+     if (layout_path)
+     {
+@@ -1395,6 +1401,25 @@
+     dlclose(sdl_handle);
+     sdl_handle = NULL;
+     return STATUS_UNSUCCESSFUL;
++}
++
++static void sync_controller_mode(void)
++{
++    struct sdl_device *impl;
++    BOOL active = layout_path && controller_mode(0);
++    if (active == menu_active) return;
++    pthread_mutex_lock(&sdl_cs);
++    menu_active = active;
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
++    {
++        struct hid_device_state *state = &impl->unix_device.hid_device_state;
++        if (!impl->started || !impl->sdl_controller) continue;
++        if (!active) read_controller_state(impl);
++        set_report_from_layout(impl);
++        bus_event_queue_input_report(&event_queue, &impl->unix_device, state->report_buf, state->report_len);
++    }
++    update_desktop();
++    pthread_mutex_unlock(&sdl_cs);
+ }
+ 
+ NTSTATUS sdl_bus_wait(void *args)
+@@ -1407,9 +1432,14 @@
+ 
+     do
+     {
++        sync_controller_mode();
+         check_layout_file();
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+-        if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
++        if (pSDL_WaitEventTimeout(&event, 10) != 0)
++        {
++            sync_controller_mode();
++            process_device_event(&event);
++        }
+         /* also while a stick that is never still keeps the events coming */
+         check_all_devices_effects_state();
+     } while (event.type != quit_event);
+--- /dev/null
++++ b/dlls/winebus.sys/controller_mode.h
+@@ -0,0 +1,48 @@
++/* Controller Mode lease shared by Exevery sessions for this macOS user.
++ * Bit 0 gates opaque reports only after the opening chord has been released.
++ * No file operations or timers in the normal input path. */
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++static uint64_t *controller_lease;
++
++static void controller_mode_init(void)
++{
++    char path[1024];
++    struct stat st;
++    void *ptr;
++    int fd;
++    size_t len;
++    if (controller_lease || !getenv("EXEVERY_GAMEPAD_LAYOUT")) return;
++    len = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
++    if (!len || len > sizeof(path) - sizeof("/app.exevery.controller-v1")) return;
++    strcat(path, "/app.exevery.controller-v1");
++    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
++    if (fd < 0) return;
++    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1 &&
++        !(st.st_mode & 077) && (st.st_size == 16 || (!st.st_size && !ftruncate(fd, 16))))
++    {
++        ptr = mmap(NULL, 16, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (ptr != MAP_FAILED) controller_lease = ptr;
++    }
++    close(fd);
++}
++
++static inline int controller_mode(int opaque)
++{
++    uint64_t deadline;
++    if (!controller_lease) return 0;
++    deadline = __atomic_load_n(controller_lease, __ATOMIC_ACQUIRE);
++    if (!deadline || (opaque && !(deadline & 1))) return 0;
++    if ((deadline >> 1) - clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) > 1500000000ULL) return 0;
++    /* Echo each new lease once. No writes when the menu is closed. */
++    if (__atomic_load_n(controller_lease + 1, __ATOMIC_RELAXED) != deadline)
++        __atomic_store_n(controller_lease + 1, deadline, __ATOMIC_RELEASE);
++    return 1;
++}

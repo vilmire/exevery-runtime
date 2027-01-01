@@ -1,0 +1,120 @@
+Decide 4 KB placement by D3D12's tile estimate.
+
+A texture may ask for the 4 KB placement alignment when its most detailed mip
+fits in 16 standard 4 KB tiles. Metal pads that mip more, and checking Metal's
+size refused textures that Windows accepts. Invalid descriptions and heap
+properties are logged.
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index a01ce1d..5dd588e 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -1175,8 +1175,12 @@ public:
+   CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap) {
+     HRESULT hr = S_OK;
+     hr = ValidateHeapProperties(&pDesc->Properties, pDesc->Flags, advertise_numa_);
+-    if (FAILED(hr))
++    if (FAILED(hr)) {
++      ERR("CreateHeap: invalid heap properties: type ", pDesc->Properties.Type, " cpu page ",
++          pDesc->Properties.CPUPageProperty, " pool ", pDesc->Properties.MemoryPoolPreference, " flags ",
++          (uint32_t)pDesc->Flags);
+       return hr;
++    }
+     return dxmt::CreateHeap(this, pDesc, riid, ppHeap);
+   };
+ 
+@@ -1749,8 +1753,23 @@ public:
+         resource_info.SizeInBytes = size_and_align.size;
+       } else {
+         WMTTextureInfo texture_info;
++        /* A texture that cannot have the small (4 KB) placement alignment it
++           asks for gets the default one, as on Windows: the caller sees an
++           alignment other than the one it asked for and knows to place the
++           texture with it. A program may otherwise size a heap from the
++           UINT64_MAX of an invalid answer and fail. */
++        D3D12_RESOURCE_DESC default_aligned;
++        if (desc->Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
++            FAILED(PopulateWMTTextureInfo(GetMTLDevice(), texture_info, *desc))) {
++          default_aligned = *desc;
++          default_aligned.Alignment = 0;
++          desc = &default_aligned;
++        }
+         if (FAILED(PopulateWMTTextureInfo(GetMTLDevice(), texture_info, *desc))) {
+-          DEBUG("GetResourceAllocationInfo: invalid texture descriptor\n");
++          ERR("GetResourceAllocationInfo: invalid texture descriptor: dimension ", desc->Dimension, " ", desc->Width,
++              "x", desc->Height, "x", desc->DepthOrArraySize, " mips ", desc->MipLevels, " format ", desc->Format,
++              " samples ", desc->SampleDesc.Count, " flags ", (uint32_t)desc->Flags, " layout ", desc->Layout,
++              " alignment ", desc->Alignment);
+           goto invalid;
+         }
+         auto size_and_align = GetMTLDevice().heapTextureSizeAndAlign(texture_info);
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 314e3ec..420e9dc 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -24,6 +24,46 @@
+ 
+ namespace dxmt {
+ 
++/* Whether the most-detailed mip of one slice fits in 16 standard 4 KB tiles
++   (D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT). Formats without a plain
++   element size fall back to Metal's size of that mip. */
++static bool
++SmallPlacementAllowed(
++    WMT::Device Device, const MTL_DXGI_FORMAT_DESC &Format, const WMTTextureInfo &Info, const D3D12_RESOURCE_DESC &Desc
++) {
++  uint32_t element_bytes = Format.BytesPerTexel; /* BlockSize for block-compressed formats */
++  bool block = Format.Flag & MTL_DXGI_FORMAT_BC;
++  if (Format.PlanarCount > 1 || !element_bytes || (element_bytes & (element_bytes - 1)) || element_bytes > 16) {
++    WMTTextureInfo info_one_slice = Info;
++    info_one_slice.mipmap_level_count = 1;
++    info_one_slice.array_length = 1;
++    return Device.heapTextureSizeAndAlign(info_one_slice).size <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++  }
++  uint64_t width = block ? (Info.width + 3) / 4 : Info.width;
++  uint64_t height = block ? (Info.height + 3) / 4 : Info.height;
++  uint64_t depth = Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? Info.depth : 1;
++  uint32_t tw, th, td = 1;
++  if (Desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
++    switch (element_bytes) {
++    case 1: tw = 16; th = 16; td = 16; break;
++    case 2: tw = 16; th = 8; td = 16; break;
++    case 4: tw = 8; th = 8; td = 16; break;
++    case 8: tw = 8; th = 8; td = 8; break;
++    default: tw = 8; th = 4; td = 8; break;
++    }
++  } else {
++    switch (element_bytes) {
++    case 1: tw = 64; th = 64; break;
++    case 2: tw = 64; th = 32; break;
++    case 4: tw = 32; th = 32; break;
++    case 8: tw = 32; th = 16; break;
++    default: tw = 16; th = 16; break;
++    }
++  }
++  uint64_t tiles = ((width + tw - 1) / tw) * ((height + th - 1) / th) * ((depth + td - 1) / td);
++  return tiles <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT / D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
++}
++
+ HRESULT
+ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc) {
+   MTL_DXGI_FORMAT_DESC Format;
+@@ -140,13 +180,12 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+       if (Desc.SampleDesc.Count > 1)
+         return E_INVALIDARG;
+ 
+-      WMTTextureInfo info_one_slice = InfoOut;
+-      info_one_slice.mipmap_level_count = 1;
+-      info_one_slice.array_length = 1;
+-      auto size_and_align = Device.heapTextureSizeAndAlign(info_one_slice);
+       // Applications can create smaller aligned resources when the estimated size of the most-detailed mip level is a
+-      // total of the larger alignment restriction or less.
+-      if (size_and_align.size > D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
++      // total of the larger alignment restriction or less. D3D12 estimates it in standard 4 KB tiles: at most 16 of
++      // them. Metal's own size pads more (a 544x136 BC1 texture is 96 KB in a Metal heap against 15 tiles), and
++      // refusing what Windows accepts makes a program's texture allocator fail. Metal's alignment for such a
++      // texture is far below 4 KB, so the placement itself is unaffected.
++      if (!SmallPlacementAllowed(Device, Format, InfoOut, Desc))
+         return E_INVALIDARG;
+     }
+   }

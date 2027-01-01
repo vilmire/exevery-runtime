@@ -1,0 +1,249 @@
+ntoskrnl, server: Give drivers the \Driver directory object.
+
+It has the layout of Windows' OBJECT_DIRECTORY, with 37 hash buckets of entries,
+because drivers that walk a directory read it directly.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 386b52b..dc6046f 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -398,8 +398,160 @@ POBJECT_TYPE WINAPI ObGetObjectType( void *object )
+     return header->type;
+ }
+ 
++/* Object directories. The layout is Windows' OBJECT_DIRECTORY: 37 hash
++ * buckets of entries chained newest first, each holding the object and the
++ * hash of its name. Drivers that walk a directory read it directly. */
++
++#define OBJECT_DIRECTORY_BUCKETS 37
++
++struct object_directory_entry
++{
++    struct object_directory_entry *ChainLink;
++    void                          *Object;
++    ULONG                          HashValue;
++};
++
++struct object_directory
++{
++    struct object_directory_entry *HashBuckets[OBJECT_DIRECTORY_BUCKETS];
++    ULONG_PTR                      Lock;
++    void                          *DeviceMap;
++    struct object_directory       *ShadowDirectory;
++    void                          *NamespaceEntry;
++    void                          *SessionObject;
++    ULONG                          Flags;
++    ULONG                          SessionId;
++};
++
++/* The \Driver directory while a kernel object refers to it; drivers_cs. */
++static struct object_directory *driver_directory;
++
++/* Windows' directory hash of one name component, as ObpLookupEntryDirectory. */
++static ULONG directory_hash( const WCHAR *name, ULONG len )
++{
++    ULONG hash = 0;
++
++    while (len--)
++    {
++        WCHAR c = *name++;
++        hash += (hash << 1) + (hash >> 1);
++        if (c < 'a') hash += c;
++        else if (c > 'z') hash += RtlUpcaseUnicodeChar( c );
++        else hash += c - ('a' - 'A');
++    }
++    return hash;
++}
++
++/* The name of a driver object inside \Driver, or NULL if it lives elsewhere
++ * (a file system driver is in \FileSystem). */
++static const WCHAR *driver_directory_name( const DRIVER_OBJECT *driver, ULONG *len )
++{
++    static const WCHAR prefixW[] = L"\\Driver\\";
++    const UNICODE_STRING *name = &driver->DriverName;
++    ULONG prefix = ARRAY_SIZE(prefixW) - 1, i;
++
++    if (name->Length / sizeof(WCHAR) <= prefix || wcsnicmp( name->Buffer, prefixW, prefix )) return NULL;
++    for (i = prefix; i < name->Length / sizeof(WCHAR); i++) if (name->Buffer[i] == '\\') return NULL;
++    *len = name->Length / sizeof(WCHAR) - prefix;
++    return name->Buffer + prefix;
++}
++
++static void directory_insert_driver( DRIVER_OBJECT *driver )
++{
++    struct object_directory_entry *entry;
++    const WCHAR *name;
++    ULONG len, hash;
++
++    if (!driver_directory || !(name = driver_directory_name( driver, &len ))) return;
++    if (!(entry = HeapAlloc( GetProcessHeap(), 0, sizeof(*entry) ))) return;
++    hash = directory_hash( name, len );
++    entry->Object = driver;
++    entry->HashValue = hash;
++    entry->ChainLink = driver_directory->HashBuckets[hash % OBJECT_DIRECTORY_BUCKETS];
++    driver_directory->HashBuckets[hash % OBJECT_DIRECTORY_BUCKETS] = entry;
++}
++
++static void directory_remove_driver( DRIVER_OBJECT *driver )
++{
++    struct object_directory_entry **link, *entry;
++    unsigned int i;
++
++    if (!driver_directory) return;
++    for (i = 0; i < OBJECT_DIRECTORY_BUCKETS; i++)
++    {
++        for (link = &driver_directory->HashBuckets[i]; (entry = *link); link = &entry->ChainLink)
++        {
++            if (entry->Object != driver) continue;
++            *link = entry->ChainLink;
++            HeapFree( GetProcessHeap(), 0, entry );
++            return;
++        }
++    }
++}
++
++static void free_directory_entries( struct object_directory *dir )
++{
++    struct object_directory_entry *entry, *next;
++    unsigned int i;
++
++    EnterCriticalSection( &drivers_cs );
++    for (i = 0; i < OBJECT_DIRECTORY_BUCKETS; i++)
++    {
++        for (entry = dir->HashBuckets[i]; entry; entry = next)
++        {
++            next = entry->ChainLink;
++            HeapFree( GetProcessHeap(), 0, entry );
++        }
++        dir->HashBuckets[i] = NULL;
++    }
++    if (driver_directory == dir) driver_directory = NULL;
++    LeaveCriticalSection( &drivers_cs );
++}
++
++static const WCHAR directory_type_name[] = {'D','i','r','e','c','t','o','r','y',0};
++static struct _OBJECT_TYPE directory_type;
++
++static void *create_directory_object( HANDLE handle )
++{
++    static const WCHAR driverW[] = L"\\Driver";
++    char buffer[sizeof(OBJECT_NAME_INFORMATION) + MAX_PATH * sizeof(WCHAR)];
++    OBJECT_NAME_INFORMATION *info = (OBJECT_NAME_INFORMATION *)buffer;
++    struct object_directory *dir;
++    struct wine_driver *driver;
++    ULONG size;
++
++    /* Only \Driver: its objects are this host's driver objects. Other
++     * directories hold objects the kernel has no body for. */
++    if (NtQueryObject( handle, ObjectNameInformation, buffer, sizeof(buffer), &size )) info->Name.Length = 0;
++    if (info->Name.Length != sizeof(driverW) - sizeof(WCHAR) ||
++        wcsnicmp( info->Name.Buffer, driverW, ARRAY_SIZE(driverW) - 1 ))
++    {
++        FIXME( "directory %s not supported\n", debugstr_us(&info->Name) );
++        return NULL;
++    }
++
++    EnterCriticalSection( &drivers_cs );
++    if ((dir = alloc_kernel_object( &directory_type, handle, sizeof(*dir), 0 )))
++    {
++        driver_directory = dir;
++        WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++            directory_insert_driver( &driver->driver_obj );
++    }
++    LeaveCriticalSection( &drivers_cs );
++    return dir;
++}
++
++static struct _OBJECT_TYPE directory_type =
++{
++    directory_type_name,
++    create_directory_object
++};
++
++static POBJECT_TYPE ObpDirectoryObjectType = &directory_type;
++
+ static const POBJECT_TYPE *known_types[] =
+ {
++    &ObpDirectoryObjectType,
+     &ExEventObjectType,
+     &ExSemaphoreObjectType,
+     &IoDeviceObjectType,
+@@ -1114,6 +1266,7 @@ static NTSTATUS dispatch_free( struct dispatch_context *context )
+ 
+     TRACE( "freeing %p object\n", obj );
+     if (header->type == IoFileObjectType) device = ((struct wine_file_object *)obj)->device;
++    if (header->type == &directory_type) free_directory_entries( obj );
+     free_kernel_object( obj );
+     if (device)
+     {
+@@ -1894,6 +2047,8 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+     EnterCriticalSection( &drivers_cs );
+     if (wine_rb_put( &wine_drivers, &driver->driver_obj.DriverName, &driver->entry ))
+         ERR( "failed to insert driver %s in tree\n", debugstr_us(name) );
++    else
++        directory_insert_driver( &driver->driver_obj );
+     LeaveCriticalSection( &drivers_cs );
+ 
+     status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->driver_extension.ServiceKeyName );
+@@ -1922,6 +2077,7 @@ void WINAPI IoDeleteDriver( DRIVER_OBJECT *driver_object )
+ 
+     EnterCriticalSection( &drivers_cs );
+     wine_rb_remove_key( &wine_drivers, &driver_object->DriverName );
++    directory_remove_driver( driver_object );
+     LeaveCriticalSection( &drivers_cs );
+ 
+     kldr_remove_driver( driver_object->DriverSection );
+diff --git a/server/directory.c b/server/directory.c
+index 4e36518..8806a08 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -84,8 +84,9 @@ struct type_descr directory_type =
+ 
+ struct directory
+ {
+-    struct object     obj;        /* object header */
+-    struct namespace *entries;    /* directory's name space */
++    struct object     obj;           /* object header */
++    struct namespace *entries;       /* directory's name space */
++    struct list       kernel_object; /* list of kernel object pointers */
+ };
+ 
+ struct directory_init_data
+@@ -95,6 +96,7 @@ struct directory_init_data
+ 
+ static void directory_dump( struct object *obj, int verbose );
+ static bool directory_init( struct object *obj, const void *init_data );
++static struct list *directory_get_kernel_obj_list( struct object *obj );
+ static struct object *directory_lookup_name( struct object *obj, struct unicode_str *name,
+                                              unsigned int attr, struct object *root );
+ static void directory_destroy( struct object *obj );
+@@ -106,6 +108,7 @@ static const struct object_ops directory_ops =
+     .dump        = directory_dump,
+     .init        = directory_init,
+     .lookup_name = directory_lookup_name,
++    .get_kernel_obj_list = directory_get_kernel_obj_list,
+     .destroy     = directory_destroy,
+ };
+ 
+@@ -169,6 +172,7 @@ static bool directory_init( struct object *obj, const void *init_data )
+     struct directory *dir = (struct directory *)obj;
+     const struct directory_init_data *data = init_data;
+ 
++    list_init( &dir->kernel_object );
+     return !!(dir->entries = create_namespace( data->hash_size ));
+ }
+ 
+@@ -227,6 +231,13 @@ int directory_link_name( struct object *obj, struct object_name *name, struct ob
+     return 1;
+ }
+ 
++static struct list *directory_get_kernel_obj_list( struct object *obj )
++{
++    struct directory *dir = (struct directory *)obj;
++    assert( obj->ops == &directory_ops );
++    return &dir->kernel_object;
++}
++
+ static void directory_destroy( struct object *obj )
+ {
+     struct directory *dir = (struct directory *)obj;

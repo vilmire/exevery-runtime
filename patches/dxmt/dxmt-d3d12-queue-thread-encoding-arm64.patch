@@ -1,0 +1,679 @@
+Encode command lists on the queue's thread.
+
+ExecuteCommandLists only queues, and the submission thread encodes. Buffers,
+textures and heaps hand their Metal memory and residency to a deferred release,
+which frees them once all work executed before the release has completed.
+
+Present of a swap chain without a waitable object holds the program to 3 queued
+frames. Indirect mesh grids of 2^20 threadgroups or more are split on the GPU
+into parts, each with a group offset of its own.
+
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index b22d5aa..fa1c11d 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -130,9 +130,13 @@ public:
+ 
+   ~MTLD3D12Buffer() {
+     if (buffer)
+-      device_->UnregisterResidencyAndVA(buffer->current());
++      device_->deferred_release.release([device = device_, buffer = std::move(buffer)]() {
++        device->UnregisterResidencyAndVA(buffer->current());
++      });
+     if (reserved && reserved->residency_table)
+-      device_->UnregisterResidencyAndVA(reserved->residency_table->current());
++      device_->deferred_release.release([device = device_, table = reserved->residency_table]() {
++        device->UnregisterResidencyAndVA(table->current());
++      });
+   }
+ 
+   HRESULT
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index 5f2f7d6..a0f364c 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -293,6 +293,11 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
+     cmd_flags |= kIndirectRenderCommandFlagIsTessellation;
+   if (pPSO->is_mesh)
+     cmd_flags |= kIndirectRenderCommandFlagIsMesh;
++  if (pPSO->is_mesh && pPSO->mesh_has_amplification)
++    cmd_flags |= kIndirectRenderCommandFlagIsAmplified;
++  // an indirect mesh dispatch takes kIndirectMeshParts commands
++  size_t CommandCount =
++      pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH ? MaxCount * kIndirectMeshParts : MaxCount;
+ 
+   data->cmd_buf = 0;
+   data->max_count = MaxCount;
+@@ -342,7 +347,9 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
+     info.max_kernel_threadgroup_memory_binding = 0;
+     info.max_object_threadgroup_memory_binding = 0;
+     info.gpu_resource_id = 0;
+-    auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, MaxCount, WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked);
++    auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(
++        info, CommandCount, WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked
++    );
+ 
+     data->cmd_buf = info.gpu_resource_id;
+ 
+@@ -355,7 +362,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
+     cmd.type = WMTRenderCommandExecuteCommandsInBuffer;
+     cmd.indirect_command_buffer = icb;
+     cmd.location = 0;
+-    cmd.length = MaxCount;
++    cmd.length = CommandCount;
+ 
+     icb_.push_back(std::move(icb));
+   }
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 490d1c6..e453cc5 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -65,6 +65,14 @@ struct IndirectComputeCommandData {
+ constexpr uint32_t kIndirectRenderCommandFlagIsGeometry = 1 << 0;
+ constexpr uint32_t kIndirectRenderCommandFlagIsTessellation = 1 << 1;
+ constexpr uint32_t kIndirectRenderCommandFlagIsMesh = 1 << 2;
++constexpr uint32_t kIndirectRenderCommandFlagIsAmplified = 1 << 3;
++
++// Metal runs fewer than 2^20 threadgroups in a grid, where D3D12 allows 2^22:
++// the resolver of an indirect mesh dispatch draws a larger grid in parts along
++// its longest dimension, each in its own command, with the part's first
++// threadgroup in a group offset (SM50_BINDING_INDEX_MESH_GROUP_OFFSET). A grid
++// within D3D12's limits never needs more than 5 parts.
++constexpr uint32_t kIndirectMeshParts = 5;
+ 
+ struct IndirectRenderCommandData {
+   uint64_t cmd_buf;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 986370a..a98cd1c 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -3772,11 +3772,10 @@ public:
+       cmd->threads_per_patch = pso_graphics_->tess_threads_per_patch;
+     }
+     if (mesh) {
+-      // Metal's limit on the threadgroups of a grid is not checked: unlike
+-      // DispatchMesh(), the grids are only on the GPU
+-      auto GroupOffset = allocator_->AllocateGPUHeap(sizeof(uint32_t) * 4, 16);
+-      memset(GroupOffset.ptr, 0, sizeof(uint32_t) * 4);
+-      cmd->mesh_group_offset = GroupOffset.address;
++      // the resolver splits each grid into up to kIndirectMeshParts parts and
++      // writes the group offsets (object, mesh) of each
++      cmd->mesh_group_offset =
++          allocator_->AllocateGPUHeap(sizeof(uint32_t) * 8 * kIndirectMeshParts * MaxCommandCount, 16).address;
+     }
+     if (status != DrawCallStatus::Ordinary || mesh) {
+       if (!device_->mesh_icb_supported)
+@@ -3799,7 +3798,10 @@ public:
+   ExecuteIndirectMeshUnroll(IndirectRenderCommandData *cmd, UINT MaxCommandCount) {
+     auto IBArgs = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
+     cmd->dyn_ib_args = IBArgs.address;
+-    auto DrawArgs = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount, 32);
++    // an indirect mesh dispatch has kIndirectMeshParts draws per command
++    bool mesh = pso_graphics_->is_mesh;
++    unsigned Parts = mesh ? kIndirectMeshParts : 1;
++    auto DrawArgs = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount * Parts, 32);
+     cmd->static_samplers = DrawArgs.address;
+     auto RootArgs = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
+     cmd->rootsig_qwords = RootArgs.address;
+@@ -3827,19 +3829,10 @@ public:
+       cmd_msargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
+     }
+ 
+-    if (pso_graphics_->is_mesh) {
+-      auto GroupOffset = allocator_->AllocateGPUHeap(sizeof(uint32_t) * 4, 16);
+-      memset(GroupOffset.ptr, 0, sizeof(uint32_t) * 4);
+-      auto &cmd_os = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-      cmd_os.type = WMTRenderCommandSetObjectBuffer;
+-      cmd_os.buffer = GroupOffset.buffer;
+-      cmd_os.offset = GroupOffset.offset;
+-      cmd_os.index = SM50_BINDING_INDEX_MESH_GROUP_OFFSET;
+-      auto &cmd_ms = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+-      cmd_ms.type = WMTRenderCommandSetMeshBuffer;
+-      cmd_ms.buffer = GroupOffset.buffer;
+-      cmd_ms.offset = GroupOffset.offset;
+-      cmd_ms.index = SM50_BINDING_INDEX_MESH_GROUP_OFFSET;
++    GPUHeapAllocation GroupOffsets{};
++    if (mesh) {
++      GroupOffsets = allocator_->AllocateGPUHeap(sizeof(uint32_t) * 8 * kIndirectMeshParts * MaxCommandCount, 16);
++      cmd->mesh_group_offset = GroupOffsets.address;
+     }
+ 
+     for (unsigned i = 0; i < MaxCommandCount; i++) {
+@@ -3876,10 +3869,25 @@ public:
+       cmd_msargbuf.offset = RAOffsetLocal;
+       cmd_msargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+ 
++      for (unsigned p = 0; p < Parts; p++) {
++      if (mesh) {
++        // the group offsets of the part (object, then mesh), written by the resolver
++        auto GroupOffsetLocal = GroupOffsets.offset + (i * kIndirectMeshParts + p) * sizeof(uint32_t) * 8;
++        auto &cmd_os = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++        cmd_os.type = WMTRenderCommandSetObjectBuffer;
++        cmd_os.buffer = GroupOffsets.buffer;
++        cmd_os.offset = GroupOffsetLocal;
++        cmd_os.index = SM50_BINDING_INDEX_MESH_GROUP_OFFSET;
++        auto &cmd_ms = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++        cmd_ms.type = WMTRenderCommandSetMeshBuffer;
++        cmd_ms.buffer = GroupOffsets.buffer;
++        cmd_ms.offset = GroupOffsetLocal + sizeof(uint32_t) * 4;
++        cmd_ms.index = SM50_BINDING_INDEX_MESH_GROUP_OFFSET;
++      }
+       auto &cmd_mesh = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
+       cmd_mesh.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
+       cmd_mesh.indirect_args_buffer = DrawArgs.buffer;
+-      cmd_mesh.indirect_args_offset = DrawArgs.offset + i * sizeof(D3D12_DISPATCH_ARGUMENTS);
++      cmd_mesh.indirect_args_offset = DrawArgs.offset + (i * Parts + p) * sizeof(D3D12_DISPATCH_ARGUMENTS);
+       if (pso_graphics_->is_geometry) {
+         auto [vertex_per_warp, _] = get_gs_vertex_count(topology_);
+         cmd_mesh.object_threadgroup_size = {vertex_per_warp, 1, 1};
+@@ -3897,6 +3905,7 @@ public:
+         cmd_mesh.object_threadgroup_size = {0, 0, 0};
+         cmd_mesh.mesh_threadgroup_size = {0, 0, 0};
+       }
++      }
+     }
+   }
+ 
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 680fdc3..1d36889 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -42,10 +42,6 @@ constexpr auto kCommandQueueSize = 32u;
+ /* Command lists the submission thread encodes into one command buffer, at
+    most */
+ constexpr auto kCommandListsPerBatch = 32u;
+-/* Command buffers ExecuteCommandLists() encodes itself and the GPU has not
+-   completed, at most; beyond them it leaves the encoding to the submission
+-   thread */
+-constexpr auto kEncodedCommandBufferLimit = 64u;
+ 
+ /* GPU samples per counter sample buffer allocated for the timestamp queries of one submission */
+ constexpr uint32_t kTimestampSamplesPerBuffer = 256u;
+@@ -59,18 +55,19 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+  *
+  * ExecuteCommandLists(), Signal(), Wait() and Present() never block: they
+  * queue an operation for the queue's submission thread, which encodes and
+- * commits it in order. ExecuteCommandLists() encodes its command buffer
+- * itself while few of those are outstanding, so the command buffer holds what
+- * the lists use from the moment they are executed, as applications that
+- * release resources right after executing them expect. A D3D12 queue may have any amount of work outstanding, and may
++ * commits it in order. Encoding there rather than in ExecuteCommandLists()
++ * lets the application record its next frame while the last one is encoded
++ * (with Metal's per-draw cost on the encoding side, 1.4x the draws per second
++ * of encoding in the call). Resources the lists use that the application
++ * releases right after executing them stay until the lists complete (see
++ * DeferredRelease). A D3D12 queue may have any amount of work outstanding, and may
+  * wait on a fence for a signal that is submitted later, from the CPU or from
+  * another queue; Metal can only wait on the GPU for a signal it was given.
+  * So a Wait() that no submitted signal can satisfy yet holds back the queue's
+  * thread (and the work behind it), never the application's (see
+  * FenceTimeline). Operations the thread encodes that follow each other go
+  * into one command buffer; it is committed when the thread runs out of work,
+- * before the thread blocks on a wait, after a signal or a present, and before
+- * a command buffer ExecuteCommandLists() encoded.
++ * before the thread blocks on a wait, and after a signal or a present.
+  * A separate thread waits for committed command buffers to complete, and then
+  * has the fences they signal take those signals.
+  */
+@@ -100,6 +97,8 @@ struct SubmissionBatch {
+   std::vector<WMT::Reference<WMT::Buffer>> visibility_buffers{};
+   std::vector<HANDLE> semaphores{};
+   std::vector<CommittedSignal> signals{};
++  // of the ExecuteCommandLists() whose lists it holds (DeferredRelease)
++  std::vector<uint64_t> tickets{};
+   unsigned list_count = 0;
+   /* Timestamp queries (MTLD3D12CommandQueueImpl::EncodeTimestampQuery): the
+      sample buffers in use, the samples waiting to be resolved and the command
+@@ -112,9 +111,9 @@ struct SubmissionBatch {
+ 
+ struct QueueOp {
+   enum class Type { Execute, Signal, Wait, Present, TileMapping } type;
+-  // Execute: the command buffer ExecuteCommandLists() encoded, or the lists
+-  SubmissionBatch encoded{};
++  // Execute
+   std::vector<ExecutedList> lists{};
++  uint64_t ticket = 0;
+   // Signal, Wait
+   std::shared_ptr<FenceTimeline> fence{};
+   uint64_t value = 0;
+@@ -147,16 +146,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   std::atomic<bool> stopping_ = false;
+   dxmt::thread submission_thread_;
+ 
+-  /* Command buffers ExecuteCommandLists() encoded that are not complete */
+-  std::atomic<unsigned> encoded_count_ = 0;
+-
+   /* Committed command buffers, oldest first */
+   struct InflightCommandBuffer {
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     std::vector<WMT::Reference<WMT::Buffer>> visibility_buffers;
+     std::vector<HANDLE> semaphores;
+     std::vector<CommittedSignal> signals;
+-    bool encoded_by_execute = false;
++    std::vector<uint64_t> tickets;
+     small_vector<WMT::Reference<WMT::CounterSampleBuffer>, 1> timestamp_buffers;
+   };
+   dxmt::mutex inflight_mutex_;
+@@ -325,8 +321,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       }
+       for (auto semaphore : done.semaphores)
+         ReleaseSemaphore(semaphore, 1, nullptr);
+-      if (done.encoded_by_execute)
+-        encoded_count_--;
++      device_->deferred_release.completed(done.tickets);
+     }
+   }
+ 
+@@ -348,6 +343,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       for (auto &op : ops) {
+         if (!abandoned)
+           abandoned = !Process(batch, op);
++        if (abandoned && op.type == QueueOp::Type::Execute)
++          device_->deferred_release.completed({op.ticket});
+       }
+       ops.clear();
+       Flush(batch);
+@@ -359,17 +356,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   Process(SubmissionBatch &batch, QueueOp &op) {
+     switch (op.type) {
+     case QueueOp::Type::Execute:
+-      if (op.encoded.cmdbuf) {
+-        Flush(batch);
+-        Flush(op.encoded, true);
+-        break;
+-      }
+       for (auto &list : op.lists) {
++        if (batch.list_count >= kCommandListsPerBatch)
++          Flush(batch);
+         Begin(batch);
+         EncodeCommandList(batch, list);
+-        if (++batch.list_count >= kCommandListsPerBatch)
+-          Flush(batch);
++        batch.list_count++;
+       }
++      // the ticket goes with the command buffer that holds the last list
++      Begin(batch);
++      batch.tickets.push_back(op.ticket);
+       break;
+     case QueueOp::Type::Signal: {
+       Begin(batch);
+@@ -435,7 +431,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   }
+ 
+   void
+-  Flush(SubmissionBatch &batch, bool EncodedByExecute = false) {
++  Flush(SubmissionBatch &batch) {
+     if (!batch.cmdbuf)
+       return;
+     ResolvePendingTimestamps(batch);
+@@ -448,7 +444,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       std::lock_guard<dxmt::mutex> lock(inflight_mutex_);
+       inflight_.push_back(
+           {std::move(batch.cmdbuf), std::move(batch.visibility_buffers), std::move(batch.semaphores),
+-           std::move(batch.signals), EncodedByExecute, std::move(batch.timestamp_buffers)}
++           std::move(batch.signals), std::move(batch.tickets), std::move(batch.timestamp_buffers)}
+       );
+     }
+     inflight_cond_.notify_all();
+@@ -487,7 +483,7 @@ public:
+ 
+     auto metal_device = device_->GetMTLDevice();
+     // more than can be outstanding, so commandBuffer() never blocks
+-    queue_ = metal_device.newCommandQueue(kCommandQueueSize + kEncodedCommandBufferLimit + 1);
++    queue_ = metal_device.newCommandQueue(kCommandQueueSize + 1);
+     if (!queue_)
+       return E_FAIL;
+     queue_.addResidencySet(device_->GetGlobalResidencySet());
+@@ -593,15 +589,7 @@ public:
+          starts recording, so take the first encoder it points to now. */
+       op.lists.push_back({pCommandList->entry->next, pCommandList->visibility_result_count});
+     }
+-    // Take a slot; a caller that finds none gives it back
+-    if (encoded_count_.fetch_add(1) < kEncodedCommandBufferLimit) {
+-      auto pool = WMT::MakeAutoreleasePool();
+-      op.encoded.cmdbuf = queue_.commandBuffer();
+-      for (auto &list : op.lists)
+-        EncodeCommandList(op.encoded, list);
+-    } else {
+-      encoded_count_--;
+-    }
++    op.ticket = device_->deferred_release.executed();
+     Submit(std::move(op));
+   };
+ 
+diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
+index b14288e..4a1d38a 100644
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -126,6 +126,19 @@ public:
+     uint32_t ib_index = ~-0u;
+ 
+     auto mesh_icb_supported = device_->mesh_icb_supported;
++    // the stage bindings of an emulated (geometry, tessellation, mesh) draw
++    auto emulated_bindings = [](const char *cmd) {
++      std::stringstream b;
++      b << cmd << ".set_object_buffer(vertex_buffer," << SM50_BINDING_INDEX_VERTEX_BUFFER << ");\n";
++      b << cmd << ".set_object_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
++      b << cmd << ".set_object_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
++      b << cmd << ".set_object_buffer(dyn_ib_args," << SM50_BINDING_INDEX_DRAW_ARGUMENTS << ");\n";
++      b << cmd << ".set_mesh_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
++      b << cmd << ".set_mesh_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
++      b << cmd << ".set_fragment_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
++      b << cmd << ".set_fragment_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
++      return b.str();
++    };
+ 
+     source << kSharedHeader;
+ 
+@@ -206,6 +219,7 @@ public:
+     if (~side_effect == 0)
+       return E_INVALIDARG;
+     bool is_compute = side_effect == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
++    bool is_mesh = side_effect == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+     CommandType = side_effect;
+     ByteStride = pDesc->ByteStride;
+     NumArgumentDescs = pDesc->NumArgumentDescs;
+@@ -229,13 +243,24 @@ public:
+         source << "bool is_mesh_emulated = true;\n";
+       else
+         source << "bool is_mesh_emulated = is_geometry || is_tessellation;\n";
+-      source << "render_command cmd(command_data.cmd_buf, i);\n";
+-      if (mesh_icb_supported) {
+-        source << "cmd.reset();\n";
++      if (is_mesh) {
++        // kIndirectMeshParts commands (or draw arguments) per indirect command
++        source << "constexpr uint P = " << kIndirectMeshParts << ";\n";
++        source << "render_command cmd(command_data.cmd_buf, i * P);\n";
++        if (mesh_icb_supported)
++          source << "for (uint p = 0; p < P; p++) render_command(command_data.cmd_buf, i * P + p).reset();\n";
++        else
++          source << "for (uint p = 0; p < P; p++) "
++                    "reinterpret_cast<device packed_uint3 *>(command_data.static_samplers)[i * P + p] = 0;\n";
+       } else {
+-        source
+-            << "auto device & mesh_args = reinterpret_cast<device packed_uint3 *>(command_data.static_samplers)[i];\n";
+-        source << "if (!is_mesh_emulated) { cmd.reset(); } else { mesh_args = 0; }\n";
++        source << "render_command cmd(command_data.cmd_buf, i);\n";
++        if (mesh_icb_supported) {
++          source << "cmd.reset();\n";
++        } else {
++          source
++              << "auto device & mesh_args = reinterpret_cast<device packed_uint3 *>(command_data.static_samplers)[i];\n";
++          source << "if (!is_mesh_emulated) { cmd.reset(); } else { mesh_args = 0; }\n";
++        }
+       }
+     }
+     source << "if (i >= count) return;\n";
+@@ -246,18 +271,12 @@ public:
+                 "reinterpret_cast<device dxmt_vertex_buffer *>(command_data.vertex_buffer + "
+                 "(i * command_data.vertex_argbuf_stride));\n";
+       source << "device dxmt_dynamic_ib_arguments * dyn_ib_args = &command_data.dyn_ib_args[i];\n";
+-      if (mesh_icb_supported)
++      // a mesh dispatch binds them in each of its commands (DISPATCH_MESH below)
++      if (mesh_icb_supported && !is_mesh)
+         source << "if (is_mesh_emulated) {\n";
+       else
+         source << "if (0) {\n";
+-      source << "cmd.set_object_buffer(vertex_buffer," << SM50_BINDING_INDEX_VERTEX_BUFFER << ");\n";
+-      source << "cmd.set_object_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
+-      source << "cmd.set_object_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
+-      source << "cmd.set_object_buffer(dyn_ib_args," << SM50_BINDING_INDEX_DRAW_ARGUMENTS << ");\n";
+-      source << "cmd.set_mesh_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
+-      source << "cmd.set_mesh_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
+-      source << "cmd.set_fragment_buffer(rootsig_qwords," << SM50_BINDING_INDEX_ROOT_ARGUMENTS << ");\n";
+-      source << "cmd.set_fragment_buffer(command_data.static_samplers," << SM50_BINDING_INDEX_STATIC_SAMPLERS << ");\n";
++      source << emulated_bindings("cmd");
+       source << "} \n";
+     }
+ 
+@@ -373,17 +392,39 @@ public:
+         break;
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH: {
+-        if (mesh_icb_supported)
+-          source << "cmd.set_object_buffer(command_data.mesh_group_offset," << SM50_BINDING_INDEX_MESH_GROUP_OFFSET
+-                 << ");\n"
+-                 << "cmd.set_mesh_buffer(command_data.mesh_group_offset," << SM50_BINDING_INDEX_MESH_GROUP_OFFSET
+-                 << ");\n";
+-        if (mesh_icb_supported)
+-          source << "cmd.draw_mesh_threadgroups(uint3(arg.dispatch_mesh),"
+-                    "                           uint3(command_data.object_threadgroup_size),"
+-                    "                           uint3(command_data.mesh_threadgroup_size));\n";
+-        else
+-          source << "mesh_args = arg.dispatch_mesh;\n";
++        // As DispatchMesh(): a grid beyond D3D12's limits draws nothing, and
++        // one of 2^20 threadgroups or more is drawn in parts along its longest
++        // dimension, each part's first threadgroup in its group offset (zero
++        // for the mesh stage of an amplified pipeline, whose grid comes from
++        // the object stage).
++        source << "{\n"
++                  "uint3 g = uint3(arg.dispatch_mesh);\n"
++                  "bool valid = all(g != 0) && all(g <= 65535) && ulong(g.x) * g.y * g.z <= (1ul << 22);\n"
++                  "uint split = g.y > g.x ? 1 : 0;\n"
++                  "if (g.z > g[split]) split = 2;\n"
++                  "uint part = valid ? min(g[split], 1048575u / (g.x * g.y * g.z / g[split])) : 0;\n"
++                  "bool amplified = command_data.flags & "
++               << kIndirectRenderCommandFlagIsAmplified
++               << ";\n"
++                  "for (uint p = 0; valid && p < P && p * part < g[split]; p++) {\n"
++                  "  uint3 count = g;\n"
++                  "  count[split] = min(part, g[split] - p * part);\n"
++                  "  uint4 offset = 0;\n"
++                  "  offset[split] = p * part;\n"
++                  "  device uint4 * group_offset = command_data.mesh_group_offset + (i * P + p) * 2;\n"
++                  "  group_offset[0] = offset;\n"
++                  "  group_offset[1] = amplified ? uint4(0) : offset;\n";
++        if (mesh_icb_supported) {
++          source << "  render_command part_cmd(command_data.cmd_buf, i * P + p);\n";
++          source << emulated_bindings("part_cmd");
++          source << "  part_cmd.set_object_buffer(group_offset, " << SM50_BINDING_INDEX_MESH_GROUP_OFFSET << ");\n"
++                 << "  part_cmd.set_mesh_buffer(group_offset + 1, " << SM50_BINDING_INDEX_MESH_GROUP_OFFSET << ");\n"
++                 << "  part_cmd.draw_mesh_threadgroups(count, uint3(command_data.object_threadgroup_size),"
++                    " uint3(command_data.mesh_threadgroup_size));\n";
++        } else {
++          source << "  reinterpret_cast<device packed_uint3 *>(command_data.static_samplers)[i * P + p] = count;\n";
++        }
++        source << "}\n}\n";
+         break;
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
+diff --git a/src/d3d12/d3d12_deferred_release.hpp b/src/d3d12/d3d12_deferred_release.hpp
+new file mode 100644
+index 0000000..b32840a
+--- /dev/null
++++ b/src/d3d12/d3d12_deferred_release.hpp
+@@ -0,0 +1,85 @@
++#pragma once
++
++#include "thread.hpp"
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <set>
++#include <utility>
++#include <vector>
++
++namespace dxmt {
++
++/*
++ * A queue encodes the lists ExecuteCommandLists() gives it on its own thread,
++ * after the call has returned, and an application may release a resource the
++ * lists use right after executing them (vkd3d-proton keeps such resources
++ * alive too; test_resource_retain_workaround). What a released resource holds
++ * (its Metal memory and residency) is therefore let go only once all work
++ * executed before the release has completed on the GPU: each
++ * ExecuteCommandLists() takes a ticket, which its queue returns when the
++ * command buffer holding the lists completes (or the work is dropped), and a
++ * release waits for every ticket taken before it.
++ */
++class DeferredRelease {
++public:
++  uint64_t
++  executed() {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    outstanding_.insert(next_);
++    return next_++;
++  }
++
++  void
++  completed(const std::vector<uint64_t> &tickets) {
++    if (tickets.empty())
++      return;
++    std::vector<std::function<void()>> ready;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      for (auto ticket : tickets)
++        outstanding_.erase(ticket);
++      // a release made before ticket N waits for the tickets below N
++      uint64_t oldest = outstanding_.empty() ? next_ : *outstanding_.begin();
++      while (!released_.empty() && released_.front().first <= oldest) {
++        ready.push_back(std::move(released_.front().second));
++        released_.pop_front();
++      }
++    }
++    for (auto &release : ready)
++      release();
++  }
++
++  /* Runs release now if no executed work is outstanding, or later */
++  void
++  release(std::function<void()> &&release) {
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (!outstanding_.empty()) {
++        released_.emplace_back(next_, std::move(release));
++        return;
++      }
++    }
++    release();
++  }
++
++  /* Runs every pending release (the device is going away) */
++  void
++  flush() {
++    std::deque<std::pair<uint64_t, std::function<void()>>> ready;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      ready.swap(released_);
++    }
++    for (auto &release : ready)
++      release.second();
++  }
++
++private:
++  dxmt::mutex mutex_;
++  uint64_t next_ = 1;
++  std::set<uint64_t> outstanding_;
++  std::deque<std::pair<uint64_t, std::function<void()>>> released_;
++};
++
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 06b6ed4..9f626f0 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -178,7 +178,9 @@ public:
+       depth_copy_helper_(adapter_->GetMTLDevice()),
+       min_feature_level_(min_feature_level) {}
+ 
+-  ~MTLD3D12DeviceImpl() {}
++  ~MTLD3D12DeviceImpl() {
++    deferred_release.flush();
++  }
+ 
+   HRESULT
+   Initialize() {
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 222222a..e5bcd44 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -27,6 +27,7 @@ namespace dxmt { class Sampler; }
+ #include "d3d12_stream_output.hpp"
+ #include "d3d12_predication.hpp"
+ #include "d3d12_depth_copy.hpp"
++#include "d3d12_deferred_release.hpp"
+ #include "dxgi1_2.h"
+ #include "dxgi_interfaces.h"
+ #include "airconv_public.h"
+@@ -337,6 +338,9 @@ public:
+ 
+   EventListener event_listener;
+ 
++  /* Releases of resource memory wait here for the work executed before them */
++  DeferredRelease deferred_release;
++
+   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+ 
+   bool mesh_icb_supported;
+diff --git a/src/d3d12/d3d12_heap.cpp b/src/d3d12/d3d12_heap.cpp
+index 6c4bf49..2260313 100644
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -31,7 +31,9 @@ public:
+ 
+   ~MTLD3D12HeapImpl() {
+     if (heap)
+-      device_->UnregisterResidency(heap);
++      device_->deferred_release.release([device = device_, heap = std::move(heap)]() {
++        device->UnregisterResidency(heap);
++      });
+     heap = {};
+   }
+ 
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 021bcfe..626d9d7 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -34,6 +34,9 @@ Ref: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxg
+ This value is 1 by default.
+ */
+ constexpr size_t kSwapchainLatency = 1;
++/* The frame latency of a swap chain without a waitable object: DXGI's default
++   (IDXGIDevice1::SetMaximumFrameLatency) */
++constexpr size_t kSwapchainLatencyNotWaitable = 3;
+ 
+ /**
+ TODO: some implementations can be shared with d3d11 swapchain
+@@ -182,7 +185,13 @@ public:
+ 
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
+ 
+-    frame_latency = kSwapchainLatency;
++    // A swap chain with a waitable object leaves the waiting to the
++    // application; Present() of one without waits for a frame to complete
++    // when kSwapchainLatencyNotWaitable are queued, as DXGI's does. The queue
++    // presents on its own thread, so nothing else would hold the application
++    // back.
++    frame_latency = (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) ? kSwapchainLatency
++                                                                                      : kSwapchainLatencyNotWaitable;
+     present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
+ 
+     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+@@ -725,6 +734,9 @@ public:
+         preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0
+     );
+ 
++    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
++      WaitForSingleObject(present_semaphore_, INFINITE);
++
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+     hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
+ 
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index e6bd809..314e3ec 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -281,8 +281,11 @@ public:
+   }
+ 
+   ~MTLD3D12Texture() {
+-    if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+-      device_->UnregisterResidency(texture->current()->texture());
++    if (texture)
++      device_->deferred_release.release([device = device_, texture = std::move(texture)]() {
++        if (texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
++          device->UnregisterResidency(texture->current()->texture());
++      });
+   }
+ 
+   HRESULT

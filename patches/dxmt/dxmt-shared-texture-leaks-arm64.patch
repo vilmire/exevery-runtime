@@ -1,0 +1,307 @@
+Free shared textures when their last reference goes.
+
+Every shared texture a process made or opened stayed in memory, for two
+reasons:
+
+- winemetal registered the texture's Mach port, which holds its IOSurface, with
+  the bootstrap server, which keeps a send right until the process exits, and
+  never released its own copy. A record attached to the Metal texture now owns
+  the port. What is registered is a stand-in under "<name>.p", which answers an
+  importer's request with the port by message and goes with the texture. A name
+  too long for the suffix is registered directly.
+- d3d11: ImportSharedTextureInternal took one reference too many, so an
+  imported texture was never freed.
+
+A request uses a reply port of its own, so a reply that arrives after the 2 s
+timeout cannot reach a later call on the same thread.
+
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -529,7 +529,9 @@
+   if (hSharedKeyedMutex & 0xc0000000)
+     keyed_mutex = KeyedMutex::import(pDevice->GetMTLDevice(), hSharedKeyedMutex);
+ 
+-  Com<DeviceTexture<tag>> device_texture = (ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice)));
++  /* The Com takes the one reference; an extra ref() here kept every imported
++     shared texture alive after its last Release. */
++  Com<DeviceTexture<tag>> device_texture = new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(keyed_mutex), pDevice);
+   return device_texture->QueryInterface(riid, ppTexture);
+ }
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -11,6 +11,7 @@
+ #include "objc/objc-runtime.h"
+ #include <bootstrap.h>
+ #include <mach/mach_port.h>
++#include <os/lock.h>
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
+@@ -2986,9 +2987,204 @@
+ 
+ - (MTLSharedTextureHandle *)initWithMachPort:(mach_port_t)port;
+ - (mach_port_t)createMachPort;
++
++@end
++
++/* ------------------------------------------------- shared texture ports
++ *
++ * A shared texture's Mach port holds a reference on its IOSurface. DXMT
++ * registered that port itself with the bootstrap server, which keeps the
++ * registration (and so the texture's memory) for the life of the process; it
++ * never released its own copy of the port either. A process that makes new
++ * shared textures all the time, as a browser's GPU process does, grew by the
++ * texture's size each time.
++ *
++ * Now the texture's port is owned by a record attached to the Metal texture.
++ * Registering it registers a stand-in port this process owns, under the name
++ * plus ".p"; an importer asks the stand-in for the texture's port by message.
++ * When the texture is freed, the record destroys the stand-in (which removes
++ * the registration) and releases the port. An importer's copy of the port is
++ * likewise released with the texture it made. Ports registered directly
++ * (shared fences, keyed mutexes) are looked up as before.
++ */
++
++/* Private API to register a mach port with the bootstrap server */
++extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
++
++#define DXMT_SHARE_REQUEST 0x44584d54 /* 'DXMT' */
++#define DXMT_SHARE_REPLY (DXMT_SHARE_REQUEST + 1)
+ 
++__attribute__((visibility("hidden")))
++@interface DXMTSharedPort : NSObject {
++@public
++  mach_port_t port;          /* the texture's port: a send right this record owns */
++  mach_port_t proxy;         /* the registered stand-in's receive right, or 0 */
++  dispatch_source_t source;  /* answers requests on the stand-in */
++}
+ @end
+ 
++static os_unfair_lock dxmt_shared_lock = OS_UNFAIR_LOCK_INIT;
++static CFMutableDictionaryRef dxmt_shared_ports; /* port -> DXMTSharedPort (not retained) */
++static char dxmt_shared_port_key;
++
++@implementation DXMTSharedPort
++- (void)dealloc {
++  os_unfair_lock_lock(&dxmt_shared_lock);
++  if (dxmt_shared_ports &&
++      CFDictionaryGetValue(dxmt_shared_ports, (const void *)(uintptr_t)port) == (const void *)self)
++    CFDictionaryRemoveValue(dxmt_shared_ports, (const void *)(uintptr_t)port);
++  os_unfair_lock_unlock(&dxmt_shared_lock);
++  if (source) {
++    /* The cancel handler destroys the stand-in and releases the port, after
++       the last request it answers. */
++    dispatch_source_cancel(source);
++    dispatch_release(source);
++  } else if (port) {
++    mach_port_deallocate(mach_task_self(), port);
++  }
++  [super dealloc];
++}
++@end
++
++/* The texture owns `port` from now on. */
++static void
++dxmt_shared_port_adopt(id<MTLTexture> texture, mach_port_t port) {
++  if (!texture || !MACH_PORT_VALID(port))
++    return;
++  DXMTSharedPort *rec = [[DXMTSharedPort alloc] init];
++  rec->port = port;
++  os_unfair_lock_lock(&dxmt_shared_lock);
++  if (!dxmt_shared_ports)
++    dxmt_shared_ports = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
++  CFDictionarySetValue(dxmt_shared_ports, (const void *)(uintptr_t)port, rec);
++  os_unfair_lock_unlock(&dxmt_shared_lock);
++  objc_setAssociatedObject(texture, &dxmt_shared_port_key, rec, OBJC_ASSOCIATION_RETAIN);
++  [rec release];
++}
++
++static void
++dxmt_shared_proxy_serve(mach_port_t proxy, mach_port_t port) {
++  struct {
++    mach_msg_header_t header;
++    mach_msg_trailer_t trailer;
++    char pad[64];
++  } request;
++  memset(&request, 0, sizeof(request));
++  if (mach_msg(&request.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(request), proxy, 0, MACH_PORT_NULL) !=
++      MACH_MSG_SUCCESS)
++    return;
++  if (request.header.msgh_id != DXMT_SHARE_REQUEST || !MACH_PORT_VALID(request.header.msgh_remote_port)) {
++    mach_msg_destroy(&request.header);
++    return;
++  }
++  struct {
++    mach_msg_header_t header;
++    mach_msg_body_t body;
++    mach_msg_port_descriptor_t port;
++  } reply;
++  memset(&reply, 0, sizeof(reply));
++  reply.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0, 0, MACH_MSGH_BITS_COMPLEX);
++  reply.header.msgh_size = sizeof(reply);
++  reply.header.msgh_remote_port = request.header.msgh_remote_port;
++  reply.header.msgh_id = DXMT_SHARE_REPLY;
++  reply.body.msgh_descriptor_count = 1;
++  reply.port.name = port;
++  reply.port.disposition = MACH_MSG_TYPE_COPY_SEND;
++  reply.port.type = MACH_MSG_PORT_DESCRIPTOR;
++  if (mach_msg(&reply.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(reply), 0, MACH_PORT_NULL, 1000,
++               MACH_PORT_NULL) != MACH_MSG_SUCCESS)
++    mach_port_deallocate(mach_task_self(), request.header.msgh_remote_port);
++}
++
++/* Registers a stand-in for `port` if a texture owns it; false otherwise. */
++static bool
++dxmt_shared_proxy_register(mach_port_t bp, const char *name, mach_port_t port, bool *registered) {
++  os_unfair_lock_lock(&dxmt_shared_lock);
++  DXMTSharedPort *rec = dxmt_shared_ports
++                            ? (DXMTSharedPort *)CFDictionaryGetValue(dxmt_shared_ports, (const void *)(uintptr_t)port)
++                            : nil;
++  [rec retain];
++  os_unfair_lock_unlock(&dxmt_shared_lock);
++  if (!rec)
++    return false;
++  char proxy_name[sizeof(name_t)];
++  if (snprintf(proxy_name, sizeof(proxy_name), "%s.p", name) >= (int)sizeof(proxy_name)) {
++    /* No room for the suffix: register the port itself, as before. */
++    [rec release];
++    return false;
++  }
++  *registered = false;
++  mach_port_t proxy = MACH_PORT_NULL;
++  if (!rec->proxy && mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &proxy) == KERN_SUCCESS) {
++    mach_port_insert_right(mach_task_self(), proxy, proxy, MACH_MSG_TYPE_MAKE_SEND);
++    if (bootstrap_register2(bp, proxy_name, proxy, 0) == KERN_SUCCESS) {
++      mach_port_deallocate(mach_task_self(), proxy); /* the bootstrap server keeps its own send right */
++      dispatch_source_t src = dispatch_source_create(
++          DISPATCH_SOURCE_TYPE_MACH_RECV, proxy, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0)
++      );
++      mach_port_t p = rec->port;
++      dispatch_source_set_event_handler(src, ^{
++        dxmt_shared_proxy_serve(proxy, p);
++      });
++      dispatch_source_set_cancel_handler(src, ^{
++        mach_port_mod_refs(mach_task_self(), proxy, MACH_PORT_RIGHT_RECEIVE, -1);
++        mach_port_deallocate(mach_task_self(), p);
++      });
++      rec->proxy = proxy;
++      rec->source = src;
++      dispatch_resume(src);
++      *registered = true;
++    } else {
++      mach_port_deallocate(mach_task_self(), proxy);
++      mach_port_mod_refs(mach_task_self(), proxy, MACH_PORT_RIGHT_RECEIVE, -1);
++    }
++  }
++  [rec release];
++  return true;
++}
++
++/* Asks a stand-in for the texture's port; MACH_PORT_NULL if there is none. */
++static mach_port_t
++dxmt_shared_proxy_fetch(mach_port_t bp, const char *name) {
++  char proxy_name[sizeof(name_t)];
++  if (snprintf(proxy_name, sizeof(proxy_name), "%s.p", name) >= (int)sizeof(proxy_name))
++    return MACH_PORT_NULL;
++  mach_port_t proxy = MACH_PORT_NULL;
++  if (bootstrap_look_up(bp, proxy_name, &proxy) != KERN_SUCCESS)
++    return MACH_PORT_NULL;
++  /* A reply port of its own, destroyed afterwards: a reply that comes after
++     the timeout dies with it rather than reaching a later call. */
++  mach_port_t reply_port = MACH_PORT_NULL;
++  if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &reply_port) != KERN_SUCCESS) {
++    mach_port_deallocate(mach_task_self(), proxy);
++    return MACH_PORT_NULL;
++  }
++  struct {
++    mach_msg_header_t header;
++    mach_msg_body_t body;
++    mach_msg_port_descriptor_t port;
++    mach_msg_trailer_t trailer;
++  } msg;
++  memset(&msg, 0, sizeof(msg));
++  msg.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
++  msg.header.msgh_size = sizeof(mach_msg_header_t);
++  msg.header.msgh_remote_port = proxy;
++  msg.header.msgh_local_port = reply_port;
++  msg.header.msgh_id = DXMT_SHARE_REQUEST;
++  kern_return_t kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT,
++                              sizeof(mach_msg_header_t), sizeof(msg), reply_port, 2000, MACH_PORT_NULL);
++  mach_port_deallocate(mach_task_self(), proxy);
++  mach_port_mod_refs(mach_task_self(), reply_port, MACH_PORT_RIGHT_RECEIVE, -1);
++  if (kr != MACH_MSG_SUCCESS)
++    return MACH_PORT_NULL;
++  if (msg.header.msgh_id != DXMT_SHARE_REPLY || !(msg.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
++      msg.body.msgh_descriptor_count != 1) {
++    mach_msg_destroy(&msg.header);
++    return MACH_PORT_NULL;
++  }
++  return msg.port.name;
++}
++
+ static NTSTATUS
+ _MTLDevice_newSharedTexture(void *obj) {
+   struct unixcall_mtldevice_newtexture *params = obj;
+@@ -2998,10 +3194,17 @@
+   if (info->mach_port) {
+     MTLSharedTextureHandle *handle = [[MTLSharedTextureHandle alloc] initWithMachPort:info->mach_port];
+     id<MTLTexture> ret = [device newSharedTextureWithHandle:handle];
++    mach_port_t imported = info->mach_port;
+     extract_texture_descriptor(ret, info);
+     params->ret = (obj_handle_t)ret;
+     info->gpu_resource_id = [ret gpuResourceID]._impl;
+     [handle release];
++    /* The importer's copy of the port (from WMTBootstrapLookUp) goes with
++       the texture it made, or now if no texture was made. */
++    if (ret)
++      dxmt_shared_port_adopt(ret, imported);
++    else if (MACH_PORT_VALID(imported))
++      mach_port_deallocate(mach_task_self(), imported);
+   } else {
+     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+     fill_texture_descriptor(desc, info);
+@@ -3012,13 +3215,12 @@
+     info->mach_port = [handle createMachPort]; // implicitly add ref to underlying IOSurface
+     [handle release];
+     [desc release];
++    dxmt_shared_port_adopt(ret, info->mach_port);
+   }
+ 
+   return STATUS_SUCCESS;
+ }
+ 
+-/* Private API to register a mach port with the bootstrap server */
+-extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
+ 
+ static NTSTATUS
+ _WMTBootstrapRegister(void *obj) {
+@@ -3028,7 +3230,12 @@
+ 
+   if (task_get_bootstrap_port(mach_task_self(), &bp) != KERN_SUCCESS)
+     return STATUS_UNSUCCESSFUL;
+-  NTSTATUS ret = bootstrap_register2(bp, params->name, rp, 0) != KERN_SUCCESS ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
++  bool registered = false;
++  NTSTATUS ret;
++  if (dxmt_shared_proxy_register(bp, params->name, rp, &registered))
++    ret = registered ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++  else
++    ret = bootstrap_register2(bp, params->name, rp, 0) != KERN_SUCCESS ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+   mach_port_deallocate(mach_task_self(), bp);
+   return ret;
+ }
+@@ -3041,6 +3248,12 @@
+ 
+   if (task_get_bootstrap_port(mach_task_self(), &bp) != KERN_SUCCESS)
+     return STATUS_UNSUCCESSFUL;
++  rp = dxmt_shared_proxy_fetch(bp, params->name);
++  if (MACH_PORT_VALID(rp)) {
++    mach_port_deallocate(mach_task_self(), bp);
++    params->mach_port = rp;
++    return STATUS_SUCCESS;
++  }
+   NTSTATUS ret = bootstrap_look_up(bp, params->name, &rp) != KERN_SUCCESS ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+   mach_port_deallocate(mach_task_self(), bp);
+   params->mach_port = rp;

@@ -1,0 +1,444 @@
+ntoskrnl: Give a create IRP the opener's security context.
+
+Windows' I/O manager passes the tokens of the requesting thread and its process
+and the access asked for. Wine passed nothing. The context is captured from the
+requester and kept until the IRP completes. The access token routines a driver
+uses with it are exported as well.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 2cce044..386b52b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -206,12 +206,20 @@ static void *ldr_notify_cookie;
+ 
+ static void deliver_image_notify( UNICODE_STRING *name, HANDLE pid, IMAGE_INFO *image );
+ 
++/* what the I/O manager hands a create IRP about who is opening the file */
++struct create_security
++{
++    IO_SECURITY_CONTEXT context;
++    ACCESS_STATE access_state;
++};
++
+ struct irp_data
+ {
+     HANDLE handle;
+     IRP *irp;
+     BOOL async;
+     BOOL complete;
++    struct create_security *security;  /* kept until the create IRP completes */
+ };
+ 
+ static int wine_drivers_rb_compare( const void *key, const struct wine_rb_entry *entry )
+@@ -614,10 +622,19 @@ static void *create_file_object( HANDLE handle )
+ 
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
+ 
++static void free_create_security( struct create_security *security )
++{
++    if (!security) return;
++    SeReleaseSubjectContext( &security->access_state.SubjectSecurityContext );
++    free( security );
++}
++
+ static void free_dispatch_irp( struct irp_data *irp_data )
+ {
+     IRP *irp = irp_data->irp;
+ 
++    free_create_security( irp_data->security );
++
+     if (irp->UserBuffer != irp->AssociatedIrp.SystemBuffer)
+     {
+         kernel_free( irp->UserBuffer );
+@@ -698,6 +715,7 @@ struct dispatch_context
+     union irp_params params;
+     HANDLE handle;
+     struct irp_data *irp_data;
++    struct create_security *security;
+     ULONG  in_size;
+     void  *in_buff;
+     /* These output fields are only for special IRPs handled by ntoskrnl itself,
+@@ -713,11 +731,17 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
+     NTSTATUS status;
+ 
+     if (!(irp_data = malloc( sizeof(*irp_data) )))
++    {
++        free_create_security( context->security );
++        context->security = NULL;
+         return STATUS_NO_MEMORY;
++    }
+     irp_data->handle = context->handle;
+     irp_data->irp = irp;
+     irp_data->async = FALSE;
+     irp_data->complete = FALSE;
++    irp_data->security = context->security;
++    context->security = NULL;
+ 
+     IoSetCompletionRoutine( irp, dispatch_irp_completion, irp_data, TRUE, TRUE, TRUE );
+     context->irp_data = irp_data;
+@@ -737,6 +761,31 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
+     return status;
+ }
+ 
++static void capture_subject_context( PETHREAD thread, PEPROCESS process, SECURITY_SUBJECT_CONTEXT *context );
++
++/* The opener's security context, as Windows' I/O manager builds it for a
++ * create: the tokens of the requesting thread and its process, and the access
++ * asked for, none of it granted yet. */
++static struct create_security *create_security( struct dispatch_context *context )
++{
++    struct create_security *security;
++    ACCESS_STATE *state;
++    PETHREAD thread;
++
++    if (!(security = calloc( 1, sizeof(*security) ))) return NULL;
++    state = &security->access_state;
++    NtAllocateLocallyUniqueId( &state->OperationID );
++    state->OriginalDesiredAccess = context->params.create.access;
++    state->RemainingDesiredAccess = context->params.create.access;
++    thread = (PETHREAD)KeGetCurrentThread();
++    capture_subject_context( thread, IoGetCurrentProcess(), &state->SubjectSecurityContext );
++
++    security->context.AccessState = state;
++    security->context.DesiredAccess = context->params.create.access;
++    security->context.FullCreateOptions = context->params.create.options;
++    return security;
++}
++
+ /* process a create request for a given file */
+ static NTSTATUS dispatch_create( struct dispatch_context *context )
+ {
+@@ -766,11 +815,16 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
+     device = IoGetAttachedDevice( device );
+ 
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return STATUS_NO_MEMORY;
++    if (!(context->security = create_security( context )))
++    {
++        IoFreeIrp( irp );
++        return STATUS_NO_MEMORY;
++    }
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+     irpsp->MajorFunction = IRP_MJ_CREATE;
+     irpsp->FileObject = file;
+-    irpsp->Parameters.Create.SecurityContext = NULL;  /* FIXME */
++    irpsp->Parameters.Create.SecurityContext = &context->security->context;
+     irpsp->Parameters.Create.Options = context->params.create.options;
+     irpsp->Parameters.Create.ShareAccess = context->params.create.sharing;
+     irpsp->Parameters.Create.FileAttributes = 0;
+@@ -4075,48 +4129,6 @@ NTSTATUS WINAPI PsReferenceProcessFilePointer(PEPROCESS process, FILE_OBJECT **f
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+-/*********************************************************************
+- *           PsDereferencePrimaryToken    (NTOSKRNL.@)
+- */
+-void WINAPI PsDereferencePrimaryToken( PACCESS_TOKEN token )
+-{
+-    TRACE("%p\n", token);
+-    ObDereferenceObject(token);
+-}
+-
+-/*********************************************************************
+- *           PsReferencePrimaryToken    (NTOSKRNL.@)
+- */
+-PACCESS_TOKEN WINAPI PsReferencePrimaryToken( PEPROCESS process )
+-{
+-    NTSTATUS status;
+-    HANDLE h, token;
+-    PACCESS_TOKEN ret = NULL;
+-
+-    TRACE("%p\n", process);
+-
+-    if ((status = ObOpenObjectByPointer(process, 0, NULL, PROCESS_ALL_ACCESS, NULL, KernelMode, &h)))
+-    {
+-        WARN("Error opening process object, status %#lx.\n", status);
+-        return NULL;
+-    }
+-
+-    if ((status = NtOpenProcessToken(h, TOKEN_ALL_ACCESS, &token)))
+-    {
+-        NtClose(h);
+-        return NULL;
+-    }
+-
+-    if ((status = ObReferenceObjectByHandle(token, TOKEN_ALL_ACCESS, SeTokenObjectType,
+-                                            KernelMode, &ret, NULL)))
+-        ret = NULL;
+-
+-    NtClose(token);
+-    NtClose(h);
+-
+-    return ret;
+-}
+-
+ /***********************************************************************
+  *           PsTerminateSystemThread   (NTOSKRNL.EXE.@)
+  */
+@@ -5524,15 +5536,144 @@ void WINAPI KeLeaveGuardedRegion(void)
+     FIXME("\n");
+ }
+ 
++/* A token object stands for wineserver's token, which holds all its state:
++ * every query goes to the server through a handle opened on the object. */
++static void *create_token_object( HANDLE handle )
++{
++    return alloc_kernel_object( SeTokenObjectType, handle, 0, 0 );
++}
++
+ static const WCHAR token_type_name[] = {'T','o','k','e','n',0};
+ 
+ static struct _OBJECT_TYPE token_type =
+ {
+-    token_type_name
++    token_type_name,
++    create_token_object
+ };
+ 
+ POBJECT_TYPE SeTokenObjectType = &token_type;
+ 
++/* reference the token object for a token handle, closing the handle */
++static PACCESS_TOKEN reference_token_handle( HANDLE handle )
++{
++    PACCESS_TOKEN token;
++
++    if (ObReferenceObjectByHandle( handle, 0, SeTokenObjectType, KernelMode, &token, NULL )) token = NULL;
++    NtClose( handle );
++    return token;
++}
++
++static NTSTATUS query_token( PACCESS_TOKEN token, TOKEN_INFORMATION_CLASS class, void *info, ULONG size, ULONG *ret_size )
++{
++    HANDLE handle;
++    NTSTATUS status;
++
++    if ((status = ObOpenObjectByPointer( token, OBJ_KERNEL_HANDLE, NULL, TOKEN_QUERY | TOKEN_QUERY_SOURCE,
++                                         SeTokenObjectType, KernelMode, &handle )))
++        return status;
++    status = NtQueryInformationToken( handle, class, info, size, ret_size );
++    NtClose( handle );
++    return status;
++}
++
++/***********************************************************************
++ *           PsReferencePrimaryToken   (NTOSKRNL.EXE.@)
++ */
++PACCESS_TOKEN WINAPI PsReferencePrimaryToken( PEPROCESS process )
++{
++    OBJECT_ATTRIBUTES attr;
++    HANDLE handle, token;
++    CLIENT_ID cid;
++    NTSTATUS status;
++
++    TRACE( "%p\n", process );
++
++    cid.UniqueProcess = PsGetProcessId( process );
++    cid.UniqueThread = 0;
++    InitializeObjectAttributes( &attr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL );
++    if ((status = NtOpenProcess( &handle, PROCESS_QUERY_LIMITED_INFORMATION, &attr, &cid )))
++    {
++        WARN( "cannot open process %p, status %#lx\n", cid.UniqueProcess, status );
++        return NULL;
++    }
++    status = NtOpenProcessTokenEx( handle, TOKEN_QUERY, OBJ_KERNEL_HANDLE, &token );
++    NtClose( handle );
++    if (status) return NULL;
++    return reference_token_handle( token );
++}
++
++/***********************************************************************
++ *           PsReferenceImpersonationToken   (NTOSKRNL.EXE.@)
++ *
++ * NULL when the thread is not impersonating.
++ */
++PACCESS_TOKEN WINAPI PsReferenceImpersonationToken( PETHREAD thread, BOOLEAN *copy_on_open, BOOLEAN *effective_only,
++                                                    SECURITY_IMPERSONATION_LEVEL *level )
++{
++    OBJECT_ATTRIBUTES attr;
++    HANDLE handle, token_handle;
++    PACCESS_TOKEN token;
++    CLIENT_ID cid;
++    NTSTATUS status;
++
++    TRACE( "%p %p %p %p\n", thread, copy_on_open, effective_only, level );
++
++    cid.UniqueProcess = 0;
++    cid.UniqueThread = PsGetThreadId( thread );
++    InitializeObjectAttributes( &attr, NULL, OBJ_KERNEL_HANDLE, NULL, NULL );
++    if (NtOpenThread( &handle, THREAD_QUERY_LIMITED_INFORMATION, &attr, &cid )) return NULL;
++    status = NtOpenThreadTokenEx( handle, TOKEN_QUERY, TRUE, OBJ_KERNEL_HANDLE, &token_handle );
++    NtClose( handle );
++    if (status) return NULL;
++    if (!(token = reference_token_handle( token_handle ))) return NULL;
++
++    if (query_token( token, TokenImpersonationLevel, level, sizeof(*level), NULL ))
++        *level = SecurityImpersonation;
++    /* The thread keeps no record of how it came to impersonate, which is
++     * where Windows reads these two from. */
++    *copy_on_open = FALSE;
++    *effective_only = FALSE;
++    return token;
++}
++
++static void capture_subject_context( PETHREAD thread, PEPROCESS process, SECURITY_SUBJECT_CONTEXT *context )
++{
++    BOOLEAN copy_on_open, effective_only;
++
++    context->ImpersonationLevel = SecurityAnonymous;
++    context->ClientToken = thread ? PsReferenceImpersonationToken( thread, &copy_on_open, &effective_only,
++                                                                   &context->ImpersonationLevel ) : NULL;
++    context->PrimaryToken = PsReferencePrimaryToken( process );
++    context->ProcessAuditId = PsGetProcessId( process );
++}
++
++/***********************************************************************
++ *           SeCaptureSubjectContext   (NTOSKRNL.EXE.@)
++ *
++ * The tokens of the thread the driver runs in: the requesting thread while
++ * it dispatches a request, as on Windows.
++ */
++void WINAPI SeCaptureSubjectContext( SECURITY_SUBJECT_CONTEXT *context )
++{
++    PETHREAD thread = (PETHREAD)KeGetCurrentThread();
++
++    TRACE( "%p\n", context );
++    capture_subject_context( thread, IoGetCurrentProcess(), context );
++}
++
++/***********************************************************************
++ *           SeReleaseSubjectContext   (NTOSKRNL.EXE.@)
++ */
++void WINAPI SeReleaseSubjectContext( SECURITY_SUBJECT_CONTEXT *context )
++{
++    TRACE( "%p\n", context );
++
++    if (context->PrimaryToken) ObDereferenceObject( context->PrimaryToken );
++    if (context->ClientToken) ObDereferenceObject( context->ClientToken );
++    context->PrimaryToken = NULL;
++    context->ClientToken = NULL;
++}
++
+ /* Object types Windows exports as POBJECT_TYPE variables. They name the type
+  * and nothing more: a driver can compare against them or pass them to
+  * ObReferenceObjectByHandle, which reports a type it cannot wrap. As spec
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 33d8e87..3664df8 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -936,8 +936,10 @@
+ @ stub PsChargeProcessPoolQuota
+ @ stub PsCreateSystemProcess
+ @ stdcall PsCreateSystemThread(ptr long ptr long ptr ptr ptr)
+-@ stub PsDereferenceImpersonationToken
+-@ stdcall PsDereferencePrimaryToken(ptr)
++@ stdcall PsDereferenceImpersonationToken(ptr) __exevery_PsDereferenceImpersonationToken
++
++@ stdcall PsDereferencePrimaryToken(ptr) __exevery_PsDereferencePrimaryToken
++
+ @ stub PsDisableImpersonation
+ @ stub PsEstablishWin32Callouts
+ @ stdcall PsGetContextThread(ptr ptr long) __exevery_PsGetContextThread
+@@ -991,8 +993,10 @@
+ @ stub PsLookupProcessThreadByCid
+ @ stdcall PsLookupThreadByThreadId(ptr ptr)
+ @ extern PsProcessType
+-@ stub PsReferenceImpersonationToken
++@ stdcall PsReferenceImpersonationToken(ptr ptr ptr ptr)
++
+ @ stdcall PsReferencePrimaryToken(ptr)
++
+ @ stdcall PsReferenceProcessFilePointer(ptr ptr)
+ @ stdcall PsReleaseProcessExitSynchronization(ptr)
+ @ stdcall PsRemoveCreateThreadNotifyRoutine(ptr)
+@@ -1378,7 +1382,7 @@
+ @ stub SeAuditingHardLinkEvents
+ @ stub SeAuditingHardLinkEventsWithContext
+ @ stub SeCaptureSecurityDescriptor
+-@ stub SeCaptureSubjectContext
++@ stdcall SeCaptureSubjectContext(ptr)
+ @ stub SeCloseObjectAuditAlarm
+ @ stub SeCreateAccessState
+ @ stub SeCreateClientSecurity
+@@ -1392,32 +1396,32 @@
+ @ stub SeImpersonateClient
+ @ stub SeImpersonateClientEx
+ @ stdcall SeLocateProcessImageName(ptr ptr)
+-@ stub SeLockSubjectContext
++@ stdcall SeLockSubjectContext(ptr) __exevery_SeLockSubjectContext
+ @ stub SeMarkLogonSessionForTerminationNotification
+ @ stub SeOpenObjectAuditAlarm
+ @ stub SeOpenObjectForDeleteAuditAlarm
+ @ stdcall SePrivilegeCheck(ptr ptr long)
+ @ stub SePrivilegeObjectAuditAlarm
+ @ stub SePublicDefaultDacl
+-@ stub SeQueryAuthenticationIdToken
+-@ stub SeQueryInformationToken
++@ stdcall SeQueryAuthenticationIdToken(ptr ptr) __exevery_SeQueryAuthenticationIdToken
++@ stdcall SeQueryInformationToken(ptr long ptr) __exevery_SeQueryInformationToken
+ @ stub SeQuerySecurityDescriptorInfo
+-@ stub SeQuerySessionIdToken
++@ stdcall SeQuerySessionIdToken(ptr ptr) __exevery_SeQuerySessionIdToken
+ @ stub SeRegisterLogonSessionTerminatedRoutine
+ @ stub SeReleaseSecurityDescriptor
+-@ stub SeReleaseSubjectContext
++@ stdcall SeReleaseSubjectContext(ptr)
+ @ stub SeSetAccessStateGenericMapping
+ @ stub SeSetSecurityDescriptorInfo
+ @ stub SeSetSecurityDescriptorInfoEx
+ @ stdcall SeSinglePrivilegeCheck(int64 long)
+ @ stub SeSystemDefaultDacl
+-@ stub SeTokenImpersonationLevel
+-@ stub SeTokenIsAdmin
++@ stdcall SeTokenImpersonationLevel(ptr) __exevery_SeTokenImpersonationLevel
++@ stdcall SeTokenIsAdmin(ptr) __exevery_SeTokenIsAdmin
+ @ stub SeTokenIsRestricted
+ @ stub SeTokenIsWriteRestricted
+ @ extern SeTokenObjectType
+-@ stub SeTokenType
+-@ stub SeUnlockSubjectContext
++@ stdcall SeTokenType(ptr) __exevery_SeTokenType
++@ stdcall SeUnlockSubjectContext(ptr) __exevery_SeUnlockSubjectContext
+ @ stub SeUnregisterLogonSessionTerminatedRoutine
+ @ stub SeValidSecurityDescriptor
+ @ extern TmEnlistmentObjectType
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+index 1bba84e..a0ff57c 100644
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -234,8 +234,17 @@ void WINAPI PsDereferencePrimaryToken(PACCESS_TOKEN);
+ BOOLEAN WINAPI PsIsSystemThread(PETHREAD);
+ NTSTATUS WINAPI PsLookupProcessByProcessId(HANDLE,PEPROCESS*);
+ NTSTATUS WINAPI PsLookupThreadByThreadId(HANDLE,PETHREAD*);
++PACCESS_TOKEN WINAPI PsReferenceImpersonationToken(PETHREAD,BOOLEAN*,BOOLEAN*,SECURITY_IMPERSONATION_LEVEL*);
+ PACCESS_TOKEN WINAPI PsReferencePrimaryToken(PEPROCESS);
++void WINAPI PsDereferenceImpersonationToken(PACCESS_TOKEN);
++void WINAPI PsDereferencePrimaryToken(PACCESS_TOKEN);
+ void WINAPI PsRevertToSelf(void);
++NTSTATUS WINAPI SeQueryAuthenticationIdToken(PACCESS_TOKEN,LUID*);
++NTSTATUS WINAPI SeQueryInformationToken(PACCESS_TOKEN,TOKEN_INFORMATION_CLASS,void**);
++NTSTATUS WINAPI SeQuerySessionIdToken(PACCESS_TOKEN,ULONG*);
++SECURITY_IMPERSONATION_LEVEL WINAPI SeTokenImpersonationLevel(PACCESS_TOKEN);
++BOOLEAN WINAPI SeTokenIsAdmin(PACCESS_TOKEN);
++TOKEN_TYPE WINAPI SeTokenType(PACCESS_TOKEN);
+ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void);
+ NTSTATUS WINAPI SeLocateProcessImageName(PEPROCESS,UNICODE_STRING**);
+ 
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index b99d597..2ad1fa5 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -2143,6 +2143,14 @@ HANDLE    WINAPI PsGetProcessInheritedFromUniqueProcessId(PEPROCESS);
+ BOOLEAN   WINAPI PsGetVersion(ULONG*,ULONG*,ULONG*,UNICODE_STRING*);
+ NTSTATUS  WINAPI PsTerminateSystemThread(NTSTATUS);
+ 
++void      WINAPI SeCaptureSubjectContext(PSECURITY_SUBJECT_CONTEXT);
++void      WINAPI SeLockSubjectContext(PSECURITY_SUBJECT_CONTEXT);
++void      WINAPI SeReleaseSubjectContext(PSECURITY_SUBJECT_CONTEXT);
++void      WINAPI SeUnlockSubjectContext(PSECURITY_SUBJECT_CONTEXT);
++
++#define SeQuerySubjectContextToken(context) \
++    ((context)->ClientToken ? (context)->ClientToken : (context)->PrimaryToken)
++
+ #ifdef __x86_64__
+ NTSYSAPI void WINAPI RtlCopyMemoryNonTemporal(void*,const void*,SIZE_T);
+ #else

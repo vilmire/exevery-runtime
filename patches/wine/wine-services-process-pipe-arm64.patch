@@ -1,0 +1,202 @@
+services: Bind each service process to its own control pipe during overlapping
+starts.
+
+ServiceCurrent can advance while a previous process is still reaching
+StartServiceCtrlDispatcher. Hand off the assigned number in the child
+environment before releasing the startup lock. Keep the registry fallback
+for callers started by an older service manager.
+
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -757,9 +757,8 @@
+     LeaveCriticalSection(&service->db->cs);
+ }
+
+-/* only one service started at a time, so there is no race on the registry
+- * value here */
+-static LPWSTR service_get_pipe_name(void)
++/* The startup lock serializes allocation, but not the child's connection. */
++static LPWSTR service_get_pipe_name(DWORD *pipe_id)
+ {
+     static WCHAR name[ARRAY_SIZE(L"\\\\.\\pipe\\net\\NtControlPipe") + 10]; /* lstrlenW("4294967295") */
+     static DWORD service_current = 0;
+@@ -775,7 +774,7 @@
+     RegSetValueExW(service_current_key, NULL, 0, REG_DWORD,
+         (BYTE *)&service_current, sizeof(service_current));
+     swprintf(name, ARRAY_SIZE(name), L"\\\\.\\pipe\\net\\NtControlPipe%u", service_current);
+-    service_current++;
++    *pipe_id = service_current++;
+     return name;
+ }
+
+@@ -987,14 +986,14 @@
+  * the fault's RIP, so a fault reported one instruction early cannot be served.
+  * ExtendedDebugInfo makes FEX mark every instruction (metadata only). A value
+  * the user set themselves is kept. */
+-static void *create_foreign_host_environment( void *base )
++static WCHAR *create_service_environment( void *base, DWORD pipe_id, BOOL foreign_host )
+ {
+     static const WCHAR fex_extended[] = L"FEX_EXTENDEDDEBUGINFO";
+     UNICODE_STRING name, value;
+-    WCHAR *env = NULL, *p, *eq;
++    WCHAR *env = NULL, *p, *eq, number[11];
+     BOOL user_set = FALSE;
+
+-    if (RtlCreateEnvironment( FALSE, &env )) return NULL;
++    if (RtlCreateEnvironment( !base, &env )) return NULL;
+     for (p = base; p && *p; p += wcslen( p ) + 1)
+     {
+         if (!(eq = wcschr( p + 1, '=' ))) continue;
+@@ -1004,12 +1003,17 @@
+         if (RtlSetEnvironmentVariable( &env, &name, &value )) goto fail;
+         if (eq - p == wcslen( fex_extended ) && !wcsnicmp( p, fex_extended, eq - p )) user_set = TRUE;
+     }
+-    if (!user_set)
++    if (foreign_host && !user_set)
+     {
+         RtlInitUnicodeString( &name, fex_extended );
+         RtlInitUnicodeString( &value, L"1" );
+         if (RtlSetEnvironmentVariable( &env, &name, &value )) goto fail;
+     }
++    /* Another service may update ServiceCurrent before this process connects. */
++    swprintf( number, ARRAY_SIZE(number), L"%lu", pipe_id );
++    RtlInitUnicodeString( &name, L"__WINE_SERVICE_PIPE_ID" );
++    RtlInitUnicodeString( &value, number );
++    if (RtlSetEnvironmentVariable( &env, &name, &value )) goto fail;
+     return env;
+ fail:
+     RtlDestroyEnvironment( env );
+@@ -1027,8 +1031,8 @@
+     STARTUPINFOEXW six;
+     SIZE_T attr_size = 0;
+     HANDLE token;
+-    WCHAR *path;
+-    DWORD err;
++    WCHAR *path, *child_env;
++    DWORD err, pipe_id;
+     BOOL r;
+
+     service_lock(service_entry);
+@@ -1129,7 +1133,7 @@
+         return ERROR_SUCCESS;
+     }
+
+-    if ((err = process_create(service_get_pipe_name(), &process)))
++    if ((err = process_create(service_get_pipe_name(&pipe_id), &process)))
+     {
+         WINE_ERR("failed to create process object for %s, error = %lu\n",
+                  wine_dbgstr_w(service_entry->name), err);
+@@ -1158,6 +1162,14 @@
+             RtlSetEnvironmentVariable( (WCHAR **)&environment, &name, &value );
+         }
+         CloseHandle(token);
++    }
++
++    if (!(child_env = create_service_environment( environment, pipe_id, !!service_entry->machine )))
++    {
++        release_process(process);
++        service_unlock(service_entry);
++        free(path);
++        return ERROR_NOT_ENOUGH_MEMORY;
+     }
+
+     service_entry->status.dwCurrentState = SERVICE_START_PENDING;
+@@ -1182,13 +1194,10 @@
+             UpdateProcThreadAttribute(six.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MACHINE_TYPE,
+                                       &service_entry->machine, sizeof(service_entry->machine), NULL, NULL))
+         {
+-            void *host_env = create_foreign_host_environment( environment );
+-
+             WINE_TRACE("starting %s as machine %04x\n", wine_dbgstr_w(path), service_entry->machine);
+             r = CreateProcessW(NULL, path, NULL, NULL, FALSE,
+                                CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS | EXTENDED_STARTUPINFO_PRESENT,
+-                               host_env ? host_env : environment, NULL, &six.StartupInfo, &pi);
+-            if (host_env) RtlDestroyEnvironment( host_env );
++                               child_env, NULL, &six.StartupInfo, &pi);
+             DeleteProcThreadAttributeList(six.lpAttributeList);
+         }
+         else
+@@ -1199,11 +1208,12 @@
+         free(six.lpAttributeList);
+     }
+     else
+-        r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
++        r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, child_env, NULL, &si, &pi);
++    err = r ? ERROR_SUCCESS : GetLastError();
++    RtlDestroyEnvironment( child_env );
+     free(path);
+     if (!r)
+     {
+-        err = GetLastError();
+         process_terminate(process);
+         release_process(process);
+         return err;
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -1571,22 +1571,42 @@
+     WCHAR *name;
+     DWORD len;
+     HKEY service_current_key;
++    WCHAR number[11];
+     DWORD service_current;
+     LONG ret;
+     DWORD type;
+
+-    ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE,
+-                         L"SYSTEM\\CurrentControlSet\\Control\\ServiceCurrent",
+-                         0, KEY_QUERY_VALUE, &service_current_key );
+-    if (ret != ERROR_SUCCESS)
+-        return NULL;
+-
+-    len = sizeof(service_current);
+-    ret = RegQueryValueExW( service_current_key, NULL, NULL, &type,
+-                            (BYTE *)&service_current, &len );
+-    RegCloseKey(service_current_key);
+-    if (ret != ERROR_SUCCESS || type != REG_DWORD)
+-        return NULL;
++    len = GetEnvironmentVariableW( L"__WINE_SERVICE_PIPE_ID", number, ARRAY_SIZE(number) );
++    if (len)
++    {
++        ULONGLONG id = 0;
++        DWORD i;
++
++        SetEnvironmentVariableW( L"__WINE_SERVICE_PIPE_ID", NULL );
++        if (len >= ARRAY_SIZE(number)) return NULL;
++        for (i = 0; i < len; ++i)
++        {
++            if (number[i] < '0' || number[i] > '9') return NULL;
++            id = id * 10 + (number[i] - '0');
++        }
++        if (id > MAXDWORD) return NULL;
++        service_current = id;
++    }
++    else
++    {
++        ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE,
++                             L"SYSTEM\\CurrentControlSet\\Control\\ServiceCurrent",
++                             0, KEY_QUERY_VALUE, &service_current_key );
++        if (ret != ERROR_SUCCESS)
++            return NULL;
++
++        len = sizeof(service_current);
++        ret = RegQueryValueExW( service_current_key, NULL, NULL, &type,
++                                (BYTE *)&service_current, &len );
++        RegCloseKey(service_current_key);
++        if (ret != ERROR_SUCCESS || type != REG_DWORD)
++            return NULL;
++    }
+
+     len = ARRAY_SIZE(format) + 10 /* strlenW("4294967295") */;
+     name = malloc(len * sizeof(WCHAR));
+@@ -1602,6 +1622,11 @@
+     WCHAR *pipe_name = service_get_pipe_name();
+     HANDLE handle = INVALID_HANDLE_VALUE;
+
++    if (!pipe_name)
++    {
++        SetLastError( ERROR_FAILED_SERVICE_CONTROLLER_CONNECT );
++        return INVALID_HANDLE_VALUE;
++    }
+     do
+     {
+         handle = CreateFileW( pipe_name, GENERIC_READ|GENERIC_WRITE,

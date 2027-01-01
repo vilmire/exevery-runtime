@@ -1,0 +1,982 @@
+Upload and present the overlay bitmap that Exevery's rendering extension draws.
+
+diff --git a/src/winemetal/unix/stats_overlay.c b/src/winemetal/unix/stats_overlay.c
+new file mode 100644
+--- /dev/null
++++ b/src/winemetal/unix/stats_overlay.c
+@@ -0,0 +1,975 @@
++/*
++ * Exevery's in-game stats overlay (dxmt-stats-overlay-arm64). Objective-C
++ * without ARC, like the rest of winemetal.so's unix side; nothing exported,
++ * no library linked that winemetal.so did not already link (IOKit, for the
++ * GPU load, is dlopen'ed). See stats_overlay.h.
++ *
++ * The runtime provides a CPU-rendered panel bitmap. DXMT uploads it four
++ * times a second and composites it into each presented frame. It is drawn after frame generation, into real and
++ * inserted frames alike, so it is never interpolated.
++ *
++ * Its look (corner, size, background, which rows) is the user's: a settings
++ * card opened in game with a second shortcut changes it, and the choices are
++ * kept in the file DXMT_OVERLAY_CONFIG names, which Exevery's settings edit
++ * too.
++ */
++#include <ctype.h>
++#include <dlfcn.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#import <Cocoa/Cocoa.h>
++#include <objc/runtime.h>
++#include "stats_overlay.h"
++#include "frame_generation.h"
++
++static const struct exevery_render_api *ov_render_api;
++
++/* OV_DETAIL is the full panel plus Apple's Metal Performance HUD, offered
++   only when the launch set DXMT_OVERLAY_METAL_HUD=1 (see ov_hud_sync). */
++enum { OV_HIDDEN, OV_SUMMARY, OV_FULL, OV_DETAIL };
++
++#define OV_TEXTURES 3  /* the GPU may still read the last two */
++
++static int ov_enabled = -1; /* -1 not read yet, 0 off, 1 on */
++static atomic_int ov_state;
++static NSEventModifierFlags ov_key_mods, ov_set_mods;
++static unsigned short ov_key_code = 0xffff, ov_set_code = 0xffff;
++/* the key whose key-up the game must not see either (main thread only) */
++static unsigned short ov_swallow_up = 0xffff;
++static bool ov_hud_cycle;
++
++/* The user's settings. Written on the main thread, read by the drawing
++   thread; ov_cfg_version changes with each, so the panel is rebuilt. */
++static const struct {
++  const char *key;
++  int bit;
++} ov_items[] = {
++    {"fps", OV_ITEM_FPS},       {"graph", OV_ITEM_GRAPH},
++    {"times", OV_ITEM_TIMES}, {"metalfx", OV_ITEM_METALFX},
++    {"framegen", OV_ITEM_FG},  {"load", OV_ITEM_LOAD},
++    {"engine", OV_ITEM_ENGINE},
++};
++static const char *const ov_corner_keys[] = {"top-left", "top-right", "bottom-left", "bottom-right"};
++static const char *const ov_size_keys[] = {"small", "medium", "large"};
++static atomic_int ov_items_on = OV_ITEMS_ALL, ov_corner = OV_TOP_LEFT, ov_size = 1, ov_bg = 80;
++static atomic_int ov_cfg_version;
++static char ov_cfg_path[1024];
++/* The settings card: open or not, and its selected row. */
++static atomic_bool ov_settings_open;
++static atomic_int ov_settings_row;
++/* Three rows for the game come first: frame generation, MetalFX and its scale. */
++#define OV_SETTINGS_ROWS (OV_GAME_ROWS + 3 + OV_N_ITEMS)
++
++/* The game settings the card changes while the game runs. Frame generation
++   is live (frame_generation.c). MetalFX spatial upscaling exists only when the
++   swapchain was made with it (DXMT_METALFX_SPATIAL_SWAPCHAIN=1, read once):
++   then it can be turned off and on live, the frame being scaled up plainly
++   while off (dxmt_overlay_metalfx_off); otherwise the choice is saved for the
++   next launch. Both are written to the settings file, which the app reads. */
++static bool ov_mfx_live;
++/* MetalFX's scale (metalfx_scale in the settings file), as an index into
++   ov_mfx_scales. The D3D11 swapchain reads it from the file itself and makes
++   its drawable again at the new size; winemetal only shows and writes it. */
++static const char *const ov_mfx_scales[] = {"1.25", "1.5", "1.75", "2.0"};
++static atomic_int ov_mfx_scale = 1;
++/* The settings file as last read or written here (modification time and
++   size), so a change made by someone else (the app) is noticed. */
++static struct timespec ov_cfg_seen_mtime;
++static off_t ov_cfg_seen_size = -1;
++static atomic_bool ov_mfx_off;
++static atomic_bool ov_mfx_next;
++static atomic_bool ov_fg_unavailable;
++
++static pthread_mutex_t ov_lock = PTHREAD_MUTEX_INITIALIZER;
++/* when the game called Present, and when the display showed a frame */
++static double ov_rendered[OV_RING], ov_shown[OV_RING];
++static unsigned ov_rendered_n, ov_shown_n;
++static struct {
++  bool temporal;
++  int in_w, in_h, out_w, out_h;
++  double at;
++} ov_scale;
++static atomic_int ov_fg_requested, ov_fg_current;
++/* When frame generation last inserted a frame: auto inserts one only every few
++   game frames, so the last frame alone says little. */
++static _Atomic double ov_fg_inserted_at;
++
++/* ---------------------------------------------------------------- config */
++
++static bool
++ov_parse_key_to(const char *spec, unsigned short *code_out, NSEventModifierFlags *mods_out) {
++  NSEventModifierFlags mods = 0;
++  char buf[64];
++  snprintf(buf, sizeof(buf), "%s", spec);
++  for (char *p = buf; *p; p++)
++    *p = (char)tolower((unsigned char)*p);
++  char *save = NULL, *key = NULL;
++  for (char *tok = strtok_r(buf, "+", &save); tok; tok = strtok_r(NULL, "+", &save)) {
++    if (!strcmp(tok, "control") || !strcmp(tok, "ctrl"))
++      mods |= NSEventModifierFlagControl;
++    else if (!strcmp(tok, "option") || !strcmp(tok, "alt"))
++      mods |= NSEventModifierFlagOption;
++    else if (!strcmp(tok, "command") || !strcmp(tok, "cmd"))
++      mods |= NSEventModifierFlagCommand;
++    else if (!strcmp(tok, "shift"))
++      mods |= NSEventModifierFlagShift;
++    else
++      key = tok;
++  }
++  if (!key || !mods)
++    return false;
++  /* macOS virtual key codes of F1-F12 */
++  static const unsigned short fkeys[] = {122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111};
++  if (key[0] == 'f' && key[1]) {
++    int n = atoi(key + 1);
++    if (n < 1 || n > 12)
++      return false;
++    *code_out = fkeys[n - 1];
++  } else if (strlen(key) == 1 && isalnum((unsigned char)key[0])) {
++    /* By key position (macOS's ANSI key codes), not by character: with a
++       Korean or other non-Latin input source the O key types "ㅐ", and the
++       shortcut has to work the same whatever the user types with. */
++    static const char ansi[] = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.";
++    const char *at = memchr(ansi, key[0], sizeof(ansi) - 1);
++    if (!at)
++      return false;
++    *code_out = (unsigned short)(at - ansi);
++  } else {
++    return false;
++  }
++  *mods_out = mods;
++  return true;
++}
++
++static bool
++ov_parse_key(const char *spec) {
++  return ov_parse_key_to(spec, &ov_key_code, &ov_key_mods);
++}
++
++/* ------------------------------------------------------- the settings file */
++
++static void
++ov_cfg_note_seen(void) {
++  struct stat st;
++  if (ov_cfg_path[0] && stat(ov_cfg_path, &st) == 0) {
++    ov_cfg_seen_mtime = st.st_mtimespec;
++    ov_cfg_seen_size = st.st_size;
++  }
++}
++
++/* Reads the settings file. The game settings in it (frame generation, MetalFX
++   on/off) are applied only when `game` is set: at game start the launch's
++   environment decides them, afterwards the app changes them through this file. */
++static void
++ov_cfg_read_game(bool game) {
++  const char *path = getenv("DXMT_OVERLAY_CONFIG");
++  if (!path || !*path || strlen(path) >= sizeof(ov_cfg_path))
++    return;
++  strcpy(ov_cfg_path, path);
++  FILE *f = fopen(path, "r");
++  if (!f)
++    return;
++  ov_cfg_note_seen();
++  char line[512];
++  while (fgets(line, sizeof(line), f)) {
++    line[strcspn(line, "\r\n")] = 0;
++    char *eq = strchr(line, '=');
++    if (line[0] == '#' || !eq)
++      continue;
++    *eq = 0;
++    const char *k = line, *v = eq + 1;
++    if (!strcmp(k, "position")) {
++      for (int i = 0; i < 4; i++)
++        if (!strcmp(v, ov_corner_keys[i]))
++          atomic_store(&ov_corner, i);
++    } else if (!strcmp(k, "size")) {
++      for (int i = 0; i < 3; i++)
++        if (!strcmp(v, ov_size_keys[i]))
++          atomic_store(&ov_size, i);
++    } else if (!strcmp(k, "background")) {
++      int b = atoi(v);
++      if (b >= 30 && b <= 100)
++        atomic_store(&ov_bg, b / 10 * 10);
++    } else if (!strcmp(k, "items")) {
++      int mask = 0;
++      char buf[256], *save = NULL;
++      snprintf(buf, sizeof(buf), "%s", v);
++      for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
++        for (int i = 0; i < OV_N_ITEMS; i++)
++          if (!strcmp(tok, ov_items[i].key))
++            mask |= ov_items[i].bit;
++      atomic_store(&ov_items_on, mask);
++    } else if (!strcmp(k, "metalfx_scale")) {
++      for (int i = 0; i < OV_N_MFX_SCALES; i++)
++        if (!strcmp(v, ov_mfx_scales[i]))
++          atomic_store(&ov_mfx_scale, i);
++    } else if (game && !strcmp(k, "frame_generation")) {
++      int n = atoi(v);
++      if (n >= 0 && n <= 4 && n != dxmt_fg_multiplier()) {
++        if (dxmt_fg_set_multiplier(n)) {
++          atomic_store(&ov_fg_unavailable, false);
++          atomic_store_explicit(&ov_fg_requested, n, memory_order_relaxed);
++          atomic_store_explicit(&ov_fg_current, 0, memory_order_relaxed);
++        } else {
++          atomic_store(&ov_fg_unavailable, true);
++        }
++      }
++    } else if (game && !strcmp(k, "metalfx_upscaling")) {
++      bool on = !strcmp(v, "true");
++      if (ov_mfx_live)
++        atomic_store(&ov_mfx_off, !on);
++      else
++        atomic_store(&ov_mfx_next, on);
++    }
++  }
++  fclose(f);
++}
++
++static void
++ov_cfg_read(void) {
++  ov_cfg_read_game(false);
++}
++
++/* The app changes a running game's settings by writing the settings file;
++   it is checked twice a second on the main queue, where the settings card
++   changes the same values. */
++static void
++ov_cfg_watch(void) {
++  if (!ov_cfg_path[0])
++    return;
++  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++  if (!timer)
++    return;
++  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2,
++                            NSEC_PER_SEC / 10);
++  dispatch_source_set_event_handler(timer, ^{
++    struct stat st;
++    if (stat(ov_cfg_path, &st) != 0)
++      return;
++    if (st.st_size == ov_cfg_seen_size && st.st_mtimespec.tv_sec == ov_cfg_seen_mtime.tv_sec &&
++        st.st_mtimespec.tv_nsec == ov_cfg_seen_mtime.tv_nsec)
++      return;
++    ov_cfg_read_game(true);
++    atomic_fetch_add(&ov_cfg_version, 1);
++  });
++  dispatch_resume(timer);
++}
++
++/* Written whole to a temporary file and renamed over the old one, so a
++   reader never sees half of it. Main thread only. */
++static void
++ov_cfg_write(void) {
++  if (!ov_cfg_path[0])
++    return;
++  char tmp[sizeof(ov_cfg_path) + 8];
++  snprintf(tmp, sizeof(tmp), "%s.tmp", ov_cfg_path);
++  FILE *f = fopen(tmp, "w");
++  if (!f)
++    return;
++  int mask = atomic_load(&ov_items_on);
++  fprintf(f, "# Exevery stats overlay. Also changed in game with the overlay's settings shortcut.\n");
++  fprintf(f, "position=%s\n", ov_corner_keys[atomic_load(&ov_corner)]);
++  fprintf(f, "size=%s\n", ov_size_keys[atomic_load(&ov_size)]);
++  fprintf(f, "background=%d\n", atomic_load(&ov_bg));
++  fprintf(f, "items=");
++  bool first = true;
++  for (int i = 0; i < OV_N_ITEMS; i++)
++    if (mask & ov_items[i].bit) {
++      fprintf(f, "%s%s", first ? "" : ",", ov_items[i].key);
++      first = false;
++    }
++  fprintf(f, "\n");
++  fprintf(f, "frame_generation=%d\n", dxmt_fg_multiplier());
++  fprintf(f, "metalfx_upscaling=%s\n",
++          (ov_mfx_live ? !atomic_load(&ov_mfx_off) : atomic_load(&ov_mfx_next)) ? "true" : "false");
++  fprintf(f, "metalfx_scale=%s\n", ov_mfx_scales[atomic_load(&ov_mfx_scale)]);
++  if (fclose(f) == 0) {
++    rename(tmp, ov_cfg_path);
++    ov_cfg_note_seen();
++  } else {
++    unlink(tmp);
++  }
++}
++
++/* One step of a settings row: left (-1) or right / return (+1). */
++static void
++ov_settings_change(int row, int dir) {
++  if (row == 0) {
++    /* off, 2x, 3x, 4x */
++    static const int steps[] = {0, 1, 2, 3, 4}; /* off, auto, 2x, 3x, 4x */
++    int cur = dxmt_fg_multiplier(), i = 0;
++    while (i < 4 && steps[i] != cur)
++      i++;
++    int next = steps[(i + 5 + dir) % 5];
++    if (dxmt_fg_set_multiplier(next)) {
++      atomic_store(&ov_fg_unavailable, false);
++      /* What runs is reported by frame_generation.c as it happens. */
++      atomic_store_explicit(&ov_fg_requested, next, memory_order_relaxed);
++      atomic_store_explicit(&ov_fg_current, 0, memory_order_relaxed);
++    } else {
++      atomic_store(&ov_fg_unavailable, true);
++    }
++  } else if (row == 1) {
++    if (ov_mfx_live)
++      atomic_store(&ov_mfx_off, !atomic_load(&ov_mfx_off));
++    else
++      atomic_store(&ov_mfx_next, !atomic_load(&ov_mfx_next));
++  } else if (row == 2) {
++    /* Takes effect through the file: the swapchain reads it. */
++    atomic_store(&ov_mfx_scale, MAX(0, MIN(OV_N_MFX_SCALES - 1, atomic_load(&ov_mfx_scale) + dir)));
++  } else if (row == OV_GAME_ROWS + 0)
++    atomic_store(&ov_corner, (atomic_load(&ov_corner) + 4 + dir) % 4);
++  else if (row == OV_GAME_ROWS + 1)
++    atomic_store(&ov_size, MAX(0, MIN(2, atomic_load(&ov_size) + dir)));
++  else if (row == OV_GAME_ROWS + 2)
++    atomic_store(&ov_bg, MAX(30, MIN(100, atomic_load(&ov_bg) + dir * 10)));
++  else
++    atomic_fetch_xor(&ov_items_on, ov_items[row - OV_GAME_ROWS - 3].bit);
++  ov_cfg_write();
++  atomic_fetch_add(&ov_cfg_version, 1);
++}
++
++/* A key while the settings card is open; every key goes here, none to the
++   game. */
++static void
++ov_settings_key(NSEvent *e) {
++  NSEventModifierFlags mods = e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption |
++                                                 NSEventModifierFlagCommand | NSEventModifierFlagShift);
++  int row = atomic_load(&ov_settings_row);
++  switch (e.keyCode) {
++  case 126: /* up */
++    atomic_store(&ov_settings_row, (row + OV_SETTINGS_ROWS - 1) % OV_SETTINGS_ROWS);
++    break;
++  case 125: /* down */
++    atomic_store(&ov_settings_row, (row + 1) % OV_SETTINGS_ROWS);
++    break;
++  case 123: /* left */
++    ov_settings_change(row, -1);
++    break;
++  case 124: /* right */
++  case 36:  /* return */
++  case 76:  /* keypad enter */
++  case 49:  /* space */
++    if (!e.isARepeat || e.keyCode == 124)
++      ov_settings_change(row, +1);
++    break;
++  case 53: /* escape */
++    atomic_store(&ov_settings_open, false);
++    ov_swallow_up = e.keyCode;
++    break;
++  default:
++    if (e.keyCode == ov_set_code && mods == ov_set_mods && !e.isARepeat) {
++      atomic_store(&ov_settings_open, false);
++      ov_swallow_up = e.keyCode;
++    }
++    break;
++  }
++  atomic_fetch_add(&ov_cfg_version, 1);
++}
++
++static bool
++ov_matches(NSEvent *e) {
++  NSEventModifierFlags mods = e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption |
++                                                 NSEventModifierFlagCommand | NSEventModifierFlagShift);
++  if (mods != ov_key_mods)
++    return false;
++  return e.keyCode == ov_key_code;
++}
++
++static void
++ov_install_key(void) {
++  /* A local monitor runs before the event reaches winemac's windows; a nil
++     return drops it, so the game never sees the shortcut (down or up). */
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp
++                                          handler:^NSEvent *(NSEvent *e) {
++                                            if (atomic_load(&ov_settings_open)) {
++                                              if (e.type == NSEventTypeKeyDown)
++                                                ov_settings_key(e);
++                                              return nil;
++                                            }
++                                            if (e.type == NSEventTypeKeyUp) {
++                                              if (e.keyCode == ov_swallow_up) {
++                                                ov_swallow_up = 0xffff;
++                                                return nil;
++                                              }
++                                              return e;
++                                            }
++                                            NSEventModifierFlags mods =
++                                                e.modifierFlags &
++                                                (NSEventModifierFlagControl | NSEventModifierFlagOption |
++                                                 NSEventModifierFlagCommand | NSEventModifierFlagShift);
++                                            if (e.keyCode == ov_set_code && mods == ov_set_mods) {
++                                              ov_swallow_up = e.keyCode;
++                                              if (!e.isARepeat) {
++                                                atomic_store(&ov_settings_row, 0);
++                                                atomic_store(&ov_settings_open, true);
++                                                atomic_fetch_add(&ov_cfg_version, 1);
++                                              }
++                                              return nil;
++                                            }
++                                            if (!ov_matches(e))
++                                              return e;
++                                            ov_swallow_up = e.keyCode;
++                                            if (!e.isARepeat) {
++                                              int s = atomic_load(&ov_state);
++                                              atomic_store(&ov_state, s == OV_FULL      ? (ov_hud_cycle ? OV_DETAIL : OV_SUMMARY)
++                                                                      : s == OV_DETAIL  ? OV_SUMMARY
++                                                                      : s == OV_SUMMARY ? OV_HIDDEN
++                                                                                        : OV_FULL);
++                                            }
++                                            return nil;
++                                          }];
++  });
++}
++
++static bool
++ov_on(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    const char *s = getenv("DXMT_OVERLAY");
++    if (!s || !*s) {
++      ov_enabled = 0;
++      return;
++    }
++    ov_render_api = exevery_render_api();
++    /* The HUD exists in the process only when MTL_HUD_ENABLED=1 was set at
++       its start; winemac started every layer with it hidden. */
++    const char *hud = getenv("DXMT_OVERLAY_METAL_HUD"), *mtl = getenv("MTL_HUD_ENABLED");
++    ov_hud_cycle = hud && !strcmp(hud, "1") && mtl && !strcmp(mtl, "1");
++    atomic_store(&ov_state, !strcmp(s, "full")                       ? OV_FULL
++                            : !strcmp(s, "detailed") && ov_hud_cycle ? OV_DETAIL
++                            : !strcmp(s, "detailed")                 ? OV_FULL
++                            : !strcmp(s, "summary")                  ? OV_SUMMARY
++                                                                     : OV_HIDDEN);
++    const char *k = getenv("DXMT_OVERLAY_KEY");
++    if (!ov_parse_key(k && *k ? k : "control+option+o") && !ov_parse_key("control+option+o")) {
++      ov_enabled = 0;
++      return;
++    }
++    /* The settings card's shortcut: DXMT_OVERLAY_SETTINGS_KEY, else the
++       overlay's own with Shift added (Command, when it has Shift already). */
++    const char *sk = getenv("DXMT_OVERLAY_SETTINGS_KEY");
++    if (!sk || !*sk || !ov_parse_key_to(sk, &ov_set_code, &ov_set_mods)) {
++      ov_set_code = ov_key_code;
++      ov_set_mods = ov_key_mods | ((ov_key_mods & NSEventModifierFlagShift) ? NSEventModifierFlagCommand
++                                                                             : NSEventModifierFlagShift);
++    }
++    if (ov_set_code == ov_key_code && ov_set_mods == ov_key_mods)
++      ov_set_code = 0xffff;
++    const char *mfx = getenv("DXMT_METALFX_SPATIAL_SWAPCHAIN");
++    ov_mfx_live = mfx && !strcmp(mfx, "1");
++    atomic_store(&ov_mfx_next, ov_mfx_live);
++    ov_cfg_read();
++    ov_enabled = 1;
++    if (ov_render_api)
++      ov_install_key();
++    dispatch_async(dispatch_get_main_queue(), ^{
++      ov_cfg_watch();
++    });
++  });
++  return ov_enabled == 1;
++}
++
++/* ------------------------------------------------------------- the notes */
++
++void
++dxmt_overlay_frame_rendered(void) {
++  if (!ov_on())
++    return;
++  double now = CACurrentMediaTime();
++  pthread_mutex_lock(&ov_lock);
++  ov_rendered[ov_rendered_n++ % OV_RING] = now;
++  pthread_mutex_unlock(&ov_lock);
++}
++
++void
++dxmt_overlay_note_scale(bool temporal, int in_w, int in_h, int out_w, int out_h) {
++  if (!ov_on())
++    return;
++  pthread_mutex_lock(&ov_lock);
++  double now = CACurrentMediaTime();
++  /* A game that upscales temporally (DLSS or XeSS answered with MetalFX) can
++   * still have the swapchain's spatial pass after it, and that pass would
++   * name itself every frame; the game's own upscaler is the one to report. */
++  if (!temporal && ov_scale.temporal && ov_scale.at > 0 && now - ov_scale.at < 1.0) {
++    pthread_mutex_unlock(&ov_lock);
++    return;
++  }
++  ov_scale.temporal = temporal;
++  ov_scale.in_w = in_w;
++  ov_scale.in_h = in_h;
++  ov_scale.out_w = out_w;
++  ov_scale.out_h = out_h;
++  ov_scale.at = now;
++  pthread_mutex_unlock(&ov_lock);
++}
++
++bool
++dxmt_overlay_metalfx_off(void) {
++  return ov_enabled == 1 && ov_mfx_live && atomic_load(&ov_mfx_off);
++}
++
++void
++dxmt_overlay_note_frame_generation(int requested, int current) {
++  /* A frame made before the setting changed (in the settings card or from the
++     app) reports the old one; it would undo the new setting's line. */
++  if (requested != dxmt_fg_multiplier())
++    return;
++  atomic_store_explicit(&ov_fg_requested, requested, memory_order_relaxed);
++  atomic_store_explicit(&ov_fg_current, current, memory_order_relaxed);
++  if (current >= 2)
++    atomic_store_explicit(&ov_fg_inserted_at, CACurrentMediaTime(), memory_order_relaxed);
++}
++
++/* ------------------------------------------------------------- the stats */
++
++/* Frames per second over the last `window` seconds of a ring. */
++static double
++ov_rate(const double *ring, unsigned n, double now, double window) {
++  unsigned count = 0;
++  for (unsigned i = 0; i < OV_RING && i < n; i++) {
++    double t = ring[(n - 1 - i) % OV_RING];
++    if (now - t > window)
++      break;
++    count++;
++  }
++  return count / window;
++}
++
++static int
++ov_cmp(const void *a, const void *b) {
++  double x = *(const double *)a, y = *(const double *)b;
++  return x < y ? -1 : x > y;
++}
++
++/* Mean frame time and the 1% low (fps at the 99th-percentile frame time)
++   of the game's own frames over the last few seconds. */
++static void
++ov_frame_times(double now, double *mean_ms, double *low_fps) {
++  double gaps[OV_RING];
++  unsigned g = 0;
++  for (unsigned i = 1; i < OV_RING && i < ov_rendered_n; i++) {
++    double a = ov_rendered[(ov_rendered_n - 1 - i) % OV_RING], b = ov_rendered[(ov_rendered_n - i) % OV_RING];
++    if (now - b > 5)
++      break;
++    gaps[g++] = b - a;
++  }
++  if (!g) {
++    *mean_ms = 0;
++    *low_fps = 0;
++    return;
++  }
++  double sum = 0;
++  for (unsigned i = 0; i < g; i++)
++    sum += gaps[i];
++  qsort(gaps, g, sizeof(double), ov_cmp);
++  double p99 = gaps[g - 1 - (g - 1) / 100];
++  *mean_ms = sum / g * 1000;
++  *low_fps = p99 > 0 ? 1 / p99 : 0;
++}
++
++/* This process's CPU use since the last call, in percent of one core. */
++static double
++ov_cpu(double now) {
++  static double last_now, last_cpu;
++  struct rusage ru;
++  getrusage(RUSAGE_SELF, &ru);
++  double cpu = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 + ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
++  double pct = last_now > 0 && now > last_now ? (cpu - last_cpu) / (now - last_now) * 100 : -1;
++  last_now = now;
++  last_cpu = cpu;
++  return pct;
++}
++
++/* The GPU's utilization as the driver reports it (IOAccelerator's
++   PerformanceStatistics), or -1. IOKit is loaded on first use. */
++static double
++ov_gpu(void) {
++  static dispatch_once_t once;
++  static mach_port_t (*matching_service)(mach_port_t, CFDictionaryRef);
++  static CFMutableDictionaryRef (*matching)(const char *);
++  static CFTypeRef (*property)(mach_port_t, CFStringRef, CFAllocatorRef, uint32_t);
++  static kern_return_t (*release_obj)(mach_port_t);
++  dispatch_once(&once, ^{
++    void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW | RTLD_LOCAL);
++    if (!io)
++      return;
++    matching_service = dlsym(io, "IOServiceGetMatchingService");
++    matching = dlsym(io, "IOServiceMatching");
++    property = dlsym(io, "IORegistryEntryCreateCFProperty");
++    release_obj = dlsym(io, "IOObjectRelease");
++  });
++  if (!matching_service || !matching || !property || !release_obj)
++    return -1;
++  mach_port_t svc = matching_service(0, matching("IOAccelerator"));
++  if (!svc)
++    return -1;
++  double pct = -1;
++  CFTypeRef stats = property(svc, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
++  if (stats && CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
++    CFNumberRef n = CFDictionaryGetValue(stats, CFSTR("Device Utilization %"));
++    long long v;
++    if (n && CFNumberGetValue(n, kCFNumberLongLongType, &v))
++      pct = (double)v;
++  }
++  if (stats)
++    CFRelease(stats);
++  release_obj(svc);
++  return pct;
++}
++
++/* ------------------------------------------------------------- drawing */
++
++static struct {
++  int state, version;
++  bool settings;
++  double built_at;
++  id<MTLTexture> tex[OV_TEXTURES];
++  int next, cur, w, h;
++  id<MTLRenderPipelineState> pso;
++  MTLPixelFormat pso_format;
++  id<MTLSamplerState> sampler;
++  CGImageRef image; /* the last panel built, for presents DXMT does not make */
++} ov_draw;
++
++static NSString *const ov_shader =
++    @"#include <metal_stdlib>\n"
++     "using namespace metal;\n"
++     "struct V { float4 pos [[position]]; float2 uv; };\n"
++     "vertex V ov_vs(uint vid [[vertex_id]], constant float4 &r [[buffer(0)]]) {\n"
++     "  float2 c = float2((vid & 1) ? 1.0 : 0.0, (vid & 2) ? 1.0 : 0.0);\n"
++     "  V o; o.pos = float4(mix(r.xy, r.zw, c), 0, 1); o.uv = c; return o;\n"
++     "}\n"
++     "fragment float4 ov_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
++     "  return t.sample(s, in.uv);\n"
++     "}\n";
++
++static bool
++ov_pipeline(id<MTLDevice> device, MTLPixelFormat format) {
++  if (ov_draw.pso && ov_draw.pso_format == format)
++    return true;
++  NSError *err = nil;
++  id<MTLLibrary> lib = [device newLibraryWithSource:ov_shader options:nil error:&err];
++  if (!lib)
++    return false;
++  id<MTLFunction> vs = [lib newFunctionWithName:@"ov_vs"], fs = [lib newFunctionWithName:@"ov_fs"];
++  MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
++  d.vertexFunction = vs;
++  d.fragmentFunction = fs;
++  d.colorAttachments[0].pixelFormat = format;
++  d.colorAttachments[0].blendingEnabled = YES;
++  d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne; /* premultiplied */
++  d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
++  d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
++  d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
++  [ov_draw.pso release];
++  ov_draw.pso = [device newRenderPipelineStateWithDescriptor:d error:&err];
++  ov_draw.pso_format = format;
++  [d release];
++  [vs release];
++  [fs release];
++  [lib release];
++  if (!ov_draw.sampler) {
++    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
++    sd.minFilter = MTLSamplerMinMagFilterLinear;
++    sd.magFilter = MTLSamplerMinMagFilterLinear;
++    ov_draw.sampler = [device newSamplerStateWithDescriptor:sd];
++    [sd release];
++  }
++  return ov_draw.pso != nil;
++}
++
++static void
++ov_snapshot_take(struct exevery_overlay_panel *v, double now) {
++  pthread_mutex_lock(&ov_lock);
++  v->rendered = ov_rate(ov_rendered, ov_rendered_n, now, 1.0);
++  v->shown = ov_rate(ov_shown, ov_shown_n, now, 1.0);
++  ov_frame_times(now, &v->mean_ms, &v->low);
++  v->n_gaps = 0;
++  /* the game's frame times over the last 5 s, oldest first */
++  unsigned n = 0;
++  for (unsigned i = 1; i < OV_RING && i < ov_rendered_n; i++) {
++    double b = ov_rendered[(ov_rendered_n - i) % OV_RING];
++    if (now - b > 5)
++      break;
++    n = i;
++  }
++  for (unsigned i = n; i >= 1; i--) {
++    double a = ov_rendered[(ov_rendered_n - 1 - i) % OV_RING], b = ov_rendered[(ov_rendered_n - i) % OV_RING];
++    v->gaps_ms[v->n_gaps++] = (b - a) * 1000;
++  }
++  v->mfx = ov_scale.at > 0 && now - ov_scale.at < 1.0;
++  v->mfx_temporal = ov_scale.temporal;
++  v->mfx_in_h = ov_scale.in_h;
++  v->mfx_out_h = ov_scale.out_h;
++  v->fg_requested = atomic_load_explicit(&ov_fg_requested, memory_order_relaxed);
++  v->fg_current = atomic_load_explicit(&ov_fg_current, memory_order_relaxed);
++  v->fg_inserting = now - atomic_load_explicit(&ov_fg_inserted_at, memory_order_relaxed) < 1.0;
++  pthread_mutex_unlock(&ov_lock);
++}
++
++/* Snapshot the panel's inputs; the runtime draws the retained bitmap. */
++static bool
++ov_build(id<MTLDevice> device, int state, int target_h, double now) {
++  if (!ov_render_api)
++    return false;
++  @autoreleasepool {
++    struct exevery_overlay_panel panel = {
++        .settings = atomic_load(&ov_settings_open),
++        .items = atomic_load(&ov_items_on),
++        .corner = atomic_load(&ov_corner),
++        .size = atomic_load(&ov_size),
++        .bg = atomic_load(&ov_bg),
++        .settings_row = atomic_load(&ov_settings_row),
++        .target_h = target_h,
++        .mfx_live = ov_mfx_live,
++        .mfx_off = atomic_load(&ov_mfx_off),
++        .mfx_next = atomic_load(&ov_mfx_next),
++        .mfx_scale = atomic_load(&ov_mfx_scale),
++        .fg_unavailable = atomic_load(&ov_fg_unavailable),
++        .fg_state = dxmt_fg_state(),
++    };
++    panel.full = panel.settings || state == OV_FULL || state == OV_DETAIL;
++    if (panel.settings)
++      panel.fg_multiplier = dxmt_fg_multiplier();
++    if (panel.full && (panel.items & OV_ITEM_LOAD)) {
++      panel.cpu = ov_cpu(now);
++      panel.gpu = ov_gpu();
++    }
++    if (panel.full && (panel.items & OV_ITEM_ENGINE))
++      panel.device_name = device.name.UTF8String;
++    ov_snapshot_take(&panel, now);
++    CGContextRef ctx = ov_render_api->overlay_draw(&panel);
++    if (!ctx)
++      return false;
++    int w = (int)CGBitmapContextGetWidth(ctx), h = (int)CGBitmapContextGetHeight(ctx);
++    int slot = ov_draw.next;
++    id<MTLTexture> t = ov_draw.tex[slot];
++    if (!t || (int)t.width != w || (int)t.height != h) {
++      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                   width:w
++                                                                                  height:h
++                                                                               mipmapped:NO];
++      d.storageMode = MTLStorageModeShared;
++      d.usage = MTLTextureUsageShaderRead;
++      [t release];
++      t = ov_draw.tex[slot] = [device newTextureWithDescriptor:d];
++    }
++    [t replaceRegion:MTLRegionMake2D(0, 0, w, h)
++         mipmapLevel:0
++           withBytes:CGBitmapContextGetData(ctx)
++         bytesPerRow:w * 4];
++    CGImageRelease(ov_draw.image);
++    ov_draw.image = CGBitmapContextCreateImage(ctx);
++    CGContextRelease(ctx);
++    ov_draw.cur = slot;
++    ov_draw.next = (slot + 1) % OV_TEXTURES;
++    ov_draw.w = w;
++    ov_draw.h = h;
++    return true;
++  }
++}
++
++/* Shows Apple's Metal HUD on the layer `drawable` goes to in OV_DETAIL and
++   hides it otherwise. It is told only when that changes for the layer: the
++   last value is kept on the layer itself, so each layer (a game can present
++   to more than one) is set once per change of state. The HUD sits top right;
++   when the panel is there, it moves to the top left (`margin` from the
++   edges, in drawable pixels). */
++static void
++ov_hud_sync(id<MTLDrawable> drawable, bool show, int margin) {
++  static char key;
++  if (!ov_hud_cycle || ![drawable respondsToSelector:@selector(layer)])
++    return;
++  /* @(show) is autoreleased, and DXMT's thread may have no pool. */
++  @autoreleasepool {
++  CAMetalLayer *layer = ((id<CAMetalDrawable>)drawable).layer;
++  if (!layer || ![layer respondsToSelector:@selector(setDeveloperHUDProperties:)])
++    return;
++  int want = !show ? 0 : atomic_load(&ov_corner) == OV_TOP_RIGHT ? 2 : 1;
++  NSNumber *had = objc_getAssociatedObject(layer, &key);
++  if (had && had.intValue == want)
++    return;
++  objc_setAssociatedObject(layer, &key, @(want), OBJC_ASSOCIATION_RETAIN);
++  NSDictionary *props = want == 0   ? @{@"mode" : @"disabled"}
++                        : want == 1 ? @{@"mode" : @"default"}
++                                    : @{@"mode" : @"default", @"positionX" : @(margin), @"positionY" : @(margin)};
++  [layer retain];
++  [props retain];
++  dispatch_async(dispatch_get_main_queue(), ^{
++    layer.developerHUDProperties = props;
++    [props release];
++    [layer release];
++  });
++  }
++}
++
++void
++dxmt_overlay_draw(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, id<MTLDrawable> drawable) {
++  if (!ov_on() || !target)
++    return;
++  int state = atomic_load(&ov_state);
++  bool settings = atomic_load(&ov_settings_open);
++  int margin = (int)MAX(12.0f, target.height / 48.0f);
++  ov_hud_sync(drawable, state == OV_DETAIL, margin);
++  if (state == OV_HIDDEN && !settings)
++    return;
++  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
++    double t = d.presentedTime;
++    if (t <= 0)
++      return;
++    pthread_mutex_lock(&ov_lock);
++    ov_shown[ov_shown_n++ % OV_RING] = t;
++    pthread_mutex_unlock(&ov_lock);
++  }];
++  /* One drawing thread at a time: DXMT's encoder thread, or frame
++     generation's worker. Its own pool: DXMT's thread may have none, and
++     the pass descriptor and encoder below are autoreleased. */
++  static pthread_mutex_t draw_lock = PTHREAD_MUTEX_INITIALIZER;
++  @autoreleasepool {
++  pthread_mutex_lock(&draw_lock);
++  double now = CACurrentMediaTime();
++  id<MTLDevice> device = target.device;
++  int version = atomic_load(&ov_cfg_version);
++  double every = state == OV_SUMMARY && !settings ? 0.5 : 0.25; /* the graph moves */
++  if ((state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
++       now - ov_draw.built_at > every || !ov_draw.tex[ov_draw.cur]) &&
++      ov_build(device, state, (int)target.height, now)) {
++    ov_draw.state = state;
++    ov_draw.settings = settings;
++    ov_draw.version = version;
++    ov_draw.built_at = now;
++  }
++  if (ov_draw.tex[ov_draw.cur] && ov_pipeline(device, target.pixelFormat)) {
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = target;
++    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> enc = [cmdbuf renderCommandEncoderWithDescriptor:rp];
++    float tw = target.width, th = target.height, m = margin;
++    int corner = atomic_load(&ov_corner);
++    float x0 = corner == OV_TOP_RIGHT || corner == OV_BOTTOM_RIGHT ? tw - m - ov_draw.w : m;
++    float y0 = corner == OV_BOTTOM_LEFT || corner == OV_BOTTOM_RIGHT ? th - m - ov_draw.h : m;
++    /* the chosen corner, in clip space */
++    float r[4] = {-1 + 2 * x0 / tw, 1 - 2 * y0 / th, -1 + 2 * (x0 + ov_draw.w) / tw, 1 - 2 * (y0 + ov_draw.h) / th};
++    [enc setRenderPipelineState:ov_draw.pso];
++    [enc setVertexBytes:r length:sizeof(r) atIndex:0];
++    [enc setFragmentTexture:ov_draw.tex[ov_draw.cur] atIndex:0];
++    [enc setFragmentSamplerState:ov_draw.sampler atIndex:0];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++    [enc endEncoding];
++  }
++  pthread_mutex_unlock(&draw_lock);
++  }
++}
++
++/* --------------------------------------------- presents DXMT does not make
++ *
++ * A D3D12 game presents through KosmicKrisp's Vulkan WSI, not through DXMT,
++ * so the panel cannot be drawn into its frames here. KosmicKrisp calls this,
++ * found with dlsym, with the layer and drawable it is about to present
++ * (kk-stats-overlay-layer.patch): the same panel is shown in a sublayer above
++ * the frame, which Core Animation blends, so the game's frame and its Metal 4
++ * work are left alone. Nothing happens unless the overlay is on. */
++static char ov_panel_key;
++
++__attribute__((visibility("default"))) void
++exevery_overlay_present_layer(void *metal_layer, void *drawable_) {
++  CAMetalLayer *layer = (CAMetalLayer *)metal_layer;
++  id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_;
++  if (!layer || !drawable)
++    return;
++  dxmt_overlay_frame_rendered();
++  if (!ov_on())
++    return;
++  @autoreleasepool {
++    int state = atomic_load(&ov_state);
++    bool settings = atomic_load(&ov_settings_open);
++    id<MTLTexture> target = drawable.texture;
++    int tw = target ? (int)target.width : (int)layer.drawableSize.width;
++    int th = target ? (int)target.height : (int)layer.drawableSize.height;
++    if (tw <= 0 || th <= 0)
++      return;
++    int margin = (int)MAX(12.0f, th / 48.0f);
++    ov_hud_sync(drawable, state == OV_DETAIL, margin);
++    CALayer *panel = objc_getAssociatedObject(layer, &ov_panel_key);
++    if (state == OV_HIDDEN && !settings) {
++      if (panel && !panel.hidden)
++        dispatch_async(dispatch_get_main_queue(), ^{
++          [CATransaction begin];
++          [CATransaction setDisableActions:YES];
++          panel.hidden = YES;
++          [CATransaction commit];
++        });
++      return;
++    }
++    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
++      double t = d.presentedTime;
++      if (t <= 0)
++        return;
++      pthread_mutex_lock(&ov_lock);
++      ov_shown[ov_shown_n++ % OV_RING] = t;
++      pthread_mutex_unlock(&ov_lock);
++    }];
++    static pthread_mutex_t build_lock = PTHREAD_MUTEX_INITIALIZER;
++    pthread_mutex_lock(&build_lock);
++    double now = CACurrentMediaTime();
++    int version = atomic_load(&ov_cfg_version);
++    double every = state == OV_SUMMARY && !settings ? 0.5 : 0.25;
++    id<MTLDevice> device = layer.device ? layer.device : target.device;
++    if ((state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
++         now - ov_draw.built_at > every || !ov_draw.image) &&
++        device && ov_build(device, state, th, now)) {
++      ov_draw.state = state;
++      ov_draw.settings = settings;
++      ov_draw.version = version;
++      ov_draw.built_at = now;
++    }
++    CGImageRef image = ov_draw.image ? CGImageRetain(ov_draw.image) : NULL;
++    int w = ov_draw.w, h = ov_draw.h, corner = atomic_load(&ov_corner);
++    pthread_mutex_unlock(&build_lock);
++    if (!image)
++      return;
++    if (!panel) {
++      panel = [CALayer layer];
++      panel.anchorPoint = CGPointZero;
++      panel.zPosition = 1000000;
++      objc_setAssociatedObject(layer, &ov_panel_key, panel, OBJC_ASSOCIATION_RETAIN);
++    }
++    /* The panel is built in drawable pixels; the layer is laid out in points. */
++    CGRect bounds = layer.bounds;
++    double sx = bounds.size.width / tw, sy = bounds.size.height / th;
++    double x0 = corner == OV_TOP_RIGHT || corner == OV_BOTTOM_RIGHT ? tw - margin - w : margin;
++    double top = corner == OV_BOTTOM_LEFT || corner == OV_BOTTOM_RIGHT ? th - margin - h : margin;
++    /* Where a sublayer goes: the Metal layer Wine gives a Vulkan surface has
++       geometryFlipped set and is still laid out bottom up in effect, which
++       contentsAreFlipped (counting its ancestors) reports. */
++    double y0 = [layer contentsAreFlipped] ? top : th - top - h;
++    CGRect frame = CGRectMake(bounds.origin.x + x0 * sx, bounds.origin.y + y0 * sy, w * sx, h * sy);
++    dispatch_async(dispatch_get_main_queue(), ^{
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      if (panel.superlayer != layer)
++        [layer addSublayer:panel];
++      panel.hidden = NO;
++      panel.frame = frame;
++      panel.contents = (id)image;
++      [CATransaction commit];
++      CGImageRelease(image);
++    });
++  }
++}
++
++/* MetalFX scaled a frame outside DXMT (KosmicKrisp, for a D3D12 game). */
++__attribute__((visibility("default"))) void
++exevery_overlay_note_scale(int temporal, int in_w, int in_h, int out_w, int out_h) {
++  dxmt_overlay_note_scale(temporal != 0, in_w, in_h, out_w, out_h);
++}

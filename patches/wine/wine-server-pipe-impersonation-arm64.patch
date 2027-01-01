@@ -1,0 +1,361 @@
+server: ImpersonateNamedPipeClient gives the token of the client
+
+The server got its own token, so that whatever it did for a client was done with
+its own rights, and asking who the client is named itself. Now it is the client of
+the message that was read last, with the token that its thread had when it wrote,
+or the one of the open with static tracking. The quality of service of the open
+says how far the server may go. Before anything is read there is nobody to
+impersonate. Without SeImpersonatePrivilege a server can act only for its own user,
+others it can only identify. A server with
+restricting SIDs does not get the token of a client without them either.
+
+License: LGPL-2.1-or-later
+
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6106,6 +6106,7 @@
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                              ULONG sharing, ULONG options, ULONGLONG filter_id )
+ {
++    const SECURITY_QUALITY_OF_SERVICE *qos = attr->SecurityQualityOfService;
+     HANDLE handle, wait_handle;
+     struct async_irp *async;
+     unsigned int status;
+@@ -6122,6 +6123,13 @@
+         req->options    = options;
+         req->filter_id  = filter_id;
+         req->async_user = wine_server_client_ptr( &async->io );
++        req->imp_level  = -1;
++        if (qos)
++        {
++            req->imp_level = qos->ImpersonationLevel;
++            if (qos->ContextTrackingMode == SECURITY_STATIC_TRACKING) req->imp_flags |= IMPERSONATE_STATIC;
++            if (qos->EffectiveOnly) req->imp_flags |= IMPERSONATE_EFFECTIVE_ONLY;
++        }
+         wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         status = wine_server_call( req );
+         handle = wine_server_ptr_handle( reply->handle );
+@@ -7205,11 +7213,6 @@
+ 
+     switch (code)
+     {
+-    case FSCTL_PIPE_IMPERSONATE:
+-        FIXME("FSCTL_PIPE_IMPERSONATE: impersonating self\n");
+-        return server_ioctl_file( handle, event, apc, apc_context, io, code,
+-                                  in_buffer, in_size, out_buffer, out_size );
+-
+     case FSCTL_IS_VOLUME_MOUNTED:
+         FIXME("stub! return success - Unsupported fsctl %x (device=%x access=%x func=%x method=%x)\n",
+               code, code >> 16, (code >> 14) & 3, (code >> 2) & 0xfff, code & 3);
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1955,6 +1955,8 @@
+     unsigned int options;
+     unsigned __int64 filter_id;
+     client_ptr_t async_user;
++    int          imp_level;
++    unsigned int imp_flags;
+     /* VARARG(filename,unicode_str); */
+ };
+ struct open_file_object_reply
+@@ -1963,6 +1965,8 @@
+     obj_handle_t handle;
+     obj_handle_t wait;
+ };
++#define IMPERSONATE_STATIC          1
++#define IMPERSONATE_EFFECTIVE_ONLY  2
+ 
+ 
+ 
+@@ -9551,6 +9555,6 @@
+     struct get_enlistment_notification_reply get_enlistment_notification_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 1010
++#define SERVER_PROTOCOL_VERSION 1011
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -49,6 +49,7 @@
+     data_size_t          read_pos;   /* already read bytes */
+     struct iosb         *iosb;       /* message iosb */
+     struct async        *async;      /* async of pending write */
++    struct token        *token;      /* whom the server can impersonate once it has read this */
+ };
+ 
+ struct pipe_end
+@@ -73,6 +74,10 @@
+     struct list          entry;      /* entry in named pipe listeners list */
+     unsigned int         options;    /* pipe options */
+     struct async_queue   listen_q;   /* listen queue */
++    int                  imp_level;  /* impersonation level that the client allows */
++    unsigned int         imp_flags;  /* IMPERSONATE_* flags of the client */
++    struct token        *open_token; /* the client as it was at the open, for IMPERSONATE_STATIC */
++    struct token        *read_token; /* the client of the last message that was read */
+ };
+ 
+ struct named_pipe
+@@ -364,8 +369,40 @@
+ {
+     struct pipe_end *pipe_end = (struct pipe_end *) obj;
+     return (struct fd *) grab_object( pipe_end->fd );
++}
++
++/* the token with which the client writes to the server's end */
++static struct token *get_client_token( struct pipe_end *pipe_end )
++{
++    struct pipe_server *server = (struct pipe_server *)pipe_end;
++    struct token *token;
++
++    if (pipe_end->obj.ops != &pipe_server_ops) return NULL;
++    if (server->imp_flags & IMPERSONATE_STATIC) token = server->open_token;
++    else token = thread_get_impersonation_token( current );
++    return token ? (struct token *)grab_object( token ) : NULL;
++}
++
++static void set_read_token( struct pipe_end *pipe_end, struct pipe_message *message )
++{
++    struct pipe_server *server = (struct pipe_server *)pipe_end;
++
++    if (!message->token) return;
++    if (server->read_token) release_object( server->read_token );
++    server->read_token = (struct token *)grab_object( message->token );
+ }
+ 
++/* the server's end has no client any more, or gets another one */
++static void release_client( struct pipe_server *server )
++{
++    if (server->pipe_end.client) release_object( server->pipe_end.client );
++    if (server->open_token) release_object( server->open_token );
++    if (server->read_token) release_object( server->read_token );
++    server->pipe_end.client = NULL;
++    server->open_token = NULL;
++    server->read_token = NULL;
++}
++
+ static struct pipe_message *queue_message( struct pipe_end *pipe_end, struct iosb *iosb )
+ {
+     struct pipe_message *message;
+@@ -373,6 +410,7 @@
+     if (!(message = mem_alloc( sizeof(*message) ))) return NULL;
+     message->iosb = (struct iosb *)grab_object( iosb );
+     message->async = NULL;
++    message->token = get_client_token( pipe_end );
+     message->read_pos = 0;
+     list_add_tail( &pipe_end->message_queue, &message->entry );
+     return message;
+@@ -393,6 +431,7 @@
+ {
+     list_remove( &message->entry );
+     if (message->iosb) release_object( message->iosb );
++    if (message->token) release_object( message->token );
+     free( message );
+ }
+ 
+@@ -477,6 +516,7 @@
+         list_remove( &server->entry );
+ 
+     free_async_queue( &server->listen_q );
++    release_client( server );
+     pipe_end_destroy( obj );
+ }
+ 
+@@ -923,6 +963,7 @@
+     message = LIST_ENTRY( list_head(&pipe_end->message_queue), struct pipe_message, entry );
+     if (!message->read_pos && message->iosb->in_size == iosb->out_size) /* fast path */
+     {
++        set_read_token( pipe_end, message );
+         async_request_complete( async, status, out_size, out_size, message->iosb->in_data );
+         message->iosb->in_data = NULL;
+         wake_message( message, message->iosb->in_size );
+@@ -947,6 +988,7 @@
+             if (writing) memcpy( buf + write_pos, (const char *)message->iosb->in_data + message->read_pos, writing );
+             write_pos += writing;
+             message->read_pos += writing;
++            set_read_token( pipe_end, message );
+             if (message->read_pos == message->iosb->in_size)
+             {
+                 wake_message(message, message->iosb->in_size);
+@@ -1321,19 +1363,19 @@
+         }
+ 
+         pipe_end_disconnect( &server->pipe_end, STATUS_PIPE_DISCONNECTED );
+-        if (server->pipe_end.client) release_object( server->pipe_end.client );
+-        server->pipe_end.client = NULL;
++        release_client( server );
+         return;
+ 
+     case FSCTL_PIPE_IMPERSONATE:
+-        if (current->process->token) /* FIXME: use the client token */
++        if (server->read_token)
+         {
+-            struct token *token;
+-            if (!(token = token_duplicate( current->process->token, 0, SecurityImpersonation, NULL, NULL, 0, NULL, 0 )))
+-                return;
++            struct token *token = token_impersonate_client( server->read_token, server->imp_level,
++                                                            server->imp_flags & IMPERSONATE_EFFECTIVE_ONLY );
++            if (!token) return;
+             if (current->token) release_object( current->token );
+             current->token = token;
+         }
++        else set_error( STATUS_CANNOT_IMPERSONATE );
+         return;
+ 
+     default:
+@@ -1381,6 +1423,10 @@
+         return NULL;
+ 
+     server->options = options;
++    server->imp_level = SecurityImpersonation;
++    server->imp_flags = IMPERSONATE_EFFECTIVE_ONLY;
++    server->open_token = NULL;
++    server->read_token = NULL;
+     init_pipe_end( &server->pipe_end, pipe, pipe_flags, pipe->insize );
+     server->pipe_end.state = FILE_PIPE_LISTENING_STATE;
+     server->pipe_end.server = (struct process *)grab_object( current->process );
+@@ -1435,6 +1481,28 @@
+     return 1;
+ }
+ 
++/* how far the server can go, by the quality of service in the attributes of the open */
++static int set_impersonation( struct pipe_server *server )
++{
++    const struct open_file_object_request *req = &current->req.open_file_object_request;
++    struct token *token = thread_get_impersonation_token( current ), *copy = NULL;
++    int level = SecurityImpersonation;
++    unsigned int flags = IMPERSONATE_EFFECTIVE_ONLY;
++
++    if (req->imp_level >= SecurityAnonymous && req->imp_level <= SecurityDelegation)
++    {
++        level = req->imp_level;
++        flags = req->imp_flags;
++    }
++    if ((flags & IMPERSONATE_STATIC) && token && !(copy = token_copy( token ))) return 0;
++
++    release_client( server );
++    server->imp_level = level;
++    server->imp_flags = flags;
++    server->open_token = copy;
++    return 1;
++}
++
+ static struct object *named_pipe_open_file( struct object *obj, unsigned int access,
+                                             unsigned int sharing, unsigned int options )
+ {
+@@ -1460,11 +1528,15 @@
+ 
+     if ((client = create_pipe_client( pipe, pipe->outsize, options )))
+     {
++        if (!set_impersonation( server ))
++        {
++            release_object( client );
++            return NULL;
++        }
+         async_wake_up( &server->listen_q, STATUS_SUCCESS );
+         server->pipe_end.state = FILE_PIPE_CONNECTED_STATE;
+         server->pipe_end.connection = client;
+         client->connection = &server->pipe_end;
+-        if (server->pipe_end.client) release_object( server->pipe_end.client );
+         server->pipe_end.client = (struct process *)grab_object( client->client );
+         client->server = (struct process *)grab_object( server->pipe_end.server );
+         list_remove( &server->entry );
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1695,11 +1695,15 @@
+     unsigned int options;       /* file options */
+     unsigned __int64 filter_id; /* owned CREATE ticket, or zero */
+     client_ptr_t async_user;    /* async user ptr, same as async_data.user */
++    int          imp_level;     /* impersonation level for the server of a pipe, -1 if not specified */
++    unsigned int imp_flags;     /* IMPERSONATE_* flags, if the level is specified */
+     VARARG(filename,unicode_str); /* file name */
+ @REPLY
+     obj_handle_t handle;        /* handle to the file */
+     obj_handle_t wait;          /* handle to wait on for blocking create */
+ @END
++#define IMPERSONATE_STATIC          1  /* as the client was when it opened the pipe */
++#define IMPERSONATE_EFFECTIVE_ONLY  2  /* without what is disabled in the token */
+ 
+ 
+ /* Allocate a file handle for a Unix fd */
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -1229,7 +1229,9 @@
+ C_ASSERT( offsetof(struct open_file_object_request, options) == 28 );
+ C_ASSERT( offsetof(struct open_file_object_request, filter_id) == 32 );
+ C_ASSERT( offsetof(struct open_file_object_request, async_user) == 40 );
+-C_ASSERT( sizeof(struct open_file_object_request) == 48 );
++C_ASSERT( offsetof(struct open_file_object_request, imp_level) == 48 );
++C_ASSERT( offsetof(struct open_file_object_request, imp_flags) == 52 );
++C_ASSERT( sizeof(struct open_file_object_request) == 56 );
+ C_ASSERT( offsetof(struct open_file_object_reply, handle) == 8 );
+ C_ASSERT( offsetof(struct open_file_object_reply, wait) == 12 );
+ C_ASSERT( sizeof(struct open_file_object_reply) == 16 );
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -661,6 +661,8 @@
+     fprintf( stderr, ", options=%08x", req->options );
+     dump_uint64( ", filter_id=", &req->filter_id );
+     dump_uint64( ", async_user=", &req->async_user );
++    fprintf( stderr, ", imp_level=%d", req->imp_level );
++    fprintf( stderr, ", imp_flags=%08x", req->imp_flags );
+     dump_varargs_unicode_str( ", filename=", cur_size );
+ }
+ 
+--- a/server/security.h
++++ b/server/security.h
+@@ -64,6 +64,8 @@
+ extern struct token *get_token_obj( struct process *process, obj_handle_t handle, unsigned int access );
+ extern struct token *token_create_admin( unsigned primary, int impersonation_level, int elevation, unsigned int session_id );
+ extern int token_assign_label( struct token *token, const struct sid *label );
++extern struct token *token_copy( struct token *src_token );
++extern struct token *token_impersonate_client( struct token *client, int level, int effective_only );
+ extern struct token *token_duplicate( struct token *src_token, unsigned primary,
+                                       int impersonation_level, const struct security_descriptor *sd,
+                                       const struct luid_attr *remove_privs, unsigned int remove_priv_count,
+--- a/server/token.c
++++ b/server/token.c
+@@ -1753,8 +1753,43 @@
+         list_remove( &group->entry );
+         free( group );
+     }
++}
++
++/* a copy that does not change with the original */
++struct token *token_copy( struct token *src_token )
++{
++    return token_duplicate( src_token, src_token->primary, src_token->impersonation_level, NULL,
++                            NULL, 0, NULL, 0 );
+ }
+ 
++/* The token with which the current process acts for a client that allows it this level. */
++struct token *token_impersonate_client( struct token *client, int level, int effective_only )
++{
++    const struct luid_attr priv = { SeImpersonatePrivilege, 0 };
++    struct token *server = current->process->token, *token;
++
++    if (!client->primary)
++    {
++        if (client->impersonation_level < SecurityImpersonation)
++        {
++            set_error( STATUS_BAD_IMPERSONATION_LEVEL );
++            return NULL;
++        }
++        level = min( level, client->impersonation_level );
++    }
++
++    /* without the privilege, others and more powerful tokens can only be identified */
++    if (level > SecurityIdentification &&
++        !(server && (token_check_privileges( server, TRUE, &priv, 1, NULL ) ||
++                     (equal_sid( client->user, server->user ) && client->integrity <= server->integrity &&
++                      (list_empty( &server->restricted ) || !list_empty( &client->restricted ))))))
++        level = SecurityIdentification;
++
++    if ((token = token_duplicate( client, 0, level, NULL, NULL, 0, NULL, 0 )) && effective_only)
++        token_remove_disabled( token );
++    return token;
++}
++
+ /* creates a duplicate of the token */
+ DECL_HANDLER(duplicate_token)
+ {

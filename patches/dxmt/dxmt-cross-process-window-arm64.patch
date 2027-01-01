@@ -1,0 +1,175 @@
+Allow a swap chain on a window of another process.
+
+A browser engine's GPU process creates its swap chain on a window that its
+browser process owns (Wine bug 60263). DXMT refused every such swap chain, so
+embedded web views drew nothing.
+
+- CreateSwapChain makes the Metal view before the swap chain. A window of
+  another process that the driver gives no layer for returns E_FAIL.
+- _CreateMetalViewFromHWND asks the Mac driver for a layer that the window's
+  owner hosts (macdrv_dxmt_create_remote_layer,
+  wine-winemac-dxmt-remote-layer-arm64.patch). _ReleaseMetalView gives it back
+  through macdrv_dxmt_release_remote_layer.
+
+The layer comes from the client surface's offscreen swap chain, which Vulkan
+and EGL use for such windows too.
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -229,7 +229,8 @@
+   MTLD3D11SwapChain(
+       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IMTLDXGIDevice *pDXGIDevice,
+        HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+-      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc
++      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
++      WMT::Object native_view, WMT::MetalLayer layer
+   ) :
+       MTLDXGISubObject(pDevice),
+       factory_(pFactory),
+@@ -241,12 +242,10 @@
+       monitor_(wsi::getWindowMonitor(hWnd)),
+       hud(WMT::DeveloperHUDProperties::instance()) {
+ 
+-    native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer_weak_);
+-
+-    if (!native_view_) {
+-      ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
+-      abort();
+-    }
++    /* Made by CreateSwapChain, which can still refuse a window the driver
++       gives no layer for. */
++    native_view_ = native_view;
++    layer_weak_ = layer;
+     unsigned canvas_width = Config::getInstance().getOption<int>("dxgi.fullscreenCanvasWidth", 0);
+     unsigned canvas_height = Config::getInstance().getOption<int>("dxgi.fullscreenCanvasHeight", 0);
+     if (canvas_width || canvas_height) {
+@@ -1577,12 +1576,22 @@
+     return E_INVALIDARG;
+   }
+ 
+-  DWORD window_process_id;
++  /* A window of another process, or a child of another process's window
++     (Chromium's GPU process presenting for its browser process, Wine bug
++     60263): the Mac driver gives a layer that the window's owner hosts
++     (wine-winemac-dxmt-remote-layer-arm64.patch), or none. */
++  DWORD window_process_id = 0, root_process_id = 0;
++  HWND root = GetAncestor(hWnd, GA_ROOT);
+   GetWindowThreadProcessId(hWnd, &window_process_id);
+-  if (GetProcessId(GetCurrentProcess()) != window_process_id) {
+-    ERR("CreateSwapChain: cross-process swapchain not supported yet");
+-    return E_FAIL;
+-  }
++  if (root)
++    GetWindowThreadProcessId(root, &root_process_id);
++  else
++    root_process_id = window_process_id;
++  const DWORD self_process_id = GetProcessId(GetCurrentProcess());
++  const bool cross_process = window_process_id != self_process_id || root_process_id != self_process_id;
++  if (cross_process)
++    WARN("CreateSwapChain: window owned by process ", window_process_id, ", root by ", root_process_id,
++         ", presenting through a layer that process hosts");
+ 
+   Com<IMTLDXGIDevice> layer_factory;
+   if (FAILED(pDevice->QueryInterface(IID_PPV_ARGS(&layer_factory)))) {
+@@ -1597,10 +1606,21 @@
+   if (ConvertSwapChainFormat(pDesc->Format) == WMTPixelFormatInvalid) {
+     return E_INVALIDARG;
+   }
++  WMT::MetalLayer layer;
++  WMT::Object native_view = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer);
++  if (!native_view) {
++    if (cross_process) {
++      /* The caller sees a failed swap chain, as before; Chromium falls back. */
++      WARN("CreateSwapChain: the Mac driver gave no layer for a window of another process");
++      return E_FAIL;
++    }
++    ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
++    abort();
++  }
+   if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
+     if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+       *ppSwapChain = new MTLD3D11SwapChain<true>(
+-          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
++          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, native_view, layer
+       );
+       return S_OK;
+     } else {
+@@ -1608,7 +1628,7 @@
+     }
+   }
+   *ppSwapChain = new MTLD3D11SwapChain<false>(
+-      pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc
++      pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, native_view, layer
+   );
+   return S_OK;
+ };
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1840,6 +1840,25 @@
+   void (*macdrv_view_release_metal_view)(macdrv_metal_view v);
+   void (*on_main_thread)(dispatch_block_t b);
+ };
++
++/* Layers the Mac driver gives for windows of other processes
++   (macdrv_dxmt_create_remote_layer, wine-winemac-dxmt-remote-layer-arm64.patch),
++   by the handle returned as the view, so that _ReleaseMetalView gives each
++   back the way it came. */
++static os_unfair_lock remote_layer_lock = OS_UNFAIR_LOCK_INIT;
++static CFMutableSetRef remote_layer_handles;
++
++static bool
++remote_layer_forget(void *handle) {
++  bool found = false;
++  os_unfair_lock_lock(&remote_layer_lock);
++  if (remote_layer_handles && CFSetContainsValue(remote_layer_handles, handle)) {
++    CFSetRemoveValue(remote_layer_handles, handle);
++    found = true;
++  }
++  os_unfair_lock_unlock(&remote_layer_lock);
++  return found;
++}
+ 
+ static NTSTATUS
+ _CreateMetalViewFromHWND(void *obj) {
+@@ -1866,6 +1885,25 @@
+   if (pfn_get_win_data && pfn_release_win_data && pfn_macdrv_view_create_metal_view &&
+       pfn_macdrv_view_get_metal_layer) {
+     struct macdrv_win_data *win_data = pfn_get_win_data((HWND)params->hwnd);
++    if (!win_data) {
++      /* A window of another process: its owner has the window data, and the
++         driver can give a layer that the owner hosts instead. */
++      void *(*pfn_create_remote)(HWND, CAMetalLayer **) = dlsym(RTLD_DEFAULT, "macdrv_dxmt_create_remote_layer");
++      CAMetalLayer *layer = nil;
++      void *handle = pfn_create_remote ? pfn_create_remote((HWND)params->hwnd, &layer) : NULL;
++      if (handle && layer) {
++        if (layer.device != (id<MTLDevice>)params->device)
++          layer.device = (id<MTLDevice>)params->device;
++        os_unfair_lock_lock(&remote_layer_lock);
++        if (!remote_layer_handles)
++          remote_layer_handles = CFSetCreateMutable(NULL, 0, NULL);
++        CFSetAddValue(remote_layer_handles, handle);
++        os_unfair_lock_unlock(&remote_layer_lock);
++        params->ret_view = (obj_handle_t)handle;
++        params->ret_layer = (obj_handle_t)layer;
++      }
++      return STATUS_SUCCESS;
++    }
+     macdrv_metal_view view =
+         pfn_macdrv_view_create_metal_view(win_data->client_cocoa_view, (macdrv_metal_device)params->device);
+     params->ret_view = (obj_handle_t)view;
+@@ -1883,6 +1921,13 @@
+   struct unixcall_generic_obj_noret *params = obj;
+ 
+   void (*pfn_macdrv_view_release_metal_view)(macdrv_metal_view v) = NULL;
++
++  if (remote_layer_forget((void *)params->handle)) {
++    void (*pfn_release_remote)(void *) = dlsym(RTLD_DEFAULT, "macdrv_dxmt_release_remote_layer");
++    if (pfn_release_remote)
++      pfn_release_remote((void *)params->handle);
++    return STATUS_SUCCESS;
++  }
+ 
+   struct macdrv_functions_t *macdrv_functions;
+   if ((macdrv_functions = dlsym(RTLD_DEFAULT, "macdrv_functions"))) {

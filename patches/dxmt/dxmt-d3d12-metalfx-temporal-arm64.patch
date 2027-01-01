@@ -1,0 +1,1512 @@
+MetalFX temporal upscaling on DXMT's Direct3D 12, for DLSS, XeSS and FSR 3.1.
+
+- The device gives an upscaler object for each view (IMTLD3D12DeviceExt), and
+  the command list records an upscale with it (IMTLD3D12GraphicsCommandListExt,
+  src/d3d12/d3d12_interfaces.hpp) as a pass of its own, encoded as often as the
+  list is executed. Scalers are kept by size and format, and what is recorded
+  holds what it needs.
+- Textures that MetalFX cannot take as they are go through others of its size:
+  content that does not begin at (0, 0), sizes that differ, motion vectors of
+  the output's size or with the change in jitter in them, no depth, an output
+  without shader writes.
+- MetalFX's reactive mask (macOS 14.4) is passed through winemetal.
+- nvngx.dll answers DLSS super resolution through the D3D12 entry points. Frame
+  generation and ray reconstruction are reported as not available, and so is
+  everything on another Direct3D 12 implementation.
+
+Exevery's libxess.dll and amd_fidelityfx_dx12.dll (src/d3d12-upscalers) call
+the same interface.
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 143d473e..9ab2e884 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -6399,7 +6399,7 @@ public:
+       scaler_entry.mv_offset = mv_offset;
+       scaler_entry.sharpen = sharpen;
+       scaler_entry.mv_highres = pDesc->MotionVectorInDisplayRes;
+-      WMTFXTemporalScalerInfo info;
++      WMTFXTemporalScalerInfo info{};
+       info.color_format = scaler_entry.color_pixel_format;
+       info.output_format = scaler_entry.output_pixel_format;
+       info.depth_format = scaler_entry.depth_pixel_format;
+diff --git a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+index 197d98bc..3505676c 100644
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -73,6 +73,9 @@ D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REF
+ 
+ extern "C" HRESULT WINAPI
+ D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **debug) {
++  // asks whether devices of this d3d12.dll have DXMT's interface; there is no object
++  if (rcslid == __uuidof(IMTLD3D12DeviceExt) && iid == __uuidof(IMTLD3D12DeviceExt) && !debug)
++    return S_FALSE;
+   WARN("D3D12GetInterface: Unknown interface query ", dxmt::str::format(iid));
+   return E_NOINTERFACE;
+ }
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index c60b81fe..8dc7654f 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -141,6 +141,9 @@ MTLD3D12CommandAllocatorImpl::Reset() {
+       case EncoderType::TimestampQuery:
+         reinterpret_cast<TimestampQueryEncoderData *>(next)->~TimestampQueryEncoderData();
+         break;
++      case EncoderType::TemporalUpscale:
++        reinterpret_cast<TemporalUpscaleEncoderData *>(next)->~TemporalUpscaleEncoderData();
++        break;
+       }
+       next = next->next;
+     }
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 866f3303..31201d04 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -21,6 +21,7 @@
+ #include <atomic>
+ #include "dxmt_texture.hpp"
+ #include "d3d12_frame_dump.hpp"
++#include "d3d12_temporal_upscale.hpp"
+ #include "util_svector.hpp"
+ #include <cstdint>
+ 
+@@ -36,6 +37,7 @@ enum class EncoderType {
+   OcclusionQueryResolve,
+   TimestampQuery,
+   AccelerationStructure,
++  TemporalUpscale,
+ };
+ 
+ /* How the queue forms Metal passes from the recorded ones. For diagnosis,
+@@ -225,6 +227,23 @@ struct ResolveEncoderData : EncoderData {
+   }
+ };
+ 
++/* A MetalFX temporal upscale. The scaler, with the textures made for it, and
++   the views live until the allocator is reset, like all that is recorded. */
++struct TemporalUpscaleEncoderData : EncoderData {
++  std::shared_ptr<D3D12TemporalScaler> scaler;
++  std::array<TextureViewRef, 6> views;
++  WMT::Texture color;
++  WMT::Texture depth;
++  WMT::Texture motion;
++  WMT::Texture output;
++  WMT::Texture exposure;
++  WMTFXTemporalScalerProps props{};
++
++  TemporalUpscaleEncoderData() {
++    type = EncoderType::TemporalUpscale;
++  }
++};
++
+ struct OcclusionQueryResolveInfo {
+   uint64_t visibility_offset_start;
+   uint64_t visibility_offset_end;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 33632277..155fd9d7 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -332,6 +332,34 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   /* the latched predicate in the GPU heap, 0 without predication */
+   uint64_t predicate_latch_ = 0;
+ 
++  class CommandListExt final : public IMTLD3D12GraphicsCommandListExt {
++  public:
++    CommandListExt(MTLD3D12GraphicsCommandListImpl *list) : list_(list) {}
++
++    HRESULT STDMETHODCALLTYPE
++    QueryInterface(REFIID riid, void **ppvObject) final {
++      return list_->QueryInterface(riid, ppvObject);
++    }
++
++    ULONG STDMETHODCALLTYPE
++    AddRef() final {
++      return list_->AddRef();
++    }
++
++    ULONG STDMETHODCALLTYPE
++    Release() final {
++      return list_->Release();
++    }
++
++    HRESULT STDMETHODCALLTYPE
++    TemporalUpscale(IMTLD3D12TemporalUpscaler *pUpscaler, const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc) final {
++      return list_->TemporalUpscale(pUpscaler, pDesc);
++    }
++
++  private:
++    MTLD3D12GraphicsCommandListImpl *list_;
++  } ext_{this};
++
+ public:
+   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type) :
+       MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice),
+@@ -440,6 +468,12 @@ public:
+     if (riid == __uuidof(ID3DDestructionNotifier))
+       return this->QueryDestructionNotifier(ppvObject);
+ 
++    if (riid == __uuidof(IMTLD3D12GraphicsCommandListExt)) {
++      AddRef();
++      *ppvObject = &ext_;
++      return S_OK;
++    }
++
+     if (logQueryInterfaceError(__uuidof(ID3D12GraphicsCommandList), riid)) {
+       WARN("D3D12GraphicsCommandList: Unknown interface query ", str::format(riid));
+     }
+@@ -4421,6 +4455,271 @@ public:
+     encoder->info.push_back(info);
+   }
+ 
++  /* A texture handed to an upscaler: a view of what a shader would read */
++  struct UpscaleTexture {
++    TextureViewRef view;
++    WMTPixelFormat format = WMTPixelFormatInvalid;
++    UINT width = 0;
++    UINT height = 0;
++
++    /* Whether it is w x h, with its content from (0, 0) */
++    bool
++    Is(const UINT (&base)[2], UINT w, UINT h) const {
++      return !base[0] && !base[1] && width == w && height == h;
++    }
++
++    bool
++    Covers(const UINT (&base)[2], UINT w, UINT h) const {
++      return width >= base[0] + w && height >= base[1] + h;
++    }
++  };
++
++  static UpscaleTexture
++  GetUpscaleTexture(ID3D12Resource *pResource) {
++    auto resource = static_cast<MTLD3D12Resource *>(pResource);
++    if (!resource || !resource->texture)
++      return {};
++    auto &texture = resource->texture;
++    if (texture->textureType() != WMTTextureType2D && texture->textureType() != WMTTextureType2DArray)
++      return {};
++    auto format = texture->pixelFormat();
++    auto desc = resource->GetDesc();
++    // a typeless texture is read in the format that such data has
++    if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
++      switch (desc.Format) {
++      case DXGI_FORMAT_R32G32B32A32_TYPELESS: format = WMTPixelFormatRGBA32Float; break;
++      case DXGI_FORMAT_R10G10B10A2_TYPELESS: format = WMTPixelFormatRGB10A2Unorm; break;
++      case DXGI_FORMAT_R32G32_TYPELESS: format = WMTPixelFormatRG32Float; break;
++      case DXGI_FORMAT_R16G16_TYPELESS: format = WMTPixelFormatRG16Float; break;
++      case DXGI_FORMAT_R32_TYPELESS: format = WMTPixelFormatR32Float; break;
++      case DXGI_FORMAT_R16_TYPELESS: format = WMTPixelFormatR16Float; break;
++      case DXGI_FORMAT_R8_TYPELESS: format = WMTPixelFormatR8Unorm; break;
++      default: break;
++      }
++    }
++    UpscaleTexture result;
++    result.view = texture->view(texture->createView({.format = format, .type = WMTTextureType2D}));
++    result.format = WMTPixelFormat(ORIGINAL_FORMAT(format));
++    result.width = texture->width();
++    result.height = texture->height();
++    return result;
++  }
++
++  void
++  CopyForUpscale(
++      WMT::Texture Src, const UINT (&SrcBase)[2], WMT::Texture Dst, const UINT (&DstBase)[2], UINT Width, UINT Height
++  ) {
++    PreBlit();
++    auto &cmd = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
++    cmd.type = WMTBlitCommandCopyFromTextureToTexture;
++    cmd.src = Src;
++    cmd.src_slice = 0;
++    cmd.src_level = 0;
++    cmd.src_origin = {SrcBase[0], SrcBase[1], 0};
++    cmd.src_size = {Width, Height, 1};
++    cmd.dst = Dst;
++    cmd.dst_slice = 0;
++    cmd.dst_level = 0;
++    cmd.dst_origin = {DstBase[0], DstBase[1], 0};
++  }
++
++  /* Runs a kernel of D3D12TemporalUpscaleHelper in the current compute pass,
++     which has only such: nothing of the application's compute state is lost */
++  void
++  EncodeUpscaleKernel(
++      WMT::ComputePipelineState Kernel, const void *Constants, size_t Size, WMT::Texture Src, WMT::Texture Dst,
++      UINT Width, UINT Height
++  ) {
++    auto &set_pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
++    set_pso.type = WMTComputeCommandSetPSO;
++    set_pso.pso = Kernel;
++    set_pso.threadgroup_size = {8, 8, 1};
++    auto bytes = allocator_->AllocateCPUHeap(Size, 16);
++    memcpy(bytes, Constants, Size);
++    auto &set_bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
++    set_bytes.type = WMTComputeCommandSetBytes;
++    set_bytes.bytes.set(bytes);
++    set_bytes.length = Size;
++    set_bytes.index = 0;
++    for (uint8_t slot = 0; slot < 2; slot++) {
++      auto texture = slot ? Dst : Src;
++      if (!texture)
++        continue;
++      auto &set_texture = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
++      set_texture.type = WMTComputeCommandSetTexture;
++      set_texture.texture = texture;
++      set_texture.index = slot;
++    }
++    auto &run = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++    run.type = WMTComputeCommandDispatchThreads;
++    run.size = {Width, Height, 1};
++  }
++
++  /* MetalFX takes 2D textures that are all as large as the scaler was made
++     for, with their content from (0, 0), and motion in input pixels at input
++     size. What differs goes through textures of the scaler: copies for color,
++     depth and mask, a kernel for motion, and a copy of the output. */
++  HRESULT
++  TemporalUpscale(IMTLD3D12TemporalUpscaler *pUpscaler, const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc) {
++    profile::Scope profile_scope(profile::Phase::Record);
++    if (!pUpscaler || !pDesc)
++      return E_INVALIDARG;
++    auto upscaler = static_cast<MTLD3D12TemporalUpscaler *>(pUpscaler);
++    enum Refusal { State, Textures, Sizes, MotionFormat, Kernels };
++    auto refuse = [&](Refusal reason, auto &&...message) {
++      if (upscaler->Report(reason))
++        ERR("TemporalUpscale: ", message...);
++      return E_INVALIDARG;
++    };
++    if (bundle_ || encoder_count != std::numeric_limits<size_t>::max() ||
++        (type_ != D3D12_COMMAND_LIST_TYPE_DIRECT && type_ != D3D12_COMMAND_LIST_TYPE_COMPUTE))
++      return refuse(State, "not a direct or compute command list that is being recorded");
++
++    auto color = GetUpscaleTexture(pDesc->Color);
++    auto depth = GetUpscaleTexture(pDesc->Depth);
++    auto motion = GetUpscaleTexture(pDesc->MotionVector);
++    auto output = GetUpscaleTexture(pDesc->Output);
++    auto exposure = GetUpscaleTexture(pDesc->ExposureTexture);
++    auto reactive = GetUpscaleTexture(pDesc->ReactiveMask);
++    if (!color.view || !motion.view || !output.view || (pDesc->Depth && !depth.view))
++      return refuse(Textures, "color, motion, output or depth is not a 2D texture");
++
++    // the texels a texture has from its base, or fewer if asked
++    auto extent = [](UINT requested, UINT size, UINT base) {
++      UINT available = size > base ? size - base : 0;
++      return requested && requested < available ? requested : available;
++    };
++    UINT width = extent(pDesc->InputContentWidth, color.width, pDesc->ColorBase[0]);
++    UINT height = extent(pDesc->InputContentHeight, color.height, pDesc->ColorBase[1]);
++    UINT out_width = extent(pDesc->OutputWidth, output.width, pDesc->OutputBase[0]);
++    UINT out_height = extent(pDesc->OutputHeight, output.height, pDesc->OutputBase[1]);
++    // MetalFX scales by 1 to 3; applications round render sizes down
++    if (!width || !height || width > out_width || height > out_height || (width + 1) * 3 < out_width ||
++        (height + 1) * 3 < out_height)
++      return refuse(Sizes, "cannot scale ", width, "x", height, " to ", out_width, "x", out_height);
++    if ((depth.view && !depth.Covers(pDesc->DepthBase, width, height)) ||
++        !motion.Covers(
++            pDesc->MotionVectorBase, pDesc->MotionVectorInDisplayRes ? 1 : width,
++            pDesc->MotionVectorInDisplayRes ? 1 : height
++        ))
++      return refuse(Sizes, "depth or motion is smaller than the content, ", width, "x", height);
++    if (reactive.view && !reactive.Covers(pDesc->ReactiveMaskBase, width, height))
++      reactive = {};
++
++    bool convert_motion = pDesc->MotionVectorInDisplayRes || pDesc->MotionVectorOffsetEnabled;
++    switch (motion.format) {
++    case WMTPixelFormatRG16Float:
++    case WMTPixelFormatRG32Float:
++    case WMTPixelFormatRGBA16Float:
++      break;
++    case WMTPixelFormatRGBA32Float:
++    case WMTPixelFormatRG16Snorm:
++    case WMTPixelFormatRG16Unorm:
++    case WMTPixelFormatRGBA16Snorm:
++    case WMTPixelFormatRGBA16Unorm:
++      convert_motion = true;
++      break;
++    default:
++      return refuse(MotionFormat, "motion vectors of format ", uint32_t(motion.format));
++    }
++
++    /* The size of the inputs is that of the color texture, which stays when
++       the content's changes, unless it is larger than the output */
++    D3D12TemporalScalerKey key{};
++    key.input_width = std::min(color.width, out_width);
++    key.input_height = std::min(color.height, out_height);
++    key.output_width = out_width;
++    key.output_height = out_height;
++    convert_motion |= !motion.Is(pDesc->MotionVectorBase, key.input_width, key.input_height);
++    key.color_format = color.format;
++    key.output_format = output.format;
++    key.depth_format = depth.view ? depth.format : WMTPixelFormatR32Float;
++    key.motion_format = convert_motion ? WMTPixelFormatRG32Float : motion.format;
++    key.reactive_format = upscaler->ReactiveFormat(reactive.format);
++    key.auto_exposure = pDesc->AutoExposure;
++
++    auto &helper = device_->GetTemporalUpscaleHelper();
++    auto motion_kernel = convert_motion ? helper.GetMotion() : WMT::ComputePipelineState{};
++    auto fill_kernel = depth.view ? WMT::ComputePipelineState{} : helper.GetFill();
++    if ((convert_motion && !motion_kernel) || (!depth.view && !fill_kernel))
++      return refuse(Kernels, "its kernels are not available");
++
++    auto scaler = upscaler->GetScaler(key);
++    if (!scaler->scaler)
++      return E_FAIL; // logged when it was refused
++
++    constexpr UINT kOrigin[2] = {0, 0};
++    // the texture itself, or a copy of its content at the origin
++    auto input = [&](const UpscaleTexture &texture, const UINT(&base)[2], D3D12TemporalScaler::Scratch which) {
++      if (!texture.view || texture.Is(base, key.input_width, key.input_height))
++        return texture.view.texture();
++      auto copy = upscaler->GetScratch(*scaler, which);
++      CopyForUpscale(texture.view.texture(), base, copy, kOrigin, width, height);
++      return copy;
++    };
++    auto color_input = input(color, pDesc->ColorBase, D3D12TemporalScaler::Color);
++    auto depth_input = input(depth, pDesc->DepthBase, D3D12TemporalScaler::Depth);
++    auto reactive_input = input(reactive, pDesc->ReactiveMaskBase, D3D12TemporalScaler::Reactive);
++    auto motion_input = motion.view.texture();
++
++    WMTFXTemporalScalerProps props{};
++    props.motion_vector_scale_x = pDesc->MotionVectorScaleX;
++    props.motion_vector_scale_y = pDesc->MotionVectorScaleY;
++    if (convert_motion || !depth.view)
++      StartCommandListPass<ComputeEncoderData>();
++    if (convert_motion) {
++      // motion vectors of the output's size cover all of it, whatever the content's size
++      bool display = pDesc->MotionVectorInDisplayRes;
++      UINT src_width = display ? extent(out_width, motion.width, pDesc->MotionVectorBase[0]) : width;
++      UINT src_height = display ? extent(out_height, motion.height, pDesc->MotionVectorBase[1]) : height;
++      bool offset = pDesc->MotionVectorOffsetEnabled;
++      D3D12UpscaleMotion task = {
++          {pDesc->MotionVectorScaleX * (display ? float(width) / float(out_width) : 1.0f),
++           pDesc->MotionVectorScaleY * (display ? float(height) / float(out_height) : 1.0f)},
++          {offset ? pDesc->MotionVectorOffsetX : 0.0f, offset ? pDesc->MotionVectorOffsetY : 0.0f},
++          {pDesc->MotionVectorBase[0], pDesc->MotionVectorBase[1]},
++          {src_width, src_height},
++          {width, height},
++          {},
++      };
++      motion_input = upscaler->GetScratch(*scaler, D3D12TemporalScaler::Motion);
++      EncodeUpscaleKernel(motion_kernel, &task, sizeof(task), motion.view.texture(), motion_input, width, height);
++      props.motion_vector_scale_x = props.motion_vector_scale_y = 1.0f;
++    }
++    if (!depth.view) {
++      float value = 0.5f;
++      depth_input = upscaler->GetScratch(*scaler, D3D12TemporalScaler::Depth);
++      EncodeUpscaleKernel(fill_kernel, &value, sizeof(value), {}, depth_input, key.input_width, key.input_height);
++    }
++
++    props.input_content_width = width;
++    props.input_content_height = height;
++    props.reset = pDesc->InReset;
++    props.depth_reversed = pDesc->DepthReversed;
++    props.jitter_offset_x = pDesc->JitterOffsetX;
++    props.jitter_offset_y = pDesc->JitterOffsetY;
++    props.pre_exposure = pDesc->PreExposure > 0.0f ? pDesc->PreExposure : 1.0f;
++    props.reactive_mask = reactive_input;
++
++    bool copy_output = !output.Is(pDesc->OutputBase, out_width, out_height) ||
++                       !(output.view->allocation->descriptor->usage() & WMTTextureUsageShaderWrite);
++    auto output_target =
++        copy_output ? upscaler->GetScratch(*scaler, D3D12TemporalScaler::Output) : output.view.texture();
++    auto pass = StartCommandListPass<TemporalUpscaleEncoderData>();
++    pass->scaler = scaler;
++    pass->color = color_input;
++    pass->depth = depth_input;
++    pass->motion = motion_input;
++    pass->output = output_target;
++    pass->exposure = pDesc->AutoExposure ? WMT::Texture{} : exposure.view.texture();
++    pass->props = props;
++    pass->views = {color.view, depth.view, motion.view, output.view, exposure.view, reactive.view};
++    if (copy_output)
++      CopyForUpscale(output_target, kOrigin, output.view.texture(), pDesc->OutputBase, out_width, out_height);
++    EndCommandListPass();
++    return S_OK;
++  }
++
+   /* Draws, dispatches and ExecuteIndirect are predicated. Like vkd3d-proton,
+      clears, copies and resolves are not: they run whatever the predicate. */
+   void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Op) {
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 451334f6..1465f8d9 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -1051,6 +1051,12 @@ private:
+     case EncoderType::OcclusionQueryResolve: line += "occlusion-resolve"; break;
+     case EncoderType::TimestampQuery: line += "timestamp"; break;
+     case EncoderType::AccelerationStructure: line += "accel"; break;
++    case EncoderType::TemporalUpscale: {
++      auto &key = static_cast<TemporalUpscaleEncoderData *>(current)->scaler->key;
++      line += "metalfx-temporal " + std::to_string(key.input_width) + "x" + std::to_string(key.input_height) + " -> " +
++              std::to_string(key.output_width) + "x" + std::to_string(key.output_height);
++      break;
++    }
+     }
+     if (!line.empty())
+       framedump::frame_log(line);
+@@ -1823,6 +1829,16 @@ private:
+       EncodeTimestampQuery(batch, static_cast<TimestampQueryEncoderData *>(current));
+       break;
+     }
++    case EncoderType::TemporalUpscale: {
++      auto data = static_cast<TemporalUpscaleEncoderData *>(current);
++      // MetalFX waits for the fence before it reads, and updates it after it wrote
++      std::lock_guard<dxmt::mutex> lock(data->scaler->encode_mutex);
++      cmdbuf.encodeTemporalScale(
++          data->scaler->scaler, data->color, data->output, data->depth, data->motion, data->exposure, fence_,
++          data->props
++      );
++      break;
++    }
+     }
+   }
+ };
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 05e7b8a3..a8e2204d 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -211,10 +211,39 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   D3D12TessellationHelper tessellation_helper_;
+   D3D12DepthCopyHelper depth_copy_helper_;
+   D3D12RaytracingHelper raytracing_helper_;
++  D3D12TemporalUpscaleHelper temporal_upscale_helper_;
+   FormatCapabilityInspector format_inspector_;
+ 
+   D3D_FEATURE_LEVEL min_feature_level_;
+ 
++  class DeviceExt final : public IMTLD3D12DeviceExt {
++  public:
++    DeviceExt(MTLD3D12DeviceImpl *device) : device_(device) {}
++
++    HRESULT STDMETHODCALLTYPE
++    QueryInterface(REFIID riid, void **ppvObject) final {
++      return device_->QueryInterface(riid, ppvObject);
++    }
++
++    ULONG STDMETHODCALLTYPE
++    AddRef() final {
++      return device_->AddRef();
++    }
++
++    ULONG STDMETHODCALLTYPE
++    Release() final {
++      return device_->Release();
++    }
++
++    HRESULT STDMETHODCALLTYPE
++    CreateTemporalUpscaler(IMTLD3D12TemporalUpscaler **ppUpscaler) final {
++      return dxmt::CreateTemporalUpscaler(device_, ppUpscaler);
++    }
++
++  private:
++    MTLD3D12DeviceImpl *device_;
++  } ext_{this};
++
+ public:
+   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
+       adapter_(adapter),
+@@ -225,6 +254,7 @@ public:
+       tessellation_helper_(this),
+       depth_copy_helper_(adapter_->GetMTLDevice()),
+       raytracing_helper_(this),
++      temporal_upscale_helper_(adapter_->GetMTLDevice()),
+       min_feature_level_(min_feature_level) {}
+ 
+   ~MTLD3D12DeviceImpl() {
+@@ -314,6 +344,12 @@ public:
+     if (riid == __uuidof(ID3DDestructionNotifier))
+       return this->QueryDestructionNotifier(ppvObject);
+ 
++    if (riid == __uuidof(IMTLD3D12DeviceExt)) {
++      AddRef();
++      *ppvObject = &ext_;
++      return S_OK;
++    }
++
+     if (logQueryInterfaceError(__uuidof(ID3D12Device1), riid)) {
+       WARN("D3D12Device: Unknown interface query ", str::format(riid));
+     }
+@@ -2574,6 +2610,11 @@ public:
+     return raytracing_helper_;
+   }
+ 
++  D3D12TemporalUpscaleHelper &
++  GetTemporalUpscaleHelper() final {
++    return temporal_upscale_helper_;
++  }
++
+   virtual FormatCapability
+   GetMTLPixelFormatCapability(WMTPixelFormat Format) final {
+     Format = ORIGINAL_FORMAT(Format);
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 8f382e21..d3455966 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -468,6 +468,7 @@ public:
+   virtual D3D12TessellationHelper &GetTessellationHelper() = 0;
+   virtual D3D12DepthCopyHelper &GetDepthCopyHelper() = 0;
+   virtual D3D12RaytracingHelper &GetRaytracingHelper() = 0;
++  virtual D3D12TemporalUpscaleHelper &GetTemporalUpscaleHelper() = 0;
+ 
+   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+ 
+diff --git a/src/d3d12/d3d12_interfaces.hpp b/src/d3d12/d3d12_interfaces.hpp
+new file mode 100644
+index 00000000..3db72159
+--- /dev/null
++++ b/src/d3d12/d3d12_interfaces.hpp
+@@ -0,0 +1,61 @@
++#pragma once
++#include "com/com_guid.hpp"
++#include "d3d12.h"
++
++/* DXMT's own interfaces on its D3D12 objects, for the upscaler DLLs (nvngx,
++   and Exevery's amd_fidelityfx_dx12 and libxess, which carry a copy of these
++   declarations). A changed layout takes a new IID. */
++
++struct MTL_TEMPORAL_UPSCALE_D3D12_DESC {
++  ID3D12Resource *Color;
++  ID3D12Resource *Depth; // can be null: every pixel is then at one depth
++  ID3D12Resource *MotionVector;
++  ID3D12Resource *Output;
++  ID3D12Resource *ExposureTexture; // can be null
++  ID3D12Resource *ReactiveMask;    // can be null; 0 follows the history, 1 ignores it
++  UINT InputContentWidth;          // can be 0, which means what the color texture has from ColorBase
++  UINT InputContentHeight;
++  UINT OutputWidth; // can be 0, which means what the output texture has from OutputBase
++  UINT OutputHeight;
++  // First texel of the content in each texture
++  UINT ColorBase[2];
++  UINT DepthBase[2];
++  UINT MotionVectorBase[2];
++  UINT ReactiveMaskBase[2];
++  UINT OutputBase[2];
++  BOOL AutoExposure;
++  BOOL InReset;
++  BOOL DepthReversed;
++  BOOL MotionVectorInDisplayRes;
++  // Motion in pixels, from this frame's position to the last one's, is the
++  // value times the scale plus the offset (in input pixels). The offset takes
++  // the change in jitter out of jittered motion vectors: this frame's jitter
++  // less the last one's.
++  FLOAT MotionVectorScaleX;
++  FLOAT MotionVectorScaleY;
++  BOOL MotionVectorOffsetEnabled;
++  FLOAT MotionVectorOffsetX;
++  FLOAT MotionVectorOffsetY;
++  FLOAT JitterOffsetX;
++  FLOAT JitterOffsetY;
++  FLOAT PreExposure;
++};
++
++/* The history of one upscaled view, with the MetalFX scalers made for it. What
++   is recorded with it keeps what it needs, so it can be released at any time. */
++DEFINE_COM_INTERFACE("a1d3f4c2-7f3b-4a43-9d0a-5b8b7a4e2c11", IMTLD3D12TemporalUpscaler) : public IUnknown {};
++
++DEFINE_COM_INTERFACE("5c0e6a0f-3f0d-4b1c-8a77-0e4f6f2d9b32", IMTLD3D12DeviceExt) : public IUnknown {
++  /* Fails where MetalFX has no temporal scaler. */
++  virtual HRESULT STDMETHODCALLTYPE CreateTemporalUpscaler(IMTLD3D12TemporalUpscaler **ppUpscaler) = 0;
++};
++
++DEFINE_COM_INTERFACE("d27b9e58-1c64-4f0e-b3a5-92c1f7e0ad46", IMTLD3D12GraphicsCommandListExt) : public IUnknown {
++  /* Records a MetalFX temporal upscale at this point of the command list, with
++     the inputs readable by shaders and the output in the UNORDERED_ACCESS
++     state. No state of the list changes. Fails, with nothing recorded, when a
++     texture cannot be used or MetalFX refuses the scaler. */
++  virtual HRESULT STDMETHODCALLTYPE TemporalUpscale(
++      IMTLD3D12TemporalUpscaler *pUpscaler, const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc
++  ) = 0;
++};
+diff --git a/src/d3d12/d3d12_profile.cpp b/src/d3d12/d3d12_profile.cpp
+index b26531d9..e09eab3c 100644
+--- a/src/d3d12/d3d12_profile.cpp
++++ b/src/d3d12/d3d12_profile.cpp
+@@ -1079,6 +1079,10 @@ begin_pass(Batch *batch, const EncoderData *encoder, const WMTRenderPassInfo *in
+     begin_other_pass(batch, "timestamp", false); // has a sample of its own
+     batch->passes.back().split = Split(encoder->split);
+     return;
++  case EncoderType::TemporalUpscale:
++    begin_other_pass(batch, "metalfx_temporal", false); // MetalFX makes its encoders
++    batch->passes.back().split = Split(encoder->split);
++    return;
+   default:
+     return;
+   }
+diff --git a/src/d3d12/d3d12_temporal_upscale.cpp b/src/d3d12/d3d12_temporal_upscale.cpp
+new file mode 100644
+index 00000000..41d8d76c
+--- /dev/null
++++ b/src/d3d12/d3d12_temporal_upscale.cpp
+@@ -0,0 +1,237 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "d3d12_temporal_upscale.hpp"
++#include "com/com_object.hpp"
++#include "com/com_pointer.hpp"
++#include "d3d12_device.hpp"
++#include "log/log.hpp"
++#include "util_string.hpp"
++#include <algorithm>
++#include <mutex>
++#include <string_view>
++#include <vector>
++
++namespace dxmt {
++
++static const char kUpscaleSource[] = R"(
++#include <metal_stdlib>
++using namespace metal;
++
++struct Motion {
++  float2 scale;
++  float2 offset;
++  uint2 src_base;
++  uint2 src_size;
++  uint2 dst_size;
++  uint2 reserved;
++};
++
++kernel void upscale_motion(
++    constant Motion &task [[buffer(0)]], texture2d<float, access::read> src [[texture(0)]],
++    texture2d<float, access::write> dst [[texture(1)]], uint2 id [[thread_position_in_grid]]
++) {
++  uint2 at = uint2((float2(id) + 0.5f) * float2(task.src_size) / float2(task.dst_size));
++  float2 motion = src.read(task.src_base + min(at, task.src_size - 1)).xy;
++  dst.write(float4(motion * task.scale + task.offset, 0.0f, 0.0f), id);
++}
++
++kernel void upscale_fill(
++    constant float &value [[buffer(0)]], texture2d<float, access::write> dst [[texture(1)]],
++    uint2 id [[thread_position_in_grid]]
++) {
++  dst.write(float4(value), id);
++}
++)";
++
++bool
++D3D12TemporalUpscaleHelper::EnsurePipelines() {
++  if (motion_ && fill_)
++    return true;
++  if (failed_)
++    return false;
++  failed_ = true;
++  WMT::Reference<WMT::Error> err;
++  auto library = device_.newLibraryWithSource(std::string_view(kUpscaleSource, sizeof(kUpscaleSource) - 1), err);
++  if (!library) {
++    ERR("D3D12 temporal upscale: failed to compile the kernels: ", err.description().getUTF8String());
++    return false;
++  }
++  auto kernel = [&](const char *name) {
++    WMT::Reference<WMT::Error> error;
++    auto pipeline = device_.newComputePipelineState(library.newFunction(name), error);
++    if (!pipeline)
++      ERR("D3D12 temporal upscale: failed to create the pipeline of ", name, ": ",
++          error.description().getUTF8String());
++    return pipeline;
++  };
++  motion_ = kernel("upscale_motion");
++  fill_ = kernel("upscale_fill");
++  if (!motion_ || !fill_)
++    return false;
++  failed_ = false;
++  return true;
++}
++
++WMT::ComputePipelineState
++D3D12TemporalUpscaleHelper::GetMotion() {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  return EnsurePipelines() ? WMT::ComputePipelineState(motion_) : WMT::ComputePipelineState{};
++}
++
++WMT::ComputePipelineState
++D3D12TemporalUpscaleHelper::GetFill() {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  return EnsurePipelines() ? WMT::ComputePipelineState(fill_) : WMT::ComputePipelineState{};
++}
++
++class MTLD3D12TemporalUpscalerImpl final : public ComObject<MTLD3D12TemporalUpscaler> {
++public:
++  MTLD3D12TemporalUpscalerImpl(MTLD3D12Device *pDevice) : device_(pDevice) {}
++
++  HRESULT STDMETHODCALLTYPE
++  QueryInterface(REFIID riid, void **ppvObject) final {
++    if (!ppvObject)
++      return E_POINTER;
++    *ppvObject = nullptr;
++    if (riid != __uuidof(IUnknown) && riid != __uuidof(IMTLD3D12TemporalUpscaler))
++      return E_NOINTERFACE;
++    *ppvObject = ref(this);
++    return S_OK;
++  }
++
++  std::shared_ptr<D3D12TemporalScaler>
++  GetScaler(const D3D12TemporalScalerKey &Key) final {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    for (auto &entry : scalers_) {
++      if (entry->key == Key) {
++        entry->last_used = ++clock_;
++        return entry;
++      }
++    }
++    auto entry = std::make_shared<D3D12TemporalScaler>();
++    entry->key = Key;
++    entry->last_used = ++clock_;
++    WMTFXTemporalScalerInfo info{};
++    info.color_format = Key.color_format;
++    info.output_format = Key.output_format;
++    info.depth_format = Key.depth_format;
++    info.motion_format = Key.motion_format;
++    info.reactive_format = Key.reactive_format;
++    info.input_width = Key.input_width;
++    info.input_height = Key.input_height;
++    info.output_width = Key.output_width;
++    info.output_height = Key.output_height;
++    info.auto_exposure = Key.auto_exposure;
++    info.input_content_properties_enabled = true;
++    info.input_content_min_scale = 1.0f;
++    info.input_content_max_scale = 3.0f;
++    info.requires_synchronous_initialization = true;
++    entry->scaler = device_->GetMTLDevice().newTemporalScaler(info);
++    WARN("TemporalUpscale: MetalFX ", entry->scaler ? "scaler " : "refused a scaler ", Key.input_width, "x",
++         Key.input_height, " -> ", Key.output_width, "x", Key.output_height, "; formats: color ", Key.color_format,
++         ", output ", Key.output_format, ", depth ", Key.depth_format, ", motion ", Key.motion_format, ", reactive ",
++         Key.reactive_format, "; auto exposure ", Key.auto_exposure);
++    /* A refusal is kept as well, so that MetalFX is asked once. Each scaler
++       holds a history of its output size: the least recently used goes. What
++       is recorded holds its own reference. */
++    if (scalers_.size() >= kMaxScalers)
++      scalers_.erase(std::min_element(scalers_.begin(), scalers_.end(), [](auto &a, auto &b) {
++        return a->last_used < b->last_used;
++      }));
++    scalers_.push_back(entry);
++    return entry;
++  }
++
++  WMTPixelFormat
++  ReactiveFormat(WMTPixelFormat Format) final {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (Format != WMTPixelFormatInvalid)
++      reactive_format_ = Format;
++    return reactive_format_;
++  }
++
++  WMT::Texture
++  GetScratch(D3D12TemporalScaler &Scaler, D3D12TemporalScaler::Scratch Which) final {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    auto &texture = Scaler.scratch[Which];
++    if (texture)
++      return texture;
++    auto &key = Scaler.key;
++    bool output = Which == D3D12TemporalScaler::Output;
++    WMTTextureInfo info{};
++    info.type = WMTTextureType2D;
++    info.width = output ? key.output_width : key.input_width;
++    info.height = output ? key.output_height : key.input_height;
++    info.depth = info.array_length = info.sample_count = info.mipmap_level_count = 1;
++    info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++    info.usage = WMTTextureUsageShaderRead;
++    switch (Which) {
++    case D3D12TemporalScaler::Color:
++      info.pixel_format = key.color_format;
++      break;
++    case D3D12TemporalScaler::Depth:
++      info.pixel_format = key.depth_format;
++      if (key.depth_format == WMTPixelFormatR32Float)
++        info.usage = info.usage | WMTTextureUsageShaderWrite;
++      break;
++    case D3D12TemporalScaler::Motion:
++      info.pixel_format = key.motion_format;
++      info.usage = info.usage | WMTTextureUsageShaderWrite;
++      break;
++    case D3D12TemporalScaler::Reactive:
++      info.pixel_format = key.reactive_format;
++      break;
++    default:
++      info.pixel_format = key.output_format;
++      info.usage = info.usage | WMTTextureUsageShaderWrite | WMTTextureUsageRenderTarget;
++      break;
++    }
++    texture = device_->GetMTLDevice().newTexture(info);
++    return texture;
++  }
++
++  bool
++  Report(uint32_t Reason) final {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    bool first = !(reported_ & (1u << Reason));
++    reported_ |= 1u << Reason;
++    return first;
++  }
++
++private:
++  static constexpr size_t kMaxScalers = 4;
++
++  Com<MTLD3D12Device> device_;
++  dxmt::mutex mutex_;
++  std::vector<std::shared_ptr<D3D12TemporalScaler>> scalers_;
++  uint64_t clock_ = 0;
++  uint32_t reported_ = 0;
++  WMTPixelFormat reactive_format_ = WMTPixelFormatInvalid;
++};
++
++HRESULT
++CreateTemporalUpscaler(MTLD3D12Device *pDevice, IMTLD3D12TemporalUpscaler **ppUpscaler) {
++  if (!ppUpscaler)
++    return E_POINTER;
++  *ppUpscaler = nullptr;
++  if (!pDevice->GetMTLDevice().supportsFXTemporalScaler())
++    return DXGI_ERROR_UNSUPPORTED;
++  *ppUpscaler = ref(new MTLD3D12TemporalUpscalerImpl(pDevice));
++  return S_OK;
++}
++
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_temporal_upscale.hpp b/src/d3d12/d3d12_temporal_upscale.hpp
+new file mode 100644
+index 00000000..544c0cd0
+--- /dev/null
++++ b/src/d3d12/d3d12_temporal_upscale.hpp
+@@ -0,0 +1,102 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma once
++
++#include "Metal.hpp"
++#include "d3d12_interfaces.hpp"
++#include "thread.hpp"
++#include <memory>
++
++namespace dxmt {
++
++class MTLD3D12Device;
++
++/* What upscale_motion reads. It writes dst_size motion vectors in input
++   pixels: those of src_size texels from src_base, scaled and then offset. */
++struct D3D12UpscaleMotion {
++  float scale[2];
++  float offset[2];
++  uint32_t src_base[2];
++  uint32_t src_size[2];
++  uint32_t dst_size[2];
++  uint32_t reserved[2];
++};
++
++/* Kernels that turn what an upscaler is given into what MetalFX takes */
++class D3D12TemporalUpscaleHelper {
++public:
++  D3D12TemporalUpscaleHelper(WMT::Device device) : device_(device) {}
++
++  /* D3D12UpscaleMotion in buffer 0, from texture 0 to texture 1 */
++  WMT::ComputePipelineState GetMotion();
++  /* writes the float in buffer 0 to all of texture 1 */
++  WMT::ComputePipelineState GetFill();
++
++private:
++  bool EnsurePipelines();
++
++  WMT::Device device_;
++  dxmt::mutex mutex_;
++  bool failed_ = false;
++  WMT::Reference<WMT::ComputePipelineState> motion_;
++  WMT::Reference<WMT::ComputePipelineState> fill_;
++};
++
++/* What a scaler is made for */
++struct D3D12TemporalScalerKey {
++  WMTPixelFormat color_format;
++  WMTPixelFormat output_format;
++  WMTPixelFormat depth_format;
++  WMTPixelFormat motion_format;
++  WMTPixelFormat reactive_format; // WMTPixelFormatInvalid: takes no mask
++  uint32_t input_width;
++  uint32_t input_height;
++  uint32_t output_width;
++  uint32_t output_height;
++  bool auto_exposure;
++
++  bool operator==(const D3D12TemporalScalerKey &) const = default;
++};
++
++/* A MetalFX scaler, which holds the history, and textures of its sizes for
++   inputs that have to be converted or moved, made when first needed */
++struct D3D12TemporalScaler {
++  enum Scratch { Color, Depth, Motion, Reactive, Output, ScratchCount };
++
++  D3D12TemporalScalerKey key;
++  WMT::Reference<WMT::FXTemporalScaler> scaler; // null: MetalFX refused it
++  WMT::Reference<WMT::Texture> scratch[ScratchCount];
++  /* MetalFX takes the inputs of a frame as properties of the scaler, and a
++     list may be encoded on several queues' threads */
++  dxmt::mutex encode_mutex;
++  uint64_t last_used = 0;
++};
++
++class MTLD3D12TemporalUpscaler : public IMTLD3D12TemporalUpscaler {
++public:
++  virtual std::shared_ptr<D3D12TemporalScaler> GetScaler(const D3D12TemporalScalerKey &Key) = 0;
++  /* The format of the last mask given. A scaler that takes a mask does
++     without one too, so the history survives a frame that has none. */
++  virtual WMTPixelFormat ReactiveFormat(WMTPixelFormat Format) = 0;
++  virtual WMT::Texture GetScratch(D3D12TemporalScaler &Scaler, D3D12TemporalScaler::Scratch Which) = 0;
++  /* Whether to log a refusal: once for each reason */
++  virtual bool Report(uint32_t Reason) = 0;
++};
++
++HRESULT CreateTemporalUpscaler(MTLD3D12Device *pDevice, IMTLD3D12TemporalUpscaler **ppUpscaler);
++
++} // namespace dxmt
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index aeeda3ab..a9bbc5a9 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -17,6 +17,7 @@ d3d12_src = [
+   'd3d12_resolve.cpp',
+   'd3d12_stream_output.cpp',
+   'd3d12_predication.cpp',
++  'd3d12_temporal_upscale.cpp',
+   'd3d12_tessellation.cpp',
+   'd3d12_depth_copy.cpp',
+   'd3d12_reserved.cpp',
+diff --git a/src/nvngx/nvngx.cpp b/src/nvngx/nvngx.cpp
+index 85eb1cf5..d9d3576c 100644
+--- a/src/nvngx/nvngx.cpp
++++ b/src/nvngx/nvngx.cpp
+@@ -5,8 +5,10 @@
+ #include "nvngx_feature.hpp"
+ #include "nvngx_parameter.hpp"
+ #include "../d3d11/d3d11_interfaces.hpp"
++#include "../d3d12/d3d12_interfaces.hpp"
+ #include "../dxgi/dxgi_interfaces.h"
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <sstream>
+ 
+@@ -43,6 +45,28 @@ NVSDK_NGX_D3D11_Init_with_ProjectID(
+   return NVNGX_RESULT_OK;
+ }
+ 
++// What a game asks a DLSS feature to be, for either API.
++static NVNGX_RESULT
++ReadFeature(const NVNGXParameter *parameters, std::unique_ptr<DLSSFeature> &dlss) {
++  dlss = std::make_unique<DLSSFeature>();
++  dlss->feature = NVNGX_FEATURE_SUPERSAMPLING;
++  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Width, &dlss->width)))
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Height, &dlss->height)))
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutWidth, &dlss->target_width)))
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutHeight, &dlss->target_height)))
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_PerfQualityValue, &dlss->quality)))
++    dlss->quality = 0;
++  if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Feature_Create_Flags, &dlss->flag)))
++    dlss->flag = 0;
++  if (NVNGX_FAILED(parameters->Get("DLSS.Enable.Output.Subrects", &dlss->enable_output_subrects)))
++    dlss->enable_output_subrects = 0;
++  return NVNGX_RESULT_OK;
++}
++
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D11_CreateFeature(
+     ID3D11DeviceContext *context, unsigned int feature, NVNGXParameter *params, unsigned int **out_handle
+@@ -58,22 +82,9 @@ NVSDK_NGX_D3D11_CreateFeature(
+     if (!feature_supported)
+       return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+ 
+-    auto dlss = std::make_unique<DLSSFeature>();
+-    dlss->feature = NVNGX_FEATURE_SUPERSAMPLING;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Width, &dlss->width)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Height, &dlss->height)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutWidth, &dlss->target_width)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_OutHeight, &dlss->target_height)))
+-      return NVNGX_RESULT_INVALID_PARAMETER;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_PerfQualityValue, &dlss->quality)))
+-      dlss->quality = 0;
+-    if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_DLSS_Feature_Create_Flags, &dlss->flag)))
+-      dlss->flag = 0;
+-    if (NVNGX_FAILED(parameters->Get("DLSS.Enable.Output.Subrects", &dlss->enable_output_subrects)))
+-      dlss->enable_output_subrects = 0;
++    std::unique_ptr<DLSSFeature> dlss;
++    if (auto result = ReadFeature(parameters, dlss); NVNGX_FAILED(result))
++      return result;
+ 
+     *out_handle = &dlss.release()->handle;
+     return NVNGX_RESULT_OK;
+@@ -83,36 +94,64 @@ NVSDK_NGX_D3D11_CreateFeature(
+   return NVNGX_RESULT_FAIL;
+ }
+ 
+-// "name WxH format F mips M samples S at X,Y" for one of the textures a game hands to DLSS.
+-static void
+-AppendTexture(std::stringstream &out, NVNGXParameter *params, const char *name, ID3D11Resource *resource, const char *region) {
+-  out << "; " << name;
++// Whether the upscaler takes the jitter change out of motion vectors of the output's size as well.
++template <typename Desc> constexpr bool kOffsetsDisplayMotion = false;
++template <> constexpr bool kOffsetsDisplayMotion<MTL_TEMPORAL_UPSCALE_D3D12_DESC> = true;
++
++static bool
++DescribeTexture(std::stringstream &out, ID3D11Resource *resource) {
+   Com<ID3D11Texture2D> texture;
+-  if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) {
+-    out << (resource ? " not a 2D texture" : " none");
+-    return;
+-  }
++  if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture))))
++    return false;
+   D3D11_TEXTURE2D_DESC desc;
+   texture->GetDesc(&desc);
+   out << " " << desc.Width << "x" << desc.Height << " format " << desc.Format << " mips " << desc.MipLevels
+       << " samples " << desc.SampleDesc.Count;
+-  if (!region)
++  return true;
++}
++
++static bool
++DescribeTexture(std::stringstream &out, ID3D12Resource *resource) {
++  auto desc = resource->GetDesc();
++  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
++    return false;
++  out << " " << desc.Width << "x" << desc.Height << " format " << desc.Format << " mips " << desc.MipLevels
++      << " samples " << desc.SampleDesc.Count;
++  return true;
++}
++
++// Where in a texture the game's content begins; false when it does not say.
++static bool
++ReadBase(NVNGXParameter *params, const char *region, unsigned int (&base)[2]) {
++  const std::string name = std::string("DLSS.") + region + ".Subrect.Base.";
++  base[0] = base[1] = 0;
++  const bool has_x = !NVNGX_FAILED(params->Get((name + "X").c_str(), &base[0]));
++  const bool has_y = !NVNGX_FAILED(params->Get((name + "Y").c_str(), &base[1]));
++  return has_x || has_y;
++}
++
++// "name WxH format F mips M samples S at X,Y" for one of the textures a game hands to DLSS.
++template <typename Resource>
++static void
++AppendTexture(std::stringstream &out, NVNGXParameter *params, const char *name, Resource *resource, const char *region) {
++  out << "; " << name;
++  if (!resource || !DescribeTexture(out, resource)) {
++    out << (resource ? " not a 2D texture" : " none");
+     return;
+-  unsigned int x = 0, y = 0;
+-  const std::string base = std::string("DLSS.") + region + ".Subrect.Base.";
+-  const bool has_x = !NVNGX_FAILED(params->Get((base + "X").c_str(), &x));
+-  const bool has_y = !NVNGX_FAILED(params->Get((base + "Y").c_str(), &y));
+-  if (has_x || has_y)
+-    out << " at " << x << "," << y;
++  }
++  unsigned int base[2];
++  if (region && ReadBase(params, region, base))
++    out << " at " << base[0] << "," << base[1];
+ }
+ 
+ // Logs what the game hands to DLSS when it changes, 32 times at most per feature, so a dynamic
+ // render scale shows without flooding the log; the first frame also lists every parameter.
++template <typename Desc>
+ static void
+-ReportInputs(DLSSFeature &feature, NVNGXParameter *params, const MTL_TEMPORAL_UPSCALE_D3D11_DESC &frame) {
++ReportInputs(DLSSFeature &feature, NVNGXParameter *params, const Desc &frame) {
+   if (feature.evaluations == 1)
+     Logger::info(str::format(
+-        "NVSDK_NGX_D3D11_EvaluateFeature: parameters\n", static_cast<ParametersImpl *>(params)->Describe()
++        "DLSS evaluation: parameters\n", static_cast<ParametersImpl *>(params)->Describe()
+     ));
+   if (feature.reports >= 32)
+     return;
+@@ -129,18 +168,14 @@ ReportInputs(DLSSFeature &feature, NVNGXParameter *params, const MTL_TEMPORAL_UP
+     return;
+   feature.reports++;
+   feature.last_report = std::move(report);
+-  WARN("NVSDK_NGX_D3D11_EvaluateFeature #", feature.evaluations, ": ", feature.last_report);
++  WARN("DLSS evaluation #", feature.evaluations, ": ", feature.last_report);
+ }
+ 
+-NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D11_EvaluateFeature(
+-    ID3D11DeviceContext *context, const unsigned int *handle, NVNGXParameter *params, void *callback
+-) {
+-  if (!context || !params || !handle) return NVNGX_RESULT_INVALID_PARAMETER;
+-  auto *base = reinterpret_cast<CommonFeature *>(const_cast<unsigned int *>(handle));
+-  if (base->feature != NVNGX_FEATURE_SUPERSAMPLING) return NVNGX_RESULT_FAIL;
+-  auto &feature = *static_cast<DLSSFeature *>(base);
+-  MTL_TEMPORAL_UPSCALE_D3D11_DESC frame{};
++// Reads a frame's parameters, which D3D11 and D3D12 share but for the type of the textures. False
++// when a required one is missing.
++template <typename Desc>
++static bool
++ReadFrame(DLSSFeature &feature, NVNGXParameter *params, Desc &frame) {
+   auto required = [&](const char *key, auto &value) {
+     return !NVNGX_FAILED(params->Get(key, &value));
+   };
+@@ -150,10 +185,7 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+       !required(NVNGX_Parameter_MotionVectors, frame.MotionVector) || !frame.MotionVector ||
+       !required(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, frame.InputContentWidth) ||
+       !required(NVNGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, frame.InputContentHeight))
+-    return NVNGX_RESULT_INVALID_PARAMETER;
+-
+-  Com<IMTLD3D11ContextExt> encoder;
+-  if (FAILED(context->QueryInterface(IID_PPV_ARGS(&encoder)))) return NVNGX_RESULT_INVALID_PARAMETER;
++    return false;
+   auto scalar = [&](const char *key, float fallback) {
+     float value = fallback;
+     return required(key, value) && std::isfinite(value) ? value : fallback;
+@@ -174,7 +206,7 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+   // Jittered motion vectors (the game's flag) also hold the change in jitter since
+   // the last frame. DLSS takes it out; MetalFX does not, so its history moved by up to a pixel every
+   // frame and the picture shook. Remove it here, in this frame's pixels.
+-  if ((feature.flag & NVNGX_DLSS_FLAG_MV_JITTERED) && !frame.MotionVectorInDisplayRes) {
++  if ((feature.flag & NVNGX_DLSS_FLAG_MV_JITTERED) && (kOffsetsDisplayMotion<Desc> || !frame.MotionVectorInDisplayRes)) {
+     const auto width = frame.InputContentWidth ? frame.InputContentWidth : feature.width;
+     const auto height = frame.InputContentHeight ? frame.InputContentHeight : feature.height;
+     const bool continuous = !reset && feature.previous_width && feature.previous_height;
+@@ -193,11 +225,25 @@ NVSDK_NGX_D3D11_EvaluateFeature(
+   ReportInputs(feature, params, frame);
+   if (feature.evaluations <= 8 || feature.evaluations % 3000 == 0)
+     Logger::info(str::format(
+-        "NVSDK_NGX_D3D11_EvaluateFeature #", feature.evaluations, ": jitter ", frame.JitterOffsetX, ",",
+-        frame.JitterOffsetY, " motion scale ", frame.MotionVectorScaleX, ",", frame.MotionVectorScaleY,
+-        " motion offset ", frame.MotionVectorOffsetX, ",", frame.MotionVectorOffsetY, " pre-exposure ",
+-        frame.PreExposure, " reset ", reset
++        "DLSS evaluation #", feature.evaluations, ": jitter ", frame.JitterOffsetX, ",", frame.JitterOffsetY,
++        " motion scale ", frame.MotionVectorScaleX, ",", frame.MotionVectorScaleY, " motion offset ",
++        frame.MotionVectorOffsetX, ",", frame.MotionVectorOffsetY, " pre-exposure ", frame.PreExposure, " reset ",
++        reset
+     ));
++  return true;
++}
++
++NVNGX_API NVNGX_RESULT
++NVSDK_NGX_D3D11_EvaluateFeature(
++    ID3D11DeviceContext *context, const unsigned int *handle, NVNGXParameter *params, void *callback
++) {
++  if (!context || !params || !handle) return NVNGX_RESULT_INVALID_PARAMETER;
++  auto *base = reinterpret_cast<CommonFeature *>(const_cast<unsigned int *>(handle));
++  if (base->feature != NVNGX_FEATURE_SUPERSAMPLING) return NVNGX_RESULT_FAIL;
++  MTL_TEMPORAL_UPSCALE_D3D11_DESC frame{};
++  Com<IMTLD3D11ContextExt> encoder;
++  if (FAILED(context->QueryInterface(IID_PPV_ARGS(&encoder)))) return NVNGX_RESULT_INVALID_PARAMETER;
++  if (!ReadFrame(*static_cast<DLSSFeature *>(base), params, frame)) return NVNGX_RESULT_INVALID_PARAMETER;
+   return SUCCEEDED(encoder->TemporalUpscale(&frame)) ? NVNGX_RESULT_OK : NVNGX_RESULT_FAIL;
+ }
+ 
+@@ -386,42 +432,57 @@ NVSDK_NGX_D3D11_GetFeatureRequirements(
+   return NVNGX_RESULT_FAIL;
+ }
+ 
+-// Direct3D 12. In a Direct3D 11 game NVIDIA Streamline also initialises NGX for its "DX11 on
+-// DX12" helper device (see d3d12stub) and unloads every NGX feature when that fails. DXMT has
+-// no Direct3D 12: these accept initialisation and report that nothing runs on it.
++// Direct3D 12, on DXMT's own device. On another one (vkd3d-proton's) DLSS answers that it is not
++// available. In a Direct3D 11 game NVIDIA Streamline also initialises NGX for its "DX11 on DX12"
++// helper device and unloads every NGX feature when that fails, so initialisation always succeeds.
++
++// Whether the device NGX was last initialised for can upscale.
++static std::atomic<bool> d3d12_available = false;
++
++static HRESULT
++CreateUpscaler(ID3D12Device *device, IMTLD3D12TemporalUpscaler **upscaler) {
++  Com<IMTLD3D12DeviceExt> ext;
++  if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(&ext))))
++    return E_NOINTERFACE;
++  return ext->CreateTemporalUpscaler(upscaler);
++}
++
++static NVNGX_RESULT
++InitD3D12(const char *entry, ID3D12Device *device, unsigned int sdk_version) {
++  Com<IMTLD3D12TemporalUpscaler> upscaler;
++  d3d12_available = SUCCEEDED(CreateUpscaler(device, &upscaler));
++  WARN(entry, ": sdk ", std::hex, sdk_version, ", DLSS on this device ", d3d12_available ? "available" : "not available");
++  return NVNGX_RESULT_OK;
++}
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_Init_Ext(
+-    unsigned long long id, const wchar_t *path, void *device, unsigned int sdk_version, const void *feature_info
++    unsigned long long id, const wchar_t *path, ID3D12Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
+-  WARN("NVSDK_NGX_D3D12_Init_Ext: app ", id, ", sdk ", std::hex, sdk_version);
+-  return NVNGX_RESULT_OK;
++  return InitD3D12("NVSDK_NGX_D3D12_Init_Ext", device, sdk_version);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_Init(
+-    unsigned long long id, const wchar_t *path, void *device, const void *feature_info, unsigned int sdk_version
++    unsigned long long id, const wchar_t *path, ID3D12Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
+-  WARN("NVSDK_NGX_D3D12_Init: app ", id, ", sdk ", std::hex, sdk_version);
+-  return NVNGX_RESULT_OK;
++  return InitD3D12("NVSDK_NGX_D3D12_Init", device, sdk_version);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_Init_ProjectID(
+-    const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path, void *device,
+-    unsigned int sdk_version, const void *feature_info
++    const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
++    ID3D12Device *device, unsigned int sdk_version, const void *feature_info
+ ) {
+-  WARN("NVSDK_NGX_D3D12_Init_ProjectID: ", project ? project : "", ", sdk ", std::hex, sdk_version);
+-  return NVNGX_RESULT_OK;
++  return InitD3D12("NVSDK_NGX_D3D12_Init_ProjectID", device, sdk_version);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_Init_with_ProjectID(
+-    const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path, void *device,
+-    const void *feature_info, unsigned int sdk_version
++    const char *project, unsigned int engine_type, const char *engine_version, const wchar_t *path,
++    ID3D12Device *device, const void *feature_info, unsigned int sdk_version
+ ) {
+-  WARN("NVSDK_NGX_D3D12_Init_with_ProjectID: ", project ? project : "", ", sdk ", std::hex, sdk_version);
+-  return NVNGX_RESULT_OK;
++  return InitD3D12("NVSDK_NGX_D3D12_Init_with_ProjectID", device, sdk_version);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+@@ -430,25 +491,34 @@ NVSDK_NGX_D3D12_Shutdown() {
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_Shutdown1(void *device) {
++NVSDK_NGX_D3D12_Shutdown1(ID3D12Device *device) {
+   return NVNGX_RESULT_OK;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_GetCapabilityParameters(NVNGXParameter **out_params) {
+-  WARN("NVSDK_NGX_D3D12_GetCapabilityParameters: nothing runs on Direct3D 12");
+   if (!out_params)
+     return NVNGX_RESULT_INVALID_PARAMETER;
+-  auto out_parameters = new ParametersImpl();
+-  out_parameters->Set("SuperSampling.Available", 0u);
+-  out_parameters->Set(NVSDK_NGX_EParameter_SuperSampling_Available, 0u);
+-  out_parameters->Set("SuperSampling.FeatureInitResult", (unsigned int)NVNGX_RESULT_FEATURE_NOT_SUPPORTED);
+-  *out_params = out_parameters;
++  auto result = NVSDK_NGX_D3D11_GetCapabilityParameters(out_params);
++  if (NVNGX_FAILED(result))
++    return result;
++  auto parameters = *out_params;
++  if (!d3d12_available) {
++    parameters->Set("SuperSampling.Available", 0u);
++    parameters->Set(NVSDK_NGX_EParameter_SuperSampling_Available, 0u);
++    parameters->Set("SuperSampling.FeatureInitResult", (unsigned int)NVNGX_RESULT_FEATURE_NOT_SUPPORTED);
++  }
++  // Frame generation and ray reconstruction, which only exist on Direct3D 12 and Vulkan
++  for (const std::string feature : {"FrameGeneration", "FrameInterpolation", "SuperSamplingDenoising"}) {
++    parameters->Set((feature + ".Available").c_str(), 0u);
++    parameters->Set((feature + ".FeatureInitResult").c_str(), (unsigned int)NVNGX_RESULT_FEATURE_NOT_SUPPORTED);
++  }
+   return NVNGX_RESULT_OK;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_GetParameters(NVNGXParameter **out_params) {
++  // FIXME: leak!
+   return NVSDK_NGX_D3D12_GetCapabilityParameters(out_params);
+ }
+ 
+@@ -470,35 +540,90 @@ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_GetScratchBufferSize(unsigned int feature, const NVNGXParameter *params, size_t *out_size) {
+   if (out_size)
+     *out_size = 0;
+-  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++  return feature == NVNGX_FEATURE_SUPERSAMPLING ? NVNGX_RESULT_OK : NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_GetFeatureRequirements(
+     IDXGIAdapter *adapter, const NVNGX_FeatureDiscoveryInfo *discovery_info, NVNGX_FeatureRequirement *requirement
+ ) {
+-  if (!requirement)
++  if (!discovery_info || !requirement)
+     return NVNGX_RESULT_INVALID_PARAMETER;
+-  WARN("NVSDK_NGX_D3D12_GetFeatureRequirements: feature ", discovery_info ? discovery_info->FeatureID : 0,
+-       " not on Direct3D 12");
++  // Asked before there is a device: the program's d3d12.dll tells whether it is DXMT's
++  using PFN_GetInterface = HRESULT(WINAPI *)(REFCLSID, REFIID, void **);
++  auto d3d12 = LoadLibraryW(L"d3d12.dll");
++  auto get_interface = d3d12 ? (PFN_GetInterface)GetProcAddress(d3d12, "D3D12GetInterface") : nullptr;
++  const bool ours = get_interface && SUCCEEDED(get_interface(
++                                         __uuidof(IMTLD3D12DeviceExt), __uuidof(IMTLD3D12DeviceExt), nullptr
++                                     ));
++  if (d3d12)
++    FreeLibrary(d3d12);
++  if (ours)
++    return NVSDK_NGX_D3D11_GetFeatureRequirements(adapter, discovery_info, requirement);
++  WARN("NVSDK_NGX_D3D12_GetFeatureRequirements: feature ", discovery_info->FeatureID, " not on this Direct3D 12");
+   requirement->FeatureSupported = NVNGX_FEATURE_SUPPORT_RESULT_UNSUPPORTED;
+   return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_CreateFeature(void *command_list, unsigned int feature, NVNGXParameter *params, unsigned int **out_handle) {
+-  ERR("NVSDK_NGX_D3D12_CreateFeature: feature ", feature, " not on Direct3D 12");
+-  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++NVSDK_NGX_D3D12_CreateFeature(
++    ID3D12GraphicsCommandList *command_list, unsigned int feature, NVNGXParameter *params, unsigned int **out_handle
++) {
++  if (feature != NVNGX_FEATURE_SUPERSAMPLING) {
++    ERR("NVSDK_NGX_D3D12_CreateFeature: feature ", feature, " not handled");
++    return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++  }
++  if (!command_list || !params || !out_handle)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  Com<ID3D12Device> device;
++  Com<IMTLD3D12TemporalUpscaler> upscaler;
++  if (FAILED(command_list->GetDevice(IID_PPV_ARGS(&device))) || FAILED(CreateUpscaler(device.ptr(), &upscaler)))
++    return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++  std::unique_ptr<DLSSFeature> dlss;
++  if (auto result = ReadFeature(params, dlss); NVNGX_FAILED(result))
++    return result;
++  dlss->upscaler = std::move(upscaler);
++  *out_handle = &dlss.release()->handle;
++  return NVNGX_RESULT_OK;
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+ NVSDK_NGX_D3D12_ReleaseFeature(unsigned int *handle) {
+-  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++  if (!handle)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  return NVSDK_NGX_D3D11_ReleaseFeature(handle);
+ }
+ 
+ NVNGX_API NVNGX_RESULT
+-NVSDK_NGX_D3D12_EvaluateFeature(void *command_list, const unsigned int *handle, NVNGXParameter *params, void *callback) {
+-  return NVNGX_RESULT_FEATURE_NOT_SUPPORTED;
++NVSDK_NGX_D3D12_EvaluateFeature(
++    ID3D12GraphicsCommandList *command_list, const unsigned int *handle, NVNGXParameter *params, void *callback
++) {
++  if (!command_list || !params || !handle)
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  auto *base = reinterpret_cast<CommonFeature *>(const_cast<unsigned int *>(handle));
++  if (base->feature != NVNGX_FEATURE_SUPERSAMPLING)
++    return NVNGX_RESULT_FAIL;
++  auto &feature = *static_cast<DLSSFeature *>(base);
++  Com<IMTLD3D12GraphicsCommandListExt> encoder;
++  if (!feature.upscaler || FAILED(command_list->QueryInterface(IID_PPV_ARGS(&encoder))))
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  MTL_TEMPORAL_UPSCALE_D3D12_DESC frame{};
++  if (!ReadFrame(feature, params, frame))
++    return NVNGX_RESULT_INVALID_PARAMETER;
++  frame.OutputWidth = feature.target_width;
++  frame.OutputHeight = feature.target_height;
++  ReadBase(params, "Input.Color", frame.ColorBase);
++  ReadBase(params, "Input.Depth", frame.DepthBase);
++  ReadBase(params, "Input.MV", frame.MotionVectorBase);
++  ReadBase(params, "Output", frame.OutputBase);
++  params->Get("DLSS.Input.Bias.Current.Color.Mask", &frame.ReactiveMask);
++  ReadBase(params, "Input.Bias.Current.Color", frame.ReactiveMaskBase);
++  // The scale multiplies the exposure, by which color is multiplied; MetalFX divides by the pre-exposure
++  float exposure_scale = 1.f;
++  if (!NVNGX_FAILED(params->Get("DLSS.Exposure.Scale", &exposure_scale)) && std::isfinite(exposure_scale) &&
++      exposure_scale > 0.f)
++    frame.PreExposure /= exposure_scale;
++  return SUCCEEDED(encoder->TemporalUpscale(feature.upscaler.ptr(), &frame)) ? NVNGX_RESULT_OK : NVNGX_RESULT_FAIL;
+ }
+ 
+ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason,
+diff --git a/src/nvngx/nvngx_feature.hpp b/src/nvngx/nvngx_feature.hpp
+index 3a33b70a..9868c3b0 100644
+--- a/src/nvngx/nvngx_feature.hpp
++++ b/src/nvngx/nvngx_feature.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ #include "nvngx.hpp"
++#include "../d3d12/d3d12_interfaces.hpp"
++#include "com/com_pointer.hpp"
+ #include <cstdint>
+ #include <string>
+ 
+@@ -27,6 +29,8 @@ struct DLSSFeature : CommonFeature {
+   uint32_t evaluations = 0;
+   uint32_t reports = 0;
+   std::string last_report;
++  // Direct3D 12: the feature's history.
++  Com<IMTLD3D12TemporalUpscaler> upscaler;
+ };
+ 
+ }
+\ No newline at end of file
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 260854b3..eccf2606 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1671,6 +1671,12 @@ _MTLDevice_newTemporalScaler(void *obj) {
+     }
+     #endif
+     desc.autoExposureEnabled = info->auto_exposure;
++    if (info->reactive_format != WMTPixelFormatInvalid) {
++      if (@available(macOS 14.4, *)) {
++        desc.reactiveMaskTextureEnabled = YES;
++        desc.reactiveMaskTextureFormat = to_metal_pixel_format(info->reactive_format);
++      }
++    }
+ 
+     struct sigaction old_action[sizeof(SIGNALS) / sizeof(int)], new_action;
+     if (@available(macOS 16, *)) {} else {
+@@ -1735,6 +1741,8 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
+   scaler.jitterOffsetX = props->jitter_offset_x;
+   scaler.jitterOffsetY = props->jitter_offset_y;
+   scaler.preExposure = props->pre_exposure;
++  if (@available(macOS 14.4, *))
++    scaler.reactiveMaskTexture = (id<MTLTexture>)props->reactive_mask;
+   [scaler encodeToCommandBuffer:cmdbuf];
+   dxmt_overlay_note_scale(true, props->input_content_width, props->input_content_height,
+                           (int)scaler.outputTexture.width, (int)scaler.outputTexture.height);
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 27b4f5a3..1465e3cd 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1748,6 +1748,8 @@ struct WMTFXTemporalScalerInfo {
+   bool auto_exposure;
+   bool input_content_properties_enabled;
+   bool requires_synchronous_initialization;
++  /* WMTPixelFormatInvalid: the scaler takes no reactive mask */
++  enum WMTPixelFormat reactive_format;
+ };
+ 
+ struct WMTFXSpatialScalerInfo {
+@@ -1773,6 +1775,8 @@ struct WMTFXTemporalScalerProps {
+   float jitter_offset_x;
+   float jitter_offset_y;
+   float pre_exposure;
++  /* a texture, or none; only for a scaler made with a reactive_format */
++  obj_handle_t reactive_mask;
+ };
+ 
+ WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(

@@ -1,0 +1,789 @@
+dxcore: Answer from the adapters of DXGI.
+
+Every question whether an adapter is valid or can do Direct3D 11 or 12 had no for an
+answer, and the filter of CreateAdapterList was ignored. The adapters came from
+wined3d, which is not what Direct3D runs on when another implementation is
+installed.
+
+The adapters are now those of DXGI, with the same LUID, ids and memory. What they can
+do is found by making a device, once in a process. Also answered: the list of
+properties, preemption, whether the adapter is integrated, the memory budget, sorting
+and the notifications that can be promised, which are those about a change of the
+adapters. A change of the memory budget is not reported, so it is not promised.
+
+--- a/dlls/dxcore/Makefile.in
++++ b/dlls/dxcore/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = dxcore.dll
+-IMPORTS = wined3d
++IMPORTS = dxgi gdi32
+ 
+ SOURCES = \
+ 	dxcore.c
+--- a/dlls/dxcore/dxcore.c
++++ b/dlls/dxcore/dxcore.c
+@@ -20,8 +20,12 @@
+ 
+ #define COBJMACROS
+ #include "initguid.h"
++#include "winternl.h"
++#include "d3d11.h"
++#include "d3d12.h"
++#include "dxgi1_4.h"
+ #include "dxcore.h"
+-#include "wine/wined3d.h"
++#include "ddk/d3dkmthk.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -32,10 +36,36 @@
+     IDXCoreAdapter IDXCoreAdapter_iface;
+     LONG refcount;
+ 
+-    struct wined3d_adapter_identifier identifier;
+-    char driver_description[128];
++    IDXGIAdapter3 *dxgi_adapter;
++    DXGI_ADAPTER_DESC2 desc;
++    LARGE_INTEGER driver_version;
++    char driver_description[3 * ARRAY_SIZE(((DXGI_ADAPTER_DESC2 *)NULL)->Description)];
+ };
+ 
++/* What Direct3D can do with an adapter. Only a device tells, and making one is slow. */
++struct adapter_caps
++{
++    LUID luid;
++    BOOL d3d11;
++    BOOL d3d12;
++    BOOL integrated;
++};
++
++static CRITICAL_SECTION caps_cs;
++static CRITICAL_SECTION_DEBUG caps_cs_debug =
++{
++    0, 0, &caps_cs,
++    { &caps_cs_debug.ProcessLocksList, &caps_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": caps_cs") }
++};
++static CRITICAL_SECTION caps_cs = { &caps_cs_debug, -1, 0, 0, 0, 0 };
++static struct adapter_caps *adapter_caps;
++static unsigned int adapter_caps_count;
++
++static LONG last_cookie;
++
++static HRESULT get_factory(REFIID riid, void **out);
++
+ static inline struct dxcore_adapter *impl_from_IDXCoreAdapter(IDXCoreAdapter *iface)
+ {
+     return CONTAINING_RECORD(iface, struct dxcore_adapter, IDXCoreAdapter_iface);
+@@ -78,27 +108,139 @@
+     TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
+ 
+     if (!refcount)
++    {
++        IDXGIAdapter3_Release(adapter->dxgi_adapter);
+         free(adapter);
++    }
+ 
+     return refcount;
+ }
+ 
+-static BOOL STDMETHODCALLTYPE dxcore_adapter_IsValid(IDXCoreAdapter *iface)
++static void query_adapter_caps(struct dxcore_adapter *adapter, struct adapter_caps *caps)
+ {
+-    FIXME("iface %p stub!\n", iface);
++    IDXGIAdapter *dxgi_adapter = (IDXGIAdapter *)adapter->dxgi_adapter;
++    PFN_D3D11_CREATE_DEVICE create_d3d11_device;
++    PFN_D3D12_CREATE_DEVICE create_d3d12_device;
++    ID3D12Device *device;
++    HMODULE module;
++
++    memset(caps, 0, sizeof(*caps));
++    caps->luid = adapter->desc.AdapterLuid;
++
++    /* The modules stay loaded, the caller is about to use them. */
++    if ((module = LoadLibraryW(L"d3d11.dll"))
++            && (create_d3d11_device = (void *)GetProcAddress(module, "D3D11CreateDevice")))
++        caps->d3d11 = SUCCEEDED(create_d3d11_device(dxgi_adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
++                NULL, 0, D3D11_SDK_VERSION, NULL, NULL, NULL));
++
++    if ((module = LoadLibraryW(L"d3d12.dll"))
++            && (create_d3d12_device = (void *)GetProcAddress(module, "D3D12CreateDevice"))
++            && SUCCEEDED(create_d3d12_device((IUnknown *)dxgi_adapter, D3D_FEATURE_LEVEL_11_0,
++            &IID_ID3D12Device, (void **)&device)))
++    {
++        D3D12_FEATURE_DATA_ARCHITECTURE architecture = {0};
++
++        caps->d3d12 = TRUE;
++        if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_ARCHITECTURE,
++                &architecture, sizeof(architecture))))
++            caps->integrated = architecture.UMA;
++        ID3D12Device_Release(device);
++    }
++
++    TRACE("adapter %p, d3d11 %d, d3d12 %d, integrated %d.\n", adapter, caps->d3d11, caps->d3d12, caps->integrated);
++}
++
++static void get_adapter_caps(struct dxcore_adapter *adapter, struct adapter_caps *caps)
++{
++    struct adapter_caps *new_caps;
++    unsigned int i;
++
++    EnterCriticalSection(&caps_cs);
++    for (i = 0; i < adapter_caps_count; ++i)
++    {
++        if (!memcmp(&adapter_caps[i].luid, &adapter->desc.AdapterLuid, sizeof(LUID)))
++        {
++            *caps = adapter_caps[i];
++            LeaveCriticalSection(&caps_cs);
++            return;
++        }
++    }
++
++    query_adapter_caps(adapter, caps);
++    if ((new_caps = realloc(adapter_caps, (adapter_caps_count + 1) * sizeof(*new_caps))))
++    {
++        adapter_caps = new_caps;
++        adapter_caps[adapter_caps_count++] = *caps;
++    }
++    LeaveCriticalSection(&caps_cs);
++}
++
++static BOOL dxcore_adapter_has_attribute(struct dxcore_adapter *adapter, const GUID *attribute)
++{
++    struct adapter_caps caps;
++
++    if (IsEqualGUID(attribute, &DXCORE_ADAPTER_ATTRIBUTE_D3D11_GRAPHICS))
++    {
++        get_adapter_caps(adapter, &caps);
++        return caps.d3d11;
++    }
++    /* An adapter for Direct3D 12 graphics can do the core compute subset too. */
++    if (IsEqualGUID(attribute, &DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS)
++            || IsEqualGUID(attribute, &DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE))
++    {
++        get_adapter_caps(adapter, &caps);
++        return caps.d3d12;
++    }
++
++    WARN("Unknown attribute %s.\n", debugstr_guid(attribute));
+     return FALSE;
+ }
+ 
++static BOOL dxcore_adapter_is_hardware(const struct dxcore_adapter *adapter)
++{
++    return !(adapter->desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
++}
++
++static BOOL STDMETHODCALLTYPE dxcore_adapter_IsValid(IDXCoreAdapter *iface)
++{
++    TRACE("iface %p.\n", iface);
++
++    /* The adapters do not change while a process runs. */
++    return TRUE;
++}
++
+ static BOOL STDMETHODCALLTYPE dxcore_adapter_IsAttributeSupported(IDXCoreAdapter *iface, REFGUID attribute)
+ {
+-    FIXME("iface %p, attribute %s stub!\n", iface, debugstr_guid(attribute));
+-    return FALSE;
++    struct dxcore_adapter *adapter = impl_from_IDXCoreAdapter(iface);
++
++    TRACE("iface %p, attribute %s.\n", iface, debugstr_guid(attribute));
++
++    return dxcore_adapter_has_attribute(adapter, attribute);
+ }
+ 
+ static BOOL STDMETHODCALLTYPE dxcore_adapter_IsPropertySupported(IDXCoreAdapter *iface, DXCoreAdapterProperty property)
+ {
+-    FIXME("iface %p, property %u stub!\n", iface, property);
+-    return FALSE;
++    TRACE("iface %p, property %u.\n", iface, property);
++
++    switch (property)
++    {
++        case InstanceLuid:
++        case DriverVersion:
++        case DriverDescription:
++        case HardwareID:
++        case ComputePreemptionGranularity:
++        case GraphicsPreemptionGranularity:
++        case DedicatedAdapterMemory:
++        case DedicatedSystemMemory:
++        case SharedSystemMemory:
++        case IsHardware:
++        case IsIntegrated:
++        case HardwareIDParts:
++            return TRUE;
++
++        default:
++            return FALSE;
++    }
+ }
+ 
+ static HRESULT dxcore_adapter_get_property_size(struct dxcore_adapter *adapter,
+@@ -109,10 +251,14 @@
+         [InstanceLuid] = sizeof(LUID),
+         [DriverVersion] = sizeof(LARGE_INTEGER),
+         [HardwareID] = sizeof(DXCoreHardwareID),
++        [ComputePreemptionGranularity] = sizeof(uint16_t),
++        [GraphicsPreemptionGranularity] = sizeof(uint16_t),
+         [DedicatedAdapterMemory] = sizeof(UINT64),
+         [DedicatedSystemMemory] = sizeof(UINT64),
+         [SharedSystemMemory] = sizeof(UINT64),
+         [IsHardware] = sizeof(BYTE),
++        [IsIntegrated] = sizeof(BYTE),
++        [HardwareIDParts] = sizeof(DXCoreHardwareIDParts),
+     };
+ 
+     switch (property)
+@@ -120,10 +266,14 @@
+         case InstanceLuid:
+         case DriverVersion:
+         case HardwareID:
++        case ComputePreemptionGranularity:
++        case GraphicsPreemptionGranularity:
+         case DedicatedAdapterMemory:
+         case DedicatedSystemMemory:
+         case SharedSystemMemory:
+         case IsHardware:
++        case IsIntegrated:
++        case HardwareIDParts:
+             *size = property_sizes[property];
+             return S_OK;
+         case DriverDescription:
+@@ -160,12 +310,12 @@
+     switch (property)
+     {
+         case InstanceLuid:
+-            *(LUID *)buffer = adapter->identifier.adapter_luid;
++            *(LUID *)buffer = adapter->desc.AdapterLuid;
+             break;
+ 
+         case DriverVersion:
+         {
+-            *(LARGE_INTEGER *)buffer = adapter->identifier.driver_version;
++            *(LARGE_INTEGER *)buffer = adapter->driver_version;
+             break;
+         }
+ 
+@@ -173,34 +323,61 @@
+         {
+             struct DXCoreHardwareID *hardware_id = buffer;
+ 
+-            hardware_id->vendorID = adapter->identifier.vendor_id;
+-            hardware_id->deviceID = adapter->identifier.device_id;
+-            hardware_id->subSysID = adapter->identifier.subsystem_id;
+-            hardware_id->revision = adapter->identifier.revision;
++            hardware_id->vendorID = adapter->desc.VendorId;
++            hardware_id->deviceID = adapter->desc.DeviceId;
++            hardware_id->subSysID = adapter->desc.SubSysId;
++            hardware_id->revision = adapter->desc.Revision;
+             break;
+         }
+ 
++        case HardwareIDParts:
++        {
++            struct DXCoreHardwareIDParts *parts = buffer;
++
++            parts->vendorID = adapter->desc.VendorId;
++            parts->deviceID = adapter->desc.DeviceId;
++            parts->subSystemID = HIWORD(adapter->desc.SubSysId);
++            parts->subVendorID = LOWORD(adapter->desc.SubSysId);
++            parts->revisionID = adapter->desc.Revision;
++            break;
++        }
++
++        case ComputePreemptionGranularity:
++            *(uint16_t *)buffer = adapter->desc.ComputePreemptionGranularity;
++            break;
++
++        case GraphicsPreemptionGranularity:
++            *(uint16_t *)buffer = adapter->desc.GraphicsPreemptionGranularity;
++            break;
++
+         case DedicatedAdapterMemory:
+-            *(UINT64 *)buffer = adapter->identifier.video_memory;
++            *(UINT64 *)buffer = adapter->desc.DedicatedVideoMemory;
+             break;
+ 
+         case DedicatedSystemMemory:
+-            FIXME("Returning 0 for DedicatedSystemMemory.\n");
+-            *(UINT64 *)buffer = 0;
++            *(UINT64 *)buffer = adapter->desc.DedicatedSystemMemory;
+             break;
+ 
+         case SharedSystemMemory:
+-            *(UINT64 *)buffer = adapter->identifier.shared_system_memory;
++            *(UINT64 *)buffer = adapter->desc.SharedSystemMemory;
+             break;
+ 
+         case IsHardware:
+-            FIXME("Returning all adapters as Hardware.\n");
+-            *(BYTE *)buffer = 1;
++            *(BYTE *)buffer = dxcore_adapter_is_hardware(adapter);
+             break;
+ 
++        case IsIntegrated:
++        {
++            struct adapter_caps caps;
++
++            get_adapter_caps(adapter, &caps);
++            *(BYTE *)buffer = caps.integrated;
++            break;
++        }
++
+         case DriverDescription:
+         {
+-            memcpy(buffer, adapter->identifier.description, size);
++            memcpy(buffer, adapter->driver_description, size);
+             break;
+         }
+ 
+@@ -226,36 +403,80 @@
+ 
+ static BOOL STDMETHODCALLTYPE dxcore_adapter_IsQueryStateSupported(IDXCoreAdapter *iface, DXCoreAdapterState property)
+ {
+-    FIXME("iface %p, property %u stub!\n", iface, property);
+-    return FALSE;
++    TRACE("iface %p, property %u.\n", iface, property);
++
++    return property == IsDriverUpdateInProgress || property == AdapterMemoryBudget;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_QueryState(IDXCoreAdapter *iface, DXCoreAdapterState state, size_t state_details_size,
+         const void *state_details, size_t buffer_size, void *buffer)
+ {
+-    FIXME("iface %p, state %u, state_details_size %Iu, state_details %p, buffer_size %Iu, buffer %p stub!\n",
++    struct dxcore_adapter *adapter = impl_from_IDXCoreAdapter(iface);
++
++    TRACE("iface %p, state %u, state_details_size %Iu, state_details %p, buffer_size %Iu, buffer %p.\n",
+             iface, state, state_details_size, state_details, buffer_size, buffer);
+-    return E_NOTIMPL;
++
++    if (!buffer)
++        return E_POINTER;
++
++    switch (state)
++    {
++        case IsDriverUpdateInProgress:
++            if (buffer_size < sizeof(BYTE))
++                return E_INVALIDARG;
++            *(BYTE *)buffer = 0;
++            return S_OK;
++
++        case AdapterMemoryBudget:
++        {
++            const DXCoreAdapterMemoryBudgetNodeSegmentGroup *group = state_details;
++            DXCoreAdapterMemoryBudget *budget = buffer;
++            DXGI_QUERY_VIDEO_MEMORY_INFO info;
++            HRESULT hr;
++
++            if (!group)
++                return E_POINTER;
++            if (state_details_size < sizeof(*group) || buffer_size < sizeof(*budget))
++                return E_INVALIDARG;
++            if (FAILED(hr = IDXGIAdapter3_QueryVideoMemoryInfo(adapter->dxgi_adapter, group->nodeIndex,
++                    group->segmentGroup == Local ? DXGI_MEMORY_SEGMENT_GROUP_LOCAL : DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
++                    &info)))
++                return hr;
++            budget->budget = info.Budget;
++            budget->currentUsage = info.CurrentUsage;
++            budget->availableForReservation = info.AvailableForReservation;
++            budget->currentReservation = info.CurrentReservation;
++            return S_OK;
++        }
++
++        default:
++            WARN("Unknown state %u.\n", state);
++            return DXGI_ERROR_INVALID_CALL;
++    }
+ }
+ 
+ static BOOL STDMETHODCALLTYPE dxcore_adapter_IsSetStateSupported(IDXCoreAdapter *iface, DXCoreAdapterState property)
+ {
+-    FIXME("iface %p, property %u stub!\n", iface, property);
++    TRACE("iface %p, property %u.\n", iface, property);
++
++    /* No state that is known can be set. */
+     return FALSE;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_SetState(IDXCoreAdapter *iface, DXCoreAdapterState state, size_t state_details_size,
+         const void *state_details, size_t buffer_size, const void *buffer)
+ {
+-    FIXME("iface %p, state %u, state_details_size %Iu, state_details %p, buffer_size %Iu, buffer %p stub!\n",
++    TRACE("iface %p, state %u, state_details_size %Iu, state_details %p, buffer_size %Iu, buffer %p.\n",
+             iface, state, state_details_size, state_details, buffer_size, buffer);
+-    return E_NOTIMPL;
++
++    return DXGI_ERROR_INVALID_CALL;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_GetFactory(IDXCoreAdapter *iface, REFIID riid, void **out)
+ {
+-    FIXME("iface %p, riid %s, out %p stub!\n", iface, debugstr_guid(riid), out);
+-    return E_NOTIMPL;
++    TRACE("iface %p, riid %s, out %p.\n", iface, debugstr_guid(riid), out);
++
++    return get_factory(riid, out);
+ }
+ 
+ static const struct IDXCoreAdapterVtbl dxcore_adapter_vtbl =
+@@ -373,28 +594,86 @@
+ 
+ static BOOL STDMETHODCALLTYPE dxcore_adapter_list_IsStale(IDXCoreAdapterList *iface)
+ {
+-    FIXME("iface %p stub!\n", iface);
++    TRACE("iface %p.\n", iface);
++
++    /* The adapters do not change while a process runs. */
+     return FALSE;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_list_GetFactory(IDXCoreAdapterList *iface, REFIID riid, void **out)
+ {
+-    FIXME("iface %p, riid %s, out %p stub!\n", iface, debugstr_guid(riid), out);
+-    return E_NOTIMPL;
++    TRACE("iface %p, riid %s, out %p.\n", iface, debugstr_guid(riid), out);
++
++    return get_factory(riid, out);
+ }
+ 
++static BOOL is_preference_supported(DXCoreAdapterPreference preference)
++{
++    return preference == Hardware || preference == MinimumPower || preference == HighPerformance;
++}
++
++/* An integrated adapter is the one that needs little power. */
++static BOOL dxcore_adapter_is_preferred(struct dxcore_adapter *adapter, DXCoreAdapterPreference preference)
++{
++    struct adapter_caps caps;
++
++    if (preference == Hardware)
++        return dxcore_adapter_is_hardware(adapter);
++
++    get_adapter_caps(adapter, &caps);
++    return caps.integrated == (preference == MinimumPower);
++}
++
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_list_Sort(IDXCoreAdapterList *iface, uint32_t num_preferences,
+         const DXCoreAdapterPreference *preferences)
+ {
+-    FIXME("iface %p, num_preferences %u, preferences %p stub!\n", iface, num_preferences, preferences);
+-    return E_NOTIMPL;
++    struct dxcore_adapter_list *list = impl_from_IDXCoreAdapterList(iface);
++    struct dxcore_adapter **sorted;
++    uint32_t i, p, n;
++
++    TRACE("iface %p, num_preferences %u, preferences %p.\n", iface, num_preferences, preferences);
++
++    if (!num_preferences)
++        return E_INVALIDARG;
++    if (!preferences)
++        return E_POINTER;
++    for (p = 0; p < num_preferences; ++p)
++    {
++        if (!is_preference_supported(preferences[p]))
++            return E_INVALIDARG;
++    }
++
++    if (list->adapter_count < 2)
++        return S_OK;
++    if (!(sorted = malloc(list->adapter_count * sizeof(*sorted))))
++        return E_OUTOFMEMORY;
++
++    /* The first preference counts most, so it is the last to sort by. */
++    for (p = num_preferences; p--;)
++    {
++        for (i = 0, n = 0; i < list->adapter_count; ++i)
++        {
++            if (dxcore_adapter_is_preferred(list->adapters[i], preferences[p]))
++                sorted[n++] = list->adapters[i];
++        }
++        for (i = 0; i < list->adapter_count; ++i)
++        {
++            if (!dxcore_adapter_is_preferred(list->adapters[i], preferences[p]))
++                sorted[n++] = list->adapters[i];
++        }
++        memcpy(list->adapters, sorted, list->adapter_count * sizeof(*sorted));
++    }
++
++    free(sorted);
++    return S_OK;
+ }
+ 
+ static BOOL STDMETHODCALLTYPE dxcore_adapter_list_IsAdapterPreferenceSupported(IDXCoreAdapterList *iface,
+         DXCoreAdapterPreference preference)
+ {
+-    FIXME("iface %p, preference %u stub!\n", iface, preference);
+-    return FALSE;
++    TRACE("iface %p, preference %u.\n", iface, preference);
++
++    return is_preference_supported(preference);
+ }
+ 
+ static const struct IDXCoreAdapterListVtbl dxcore_adapter_list_vtbl =
+@@ -462,9 +741,30 @@
+     return refcount;
+ }
+ 
+-static HRESULT dxcore_adapter_create(const struct wined3d_adapter *wined3d_adapter,
+-        struct dxcore_adapter **ret_adapter)
++/* The version the display driver tells everywhere else, DXGI may have none. */
++static BOOL get_driver_version(const LUID *luid, LARGE_INTEGER *version)
+ {
++    D3DKMT_OPENADAPTERFROMLUID open_adapter = {.AdapterLuid = *luid};
++    D3DKMT_QUERYADAPTERINFO query = {0};
++    D3DKMT_CLOSEADAPTER close_adapter;
++    NTSTATUS status;
++
++    if (D3DKMTOpenAdapterFromLuid(&open_adapter))
++        return FALSE;
++
++    query.hAdapter = open_adapter.hAdapter;
++    query.Type = KMTQAITYPE_UMD_DRIVER_VERSION;
++    query.pPrivateDriverData = version;
++    query.PrivateDriverDataSize = sizeof(*version);
++    status = D3DKMTQueryAdapterInfo(&query);
++
++    close_adapter.hAdapter = open_adapter.hAdapter;
++    D3DKMTCloseAdapter(&close_adapter);
++    return !status;
++}
++
++static HRESULT dxcore_adapter_create(IDXGIAdapter *dxgi_adapter, struct dxcore_adapter **ret_adapter)
++{
+     struct dxcore_adapter *adapter;
+     HRESULT hr;
+ 
+@@ -474,44 +774,70 @@
+     adapter->IDXCoreAdapter_iface.lpVtbl = &dxcore_adapter_vtbl;
+     adapter->refcount = 1;
+ 
+-    adapter->identifier.description_size = sizeof(adapter->driver_description);
+-    adapter->identifier.description = adapter->driver_description;
+-    if (FAILED(hr = wined3d_adapter_get_identifier(wined3d_adapter, 0, &adapter->identifier)))
++    if (FAILED(hr = IDXGIAdapter_QueryInterface(dxgi_adapter, &IID_IDXGIAdapter3, (void **)&adapter->dxgi_adapter)))
+     {
+         free(adapter);
+         return hr;
+     }
++    if (FAILED(hr = IDXGIAdapter3_GetDesc2(adapter->dxgi_adapter, &adapter->desc)))
++    {
++        IDXGIAdapter3_Release(adapter->dxgi_adapter);
++        free(adapter);
++        return hr;
++    }
++    if (!get_driver_version(&adapter->desc.AdapterLuid, &adapter->driver_version)
++            && FAILED(IDXGIAdapter3_CheckInterfaceSupport(adapter->dxgi_adapter, &IID_IDXGIDevice, &adapter->driver_version)))
++        WARN("No driver version.\n");
++    WideCharToMultiByte(CP_UTF8, 0, adapter->desc.Description, -1, adapter->driver_description,
++            sizeof(adapter->driver_description), NULL, NULL);
+ 
+     TRACE("Created adapter %p.\n", adapter);
+     *ret_adapter = adapter;
+     return S_OK;
+ }
+ 
+-static HRESULT get_adapters(struct dxcore_adapter_list *list)
++/* The adapters are those of DXGI: the same ones that Direct3D takes. */
++static HRESULT get_adapters(struct dxcore_adapter_list *list, uint32_t num_attributes, const GUID *attributes)
+ {
+-    struct wined3d *wined3d = wined3d_create(0);
+-    HRESULT hr = S_OK;
++    struct dxcore_adapter **adapters, *adapter;
++    IDXGIAdapter *dxgi_adapter;
++    IDXGIFactory *factory;
++    HRESULT hr;
+ 
+-    if (!wined3d)
+-        return E_FAIL;
++    if (FAILED(hr = CreateDXGIFactory(&IID_IDXGIFactory, (void **)&factory)))
++        return hr;
+ 
+-    if (!(list->adapter_count = wined3d_get_adapter_count(wined3d)))
+-        goto done;
+-
+-    if (!(list->adapters = calloc(list->adapter_count, sizeof(*list->adapters))))
++    for (UINT i = 0; IDXGIFactory_EnumAdapters(factory, i, &dxgi_adapter) == S_OK; ++i)
+     {
+-        hr = E_OUTOFMEMORY;
+-        goto done;
+-    }
++        uint32_t j;
+ 
+-    for (UINT i = 0; i < list->adapter_count; i++)
+-    {
+-        if (FAILED(hr = dxcore_adapter_create(wined3d_get_adapter(wined3d, i), &list->adapters[i])))
+-            goto done;
++        hr = dxcore_adapter_create(dxgi_adapter, &adapter);
++        IDXGIAdapter_Release(dxgi_adapter);
++        if (FAILED(hr))
++            break;
++
++        for (j = 0; j < num_attributes; ++j)
++        {
++            if (!dxcore_adapter_has_attribute(adapter, &attributes[j]))
++                break;
++        }
++        if (j < num_attributes)
++        {
++            IDXCoreAdapter_Release(&adapter->IDXCoreAdapter_iface);
++            continue;
++        }
++
++        if (!(adapters = realloc(list->adapters, (list->adapter_count + 1) * sizeof(*adapters))))
++        {
++            IDXCoreAdapter_Release(&adapter->IDXCoreAdapter_iface);
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++        list->adapters = adapters;
++        list->adapters[list->adapter_count++] = adapter;
+     }
+ 
+-done:
+-    wined3d_decref(wined3d);
++    IDXGIFactory_Release(factory);
+     return hr;
+ }
+ 
+@@ -521,7 +847,7 @@
+     struct dxcore_adapter_list *list;
+     HRESULT hr;
+ 
+-    FIXME("iface %p, num_attributes %u, filter_attributes %p, riid %s, out %p semi-stub!\n", iface, num_attributes, filter_attributes,
++    TRACE("iface %p, num_attributes %u, filter_attributes %p, riid %s, out %p.\n", iface, num_attributes, filter_attributes,
+             debugstr_guid(riid), out);
+ 
+     if (!out)
+@@ -537,7 +863,7 @@
+ 
+     list->IDXCoreAdapterList_iface.lpVtbl = &dxcore_adapter_list_vtbl;
+     list->refcount = 1;
+-    if (FAILED(hr = get_adapters(list)))
++    if (FAILED(hr = get_adapters(list, num_attributes, filter_attributes)))
+     {
+         IDXCoreAdapterList_Release(&list->IDXCoreAdapterList_iface);
+         return hr;
+@@ -552,61 +878,72 @@
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_factory_GetAdapterByLuid(IDXCoreAdapterFactory *iface, REFLUID adapter_luid,
+         REFIID riid, void **out)
+ {
+-    struct dxcore_adapter *adapter;
+-    struct wined3d *wined3d;
+-    uint32_t count;
++    struct dxcore_adapter_list list = {0};
+     HRESULT hr;
+ 
+     TRACE("iface %p, adapter_luid %p, riid %s, out %p.\n", iface, adapter_luid, debugstr_guid(riid), out);
+ 
+-    if (!(wined3d = wined3d_create(0)))
+-        return E_FAIL;
++    if (!out)
++        return E_POINTER;
++    *out = NULL;
+ 
+-    count = wined3d_get_adapter_count(wined3d);
+-    for (uint32_t i = 0; i < count; ++i)
+-    {
+-        struct wined3d_adapter_identifier adapter_id = {0};
+-        struct wined3d_adapter *wined3d_adapter;
++    if (SUCCEEDED(hr = get_adapters(&list, 0, NULL)))
++        hr = E_INVALIDARG;
+ 
+-        wined3d_adapter = wined3d_get_adapter(wined3d, i);
+-        wined3d_adapter_get_identifier(wined3d_adapter, 0, &adapter_id);
+-
+-        if (!memcmp(adapter_luid, &adapter_id.adapter_luid, sizeof(LUID)))
+-        {
+-            hr = dxcore_adapter_create(wined3d_adapter, &adapter);
+-            wined3d_decref(wined3d);
+-
+-            if (SUCCEEDED(hr))
+-            {
+-                hr = IDXCoreAdapter_QueryInterface(&adapter->IDXCoreAdapter_iface, riid, out);
+-                IDXCoreAdapter_Release(&adapter->IDXCoreAdapter_iface);
+-            }
+-            return hr;
+-        }
++    for (uint32_t i = 0; i < list.adapter_count; ++i)
++    {
++        if (hr == E_INVALIDARG && !memcmp(adapter_luid, &list.adapters[i]->desc.AdapterLuid, sizeof(LUID)))
++            hr = IDXCoreAdapter_QueryInterface(&list.adapters[i]->IDXCoreAdapter_iface, riid, out);
++        IDXCoreAdapter_Release(&list.adapters[i]->IDXCoreAdapter_iface);
+     }
++    free(list.adapters);
++    return hr;
++}
+ 
+-    wined3d_decref(wined3d);
+-    return E_INVALIDARG;
++/* What can be told about never happens: the list of adapters stays the same. A change of the
++ * memory budget does happen, but nothing tells us. */
++static BOOL is_notification_supported(DXCoreNotificationType type)
++{
++    return type == AdapterListStale || type == AdapterNoLongerValid;
+ }
+ 
+ static BOOL STDMETHODCALLTYPE dxcore_adapter_factory_IsNotificationTypeSupported(IDXCoreAdapterFactory *iface, DXCoreNotificationType type)
+ {
+-    FIXME("iface %p, type %u stub!\n", iface, type);
+-    return FALSE;
++    TRACE("iface %p, type %u.\n", iface, type);
++
++    return is_notification_supported(type);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_factory_RegisterEventNotification(IDXCoreAdapterFactory *iface, IUnknown *dxcore_object,
+         DXCoreNotificationType type, PFN_DXCORE_NOTIFICATION_CALLBACK callback, void *callback_context, uint32_t *event_cookie)
+ {
+-    FIXME("iface %p, dxcore_object %p, type %u, callback %p, callback_context %p, event_cookie %p stub!\n", iface, dxcore_object, type, callback,
++    IUnknown *object;
++
++    TRACE("iface %p, dxcore_object %p, type %u, callback %p, callback_context %p, event_cookie %p.\n", iface, dxcore_object, type, callback,
+             callback_context, event_cookie);
+-    return E_NOTIMPL;
++
++    if (!dxcore_object || !callback || !event_cookie)
++        return E_POINTER;
++
++    *event_cookie = 0;
++    if (!is_notification_supported(type))
++        return DXGI_ERROR_INVALID_CALL;
++    if (FAILED(IUnknown_QueryInterface(dxcore_object, type == AdapterListStale ? &IID_IDXCoreAdapterList
++            : &IID_IDXCoreAdapter, (void **)&object)))
++        return E_INVALIDARG;
++    IUnknown_Release(object);
++
++    *event_cookie = InterlockedIncrement(&last_cookie);
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxcore_adapter_factory_UnregisterEventNotification(IDXCoreAdapterFactory *iface, uint32_t event_cookie)
+ {
+-    FIXME("iface %p, event_cookie %u stub!\n", iface, event_cookie);
+-    return E_NOTIMPL;
++    TRACE("iface %p, event_cookie %u.\n", iface, event_cookie);
++
++    if (!event_cookie || event_cookie > last_cookie)
++        return E_INVALIDARG;
++    return S_OK;
+ }
+ 
+ static const struct IDXCoreAdapterFactoryVtbl dxcore_adapter_factory_vtbl =
+@@ -628,6 +965,14 @@
+     .refcount = 0
+ };
+ 
++static HRESULT get_factory(REFIID riid, void **out)
++{
++    if (!out)
++        return E_POINTER;
++
++    return IDXCoreAdapterFactory_QueryInterface(&dxcore_adapter_factory.IDXCoreAdapterFactory_iface, riid, out);
++}
++
+ HRESULT STDMETHODCALLTYPE DXCoreCreateAdapterFactory(REFIID riid, void **out)
+ {
+     HRESULT hr;

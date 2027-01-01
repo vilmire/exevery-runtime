@@ -1,0 +1,759 @@
+server, ntdll, kernelbase: Let file locks wait asynchronously and have keys
+
+A lock on an overlapped handle that had to wait was reported as pending and
+never completed. The status block, the APC and the key of NtLockFile were
+refused, and the status block of LockFileEx was not filled in.
+
+A lock is now a request like the others: it signals its event, status block,
+APC or completion port and can be canceled. Those that wait get the region in
+the order they asked for it. A region that a program outside of Wine has
+locked is tried again ten times a second, as before.
+
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -3835,6 +3835,8 @@
+                                         DWORD count_low, DWORD count_high )
+ {
+     LARGE_INTEGER count, offset;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
+ 
+     TRACE( "%p %lx%08lx %lx%08lx\n", file, offset_high, offset_low, count_high, count_low );
+ 
+@@ -3842,7 +3844,13 @@
+     count.u.HighPart = count_high;
+     offset.u.LowPart = offset_low;
+     offset.u.HighPart = offset_high;
+-    return set_ntstatus( NtLockFile( file, 0, NULL, NULL, NULL, &offset, &count, NULL, TRUE, TRUE ));
++    status = NtLockFile( file, 0, NULL, NULL, &io, &offset, &count, NULL, TRUE, TRUE );
++    if (status == STATUS_PENDING)
++    {
++        NtWaitForSingleObject( file, FALSE, NULL );
++        status = io.Status;
++    }
++    return set_ntstatus( status );
+ }
+ 
+ 
+@@ -3872,7 +3880,9 @@
+     if (((ULONG_PTR)overlapped->hEvent & 1) == 0) cvalue = overlapped;
+ 
++    overlapped->Internal = STATUS_PENDING;
++    overlapped->InternalHigh = 0;
+     return set_ntstatus( NtLockFile( file, overlapped->hEvent, NULL, cvalue,
+-                                     NULL, &offset, &count, NULL,
++                                     (IO_STATUS_BLOCK *)overlapped, &offset, &count, NULL,
+                                      flags & LOCKFILE_FAIL_IMMEDIATELY,
+                                      flags & LOCKFILE_EXCLUSIVE_LOCK ));
+ }
+@@ -4407,14 +4417,20 @@
+ BOOL WINAPI DECLSPEC_HOTPATCH UnlockFileEx( HANDLE file, DWORD reserved,
+                                             DWORD count_low, DWORD count_high, LPOVERLAPPED overlapped )
+ {
++    LARGE_INTEGER count, offset;
++
+     if (reserved)
+     {
+         SetLastError( ERROR_INVALID_PARAMETER );
+         return FALSE;
+     }
+-    if (overlapped->hEvent) FIXME("Unimplemented overlapped operation\n");
+ 
+-    return UnlockFile( file, overlapped->Offset, overlapped->OffsetHigh, count_low, count_high );
++    /* always complete at once, so there is nothing to signal */
++    count.u.LowPart = count_low;
++    count.u.HighPart = count_high;
++    offset.u.LowPart = overlapped->Offset;
++    offset.u.HighPart = overlapped->OffsetHigh;
++    return set_ntstatus( NtUnlockFile( file, (IO_STATUS_BLOCK *)overlapped, &offset, &count, NULL ));
+ }
+ 
+ 
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -7297,55 +7297,42 @@
+                             IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+                             LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
+ {
+-    static int warn;
+-    unsigned int ret;
+-    HANDLE handle;
+-    BOOLEAN async;
+-
+-    if (apc || io_status || key)
+-    {
+-        FIXME("Unimplemented yet parameter\n");
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    if (apc_user && !warn++) FIXME("I/O completion on lock not implemented yet\n");
++    file_pos_t region[2] = { offset->QuadPart, count->QuadPart };
++    struct async_irp *async;
++    unsigned int status;
++    HANDLE wait_handle;
++    ULONG options;
+ 
+-    for (;;)
++    TRACE( "%p %p %p %p %p %s %s key %#x wait %d exclusive %d\n", file, event, apc, apc_user, io_status,
++           wine_dbgstr_longlong(offset->QuadPart), wine_dbgstr_longlong(count->QuadPart),
++           key ? *key : 0, !dont_wait, exclusive );
++
++    if (!virtual_check_buffer_for_write( io_status, sizeof(*io_status) )) return STATUS_ACCESS_VIOLATION;
++
++    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion ))) return STATUS_NO_MEMORY;
++    async->buffer = NULL;
++    async->size   = 0;
++
++    SERVER_START_REQ( lock_file )
+     {
+-        SERVER_START_REQ( lock_file )
+-        {
+-            req->handle      = wine_server_obj_handle( file );
+-            req->offset      = offset->QuadPart;
+-            req->count       = count->QuadPart;
+-            req->shared      = !exclusive;
+-            req->wait        = !dont_wait;
+-            ret = wine_server_call( req );
+-            handle = wine_server_ptr_handle( reply->handle );
+-            async  = reply->overlapped;
+-        }
+-        SERVER_END_REQ;
+-        if (ret != STATUS_PENDING)
++        req->async  = server_async( file, &async->io, event, apc, apc_user, iosb_client_ptr(io_status) );
++        req->key    = key ? *key : 0;
++        req->flags  = (exclusive ? 0 : LOCK_FILE_SHARED) | (dont_wait ? 0 : LOCK_FILE_WAIT);
++        wine_server_add_data( req, region, sizeof(region) );
++        status = wine_server_call( req );
++        wait_handle = wine_server_ptr_handle( reply->wait );
++        options     = reply->options;
++        if (wait_handle && status != STATUS_PENDING)
+         {
+-            if (!ret && event) NtSetEvent( event, NULL );
+-            return ret;
+-        }
+-        if (async)
+-        {
+-            FIXME( "Async I/O lock wait not implemented, might deadlock\n" );
+-            if (handle) NtClose( handle );
+-            return STATUS_PENDING;
+-        }
+-        if (handle)
+-        {
+-            NtWaitForSingleObject( handle, FALSE, NULL );
+-            NtClose( handle );
+-        }
+-        else  /* Unix lock conflict, sleep a bit and retry */
+-        {
+-            LARGE_INTEGER time;
+-            time.QuadPart = -100 * (ULONGLONG)10000;
+-            NtDelayExecution( FALSE, &time );
++            io_status->Status      = status;
++            io_status->Information = 0;
+         }
+     }
++    SERVER_END_REQ;
++
++    if (status != STATUS_PENDING) free( async );
++    if (wait_handle) status = wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
++    return status;
+ }
+ 
+ 
+@@ -7357,21 +7344,17 @@
+ {
+     unsigned int status;
+ 
+-    TRACE( "%p %p %s %s\n",
+-           handle, io_status, wine_dbgstr_longlong(offset->QuadPart), wine_dbgstr_longlong(count->QuadPart) );
++    TRACE( "%p %p %s %s key %#x\n", handle, io_status, wine_dbgstr_longlong(offset->QuadPart),
++           wine_dbgstr_longlong(count->QuadPart), key ? *key : 0 );
+ 
+     io_status->Information = 0;
+-    if (key)
+-    {
+-        FIXME("Unimplemented yet parameter\n");
+-        return (io_status->Status = STATUS_NOT_IMPLEMENTED);
+-    }
+ 
+     SERVER_START_REQ( unlock_file )
+     {
+         req->handle = wine_server_obj_handle( handle );
+         req->offset = offset->QuadPart;
+         req->count  = count->QuadPart;
++        req->key    = key ? *key : 0;
+         status = wine_server_call( req );
+     }
+     SERVER_END_REQ;
+diff --git a/server/async.c b/server/async.c
+--- a/server/async.c
++++ b/server/async.c
+@@ -885,6 +885,11 @@
+     return async->thread;
+ }
+ 
++int async_is_terminated( struct async *async )
++{
++    return async->terminated;
++}
++
+ int async_is_blocking( struct async *async )
+ {
+     return async->blocking;
+diff --git a/server/fd.c b/server/fd.c
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -215,6 +215,7 @@
+     ino_t               ino;        /* inode number */
+     struct list         open;       /* list of open file descriptors */
+     struct list         locks;      /* list of file locks */
++    struct list         lock_waits; /* list of requests that wait for a lock, oldest first */
+     struct list         closed;     /* list of file descriptors to close at destroy time */
+ };
+ 
+@@ -234,28 +235,39 @@
+ struct file_lock
+ {
+     struct object       obj;         /* object header */
+-    struct object      *sync;        /* sync object for wait/signal */
+     struct fd          *fd;          /* fd owning this lock */
+     struct list         fd_entry;    /* entry in list of locks on a given fd */
+     struct list         inode_entry; /* entry in inode list of locks */
+     int                 shared;      /* shared lock? */
+     file_pos_t          start;       /* locked region is interval [start;end) */
+     file_pos_t          end;
++    unsigned int        key;         /* key given with the lock */
+     struct process     *process;     /* process owning this lock */
+     struct list         proc_entry;  /* entry in list of locks owned by the process */
++};
++
++/* a request that waits until it can have its lock */
++
++struct lock_wait
++{
++    struct list          entry;      /* entry in inode list of waiting requests */
++    struct async        *async;      /* the request */
++    struct fd           *fd;         /* fd that will own the lock */
++    struct process      *process;    /* process that will own the lock */
++    int                  shared;     /* shared lock? */
++    file_pos_t           start;      /* region as in struct file_lock */
++    file_pos_t           end;
++    unsigned int         key;        /* key given with the lock */
++    struct timeout_user *timeout;    /* next try when a program outside holds the region */
+ };
+ 
+ static void file_lock_dump( struct object *obj, int verbose );
+-static struct object *file_lock_get_sync( struct object *obj );
+-static void file_lock_destroy( struct object *obj );
+ 
+ static const struct object_ops file_lock_ops =
+ {
+     .size     = sizeof(struct file_lock),
+     .type     = &no_type,
+     .dump     = file_lock_dump,
+-    .get_sync = file_lock_get_sync,
+-    .destroy  = file_lock_destroy,
+ };
+ 
+ 
+@@ -1171,6 +1183,7 @@
+ 
+     assert( list_empty(&inode->open) );
+     assert( list_empty(&inode->locks) );
++    assert( list_empty(&inode->lock_waits) );
+ 
+     list_remove( &inode->entry );
+ 
+@@ -1212,6 +1225,7 @@
+         inode->ino    = ino;
+         list_init( &inode->open );
+         list_init( &inode->locks );
++        list_init( &inode->lock_waits );
+         list_init( &inode->closed );
+         list_add_head( &device->inode_hash[hash], &inode->entry );
+     }
+@@ -1273,22 +1287,8 @@
+     fprintf( stderr, " end=" );
+     DUMP_LONG_LONG( lock->end );
+     fprintf( stderr, "\n" );
+-}
+-
+-static struct object *file_lock_get_sync( struct object *obj )
+-{
+-    struct file_lock *lock = (struct file_lock *)obj;
+-    assert( obj->ops == &file_lock_ops );
+-    return grab_object( lock->sync );
+ }
+ 
+-static void file_lock_destroy( struct object *obj )
+-{
+-    struct file_lock *lock = (struct file_lock *)obj;
+-    assert( obj->ops == &file_lock_ops );
+-    if (lock->sync) release_object( lock->sync );
+-}
+-
+ /* set (or remove) a Unix lock if possible for the given range */
+ static int set_unix_lock( struct fd *fd, file_pos_t start, file_pos_t end, int type )
+ {
+@@ -1461,19 +1461,19 @@
+ }
+ 
+ /* create a new lock on a fd */
+-static struct file_lock *add_lock( struct fd *fd, int shared, file_pos_t start, file_pos_t end )
++static struct file_lock *add_lock( struct fd *fd, struct process *process, int shared,
++                                   file_pos_t start, file_pos_t end, unsigned int key )
+ {
+     struct file_lock *lock;
+ 
+     if (!(lock = alloc_object( &file_lock_ops ))) return NULL;
+-    lock->sync    = NULL;
+     lock->shared  = shared;
+     lock->start   = start;
+     lock->end     = end;
+     lock->fd      = fd;
+-    lock->process = current->process;
++    lock->key     = key;
++    lock->process = process;
+ 
+-    if (!(lock->sync = create_internal_sync( 1, 0 ))) goto error;
+     /* now try to set a Unix lock */
+     if (!set_unix_lock( lock->fd, lock->start, lock->end, lock->shared ? F_RDLCK : F_WRLCK )) goto error;
+     list_add_tail( &fd->locks, &lock->fd_entry );
+@@ -1497,10 +1497,96 @@
+     if (remove_unix) remove_unix_locks( lock->fd, lock->start, lock->end );
+     if (list_empty( &inode->locks )) inode_close_pending( inode, 1 );
+     lock->process = NULL;
+-    signal_sync( lock->sync );
+     release_object( lock );
++}
++
++/* find a lock that is in the way of a new one */
++static int find_lock_conflict( struct fd *fd, int shared, file_pos_t start, file_pos_t end )
++{
++    struct file_lock *lock;
++
++    LIST_FOR_EACH_ENTRY( lock, &fd->inode->locks, struct file_lock, inode_entry )
++    {
++        if (!lock_overlaps( lock, start, end )) continue;
++        if (shared && (lock->shared || lock->fd == fd)) continue;
++        return 1;
++    }
++    return 0;
++}
++
++static void free_lock_wait( struct lock_wait *wait )
++{
++    list_remove( &wait->entry );
++    if (wait->timeout) remove_timeout_user( wait->timeout );
++    release_object( wait->async );
++    free( wait );
++}
++
++/* called when the request ends without a lock, for instance because it is canceled */
++static void lock_wait_done( void *private )
++{
++    free_lock_wait( private );
++}
++
++static void lock_wait_timeout( void *private );
++
++/* try to get the lock for a waiting request, return 0 if it has to wait on */
++static int complete_lock_wait( struct lock_wait *wait )
++{
++    unsigned int status = STATUS_SUCCESS;
++
++    if (async_is_terminated( wait->async ) || !wait->process->running_threads) return 0;
++    if (find_lock_conflict( wait->fd, wait->shared, wait->start, wait->end )) return 0;
++
++    if (!add_lock( wait->fd, wait->process, wait->shared, wait->start, wait->end, wait->key ))
++    {
++        status = get_error();
++        clear_error();
++        if (status == STATUS_FILE_LOCK_CONFLICT)
++        {
++            /* held by a program outside, which does not tell when it unlocks */
++            if (!wait->timeout) wait->timeout = add_timeout_user( -TICKS_PER_SEC / 10, lock_wait_timeout, wait );
++            return 0;
++        }
++    }
++    async_set_completion_callback( wait->async, NULL, NULL );
++    async_terminate( wait->async, status );
++    free_lock_wait( wait );
++    return 1;
+ }
+ 
++static void lock_wait_timeout( void *private )
++{
++    struct lock_wait *wait = private;
++
++    wait->timeout = NULL;
++    complete_lock_wait( wait );
++}
++
++/* a lock has gone, give the region to those that wait for it */
++static void wake_lock_waits( struct inode *inode )
++{
++    struct lock_wait *wait, *next;
++    unsigned int error = get_error();
++
++    LIST_FOR_EACH_ENTRY_SAFE( wait, next, &inode->lock_waits, struct lock_wait, entry ) complete_lock_wait( wait );
++    set_error( error );
++}
++
++/* forget the waiting requests of an fd that is closed; its queue ends them */
++static void remove_fd_lock_waits( struct fd *fd )
++{
++    struct lock_wait *wait, *next;
++
++    if (!fd->inode) return;
++    LIST_FOR_EACH_ENTRY_SAFE( wait, next, &fd->inode->lock_waits, struct lock_wait, entry )
++    {
++        if (wait->fd != fd) continue;
++        async_set_completion_callback( wait->async, NULL, NULL );
++        free_lock_wait( wait );
++    }
++}
++
+ /* remove all locks owned by a given process */
+ void remove_process_locks( struct process *process )
+ {
+@@ -1509,7 +1595,10 @@
+     while ((ptr = list_head( &process->locks )))
+     {
+         struct file_lock *lock = LIST_ENTRY( ptr, struct file_lock, proc_entry );
++        struct inode *inode = (struct inode *)grab_object( lock->fd->inode );
+         remove_lock( lock, 1 );  /* this removes it from the list */
++        wake_lock_waits( inode );
++        release_object( inode );
+     }
+ }
+ 
+@@ -1527,55 +1616,58 @@
+         remove_lock( lock, 0 );
+     }
+     if (start < end) remove_unix_locks( fd, start, end + 1 );
++    if (fd->inode) wake_lock_waits( fd->inode );
+ }
+ 
+ /* add a lock on an fd */
+-/* returns handle to wait on */
+-obj_handle_t lock_fd( struct fd *fd, file_pos_t start, file_pos_t count, int shared, int wait )
++/* add a lock on an fd for a request; the error is its status */
++void lock_fd( struct fd *fd, struct async *async, file_pos_t start, file_pos_t count,
++              unsigned int key, int shared, int wait )
+ {
+-    struct file_lock *lock;
++    struct lock_wait *lock_wait;
+     file_pos_t end = start + count;
+ 
+     if (!fd->inode)  /* not a regular file */
+     {
+         set_error( STATUS_INVALID_DEVICE_REQUEST );
+-        return 0;
++        return;
+     }
+ 
+     /* don't allow wrapping locks */
+     if (end && end < start)
+     {
+         set_error( STATUS_INVALID_PARAMETER );
+-        return 0;
++        return;
+     }
+ 
+-    /* check if another lock on that file overlaps the area */
+-    LIST_FOR_EACH_ENTRY( lock, &fd->inode->locks, struct file_lock, inode_entry )
+-    {
+-        if (!lock_overlaps( lock, start, end )) continue;
+-        if (shared && (lock->shared || lock->fd == fd)) continue;
+-        /* found one */
+-        if (!wait)
+-        {
+-            set_error( STATUS_FILE_LOCK_CONFLICT );
+-            return 0;
+-        }
+-        set_error( STATUS_PENDING );
+-        return alloc_handle( current->process, lock, SYNCHRONIZE, 0 );
+-    }
++    if (find_lock_conflict( fd, shared, start, end )) set_error( STATUS_FILE_LOCK_CONFLICT );
++    else if (add_lock( fd, current->process, shared, start, end, key )) return;
+ 
+-    /* not found, add it */
+-    if (add_lock( fd, shared, start, end )) return 0;
+-    if (get_error() == STATUS_FILE_LOCK_CONFLICT)
++    if (!wait)
+     {
+-        /* Unix lock conflict -> tell client to wait and retry */
+-        if (wait) set_error( STATUS_PENDING );
++        if (get_error() == STATUS_FILE_LOCK_CONFLICT) set_error( STATUS_LOCK_NOT_GRANTED );
++        return;
+     }
+-    return 0;
++    if (get_error() != STATUS_FILE_LOCK_CONFLICT) return;
++
++    if (!(lock_wait = mem_alloc( sizeof(*lock_wait) ))) return;
++    lock_wait->async   = (struct async *)grab_object( async );
++    lock_wait->fd      = fd;
++    lock_wait->process = current->process;
++    lock_wait->shared  = shared;
++    lock_wait->start   = start;
++    lock_wait->end     = end;
++    lock_wait->key     = key;
++    lock_wait->timeout = NULL;
++    list_add_tail( &fd->inode->lock_waits, &lock_wait->entry );
++    async_set_completion_callback( async, lock_wait_done, lock_wait );
++    fd_queue_async( fd, async, ASYNC_TYPE_WAIT );
++    clear_error();
++    if (!complete_lock_wait( lock_wait )) set_error( STATUS_PENDING );
+ }
+ 
+ /* remove a lock on an fd */
+-void unlock_fd( struct fd *fd, file_pos_t start, file_pos_t count )
++void unlock_fd( struct fd *fd, file_pos_t start, file_pos_t count, unsigned int key )
+ {
+     struct file_lock *lock;
+     file_pos_t end = start + count;
+@@ -1583,9 +1675,10 @@
+     /* find an existing lock with the exact same parameters */
+     LIST_FOR_EACH_ENTRY( lock, &fd->locks, struct file_lock, fd_entry )
+     {
+-        if ((lock->start == start) && (lock->end == end))
++        if (lock->start == start && lock->end == end && lock->key == key)
+         {
+             remove_lock( lock, 1 );
++            wake_lock_waits( fd->inode );
+             return;
+         }
+     }
+@@ -1614,6 +1707,7 @@
+ {
+     struct fd *fd = (struct fd *)obj;
+ 
++    remove_fd_lock_waits( fd );
+     free_async_queue( &fd->read_q );
+     free_async_queue( &fd->write_q );
+     free_async_queue( &fd->wait_q );
+diff --git a/server/file.c b/server/file.c
+--- a/server/file.c
++++ b/server/file.c
+@@ -843,14 +843,26 @@
+ /* lock a region of a file */
+ DECL_HANDLER(lock_file)
+ {
++    const file_pos_t *region = get_req_data();  /* offset and count */
+     struct file *file;
++    struct async *async;
+ 
+-    if ((file = get_file_obj( current->process, req->handle, 0 )))
++    if (get_req_data_size() != 2 * sizeof(*region))
+     {
+-        reply->handle = lock_fd( file->fd, req->offset, req->count, req->shared, req->wait );
+-        reply->overlapped = is_fd_overlapped( file->fd );
+-        release_object( file );
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    if (!(file = get_file_obj( current->process, req->async.handle, 0 ))) return;
++
++    if ((async = create_request_async( file->fd, &req->async, 0 )))
++    {
++        lock_fd( file->fd, async, region[0], region[1], req->key,
++                 req->flags & LOCK_FILE_SHARED, req->flags & LOCK_FILE_WAIT );
++        reply->wait = async_handoff( async, NULL, 0 );
++        reply->options = get_fd_options( file->fd );
++        release_object( async );
+     }
++    release_object( file );
+ }
+ 
+ /* unlock a region of a file */
+@@ -860,7 +872,7 @@
+ 
+     if ((file = get_file_obj( current->process, req->handle, 0 )))
+     {
+-        unlock_fd( file->fd, req->offset, req->count );
++        unlock_fd( file->fd, req->offset, req->count, req->key );
+         release_object( file );
+     }
+ }
+diff --git a/server/file.h b/server/file.h
+--- a/server/file.h
++++ b/server/file.h
+@@ -104,8 +104,9 @@
+ extern int is_fd_removable( struct fd *fd );
+ extern int check_fd_events( struct fd *fd, int events );
+ extern void set_fd_events( struct fd *fd, int events );
+-extern obj_handle_t lock_fd( struct fd *fd, file_pos_t offset, file_pos_t count, int shared, int wait );
+-extern void unlock_fd( struct fd *fd, file_pos_t offset, file_pos_t count );
++extern void lock_fd( struct fd *fd, struct async *async, file_pos_t offset, file_pos_t count,
++                     unsigned int key, int shared, int wait );
++extern void unlock_fd( struct fd *fd, file_pos_t offset, file_pos_t count, unsigned int key );
+ extern void allow_fd_caching( struct fd *fd );
+ extern void set_fd_signaled( struct fd *fd, int signaled );
+ extern char *dup_fd_name( struct fd *root, const char *name ) __WINE_DEALLOC(free) __WINE_MALLOC;
+@@ -269,6 +270,7 @@
+ extern int async_waiting( struct async_queue *queue );
+ extern int async_queue_has_waiting_asyncs( struct async_queue *queue );
+ extern void async_terminate( struct async *async, unsigned int status );
++extern int async_is_terminated( struct async *async );
+ extern void async_request_complete( struct async *async, unsigned int status, data_size_t result,
+                                     data_size_t out_size, void *out_data );
+ extern void async_request_complete_alloc( struct async *async, unsigned int status, data_size_t result,
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1779,15 +1779,16 @@
+ 
+ /* Lock a region of a file */
+ @REQ(lock_file)
+-    obj_handle_t handle;        /* handle to the file */
+-    file_pos_t   offset;        /* offset of start of lock */
+-    file_pos_t   count;         /* count of bytes to lock */
+-    int          shared;        /* shared or exclusive lock? */
+-    int          wait;          /* do we want to wait? */
+-@REPLY
+-    obj_handle_t handle;        /* handle to wait on */
+-    int          overlapped;    /* is it an overlapped I/O handle? */
++    struct async_data async;    /* async I/O parameters */
++    unsigned int key;           /* key that the unlock must give, too */
++    unsigned int flags;         /* see below */
++    VARARG(region,uints64);     /* offset and count of the bytes to lock */
++@REPLY
++    obj_handle_t wait;          /* handle to wait on for blocking lock */
++    unsigned int options;       /* device open options */
+ @END
++#define LOCK_FILE_SHARED    0x01  /* shared or exclusive lock? */
++#define LOCK_FILE_WAIT      0x02  /* do we want to wait? */
+ 
+ 
+ /* Unlock a region of a file */
+@@ -1795,6 +1796,7 @@
+     obj_handle_t handle;        /* handle to the file */
+     file_pos_t   offset;        /* offset of start of unlock */
+     file_pos_t   count;         /* count of bytes to unlock */
++    unsigned int key;           /* key of the lock */
+ @END
+ 
+ 
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -2087,18 +2087,20 @@
+ struct lock_file_request
+ {
+     struct request_header __header;
+-    obj_handle_t handle;
+-    file_pos_t   offset;
+-    file_pos_t   count;
+-    int          shared;
+-    int          wait;
++    char __pad_12[4];
++    struct async_data async;
++    unsigned int key;
++    unsigned int flags;
++    /* VARARG(region,uints64); */
+ };
+ struct lock_file_reply
+ {
+     struct reply_header __header;
+-    obj_handle_t handle;
+-    int          overlapped;
++    obj_handle_t wait;
++    unsigned int options;
+ };
++#define LOCK_FILE_SHARED    0x01
++#define LOCK_FILE_WAIT      0x02
+ 
+ 
+ 
+@@ -2108,6 +2110,8 @@
+     obj_handle_t handle;
+     file_pos_t   offset;
+     file_pos_t   count;
++    unsigned int key;
++    char __pad_36[4];
+ };
+ struct unlock_file_reply
+ {
+@@ -9012,6 +9016,6 @@
+     struct get_process_handles_reply get_process_handles_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 1000
++#define SERVER_PROTOCOL_VERSION 1001
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -1220,19 +1220,18 @@
+ C_ASSERT( sizeof(struct get_volume_info_request) == 64 );
+ C_ASSERT( offsetof(struct get_volume_info_reply, wait) == 8 );
+ C_ASSERT( sizeof(struct get_volume_info_reply) == 16 );
+-C_ASSERT( offsetof(struct lock_file_request, handle) == 12 );
+-C_ASSERT( offsetof(struct lock_file_request, offset) == 16 );
+-C_ASSERT( offsetof(struct lock_file_request, count) == 24 );
+-C_ASSERT( offsetof(struct lock_file_request, shared) == 32 );
+-C_ASSERT( offsetof(struct lock_file_request, wait) == 36 );
+-C_ASSERT( sizeof(struct lock_file_request) == 40 );
+-C_ASSERT( offsetof(struct lock_file_reply, handle) == 8 );
+-C_ASSERT( offsetof(struct lock_file_reply, overlapped) == 12 );
++C_ASSERT( offsetof(struct lock_file_request, async) == 16 );
++C_ASSERT( offsetof(struct lock_file_request, key) == 56 );
++C_ASSERT( offsetof(struct lock_file_request, flags) == 60 );
++C_ASSERT( sizeof(struct lock_file_request) == 64 );
++C_ASSERT( offsetof(struct lock_file_reply, wait) == 8 );
++C_ASSERT( offsetof(struct lock_file_reply, options) == 12 );
+ C_ASSERT( sizeof(struct lock_file_reply) == 16 );
+ C_ASSERT( offsetof(struct unlock_file_request, handle) == 12 );
+ C_ASSERT( offsetof(struct unlock_file_request, offset) == 16 );
+ C_ASSERT( offsetof(struct unlock_file_request, count) == 24 );
+-C_ASSERT( sizeof(struct unlock_file_request) == 32 );
++C_ASSERT( offsetof(struct unlock_file_request, key) == 32 );
++C_ASSERT( sizeof(struct unlock_file_request) == 40 );
+ C_ASSERT( offsetof(struct recv_socket_request, oob) == 12 );
+ C_ASSERT( offsetof(struct recv_socket_request, async) == 16 );
+ C_ASSERT( offsetof(struct recv_socket_request, force_async) == 56 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -753,17 +753,16 @@
+ 
+ static void dump_lock_file_request( const struct lock_file_request *req )
+ {
+-    fprintf( stderr, " handle=%04x", req->handle );
+-    dump_uint64( ", offset=", &req->offset );
+-    dump_uint64( ", count=", &req->count );
+-    fprintf( stderr, ", shared=%d", req->shared );
+-    fprintf( stderr, ", wait=%d", req->wait );
++    dump_async_data( " async=", &req->async );
++    fprintf( stderr, ", key=%08x", req->key );
++    fprintf( stderr, ", flags=%08x", req->flags );
++    dump_varargs_uints64( ", region=", cur_size );
+ }
+ 
+ static void dump_lock_file_reply( const struct lock_file_reply *req )
+ {
+-    fprintf( stderr, " handle=%04x", req->handle );
+-    fprintf( stderr, ", overlapped=%d", req->overlapped );
++    fprintf( stderr, " wait=%04x", req->wait );
++    fprintf( stderr, ", options=%08x", req->options );
+ }
+ 
+ static void dump_unlock_file_request( const struct unlock_file_request *req )
+@@ -771,6 +770,7 @@
+     fprintf( stderr, " handle=%04x", req->handle );
+     dump_uint64( ", offset=", &req->offset );
+     dump_uint64( ", count=", &req->count );
++    fprintf( stderr, ", key=%08x", req->key );
+ }
+ 
+ static void dump_recv_socket_request( const struct recv_socket_request *req )
+@@ -5800,6 +5800,7 @@
+     { "IO_TIMEOUT",                  STATUS_IO_TIMEOUT },
+     { "KERNEL_APC",                  STATUS_KERNEL_APC },
+     { "KEY_DELETED",                 STATUS_KEY_DELETED },
++    { "LOCK_NOT_GRANTED",            STATUS_LOCK_NOT_GRANTED },
+     { "LPC_INVALID_CONNECTION_USAGE", STATUS_LPC_INVALID_CONNECTION_USAGE },
+     { "MAPPED_FILE_SIZE_ZERO",       STATUS_MAPPED_FILE_SIZE_ZERO },
+     { "MORE_ENTRIES",                STATUS_MORE_ENTRIES },

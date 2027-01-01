@@ -1,0 +1,235 @@
+kernelbase: implement FindFirstFileNameW and FindNextFileNameW
+
+A file with one link has its own path. For more links the directory of the file
+is searched; when not all of them are there the functions fail with
+ERROR_NOT_SUPPORTED, because the host has no list of the names of a file.
+
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -64,6 +64,17 @@ typedef struct
+ 
+ #define FIND_FIRST_MAGIC  0xc0ffee11
+ #define FIND_STREAM_MAGIC 0xc0ffee12
++#define FIND_NAME_MAGIC   0xc0ffee13
++
++/* info structure for FindFirstFileName handle */
++struct find_name
++{
++    DWORD            magic;       /* magic number, as in FIND_FIRST_INFO */
++    CRITICAL_SECTION cs;
++    DWORD            pos;         /* next name */
++    DWORD            count;
++    WCHAR           *names[1];
++};
+ 
+ /* info structure for FindFirstStream handle */
+ struct find_stream
+@@ -1547,13 +1558,173 @@ HANDLE WINAPI DECLSPEC_HOTPATCH FindFirstFileW( const WCHAR *filename, WIN32_FIN
+     return FindFirstFileExW( filename, FindExInfoStandard, data, FindExSearchNameMatch, NULL, 0 );
+ }
+ 
++static void free_find_name( struct find_name *info )
++{
++    DWORD i;
++
++    info->magic = 0;
++    for (i = 0; i < info->count; i++) HeapFree( GetProcessHeap(), 0, info->names[i] );
++    RtlDeleteCriticalSection( &info->cs );
++    HeapFree( GetProcessHeap(), 0, info );
++}
++
++/* Collect the names of a file. The host cannot list them; it only says how many there are. They are
++ * looked for in the directory of the file, and the answer is only given if all are there. */
++static NTSTATUS get_link_names( HANDLE file, struct find_name **ret )
++{
++    FILE_STANDARD_INFORMATION std_info;
++    FILE_INTERNAL_INFORMATION id_info;
++    FILE_ID_BOTH_DIRECTORY_INFORMATION *entry;
++    FILE_NAME_INFORMATION *name = NULL;
++    struct find_name *info = NULL;
++    ULONG size = 65536, dir_len, pos;
++    UNICODE_STRING str, nt_name = { 0 };
++    OBJECT_ATTRIBUTES attr;
++    char *buffer = NULL;
++    IO_STATUS_BLOCK io;
++    BOOL restart = TRUE;
++    HANDLE dir = 0;
++    NTSTATUS status;
++    WCHAR *path = NULL;
++    DWORD path_len;
++
++    *ret = NULL;
++    if ((status = NtQueryInformationFile( file, &io, &std_info, sizeof(std_info), FileStandardInformation ))) return status;
++    if ((status = NtQueryInformationFile( file, &io, &id_info, sizeof(id_info), FileInternalInformation ))) return status;
++    if (std_info.Directory || !std_info.NumberOfLinks) std_info.NumberOfLinks = 1;
++
++    status = STATUS_NO_MEMORY;
++    if (!(name = HeapAlloc( GetProcessHeap(), 0, size ))) goto done;
++    if (!(buffer = HeapAlloc( GetProcessHeap(), 0, size ))) goto done;
++    if (!(info = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY,
++                            offsetof( struct find_name, names[std_info.NumberOfLinks] )))) goto done;
++    RtlInitializeCriticalSection( &info->cs );
++    info->magic = FIND_NAME_MAGIC;
++
++    /* the name without the volume */
++    if ((status = NtQueryInformationFile( file, &io, name, size, FileNameInformation ))) goto done;
++    if (std_info.NumberOfLinks == 1)
++    {
++        if ((info->names[0] = HeapAlloc( GetProcessHeap(), 0, name->FileNameLength + sizeof(WCHAR) )))
++        {
++            memcpy( info->names[0], name->FileName, name->FileNameLength );
++            info->names[0][name->FileNameLength / sizeof(WCHAR)] = 0;
++            info->count = 1;
++        }
++        else status = STATUS_NO_MEMORY;
++        goto done;
++    }
++
++    for (dir_len = name->FileNameLength / sizeof(WCHAR); dir_len; dir_len--)
++        if (name->FileName[dir_len - 1] == '\\') break;
++
++    /* the directory with its volume */
++    if (!(path_len = GetFinalPathNameByHandleW( file, NULL, 0, 0 )))
++    {
++        status = STATUS_NOT_SUPPORTED;
++        goto done;
++    }
++    status = STATUS_NO_MEMORY;
++    if (!(path = HeapAlloc( GetProcessHeap(), 0, (path_len + 1) * sizeof(WCHAR) ))) goto done;
++    status = STATUS_NOT_SUPPORTED;
++    if (!GetFinalPathNameByHandleW( file, path, path_len + 1, 0 )) goto done;
++    *(wcsrchr( path, '\\' ) + 1) = 0;
++    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL )) goto done;
++    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if ((status = NtOpenFile( &dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io,
++                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                              FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT ))) goto done;
++
++    while (info->count < std_info.NumberOfLinks)
++    {
++        status = NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, size, FileIdBothDirectoryInformation,
++                                       FALSE, NULL, restart );
++        if (status) break;
++        restart = FALSE;
++        for (pos = 0;; pos += entry->NextEntryOffset)
++        {
++            entry = (FILE_ID_BOTH_DIRECTORY_INFORMATION *)(buffer + pos);
++            if (entry->FileId.QuadPart == id_info.IndexNumber.QuadPart &&
++                !(entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && info->count < std_info.NumberOfLinks)
++            {
++                str.MaximumLength = dir_len * sizeof(WCHAR) + entry->FileNameLength + sizeof(WCHAR);
++                if (!(str.Buffer = HeapAlloc( GetProcessHeap(), 0, str.MaximumLength )))
++                {
++                    status = STATUS_NO_MEMORY;
++                    goto done;
++                }
++                memcpy( str.Buffer, name->FileName, dir_len * sizeof(WCHAR) );
++                memcpy( str.Buffer + dir_len, entry->FileName, entry->FileNameLength );
++                str.Buffer[dir_len + entry->FileNameLength / sizeof(WCHAR)] = 0;
++                info->names[info->count++] = str.Buffer;
++            }
++            if (!entry->NextEntryOffset) break;
++        }
++    }
++    if (info->count == std_info.NumberOfLinks) status = STATUS_SUCCESS;
++    else if (status == STATUS_NO_MORE_FILES)
++    {
++        WARN( "%lu of %lu links are in other directories\n", std_info.NumberOfLinks - info->count, std_info.NumberOfLinks );
++        status = STATUS_NOT_SUPPORTED;
++    }
++
++done:
++    if (dir) NtClose( dir );
++    RtlFreeUnicodeString( &nt_name );
++    HeapFree( GetProcessHeap(), 0, path );
++    HeapFree( GetProcessHeap(), 0, buffer );
++    HeapFree( GetProcessHeap(), 0, name );
++    if (!status) *ret = info;
++    else if (info) free_find_name( info );
++    return status;
++}
++
++static BOOL get_next_name( struct find_name *info, DWORD *len, WCHAR *link_name )
++{
++    DWORD needed;
++
++    if (info->pos >= info->count)
++    {
++        SetLastError( ERROR_HANDLE_EOF );
++        return FALSE;
++    }
++    needed = lstrlenW( info->names[info->pos] ) + 1;
++    if (*len < needed)
++    {
++        *len = needed;
++        SetLastError( ERROR_MORE_DATA );
++        return FALSE;
++    }
++    memcpy( link_name, info->names[info->pos++], needed * sizeof(WCHAR) );
++    *len = needed;
++    return TRUE;
++}
++
++
+ /******************************************************************************
+  *     FindFirstFileNameW   (kernelbase.@)
+  */
+ HANDLE WINAPI FindFirstFileNameW( const WCHAR *file_name, DWORD flags, DWORD *len, WCHAR *link_name )
+ {
+-    FIXME( "(%s, %lu, %p, %p): stub!\n", debugstr_w(file_name), flags, len, link_name );
+-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
++    struct find_name *info;
++    NTSTATUS status;
++    HANDLE file;
++
++    TRACE( "(%s, %lu, %p, %p)\n", debugstr_w(file_name), flags, len, link_name );
++
++    if (flags || !len)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return INVALID_HANDLE_VALUE;
++    }
++    file = CreateFileW( file_name, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0 );
++    if (file == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
++    status = get_link_names( file, &info );
++    NtClose( file );
++    if (!set_ntstatus( status )) return INVALID_HANDLE_VALUE;
++    if (get_next_name( info, len, link_name )) return info;
++    free_find_name( info );
+     return INVALID_HANDLE_VALUE;
+ }
+ 
+@@ -1563,9 +1734,20 @@ HANDLE WINAPI FindFirstFileNameW( const WCHAR *file_name, DWORD flags, DWORD *le
+  */
+ BOOL WINAPI FindNextFileNameW( HANDLE handle, DWORD *len, WCHAR *link_name )
+ {
+-    FIXME( "(%p, %p, %p): stub.\n", handle, len, link_name );
+-    SetLastError( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    struct find_name *info = handle;
++    BOOL ret;
++
++    TRACE( "(%p, %p, %p)\n", handle, len, link_name );
++
++    if (!handle || handle == INVALID_HANDLE_VALUE || info->magic != FIND_NAME_MAGIC)
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++    RtlEnterCriticalSection( &info->cs );
++    ret = get_next_name( info, len, link_name );
++    RtlLeaveCriticalSection( &info->cs );
++    return ret;
+ }
+ 
+ 
+@@ -1820,6 +2002,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH FindClose( HANDLE handle )
+             RtlDeleteCriticalSection( &stream->cs );
+             HeapFree( GetProcessHeap(), 0, stream );
+         }
++        else if (info->magic == FIND_NAME_MAGIC) free_find_name( handle );
+         else if (info->magic == FIND_FIRST_MAGIC)
+         {
+             RtlEnterCriticalSection( &info->cs );

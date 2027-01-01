@@ -1,0 +1,275 @@
+Keep the real frames' detail in inserted frames.
+
+An inserted frame was the interpolation model's picture alone, made at a lower
+resolution and enlarged, so it looked blurred between sharp frames. The
+rendering extension (interface v7) now puts the real frames' own pixels into it
+where they agree with it. The previous real frame is kept until every inserted
+frame that reads it is done.
+
+DXMT_FG_DUMP=<folder> writes the frames given to the layer, for debugging.
+
+diff --git a/src/winemetal/unix/exevery_render_abi.h b/src/winemetal/unix/exevery_render_abi.h
+index d3e5f7c7..cade5576 100644
+--- a/src/winemetal/unix/exevery_render_abi.h
++++ b/src/winemetal/unix/exevery_render_abi.h
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ 
+ struct exevery_fg_policy;
++struct exevery_fg_detail;
+ 
+ struct exevery_fg_request {
+   uint32_t multiplier;
+@@ -39,6 +40,7 @@ struct exevery_fg_tile {
+ struct exevery_fg_plan {
+   int tile_count;
+   int tile_width, tile_height;
++  int work_width, work_height; /* the whole picture as the model sees it */
+   int session_frames;
+   bool has_next;
+   struct exevery_fg_tile tiles[EXEVERY_FG_PLAN_CAPACITY];
+@@ -93,12 +95,28 @@ struct exevery_render_api {
+                                         struct exevery_fg_plan *);
+   /* New pipelines are retained and released by the caller. */
+   bool (*fg_pipelines)(id<MTLDevice>, MTLPixelFormat, struct exevery_fg_pipelines *);
++  /* Draws the model's tiles (its Y and CbCr textures, one of each per tile)
++     over the whole render target. */
++  void (*fg_compose)(id<MTLRenderCommandEncoder>, const struct exevery_fg_plan *, const struct exevery_fg_pipelines *,
++                     const id<MTLTexture> *y, const id<MTLTexture> *c, float scale);
++  /* Puts the real frames' own pixels into inserted ones (frame_detail.m).
++     input: after a real frame is drawn, for its slot. match: before the render
++     pass of the inserted frame at `phase` between two slots. draw: in that
++     pass, after fg_compose. */
++  struct exevery_fg_detail *(*fg_detail_create)(id<MTLDevice>, MTLPixelFormat, int width, int height, int slots);
++  void (*fg_detail_destroy)(struct exevery_fg_detail *);
++  void (*fg_detail_input)(struct exevery_fg_detail *, id<MTLCommandBuffer>, id<MTLTexture> frame, int slot);
++  void (*fg_detail_match)(struct exevery_fg_detail *, id<MTLCommandBuffer>, const struct exevery_fg_plan *,
++                          const struct exevery_fg_pipelines *, const id<MTLTexture> *y, const id<MTLTexture> *c,
++                          int prev, int cur, float phase);
++  void (*fg_detail_draw)(struct exevery_fg_detail *, id<MTLRenderCommandEncoder>, id<MTLTexture> prev,
++                         id<MTLTexture> cur);
+   /* Retained premultiplied RGBA bitmap. */
+   CGContextRef (*overlay_draw)(const struct exevery_overlay_panel *);
+   void (*overlay_present)(CALayer *, CGImageRef, CGRect);
+ };
+ 
+-typedef const struct exevery_render_api *(*exevery_render_api_v6_fn)(void);
++typedef const struct exevery_render_api *(*exevery_render_api_v7_fn)(void);
+ typedef void (*exevery_capture_present_v1_fn)(id<MTLCommandBuffer>, id drawable, NSString *directory);
+ #endif
+ 
+diff --git a/src/winemetal/unix/frame_generation.c b/src/winemetal/unix/frame_generation.c
+index b45e028a..ef22b80c 100644
+--- a/src/winemetal/unix/frame_generation.c
++++ b/src/winemetal/unix/frame_generation.c
+@@ -57,10 +57,12 @@ exevery_render_load(void) {
+     void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+     if (!module)
+       return;
+-    exevery_render_api_v6_fn get = (exevery_render_api_v6_fn)dlsym(module, "exevery_render_api_v6");
++    exevery_render_api_v7_fn get = (exevery_render_api_v7_fn)dlsym(module, "exevery_render_api_v7");
+     const struct exevery_render_api *candidate = get ? get() : NULL;
+     if (candidate && candidate->fg_create && candidate->fg_destroy && candidate->fg_set_multiplier &&
+         candidate->fg_decide && candidate->fg_account && candidate->fg_plan && candidate->fg_pipelines &&
++        candidate->fg_compose && candidate->fg_detail_create && candidate->fg_detail_destroy &&
++        candidate->fg_detail_input && candidate->fg_detail_match && candidate->fg_detail_draw &&
+         candidate->overlay_draw && candidate->overlay_present)
+       render_api = candidate;
+     render_capture = (exevery_capture_present_v1_fn)dlsym(module, "exevery_capture_present_v1");
+@@ -229,6 +231,62 @@ fg_watch_presented(id<MTLDrawable> drawable, char kind, double scheduled) {
+   }];
+ }
+ 
++/* DXMT_FG_DUMP=<folder>, a debug switch (off when unset): touching
++   <folder>/request writes the next FG_DUMP_FRAMES frames given to the layer,
++   real and inserted apart, as raw pixels:
++     <n>-<real|ins><phase>-<w>x<h>-f<MTLPixelFormat>-t<tiles>x<tile w>x<tile h>.raw
++   Looked for at most four times a second. Worker only. */
++#define FG_DUMP_FRAMES 12
++
++static void
++fg_dump(id<MTLCommandBuffer> cb, id<MTLTexture> tex, const char *kind, int phase, const struct exevery_fg_plan *plan) {
++  static dispatch_once_t once;
++  static const char *dir;
++  static double next_check;
++  static int left;
++  static unsigned seq;
++  dispatch_once(&once, ^{
++    dir = getenv("DXMT_FG_DUMP");
++  });
++  if (!dir || !*dir)
++    return;
++  double now = fg_now();
++  if (!left && now >= next_check) {
++    char request[PATH_MAX];
++    next_check = now + 0.25;
++    snprintf(request, sizeof(request), "%s/request", dir);
++    if (!unlink(request))
++      left = FG_DUMP_FRAMES;
++  }
++  if (!left)
++    return;
++  left--;
++  size_t w = tex.width, h = tex.height, stride = (w * 4 + 255) & ~(size_t)255;
++  id<MTLBuffer> copy = [tex.device newBufferWithLength:stride * h options:MTLResourceStorageModeShared];
++  if (!copy)
++    return;
++  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++  [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++             sourceSize:MTLSizeMake(w, h, 1) toBuffer:copy destinationOffset:0
++      destinationBytesPerRow:stride destinationBytesPerImage:stride * h];
++  [blit endEncoding];
++  NSString *path = [[NSString alloc] initWithFormat:@"%s/%05u-%s%d-%zux%zu-f%lu-t%dx%dx%d.raw", dir, seq++, kind, phase,
++      w, h, (unsigned long)tex.pixelFormat, plan->tile_count, plan->tile_width, plan->tile_height];
++  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++    /* Not in the handler: the worker waits for it before the next frame. */
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++      FILE *f = fopen(path.fileSystemRepresentation, "wb");
++      if (f) {
++        for (size_t y = 0; y < h; y++)
++          fwrite((const char *)copy.contents + y * stride, 4, w, f);
++        fclose(f);
++      }
++      [copy release];
++      [path release];
++    });
++  }];
++}
++
+ /* ------------------------------------------------------------ the pool */
+ 
+ /* Everything sized for one drawable size and format: the stand-in textures
+@@ -248,6 +306,7 @@ FG_HIDDEN
+   struct exevery_fg_plan plan;
+   struct exevery_fg_pipelines pipelines;
+   struct exevery_fg_request request;
++  struct exevery_fg_detail *detail; /* NULL: inserted frames are the model's alone */
+   CVPixelBufferRef yuv[FG_SLOTS][EXEVERY_FG_PLAN_CAPACITY];
+   id<MTLTexture> yuv_y[FG_SLOTS][EXEVERY_FG_PLAN_CAPACITY], yuv_c[FG_SLOTS][EXEVERY_FG_PLAN_CAPACITY];
+   CVPixelBufferRef out[FG_MAX_INSERTED][EXEVERY_FG_PLAN_CAPACITY];
+@@ -283,6 +342,8 @@ FG_HIDDEN
+     }
+   if (free_slots)
+     dispatch_release(free_slots);
++  if (detail)
++    fg_render_api->fg_detail_destroy(detail);
+   [pipelines.convert release];
+   [pipelines.compose release];
+   [pipelines.sampler release];
+@@ -521,9 +582,13 @@ fg_build_pool(DXMTFGLayer *st, DXMTFGPool *running, int w, int h, MTLPixelFormat
+     }
+     p->pipelines = (struct exevery_fg_pipelines){[pipelines.convert retain],
+         [pipelines.compose retain], [pipelines.sampler retain]};
++    p->detail = fg_render_api->fg_detail_create(st->device, format, w, h, FG_SLOTS);
++    if (!p->detail)
++      fg_log("inserted frames go without the real frames' detail");
+     p->free_slots = dispatch_semaphore_create(FG_SLOTS);
+     p->owner = st;
+-    fg_log("frame interpolation ready");
++    fg_log("frame interpolation ready: %dx%d, x%d, the model works at %dx%d (%d tiles of %dx%d)", w, h, p->built_m,
++           p->plan.work_width, p->plan.work_height, tiles, p->plan.tile_width, p->plan.tile_height);
+     return p;
+   }
+ }
+@@ -885,6 +950,8 @@ fg_encode_input(DXMTFGPool *p, id<MTLCommandBuffer> cb, int slot) {
+     [enc dispatchThreads:MTLSizeMake(p->plan.tile_width / 2, p->plan.tile_height / 2, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+   }
+   [enc endEncoding];
++  if (p->detail)
++    fg_render_api->fg_detail_input(p->detail, cb, p->src[slot], slot);
+   p->yuv_valid[slot] = true;
+ }
+ 
+@@ -909,6 +976,7 @@ fg_present_real(DXMTFGLayer *st, DXMTFGPool *p, int slot, double at, double call
+     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+     [blit copyFromTexture:p->src[slot] toTexture:d.texture];
+     [blit endEncoding];
++    fg_dump(cb, d.texture, "real", 0, &p->plan);
+     dxmt_overlay_draw(cb, d.texture, d);
+     fg_watch_presented(d, 'r', called);
+     if (at > 0)
+@@ -923,7 +991,8 @@ fg_present_real(DXMTFGLayer *st, DXMTFGPool *p, int slot, double at, double call
+ }
+ 
+ static void
+-fg_present_inserted(DXMTFGLayer *st, DXMTFGPool *p, int k, double at) {
++fg_present_inserted(DXMTFGLayer *st, DXMTFGPool *p, int k, int prev, int cur, float phase, double at,
++                    dispatch_group_t reading) {
+   @autoreleasepool {
+     id<CAMetalDrawable> d = fg_next_real_drawable(st, p);
+     if (!d) {
+@@ -931,26 +1000,26 @@ fg_present_inserted(DXMTFGLayer *st, DXMTFGPool *p, int k, double at) {
+       return;
+     }
+     id<MTLCommandBuffer> cb = [st->queue commandBuffer];
++    if (p->detail)
++      fg_render_api->fg_detail_match(p->detail, cb, &p->plan, &p->pipelines, p->out_y[k], p->out_c[k], prev, cur, phase);
+     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+     rp.colorAttachments[0].texture = d.texture;
+     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+-    [enc setRenderPipelineState:p->pipelines.compose];
+-    [enc setFragmentSamplerState:p->pipelines.sampler atIndex:0];
+-    int tiles = p->plan.tile_count;
+-    for (int t = 0; t < tiles; t++) {
+-      const struct exevery_fg_tile *tile = &p->plan.tiles[t];
+-      [enc setVertexBytes:tile->composition_parameters length:sizeof(tile->composition_parameters) atIndex:0];
+-      [enc setFragmentBytes:tile->composition_parameters length:sizeof(tile->composition_parameters) atIndex:0];
+-      [enc setFragmentTexture:p->out_y[k][t] atIndex:0];
+-      [enc setFragmentTexture:p->out_c[k][t] atIndex:1];
+-      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+-    }
++    fg_render_api->fg_compose(enc, &p->plan, &p->pipelines, p->out_y[k], p->out_c[k], 1);
++    if (p->detail)
++      fg_render_api->fg_detail_draw(p->detail, enc, p->src[prev], p->src[cur]);
+     [enc endEncoding];
++    fg_dump(cb, d.texture, "ins", k + 1, &p->plan);
+     dxmt_overlay_draw(cb, d.texture, d);
+     fg_watch_presented(d, 'i', at);
++    /* It reads both real frames: the older one is given back when it is done. */
++    dispatch_group_enter(reading);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++      dispatch_group_leave(reading);
++    }];
+     [cb presentDrawable:d atTime:at];
+     [cb commit];
+     [st->last_cb release];
+@@ -1070,6 +1139,7 @@ fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after,
+   dxmt_overlay_note_frame_generation(decision.requested, m);
+   bool can = st->prev_pool == p && st->prev_slot >= 0 && decision.frame_interval > 0 &&
+              decision.model_multiplier >= 2 && !behind;
++  dispatch_group_t reading = can ? dispatch_group_create() : NULL;
+   if (@available(macOS 26.0, *)) {
+     if (can) {
+       double t0 = fg_now(), gpu = 0;
+@@ -1098,7 +1168,8 @@ fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after,
+         if (base < earliest || base > earliest + decision.frame_interval)
+           base = earliest;
+         for (int k = 1; k < m; k++)
+-          fg_present_inserted(st, p, k - 1, base + (k - 1) * step);
++          fg_present_inserted(st, p, k - 1, st->prev_slot, slot, (float)k / decision.model_multiplier,
++                              base + (k - 1) * step, reading);
+         fg_present_real(st, p, slot, base + (m - 1) * step, called);
+         st->chain_at = base + m * step;
+       } else {
+@@ -1121,8 +1192,17 @@ fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after,
+     st->t_n = st->inserted_n = st->real_n = st->skipped_n = 0;
+   }
+   /* This frame is the next one's previous; the old previous is free. */
+-  if (st->prev_pool)
++  if (reading) {
++    int old = st->prev_slot; /* of p, as `can` says */
++    [p retain];
++    dispatch_group_notify(reading, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
++      fg_free_slot(p, old);
++      [p release];
++    });
++    dispatch_release(reading);
++  } else if (st->prev_pool) {
+     fg_free_slot(st->prev_pool, st->prev_slot);
++  }
+   if (st->prev_pool != p) {
+     [st->prev_pool release];
+     st->prev_pool = [p retain];

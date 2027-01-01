@@ -1,0 +1,289 @@
+Share the heaps of reset Direct3D 12 command allocators in one pool.
+
+Each allocator kept up to 16 heaps of each kind until its next Reset, without a
+limit over all of them. The device keeps them now, at most 16 of each kind (2
+in 32-bit processes), and frees at a Reset those nobody needed for two seconds.
+
+An allocation larger than a heap gets its own memory; AllocateCPUHeap never
+returned for a length of 4 MB or more.
+
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index 757ba989..b887dac1 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -148,27 +148,23 @@ MTLD3D12CommandAllocatorImpl::Reset() {
+   encoder_lists_.clear();
+   retained_.clear();
+ 
+-  for (auto ptr : spare_cpu_heap_)
++  for (auto ptr : device_->cpu_heaps.give(spilled_cpu_heap_))
+     free(ptr);
+-  spare_cpu_heap_.clear();
+-  for (auto ptr : spilled_cpu_heap_) {
+-    if (spare_cpu_heap_.size() < kMaxSpareHeaps)
+-      spare_cpu_heap_.push_back(ptr);
+-    else
+-      free(ptr);
+-  }
+-  spilled_cpu_heap_.clear();
++  for (auto ptr : large_cpu_blocks_)
++    free(ptr);
++  large_cpu_blocks_.clear();
+ 
+-  for (auto &chunk : spare_gpu_heap_)
+-    FreeGPUHeapChunk(chunk);
+-  spare_gpu_heap_.clear();
++  // Only those of the usual size are of use to others
++  std::vector<GPUHeapChunk> filled;
+   for (auto &chunk : spilled_gpu_heap_) {
+-    if (chunk.size == kGPUHeapSize && spare_gpu_heap_.size() < kMaxSpareHeaps)
+-      spare_gpu_heap_.push_back(std::move(chunk));
++    if (chunk.size == kGPUHeapSize)
++      filled.push_back(std::move(chunk));
+     else
+       FreeGPUHeapChunk(chunk);
+   }
+   spilled_gpu_heap_.clear();
++  for (auto &chunk : device_->gpu_heaps.give(filled))
++    FreeGPUHeapChunk(chunk);
+ 
+   return Initialize();
+ };
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 546a3d79..397e37b7 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -21,6 +21,7 @@
+ #include <memory>
+ #include <vector>
+ 
++#include "d3d12_heap_pool.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_profile.hpp"
+ #include "dxmt_command_clear.hpp"
+@@ -139,26 +140,15 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12ExecutedPageable<MTLD3D12Com
+   D3D12_COMMAND_LIST_TYPE type_;
+ 
+   std::vector<void *> spilled_cpu_heap_;
+-  /* Heaps filled in the cycle before the last Reset, used before new ones are made. Those a cycle does not need go at
+-     the next Reset. Making and freeing them each time maps and unmaps memory, which stalls the whole process. */
+-  std::vector<void *> spare_cpu_heap_;
+   void *cpu_heap_ = nullptr;
+   size_t cpu_heap_offset_;
++  /* Allocations that do not fit into a heap, each with memory of its own until the next Reset */
++  std::vector<void *> large_cpu_blocks_;
+ 
+-  /* A buffer of the GPU heap. Every one is in the device's residency set, so
+-     what the GPU reads in one may point into another. */
+-  struct GPUHeapChunk {
+-    void *memory = nullptr;
+-    size_t size = 0;
+-    WMT::Reference<WMT::Buffer> buffer;
+-    uint64_t address = 0;
+-  };
+   GPUHeapChunk gpu_heap_;
+   size_t gpu_heap_offset_;
+   /* Filled chunks of the command lists recorded since the last Reset */
+   std::vector<GPUHeapChunk> spilled_gpu_heap_;
+-  std::vector<GPUHeapChunk> spare_gpu_heap_; // like spare_cpu_heap_, all kGPUHeapSize large
+-  static constexpr size_t kMaxSpareHeaps = sizeof(void *) == 4 ? 2 : 16;
+   /* DXMT_D3D12_PROFILE: where the list being recorded started in the current
+      chunk, and what it used of the chunks before */
+   size_t profile_heap_start_ = 0;
+@@ -216,12 +206,10 @@ public:
+     cpu_heap_ = nullptr;
+     for (auto ptr : spilled_cpu_heap_)
+       free(ptr);
+-    for (auto ptr : spare_cpu_heap_)
++    for (auto ptr : large_cpu_blocks_)
+       free(ptr);
+     for (auto &chunk : spilled_gpu_heap_)
+       FreeGPUHeapChunk(chunk);
+-    for (auto &chunk : spare_gpu_heap_)
+-      FreeGPUHeapChunk(chunk);
+     FreeGPUHeapChunk(gpu_heap_);
+   }
+ 
+@@ -276,19 +264,24 @@ public:
+ 
+   void *
+   AllocateCPUHeap(size_t Length, size_t Alignment) {
+-    assert(Length < kCPUHeapSize);
++    if (unlikely(Length >= kCPUHeapSize)) {
++      // malloc aligns to 16 bytes, as the heaps are
++      void *block = malloc(Length);
++      if (!block) {
++        ERR("CommandAllocator: failed to allocate ", Length, " bytes");
++        abort();
++      }
++      large_cpu_blocks_.push_back(block);
++      return block;
++    }
+     for (;;) {
+       std::size_t adjustment = align_forward_adjustment((void *)cpu_heap_offset_, Alignment);
+       auto aligned = cpu_heap_offset_ + adjustment;
+       cpu_heap_offset_ = aligned + Length;
+       if (unlikely(cpu_heap_offset_ >= kCPUHeapSize)) {
+         spilled_cpu_heap_.push_back(cpu_heap_);
+-        if (!spare_cpu_heap_.empty()) {
+-          cpu_heap_ = spare_cpu_heap_.back();
+-          spare_cpu_heap_.pop_back();
+-        } else {
++        if (!device_->cpu_heaps.take(cpu_heap_))
+           cpu_heap_ = malloc(kCPUHeapSize);
+-        }
+         cpu_heap_offset_ = 0;
+         continue;
+       }
+@@ -413,10 +406,9 @@ public:
+     if (unlikely(aligned + Length > gpu_heap_.size)) {
+       // Chunks are page-aligned, so offset 0 of a new one has any alignment
+       GPUHeapChunk chunk;
+-      if (Length <= kGPUHeapSize && !spare_gpu_heap_.empty()) {
+-        chunk = std::move(spare_gpu_heap_.back());
+-        spare_gpu_heap_.pop_back();
+-      } else if (!NewGPUHeapChunk(std::max<size_t>(Length, kGPUHeapSize), chunk)) {
++      // Those of the pool are all kGPUHeapSize large
++      if (!(Length <= kGPUHeapSize && device_->gpu_heaps.take(chunk)) &&
++          !NewGPUHeapChunk(std::max<size_t>(Length, kGPUHeapSize), chunk)) {
+         ERR("CommandAllocator: failed to grow the GPU heap by ", Length, " bytes");
+         abort();
+       }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index c2cbb99e..05e7b8a3 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -229,6 +229,13 @@ public:
+ 
+   ~MTLD3D12DeviceImpl() {
+     deferred_release.flush();
++    for (auto ptr : cpu_heaps.drain())
++      free(ptr);
++    for (auto &chunk : gpu_heaps.drain()) {
++      UnregisterResidency(chunk.buffer, 0);
++      chunk.buffer = {};
++      VirtualFree(chunk.memory, 0, MEM_RELEASE);
++    }
+   }
+ 
+   HRESULT
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 50414490..a8c3c222 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -29,6 +29,7 @@ namespace dxmt { class Sampler; }
+ #include "d3d12_tessellation.hpp"
+ #include "d3d12_depth_copy.hpp"
+ #include "d3d12_deferred_release.hpp"
++#include "d3d12_heap_pool.hpp"
+ #include "d3d12_raytracing.hpp"
+ #include "dxgi1_2.h"
+ #include "dxgi_interfaces.h"
+@@ -461,6 +462,11 @@ public:
+   /* Releases of resource memory wait here for the work executed before them */
+   DeferredRelease deferred_release;
+ 
++  /* Heaps of command allocators waiting for their next use. The CPU ones are
++     kCPUHeapSize large and from malloc, the GPU ones kGPUHeapSize large. */
++  HeapPool<void *> cpu_heaps;
++  HeapPool<GPUHeapChunk> gpu_heaps;
++
+   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+ 
+   bool mesh_icb_supported;
+diff --git a/src/d3d12/d3d12_heap_pool.hpp b/src/d3d12/d3d12_heap_pool.hpp
+new file mode 100644
+index 00000000..7a3e8726
+--- /dev/null
++++ b/src/d3d12/d3d12_heap_pool.hpp
+@@ -0,0 +1,90 @@
++#pragma once
++
++#include "Metal.hpp"
++#include "thread.hpp"
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++namespace dxmt {
++
++/* A buffer of the GPU heap of a command allocator. Every one is in the
++   device's residency set, so what the GPU reads in one may point into another. */
++struct GPUHeapChunk {
++  void *memory = nullptr;
++  size_t size = 0;
++  WMT::Reference<WMT::Buffer> buffer;
++  uint64_t address = 0;
++};
++
++/*
++ * Heaps that command allocators filled and have been Reset since, for the next
++ * allocator of the device that fills its own. Making and freeing them each time
++ * maps and unmaps memory, which stalls the whole process. Nothing reads them
++ * any more: an application may Reset an allocator only when the GPU has
++ * finished its lists.
++ *
++ * At most `kMaxHeaps` are kept, and none that has not been needed for
++ * `kMaxIdleTime`: the heap given last is taken first, so the ones in front have
++ * waited the longest. What goes is handed to the caller, who frees it outside
++ * the lock.
++ */
++template <typename Heap> class HeapPool {
++public:
++  bool
++  take(Heap &heap) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (heaps_.empty())
++      return false;
++    heap = std::move(heaps_.back().heap);
++    heaps_.pop_back();
++    return true;
++  }
++
++  /* Takes over `filled`, which may be empty, and returns those to free */
++  std::vector<Heap>
++  give(std::vector<Heap> &filled) {
++    std::vector<Heap> unused;
++    auto now = Clock::now();
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    for (auto &heap : filled)
++      heaps_.push_back({std::move(heap), now});
++    filled.clear();
++    while (!heaps_.empty() && (heaps_.size() > kMaxHeaps || now - heaps_.front().since >= kMaxIdleTime)) {
++      unused.push_back(std::move(heaps_.front().heap));
++      heaps_.pop_front();
++    }
++    return unused;
++  }
++
++  /* All of them, when the device goes */
++  std::vector<Heap>
++  drain() {
++    std::vector<Heap> unused;
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    for (auto &entry : heaps_)
++      unused.push_back(std::move(entry.heap));
++    heaps_.clear();
++    return unused;
++  }
++
++private:
++  using Clock = std::chrono::steady_clock;
++
++  static constexpr size_t kMaxHeaps = sizeof(void *) == 4 ? 2 : 16; // 8 MB, 64 MB
++  static constexpr auto kMaxIdleTime = std::chrono::seconds(2);
++
++  struct Entry {
++    Heap heap;
++    Clock::time_point since;
++  };
++
++  dxmt::mutex mutex_;
++  std::deque<Entry> heaps_;
++};
++
++} // namespace dxmt

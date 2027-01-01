@@ -1,0 +1,270 @@
+winemac.drv: Keep picture, pointer and window together across full-screen
+switches.
+
+A program's full screen is a canvas: the driver shows its picture over the whole
+screen and maps positions into the program's window. These cases are corrected:
+
+- A picture that comes back from a window of its own
+  (wine-winemac-canvas-low-latency-arm64.patch) gets the size the program's
+  window has by now, not the one it had when it left.
+- A window that comes back from full screen at another size is drawn at its new
+  scale.
+- When the canvas changes size, for example through ResizeTarget after
+  SetFullscreenState, Wine is told the window's frame again.
+- When a program moves or resizes its own window while the canvas is up,
+  positions are mapped with Windows' client rectangle, not the canvas's corner.
+- The limit on the size of a canvas is twice as large, because a DPI unaware
+  program's canvas has twice its pixels, and the question whether a canvas is
+  full screen has no limit.
+- A window with a presentation zoom of 150 or 200 % is mapped as well.
+
+--- a/dlls/winemac.drv/cocoa_v1.h
++++ b/dlls/winemac.drv/cocoa_v1.h
+@@ -12,6 +12,9 @@
+ void macdrv_v1_canvas_failed(WineWindow *window);
+ void macdrv_v1_canvas_transition(WineWindow *window, BOOL entering);
+ void macdrv_v1_canvas_layout(WineWindow *window);
++void macdrv_v1_canvas_report(WineWindow *window);
++void macdrv_v1_canvas_post_frame(WineWindow *window);  /* cocoa_window.m */
++void macdrv_v1_canvas_client_frame(WineWindow *window, NSView *view, NSRect frame);
+ BOOL macdrv_v1_canvas_owns_view(WineWindow *window, NSView *view);
+ void macdrv_v1_canvas_backdrop(WineWindow *window);  /* cocoa_window.m */
+ void macdrv_v1_canvas_restore(WineWindow *window);
+--- a/dlls/winemac.drv/cocoa_v1.m
++++ b/dlls/winemac.drv/cocoa_v1.m
+@@ -26,6 +26,7 @@
+     NSUInteger savedAutoresizing;
+     NSColor *savedBackground;
+     CGRect physical;
++    NSSize reported;            /* the size Wine was last told the game's window has */
+     BOOL active, layingOut, requested, transitioning;
+     unsigned transitions, windowsPid;
+     /* Another try at a refused fullscreen (see retryLater). */
+@@ -35,6 +36,7 @@
+     NSWindow *overlay;
+     NSView *metalView;
+     NSRect savedMetalFrame;
++    NSSize savedMetalClient;
+     NSUInteger savedMetalAutoresizing;
+     BOOL overlayActive;
+     /* A borderless window over the whole display, which has no Space of its
+@@ -445,7 +447,14 @@
+     if (view.window == state->overlay) {
+         /* Still owned by the translator: return it to the Wine client view. */
+         [view removeFromSuperview];
+-        [view setFrame:state->overlayCovers && state->metalFillsClient ? state->client.bounds : state->savedMetalFrame];
++        /* The client can have another size by now, as after a new resolution within
++         * full screen: the picture follows it as it would have in there. */
++        NSRect frame = state->savedMetalFrame;
++        if (state->savedMetalAutoresizing & NSViewWidthSizable)
++            frame.size.width += state->client.bounds.size.width-state->savedMetalClient.width;
++        if (state->savedMetalAutoresizing & NSViewHeightSizable)
++            frame.size.height += state->client.bounds.size.height-state->savedMetalClient.height;
++        [view setFrame:state->overlayCovers && state->metalFillsClient ? state->client.bounds : frame];
+         [view setAutoresizingMask:state->savedMetalAutoresizing];
+         [state->client addSubview:view positioned:NSWindowBelow relativeTo:nil];
+         /* It had the display's size over there. */
+@@ -513,6 +522,7 @@
+     state->overlay = makeOverlayWindow(content);
+     state->metalView = [view retain];
+     state->savedMetalFrame = view.frame;
++    state->savedMetalClient = state->client.bounds.size;
+     state->savedFilter = [view.layer.magnificationFilter copy];
+     state->savedMetalAutoresizing = view.autoresizingMask;
+     [view removeFromSuperview];
+@@ -838,6 +848,7 @@
+         return physical;
+     }
+     state->physical = physical;
++    state->reported = state->pixels;
+     /* Wine is told the game's size. Under a display limit the server scales
+        this frame like every other, and the window came out narrower than the
+        game (836 for 1280): the cursor was then clipped to that part of the
+@@ -851,13 +862,35 @@
+     return physical;
+ }
+ 
++
++/* The game asked for another size while the canvas covers the screen, as with a
++ * new resolution: Windows has to give its window that size, or the pointer is
++ * where the old one has it. Small differences are a display limit's rounding. */
++void macdrv_v1_canvas_report(WineWindow *window) {
++    OWCanvas *state = canvas(window);
++    if (!state || !state->active) return;
++    if (fabs(state->pixels.width-state->reported.width) <= 4 &&
++        fabs(state->pixels.height-state->reported.height) <= 4) return;
++    macdrv_v1_canvas_post_frame(window);
++}
++
++/* Where Wine puts the client view while no canvas lays it out: what a canvas
++ * that is just leaving full screen puts back at the end. */
++void macdrv_v1_canvas_client_frame(WineWindow *window, NSView *view, NSRect frame) {
++    OWCanvas *state = canvas(window);
++    if (state && !state->active && state->client == view) state->savedClientFrame = frame;
++}
++
+ void macdrv_v1_canvas_restore(WineWindow *window) {
+     OWCanvas *state = canvas(window);
+     if (!state || state->active) return;
+     overlayDetach(window, state);
+     // Cocoa resizes bounds proportionally during the exit animation. Restore
+     // after the final physical frame, otherwise each toggle compounds scaling.
+-    [window.contentView setBounds:state->savedBounds];
++    // The window can come back at another size than it had, when the game asked
++    // for one meanwhile: the saved bounds would scale it (a window zoom, which
++    // does scale, is laid out again by the caller).
++    [window.contentView setBounds:(NSRect){ NSZeroPoint, window.contentView.frame.size }];
+     [state->client setFrame:state->savedClientFrame];
+     [state->client setAutoresizingMask:state->savedAutoresizing];
+     updateLayers(window, state);
+@@ -934,26 +967,58 @@
+     return CGPointMake(round(corner.x), round(corner.y));
+ }
+ 
++/* Where the game's window is for Windows, which is what a position has to be
++ * inside of. It is the canvas's corner at the game's size, as the driver
++ * reported it, until the game moves or resizes its window: it stays free to,
++ * and the canvas goes on showing the picture over the whole screen. Positions
++ * mapped to the canvas's corner were then off by the distance between the two. */
++static char clientRectKey;
++
++static CGRect canvas_game_rect(WineWindow *window, OWCanvas *state) {
++    NSRect rect = [objc_getAssociatedObject(window, &clientRectKey) rectValue];
++    CGPoint corner = canvas_window_corner(state->physical.origin);
++    CGRect game = CGRectMake(corner.x, corner.y, state->pixels.width, state->pixels.height);
++    if (NSIsEmptyRect(rect)) return game;
++    CGPoint near = canvas_window_corner(NSPointToCGPoint(rect.origin));
++    CGPoint far = canvas_window_corner(CGPointMake(NSMaxX(rect), NSMaxY(rect)));
++    CGRect client = CGRectMake(near.x, near.y, far.x-near.x, far.y-near.y);
++    /* A display limit rounds: the same place, give or take that. */
++    if (fabs(client.origin.x-game.origin.x) <= 1 && fabs(client.origin.y-game.origin.y) <= 1 &&
++        fabs(client.size.width-game.size.width) <= 2 && fabs(client.size.height-game.size.height) <= 2)
++        return game;
++    return client.size.width >= 1 && client.size.height >= 1 ? client : game;
++}
++
+ CGPoint macdrv_v1_canvas_point(WineWindow *window, CGPoint point, BOOL to_physical) {
+     OWCanvas *state = canvas(window);
+-    if (!state || !state->active) return point;
++    if (!state || !state->active) return macdrv_window_zoom_point(window, point, to_physical);
+     double scale = fmin(state->physical.size.width/state->pixels.width,
+                         state->physical.size.height/state->pixels.height);
+     if (!isfinite(scale) || scale <= 0) return point;
+     double pad_x = (state->physical.size.width-state->pixels.width*scale)/2;
+     double pad_y = (state->physical.size.height-state->pixels.height*scale)/2;
+     CGPoint origin = state->physical.origin;
+-    /* The game's window starts where win32u puts the canvas's corner. */
+-    CGPoint game = canvas_window_corner(origin);
++    CGRect game = canvas_game_rect(window, state);
++    double scale_x = scale*state->pixels.width/game.size.width, scale_y = scale*state->pixels.height/game.size.height;
+     if (to_physical) {
+         point = canvas_display_point(point, NO);
+-        return CGPointMake(origin.x+pad_x+(point.x-game.x)*scale,
+-                           origin.y+pad_y+(point.y-game.y)*scale);
++        return CGPointMake(origin.x+pad_x+(point.x-game.origin.x)*scale_x,
++                           origin.y+pad_y+(point.y-game.origin.y)*scale_y);
+     }
+-    return canvas_display_point(CGPointMake(game.x+(point.x-origin.x-pad_x)/scale,
+-                                            game.y+(point.y-origin.y-pad_y)/scale), YES);
++    return canvas_display_point(CGPointMake(game.origin.x+(point.x-origin.x-pad_x)/scale_x,
++                                            game.origin.y+(point.y-origin.y-pad_y)/scale_y), YES);
+ }
+ 
++/* Windows has a new place for the window. The canvas may be registered later,
++ * so it is kept for every window. */
++void macdrv_v1_canvas_set_client(void *cocoa_window, CGRect client) {
++    WineWindow *window = (WineWindow *)cocoa_window;
++    OnMainThreadAsync(^{
++        objc_setAssociatedObject(window, &clientRectKey, [NSValue valueWithRect:NSRectFromCGRect(client)],
++                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    });
++}
++
+ double macdrv_v1_canvas_scale(WineWindow *window) {
+     OWCanvas *state = canvas(window);
+     if (!state || !state->active) return 1.0;
+@@ -1170,13 +1235,21 @@
+         NSView *view = (NSView *)client_view;
+         WineWindow *window = (WineWindow *)macdrv_v1_canvas_owner(view.window);
+         OWCanvas *state = [window isKindOfClass:WineWindow.class] ? canvas(window) : nil;
+-        if (!state || enable > 2 || width < 640 || width > 3840 || height < 480 || height > 2160) return;
+-        if (enable == 2) { result = state->requested || state->active; return; }
++        /* The size says nothing about whether the canvas is full screen: a game
++           whose window got a size out of range was told it is not, and never
++           left it. */
++        if (state && enable == 2) { result = state->requested || state->active; return; }
++        /* Up to twice 3840x2400: a program that does not know about high DPI
++           gets a canvas twice its size, 3840x2400 for 1920x1200. */
++        if (!state || enable > 2 || width < 640 || width > 7680 || height < 480 || height > 4800) return;
+         state->pixels = NSMakeSize(width, height);
+         watchSpaces();
+         if (!enable) retryDrop(window, state);
+         state->requested = enable != 0;
+-        if (state->active) macdrv_v1_canvas_layout(window);
++        if (state->active) {
++            macdrv_v1_canvas_layout(window);
++            if (enable) macdrv_v1_canvas_report(window);
++        }
+         requestTransition(window, state);
+         record(window, enable ? "game_fullscreen_requested" : "game_windowed_requested");
+         result = 1;
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3395,6 +3395,7 @@
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
+         macdrv_v1_canvas_layout(self);
++        macdrv_v1_canvas_report(self);
+         macdrv_v1_canvas_settled(self);
+         if (pendingOrderOut)
+             [self doOrderOut];
+@@ -3405,6 +3406,7 @@
+         exitingFullScreen = FALSE;
+         [self setFrameAndWineFrame:nonFullscreenFrame];
+         macdrv_v1_canvas_restore(self);
++        [self layoutWindowZoom];
+         [self windowDidResize:nil];
+         macdrv_v1_canvas_settled(self);
+         /* AppKit dropped the full-screen presentation options, bit included. */
+@@ -3985,6 +3987,12 @@
+ {
+     if (![window isKindOfClass:WineWindow.class]) return 1;
+     return MAX(window.windowZoom, 100) / 100.0;
++}
++
++/* Tells Wine the canvas's frame again, for a canvas whose size changed. */
++void macdrv_v1_canvas_post_frame(WineWindow *window)
++{
++    [window postWindowFrameChanged:[window wine_fractionalFrame] fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
+ }
+ 
+ CGPoint macdrv_window_zoom_point(WineWindow *window, CGPoint point, BOOL to_physical)
+@@ -4324,6 +4332,8 @@
+            GetCursorPos, fell from 60 to about 45 fps. */
+         if (macdrv_v1_canvas_owns_view((WineWindow *)[view window], view))
+             newFrame = oldFrame;
++        else
++            macdrv_v1_canvas_client_frame((WineWindow *)[view window], view, newFrame);
+ 
+         if (!NSEqualRects(oldFrame, newFrame))
+         {
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -235,6 +235,7 @@
+ extern unsigned macdrv_v1_configure_canvas(void *client_view, unsigned width, unsigned height, unsigned windows_pid);
+ extern unsigned macdrv_v1_set_fullscreen(void *client_view, unsigned width, unsigned height, unsigned enable);
+ extern void *macdrv_v1_canvas_client_view(void *cocoa_window);
++extern void macdrv_v1_canvas_set_client(void *cocoa_window, CGRect client);
+ extern void macdrv_v1_canvas_set_display(CGRect raw, CGRect virtual_rect);
+ extern unsigned macdrv_v1_display_pixels(void *client_view);
+ extern int macdrv_clip_cursor(CGRect rect);
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -2903,6 +2903,7 @@
+           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
+ 
+     if (!data->cocoa_window) goto done;
++    macdrv_v1_canvas_set_client(data->cocoa_window, cgrect_from_rect(data->rects.client));
+ 
+     if (data->on_screen)
+     {

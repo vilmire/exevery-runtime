@@ -1,0 +1,1023 @@
+Form render passes from clears and repeated targets.
+
+A clear becomes the load action of the next pass that draws to the same view
+when nothing in between may read or write it. Consecutive passes on the same
+attachments are one pass unless a barrier that may order their work stands
+between them. What a clear is about to overwrite is not stored.
+
+DXMT_D3D12_PASSES takes none, all, or a list of the parts to use (clear,
+merge). A frame dump turns them off.
+
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 493b9f2..14dfd9b 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -37,9 +37,25 @@ enum class EncoderType {
+   AccelerationStructure,
+ };
+ 
++/* How the queue forms Metal passes from the recorded ones. For diagnosis,
++   DXMT_D3D12_PASSES: "none", "all", or a comma separated list of the names
++   below to have only those; "-name" takes one from the default. */
++enum PassOption : uint32_t {
++  /* "clear": clears right before a pass become its load actions */
++  PassOptionClear = 1u << 0,
++  /* "merge": passes in a row on the same attachments become one */
++  PassOptionMerge = 1u << 1,
++};
++
++uint32_t PassOptions();
++
+ struct EncoderData {
+   EncoderType type;
+   uint8_t split = 0; // profile::Split: why the pass ended
++  /* Since the pass before it began, a barrier came that may order a write of
++     that pass before an access of this one, or an access of that pass before
++     a write of this one */
++  bool hazard = false;
+   EncoderData *next = nullptr;
+   /* DXMT_D3D12_PASS_DUMP only */
+   framedump::EncoderDebug *dbg = nullptr;
+@@ -117,6 +133,9 @@ struct RenderEncoderData : EncoderData {
+   uint8_t dsv_readonly_flags = 0;
+   uint8_t render_target_count = 0;
+   bool use_visibility_result = 0;
++  /* Recorded by draws of the application: it sets all the state it depends
++     on, so its commands can follow another pass's in one encoder */
++  bool mergeable = false;
+ 
+   RenderEncoderData() {
+     type = EncoderType::Render;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index b3f0de5..1c87e85 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -220,6 +220,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   Com<MTLD3D12CommandAllocatorImpl, false> allocator_;
+ 
+   EncoderType list_current_encoder_type_ = EncoderType::Null;
++  /* EncoderData::hazard of the next pass */
++  bool hazard_ = false;
+ 
+   /* state */
+ 
+@@ -383,6 +385,7 @@ public:
+ 
+     encoder_count = std::numeric_limits<size_t>::max();
+     visibility_result_count = 0;
++    hazard_ = false;
+     record_error_ = S_OK;
+     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+       bundle_ = std::make_unique<BundleRecording>();
+@@ -441,6 +444,13 @@ public:
+     }
+ 
+     EndCommandListPass(profile::Split::ListEnd);
++    if (hazard_) {
++      // for the first pass of the next command list
++      auto last = allocator_->AllocatePass<EncoderData>();
++      last->type = EncoderType::Null;
++      last->hazard = std::exchange(hazard_, false);
++      allocator_->InvalidateCurrentPass();
++    }
+     profile::count(profile::Counter::ListsClosed);
+     visibility_result_count = vro_state_.reset();
+     HRESULT hr = allocator_->EndRecord(&encoder_count);
+@@ -510,6 +520,7 @@ public:
+       EndCommandListPass(SplitFor<EncoderDataType>());
+     auto encoder = allocator_->AllocatePass<EncoderDataType>();
+     list_current_encoder_type_ = encoder->type;
++    encoder->hazard = std::exchange(hazard_, false);
+     if (list_current_encoder_type_ == EncoderType::Render)
+       vro_state_.beginEncoder();
+     return encoder;
+@@ -623,6 +634,7 @@ public:
+ 
+       auto render = StartCommandListPass<RenderEncoderData>();
+       render->render_target_count = num_rtvs;
++      render->mergeable = true;
+ 
+       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
+ 
+@@ -3181,10 +3193,27 @@ public:
+         );
+       }
+     }
+-    // TODO: in the initial implementation, we force synchronize everything and ignore barriers (which can be used as
+-    // optimization hints later)
++    // Work is ordered and made visible between passes without help from
++    // barriers; they tell which passes must stay apart
++    for (UINT i = 0; i < Count && !hazard_; i++)
++      hazard_ = IsHazard(barriers[i]);
+   };
+ 
++  /* Whether the barrier may stand between two draws: one of them wrote, or is
++     to write, what it is about. Contents that were copied or resolved were
++     written before the pass, which waited for them. */
++  static bool
++  IsHazard(const D3D12_RESOURCE_BARRIER &Barrier) {
++    if (Barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
++      return true;
++    constexpr UINT kRead = D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ |
++                           D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
++    constexpr UINT kCopied = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
++    UINT before = Barrier.Transition.StateBefore, after = Barrier.Transition.StateAfter;
++    // COMMON may have been promoted to anything
++    return !before || !after || (before & ~(kRead | kCopied)) || (after & ~(kRead | kCopied));
++  }
++
+   void STDMETHODCALLTYPE
+   ExecuteBundle(ID3D12GraphicsCommandList *pCommandList) {
+     profile::Scope profile_scope(profile::Phase::Record);
+@@ -3667,7 +3696,6 @@ public:
+ 
+   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) {
+     profile::count(profile::Counter::DiscardResource);
+-    // do nothing for now
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -4912,7 +4940,9 @@ public:
+     if (profile::enabled())
+       for (UINT32 i = 0; i < NumBarrierGroups; i++)
+         profile::count(profile::Counter::EnhancedBarriers, pBarrierGroups[i].NumBarriers);
+-    // as ResourceBarrier(): work is ordered and made visible between passes without help from barriers
++    // as ResourceBarrier()
++    if (NumBarrierGroups)
++      hazard_ = true;
+   }
+ };
+ 
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 75cc582..b775d4d 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -49,6 +49,35 @@ constexpr auto kCommandListsPerBatch = 32u;
+ /* GPU samples per counter sample buffer allocated for the timestamp queries of one submission */
+ constexpr uint32_t kTimestampSamplesPerBuffer = 256u;
+ 
++uint32_t
++PassOptions() {
++  static const uint32_t options = [] {
++    constexpr uint32_t kDefault = PassOptionClear | PassOptionMerge;
++    constexpr std::pair<const char *, uint32_t> kNames[] = {
++        {"clear", PassOptionClear},
++        {"merge", PassOptionMerge},
++    };
++    auto value = env::getEnvVar("DXMT_D3D12_PASSES");
++    if (value.empty())
++      return kDefault;
++    uint32_t result = value[0] == '-' ? kDefault : 0;
++    for (size_t begin = 0; begin <= value.size();) {
++      auto end = std::min(value.find(',', begin), value.size());
++      auto name = value.substr(begin, end - begin);
++      begin = end + 1;
++      bool remove = !name.empty() && name[0] == '-';
++      if (remove)
++        name.erase(0, 1);
++      for (auto &[known, option] : kNames)
++        if (name == known || name == "all")
++          result = remove ? result & ~option : result | option;
++    }
++    WARN("DXMT_D3D12_PASSES=", value, ": ", result);
++    return result;
++  }();
++  return options;
++}
++
+ const GUID kD3D12CommandQueueDownlevelUUID = {
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+@@ -380,14 +409,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   Process(SubmissionBatch &batch, QueueOp &op) {
+     switch (op.type) {
+     case QueueOp::Type::Execute:
+-      for (auto &list : op.lists) {
+-        if (batch.list_count >= kCommandListsPerBatch)
+-          Flush(batch);
+-        Begin(batch);
+-        profile::Scope profile_scope(profile::Phase::Encode);
+-        EncodeCommandList(batch, list);
+-        batch.list_count++;
+-      }
++      EncodeCommandLists(batch, op.lists);
+       // the ticket goes with the command buffer that holds the last list
+       Begin(batch);
+       batch.tickets.push_back(op.ticket);
+@@ -943,241 +965,501 @@ private:
+       batch.semaphores.push_back(op.semaphore);
+   }
+ 
+-  void
+-  EncodeCommandList(SubmissionBatch &batch, const ExecutedList &list) {
+-    auto &cmdbuf = batch.cmdbuf;
+-    WMT::Reference<WMT::Buffer> visibility_buffer;
+-    if (list.visibility_result_count) {
+-      WMTBufferInfo info;
+-      info.length = list.visibility_result_count * sizeof(uint64_t);
+-      info.memory.set(nullptr);
+-      info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
+-      visibility_buffer = device_->GetMTLDevice().newBuffer(info);
+-    }
+-    if (batch.profile)
+-      profile::begin_list(batch.profile);
+-    EncoderData *current = list.entry;
+-    bool dumping = framedump::capturing();
+-    if (dumping)
+-      framedump::frame_log("LIST queue=" + std::to_string((uintptr_t)this) + " type=" + std::to_string(desc_.Type));
+-    while (current) {
+-      uint32_t dump_index = dumping ? DumpDescribe(current) : 0;
+-      if (current->type == EncoderType::Blit)
+-        ResolvePendingTimestamps(batch);
+-      if (batch.profile) {
+-        if (current->type == EncoderType::Render) {
+-          auto data = static_cast<RenderEncoderData *>(current);
+-          if (data->cmd_prepass_tail->type != WMTComputeCommandNop)
+-            profile::begin_prepass(batch.profile, (const wmtcmd_base *)&data->cmd_prepass_head);
+-          else
+-            profile::begin_pass(batch.profile, current);
+-        } else {
+-          profile::begin_pass(batch.profile, current);
+-        }
+-      }
+-      switch (current->type) {
+-      case EncoderType::Null:
++  /**
++  Forming passes.
++
++  The passes of the lists of one ExecuteCommandLists() are looked at in a row, across lists. What is recorded is never
++  changed (a list may be executed again); what changes is which Metal passes it becomes. The rules look only at what
++  stands next to each other, so that nothing could have read what is skipped:
++
++  - A clear waits for the pass after it. If that has an attachment of the very same view, of the same size, the clear
++    becomes its load action, unless the pass may also read the texture (a read only depth stencil view). Clears that
++    no attachment takes, and those before anything but a render pass, are encoded as they are, in order. A clear of
++    the same subresources through another view stops the search, for those clears must stay in order.
++  - Render passes that follow each other on the same attachments, which the later ones load, become one, if no barrier
++    between them may order an access of one after a write of the other (EncoderData::hazard).
++  - An attachment is not stored if a clear of all of it follows the pass.
++  */
++  struct RecordedPass {
++    EncoderData *data;
++    uint32_t list;
++    bool hazard;
++  };
++  std::vector<RecordedPass> recorded_;
++
++  struct PendingClear {
++    const ClearEncoderData *data;
++    uint32_t planes; // that are left: 1 color or depth, 2 stencil
++  };
++  std::vector<PendingClear> pending_;
++
++  static uint32_t
++  ClearPlanes(const ClearEncoderData *clear) {
++    return clear->clear_dsv ? clear->clear_dsv : 1;
++  }
++
++  static bool
++  SameView(const TextureViewRef &a, const TextureViewRef &b) {
++    return a.ptr() == b.ptr() || (a && b && a.texture().handle == b.texture().handle);
++  }
++
++  /* Whether two attachments of one texture have no subresource in common */
++  static bool
++  Disjoint(const ClearEncoderData *a, const TextureViewRef &b, uint32_t depth_plane, uint32_t array_length) {
++    auto &x = a->attachment->key, &y = b->key;
++    return x.mip_end <= y.mip_start || y.mip_end <= x.mip_start || x.array_end <= y.array_start ||
++           y.array_end <= x.array_start ||
++           // slices of a volume
++           (a->array_length <= 1 && array_length <= 1 && a->depth_plane != depth_plane);
++  }
++
++  /* How an attachment of a render pass that would load it begins: what of
++     pending_ it takes goes */
++  WMTLoadAction
++  TakePending(
++      const RenderEncoderData *pass, const TextureViewRef &view, uint32_t depth_plane, bool is_color, uint32_t plane,
++      const ClearEncoderData *&clear
++  ) {
++    clear = nullptr;
++    if (!is_color && (pass->dsv_readonly_flags & plane))
++      return WMTLoadActionLoad;
++    for (size_t i = pending_.size(); i--;) {
++      auto &pending = pending_[i];
++      auto candidate = pending.data;
++      if (candidate->attachment->allocation != view->allocation || !(ClearPlanes(candidate) & plane))
++        continue;
++      if (Disjoint(candidate, view, depth_plane, pass->render_target_array_length))
++        continue;
++      if (!SameView(candidate->attachment, view) || candidate->depth_plane != depth_plane ||
++          is_color != !candidate->clear_dsv)
+         break;
+-      case EncoderType::Clear: {
+-        auto data = static_cast<ClearEncoderData *>(current);
+-        {
+-          WMTRenderPassInfo info;
+-          WMT::InitializeRenderPassInfo(info);
+-          if (data->clear_dsv) {
+-            if (data->clear_dsv & 1) {
+-              info.depth.clear_depth = data->depth_stencil.first;
+-              info.depth.texture = data->attachment.texture();
+-              info.depth.load_action = WMTLoadActionClear;
+-              info.depth.store_action = WMTStoreActionStore;
+-              info.depth.depth_plane = data->depth_plane;
+-            }
+-            if (data->clear_dsv & 2) {
+-              info.stencil.clear_stencil = data->depth_stencil.second;
+-              info.stencil.texture = data->attachment.texture();
+-              info.stencil.load_action = WMTLoadActionClear;
+-              info.stencil.store_action = WMTStoreActionStore;
+-              info.stencil.depth_plane = data->depth_plane;
+-            }
+-            info.render_target_width = data->width;
+-            info.render_target_height = data->height;
+-          } else {
+-            info.colors[0].clear_color = data->color;
+-            info.colors[0].texture = data->attachment.texture();
+-            info.colors[0].load_action = WMTLoadActionClear;
+-            info.colors[0].store_action = WMTStoreActionStore;
+-            info.colors[0].depth_plane = data->depth_plane;
+-          }
+-          info.render_target_array_length = data->array_length;
+-          auto encoder = cmdbuf.renderCommandEncoder(info);
+-          encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
+-          encoder.waitForFence(fence_, WMTRenderStageFragment);
+-          encoder.updateFence(fence_, WMTRenderStageFragment);
+-          encoder.endEncoding();
+-        }
++      if (!clear) {
++        // a load action clears no more than the render area
++        if (candidate->width != pass->render_target_width || candidate->height != pass->render_target_height ||
++            candidate->array_length > pass->render_target_array_length)
++          break;
++        clear = candidate;
++      }
++      // the clears before the one taken are cleared over
++      pending.planes &= ~plane;
++    }
++    return clear ? WMTLoadActionClear : WMTLoadActionLoad;
++  }
++
++  /* Whether an attachment is cleared before anything after
++     recorded_[next - 1] could read it */
++  bool
++  IsOverwritten(size_t next, const TextureViewRef &view, uint32_t depth_plane, bool is_color, uint32_t plane) {
++    for (; next < recorded_.size(); next++) {
++      auto data = recorded_[next].data;
++      if (data->type == EncoderType::Clear && (PassOptions() & PassOptionClear)) {
++        auto clear = static_cast<const ClearEncoderData *>(data);
++        if (SameView(clear->attachment, view) && is_color == !clear->clear_dsv && clear->depth_plane == depth_plane &&
++            (ClearPlanes(clear) & plane))
++          return true;
++      } else {
+         break;
+       }
+-      case EncoderType::Render: {
+-        auto data = static_cast<RenderEncoderData *>(current);
+-        WMTRenderPassInfo render_pass_info;
+-        WMT::InitializeRenderPassInfo(render_pass_info);
+-        {
+-          for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
+-            auto &color_data = data->colors[i];
+-            if (!color_data.attachment)
+-              continue;
+-            auto &color_info = render_pass_info.colors[i];
+-            color_info.texture = color_data.attachment.texture();
+-            color_info.load_action = color_data.load_action;
+-            color_info.store_action = color_data.store_action;
+-            color_info.level = color_data.level;
+-            color_info.slice = color_data.slice;
+-            color_info.depth_plane = color_data.depth_plane;
+-            color_info.clear_color = color_data.clear_color;
+-            color_info.resolve_texture = color_data.resolve_attachment.texture();
+-            color_info.resolve_level = color_data.resolve_level;
+-            color_info.resolve_slice = color_data.resolve_slice;
+-            color_info.resolve_depth_plane = color_data.resolve_depth_plane;
+-          }
+-          if (data->depth.attachment) {
+-            auto &depth_info = render_pass_info.depth;
+-            auto &depth_data = data->depth;
+-            depth_info.texture = depth_data.attachment.texture();
+-            depth_info.load_action = depth_data.load_action;
+-            depth_info.store_action = depth_data.store_action;
+-            depth_info.level = depth_data.level;
+-            depth_info.slice = depth_data.slice;
+-            depth_info.depth_plane = depth_data.depth_plane;
+-            depth_info.clear_depth = depth_data.clear_depth;
+-          }
+-          if (data->stencil.attachment) {
+-            auto &stencil_info = render_pass_info.stencil;
+-            auto &stencil_data = data->stencil;
+-            stencil_info.texture = stencil_data.attachment.texture();
+-            stencil_info.load_action = stencil_data.load_action;
+-            stencil_info.store_action = stencil_data.store_action;
+-            stencil_info.level = stencil_data.level;
+-            stencil_info.slice = stencil_data.slice;
+-            stencil_info.depth_plane = stencil_data.depth_plane;
+-            stencil_info.clear_stencil = stencil_data.clear_stencil;
+-          }
+-          render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
+-          render_pass_info.render_target_array_length = data->render_target_array_length;
+-          render_pass_info.render_target_width = data->render_target_width;
+-          render_pass_info.render_target_height = data->render_target_height;
+-          if (data->use_visibility_result)
+-            render_pass_info.visibility_buffer = visibility_buffer;
++    }
++    return false;
++  }
++
++  /* Whether render pass `b` can go on in the encoder of `a` */
++  static bool
++  CanMerge(const RenderEncoderData *a, const RenderEncoderData *b) {
++    auto same = [](const auto &x, const auto &y) {
++      if (!x.attachment && !y.attachment)
++        return true;
++      return SameView(x.attachment, y.attachment) && x.level == y.level && x.slice == y.slice &&
++             x.depth_plane == y.depth_plane && x.store_action == y.store_action &&
++             // two placeholders, or contents to keep
++             (y.load_action == WMTLoadActionLoad ||
++              (y.load_action == WMTLoadActionDontCare && x.load_action == WMTLoadActionDontCare &&
++               x.store_action == WMTStoreActionDontCare));
++    };
++    if (!a->mergeable || !b->mergeable || a->use_visibility_result || b->use_visibility_result)
++      return false;
++    if (a->render_target_width != b->render_target_width || a->render_target_height != b->render_target_height ||
++        a->render_target_array_length != b->render_target_array_length ||
++        a->default_raster_sample_count != b->default_raster_sample_count ||
++        a->dsv_planar_flags != b->dsv_planar_flags || a->dsv_readonly_flags != b->dsv_readonly_flags)
++      return false;
++    for (unsigned i = 0; i < a->colors.size(); i++)
++      if (!same(a->colors[i], b->colors[i]) || a->color_formats[i] != b->color_formats[i] ||
++          a->colors[i].resolve_attachment || b->colors[i].resolve_attachment)
++        return false;
++    return same(a->depth, b->depth) && same(a->stencil, b->stencil);
++  }
++
++  /* Encodes the clears no render pass took. */
++  void
++  EncodePending(SubmissionBatch &batch) {
++    for (auto &pending : pending_)
++      if (pending.planes)
++        EncodeClear(batch, pending.data, pending.planes);
++    pending_.clear();
++  }
++
++  void
++  EncodeCommandLists(SubmissionBatch &batch, const std::vector<ExecutedList> &lists) {
++    // a pass dump shows the passes as they were recorded
++    bool dumping = framedump::capturing();
++    uint32_t options = dumping ? 0 : PassOptions();
++
++    recorded_.clear();
++    pending_.clear();
++    for (uint32_t list = 0; list < lists.size(); list++) {
++      bool hazard = false;
++      for (auto data = lists[list].entry; data; data = data->next) {
++        hazard |= data->hazard;
++        if (data->type == EncoderType::Null && data->next)
++          continue;
++        recorded_.push_back({data, list, std::exchange(hazard, false)});
++      }
++    }
++
++    std::vector<WMT::Reference<WMT::Buffer>> visibility_buffers(lists.size());
++    uint32_t begun = 0; // lists
++    auto begin_lists = [&](uint32_t end) {
++      for (; begun < end; begun++) {
++        // the lists of one pass stay together
++        if (batch.list_count >= kCommandListsPerBatch) {
++          EncodePending(batch);
++          Flush(batch);
+         }
+-        if (data->cmd_prepass_tail->type != WMTComputeCommandNop) {
+-          auto encoder = cmdbuf.computeCommandEncoder(false);
+-          encoder.waitForFence(fence_);
+-          encoder.encodeCommands(&data->cmd_prepass_head);
+-          encoder.updateFence(fence_);
+-          encoder.endEncoding();
+-          if (batch.profile)
+-            profile::begin_pass(batch.profile, current);
++        Begin(batch);
++        if (auto count = lists[begun].visibility_result_count) {
++          WMTBufferInfo info;
++          info.length = count * sizeof(uint64_t);
++          info.memory.set(nullptr);
++          info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++          visibility_buffers[begun] = device_->GetMTLDevice().newBuffer(info);
++          batch.visibility_buffers.push_back(visibility_buffers[begun]);
+         }
+-        auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+-        encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+-        encoder.encodeCommands(&data->cmd_head);
+-        encoder.updateFence(fence_, WMTRenderStageFragment);
+-        encoder.endEncoding();
++        if (batch.profile)
++          profile::begin_list(batch.profile);
+         if (dumping)
+-          DumpRenderPass(batch, data, dump_index);
+-        break;
++          framedump::frame_log(
++              "LIST queue=" + std::to_string((uintptr_t)this) + " type=" + std::to_string(desc_.Type)
++          );
++        batch.list_count++;
+       }
+-      case EncoderType::Blit: {
+-        auto data = static_cast<BlitEncoderData *>(current);
+-        auto encoder = cmdbuf.blitCommandEncoder();
+-        encoder.waitForFence(fence_);
+-        encoder.encodeCommands(&data->cmd_head);
+-        encoder.updateFence(fence_);
+-        encoder.endEncoding();
+-        break;
++    };
++
++    for (size_t i = 0; i < recorded_.size();) {
++      auto &recorded = recorded_[i];
++      if (recorded.list >= begun) {
++        ResolvePendingTimestamps(batch);
++        begin_lists(recorded.list + 1);
+       }
+-      case EncoderType::AccelerationStructure: {
+-        auto data = static_cast<AccelerationStructureEncoderData *>(current);
+-        auto encoder = cmdbuf.accelerationStructureCommandEncoder();
+-        encoder.waitForFence(fence_);
+-        encoder.encodeCommands(&data->cmd_head);
+-        encoder.updateFence(fence_);
+-        encoder.endEncoding();
+-        break;
++      profile::Scope profile_scope(profile::Phase::Encode);
++      auto data = recorded.data;
++      uint32_t dump_index = dumping ? DumpDescribe(data) : 0;
++
++      if (data->type == EncoderType::Clear && (options & PassOptionClear)) {
++        auto clear = static_cast<ClearEncoderData *>(data);
++        pending_.push_back({clear, ClearPlanes(clear)});
++        i++;
++        continue;
+       }
+-      case EncoderType::Compute: {
+-        auto data = static_cast<ComputeEncoderData *>(current);
+-        auto encoder = cmdbuf.computeCommandEncoder(false);
+-        encoder.waitForFence(fence_);
+-        encoder.encodeCommands(&data->cmd_head);
+-        encoder.updateFence(fence_);
+-        encoder.endEncoding();
+-        break;
++      if (data->type == EncoderType::Null) {
++        i++;
++        continue;
++      }
++      if (data->type == EncoderType::Render) {
++        size_t end = i + 1;
++        if (options & PassOptionMerge)
++          while (end < recorded_.size() && recorded_[end].data->type == EncoderType::Render &&
++                 !recorded_[end].hazard &&
++                 CanMerge(static_cast<RenderEncoderData *>(data), static_cast<RenderEncoderData *>(recorded_[end].data)))
++            end++;
++        EncodeRenderPasses(batch, i, end, visibility_buffers[recorded.list]);
++        if (dumping)
++          DumpRenderPass(batch, static_cast<RenderEncoderData *>(data), dump_index);
++        i = end;
++        continue;
+       }
+-      case EncoderType::Resolve: {
+-        auto data = static_cast<ResolveEncoderData *>(current);
+-
+-        WMTRenderPassInfo info;
+-        WMT::InitializeRenderPassInfo(info);
+-        info.colors[0].texture = data->src.texture();
+-        info.colors[0].load_action = WMTLoadActionLoad;
+-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+-        info.colors[0].resolve_texture = data->dst.texture();
+-
+-        auto encoder = cmdbuf.renderCommandEncoder(info);
+-        encoder.waitForFence(fence_, WMTRenderStageFragment);
+-        encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
+-        encoder.updateFence(fence_, WMTRenderStageFragment);
+-        encoder.endEncoding();
++      EncodePending(batch);
++      if (data->type == EncoderType::Blit)
++        ResolvePendingTimestamps(batch);
++      if (batch.profile)
++        profile::begin_pass(batch.profile, data);
++      EncodePass(batch, data, visibility_buffers[recorded.list]);
++      i++;
++    }
++    begin_lists(lists.size());
++    EncodePending(batch);
++    ResolvePendingTimestamps(batch);
++  }
+ 
+-        break;
++  void
++  EncodeClear(SubmissionBatch &batch, const ClearEncoderData *data, uint32_t planes) {
++    if (batch.profile)
++      profile::begin_pass(batch.profile, data);
++    WMTRenderPassInfo info;
++    WMT::InitializeRenderPassInfo(info);
++    if (data->clear_dsv) {
++      if (data->clear_dsv & planes & 1) {
++        info.depth.clear_depth = data->depth_stencil.first;
++        info.depth.texture = data->attachment.texture();
++        info.depth.load_action = WMTLoadActionClear;
++        info.depth.store_action = WMTStoreActionStore;
++        info.depth.depth_plane = data->depth_plane;
+       }
+-      case EncoderType::OcclusionQueryResolve: {
+-        auto data = static_cast<OcclusionQueryResolveEncoderData *>(current);
+-        auto encoder = cmdbuf.computeCommandEncoder(false);
+-        encoder.waitForFence(fence_);
++      if (data->clear_dsv & planes & 2) {
++        info.stencil.clear_stencil = data->depth_stencil.second;
++        info.stencil.texture = data->attachment.texture();
++        info.stencil.load_action = WMTLoadActionClear;
++        info.stencil.store_action = WMTStoreActionStore;
++        info.stencil.depth_plane = data->depth_plane;
++      }
++      info.render_target_width = data->width;
++      info.render_target_height = data->height;
++    } else {
++      info.colors[0].clear_color = data->color;
++      info.colors[0].texture = data->attachment.texture();
++      info.colors[0].load_action = WMTLoadActionClear;
++      info.colors[0].store_action = WMTStoreActionStore;
++      info.colors[0].depth_plane = data->depth_plane;
++    }
++    info.render_target_array_length = data->array_length;
++    auto encoder = batch.cmdbuf.renderCommandEncoder(info);
++    encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
++    encoder.waitForFence(fence_, WMTRenderStageFragment);
++    encoder.updateFence(fence_, WMTRenderStageFragment);
++    encoder.endEncoding();
++  }
+ 
+-        {
+-          wmtcmd_compute_setbytes cmd_setbytes;
+-          cmd_setbytes.index = 0;
+-          cmd_setbytes.bytes.set(data->info.data());
+-          cmd_setbytes.length = data->info.size() * sizeof(OcclusionQueryResolveInfo);
+-          cmd_setbytes.type = WMTComputeCommandSetBytes;
+-
+-          wmtcmd_compute_setbuffer cmd_setbuffer;
+-          cmd_setbytes.next.set(&cmd_setbuffer);
+-          cmd_setbuffer.type = WMTComputeCommandSetBuffer;
+-          cmd_setbuffer.index = 1;
+-          cmd_setbuffer.buffer = visibility_buffer;
+-          cmd_setbuffer.offset = 0;
+-
+-          wmtcmd_compute_setpso cmd_setpso;
+-          cmd_setbuffer.next.set(&cmd_setpso);
+-          cmd_setpso.type = WMTComputeCommandSetPSO;
+-          cmd_setpso.threadgroup_size = {1, 1, 1};
+-          cmd_setpso.pso = pso_occlusion_query_resolve_;
+-
+-          wmtcmd_compute_dispatch cmd_dispatch;
+-          cmd_setpso.next.set(&cmd_dispatch);
+-          cmd_dispatch.type = WMTComputeCommandDispatch;
+-          cmd_dispatch.size = {data->info.size(), 1, 1};
+-
+-          cmd_dispatch.next.set(nullptr);
+-          encoder.encodeCommands((wmtcmd_compute_nop *)&cmd_setbytes);
+-        }
++  /* Encodes recorded_[begin, end), render passes on the same attachments, as
++     one */
++  void
++  EncodeRenderPasses(SubmissionBatch &batch, size_t begin, size_t end, WMT::Buffer visibility_buffer) {
++    auto data = static_cast<const RenderEncoderData *>(recorded_[begin].data);
++    WMTRenderPassInfo render_pass_info;
++    WMT::InitializeRenderPassInfo(render_pass_info);
++    {
++      for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
++        auto &color_data = data->colors[i];
++        if (!color_data.attachment)
++          continue;
++        auto &color_info = render_pass_info.colors[i];
++        color_info.texture = color_data.attachment.texture();
++        color_info.load_action = color_data.load_action;
++        color_info.store_action = color_data.store_action;
++        color_info.level = color_data.level;
++        color_info.slice = color_data.slice;
++        color_info.depth_plane = color_data.depth_plane;
++        color_info.clear_color = color_data.clear_color;
++        color_info.resolve_texture = color_data.resolve_attachment.texture();
++        color_info.resolve_level = color_data.resolve_level;
++        color_info.resolve_slice = color_data.resolve_slice;
++        color_info.resolve_depth_plane = color_data.resolve_depth_plane;
++      }
++      if (data->depth.attachment) {
++        auto &depth_info = render_pass_info.depth;
++        auto &depth_data = data->depth;
++        depth_info.texture = depth_data.attachment.texture();
++        depth_info.load_action = depth_data.load_action;
++        depth_info.store_action = depth_data.store_action;
++        depth_info.level = depth_data.level;
++        depth_info.slice = depth_data.slice;
++        depth_info.depth_plane = depth_data.depth_plane;
++        depth_info.clear_depth = depth_data.clear_depth;
++      }
++      if (data->stencil.attachment) {
++        auto &stencil_info = render_pass_info.stencil;
++        auto &stencil_data = data->stencil;
++        stencil_info.texture = stencil_data.attachment.texture();
++        stencil_info.load_action = stencil_data.load_action;
++        stencil_info.store_action = stencil_data.store_action;
++        stencil_info.level = stencil_data.level;
++        stencil_info.slice = stencil_data.slice;
++        stencil_info.depth_plane = stencil_data.depth_plane;
++        stencil_info.clear_stencil = stencil_data.clear_stencil;
++      }
++      render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
++      render_pass_info.render_target_array_length = data->render_target_array_length;
++      render_pass_info.render_target_width = data->render_target_width;
++      render_pass_info.render_target_height = data->render_target_height;
++      if (data->use_visibility_result)
++        render_pass_info.visibility_buffer = visibility_buffer;
++    }
+ 
+-        encoder.updateFence(fence_);
+-        encoder.endEncoding();
+-        break;
++    for (size_t i = 0; i < data->colors.size(); i++) {
++      auto &color = data->colors[i];
++      auto &info = render_pass_info.colors[i];
++      const ClearEncoderData *clear;
++      if (color.attachment && info.load_action == WMTLoadActionLoad) {
++        info.load_action = TakePending(data, color.attachment, color.depth_plane, true, 1, clear);
++        if (clear)
++          info.clear_color = clear->color;
+       }
+-      case EncoderType::TimestampQuery: {
+-        EncodeTimestampQuery(batch, static_cast<TimestampQueryEncoderData *>(current));
+-        break;
++      if (color.attachment && info.store_action == WMTStoreActionStore &&
++          IsOverwritten(end, color.attachment, color.depth_plane, true, 1))
++        info.store_action = WMTStoreActionDontCare;
++    }
++    if (data->depth.attachment) {
++      auto &info = render_pass_info.depth;
++      const ClearEncoderData *clear;
++      if (info.load_action == WMTLoadActionLoad) {
++        info.load_action = TakePending(data, data->depth.attachment, data->depth.depth_plane, false, 1, clear);
++        if (clear)
++          info.clear_depth = clear->depth_stencil.first;
+       }
++      if (info.store_action == WMTStoreActionStore &&
++          IsOverwritten(end, data->depth.attachment, data->depth.depth_plane, false, 1))
++        info.store_action = WMTStoreActionDontCare;
++    }
++    if (data->stencil.attachment) {
++      auto &info = render_pass_info.stencil;
++      const ClearEncoderData *clear;
++      if (info.load_action == WMTLoadActionLoad) {
++        info.load_action = TakePending(data, data->stencil.attachment, data->stencil.depth_plane, false, 2, clear);
++        if (clear)
++          info.clear_stencil = clear->depth_stencil.second;
+       }
+-      current = current->next;
++      if (info.store_action == WMTStoreActionStore &&
++          IsOverwritten(end, data->stencil.attachment, data->stencil.depth_plane, false, 2))
++        info.store_action = WMTStoreActionDontCare;
++    }
++    EncodePending(batch);
++
++    /* What prepares the draws of the later passes goes before the first too:
++       without a hazard between them, none of it depends on the passes before */
++    WMT::ComputeCommandEncoder prepass{};
++    for (size_t i = begin; i < end; i++) {
++      auto pass = static_cast<const RenderEncoderData *>(recorded_[i].data);
++      if (pass->cmd_prepass_tail->type == WMTComputeCommandNop)
++        continue;
++      auto commands = (const wmtcmd_base *)&pass->cmd_prepass_head;
++      if (!prepass) {
++        if (batch.profile)
++          profile::begin_prepass(batch.profile, commands);
++        prepass = batch.cmdbuf.computeCommandEncoder(false);
++        prepass.waitForFence(fence_);
++      } else if (batch.profile) {
++        profile::continue_prepass(batch.profile, commands);
++      }
++      prepass.encodeCommands(&pass->cmd_prepass_head);
++    }
++    if (prepass) {
++      prepass.updateFence(fence_);
++      prepass.endEncoding();
++    }
++
++    if (batch.profile)
++      profile::begin_pass(batch.profile, data, &render_pass_info);
++    auto encoder = batch.cmdbuf.renderCommandEncoder(render_pass_info);
++    encoder.waitForFence(fence_, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
++    encoder.encodeCommands(&data->cmd_head);
++    for (size_t i = begin + 1; i < end; i++) {
++      auto pass = static_cast<const RenderEncoderData *>(recorded_[i].data);
++      if (batch.profile)
++        profile::continue_pass(batch.profile, pass);
++      encoder.encodeCommands(&pass->cmd_head);
++    }
++    encoder.updateFence(fence_, WMTRenderStageFragment);
++    encoder.endEncoding();
++  }
++
++  void
++  EncodePass(SubmissionBatch &batch, EncoderData *current, WMT::Buffer visibility_buffer) {
++    auto &cmdbuf = batch.cmdbuf;
++    switch (current->type) {
++    case EncoderType::Null:
++    case EncoderType::Render:
++      break;
++    case EncoderType::Clear:
++      EncodeClear(batch, static_cast<ClearEncoderData *>(current), ~0u);
++      break;
++    case EncoderType::Blit: {
++      auto data = static_cast<BlitEncoderData *>(current);
++      auto encoder = cmdbuf.blitCommandEncoder();
++      encoder.waitForFence(fence_);
++      encoder.encodeCommands(&data->cmd_head);
++      encoder.updateFence(fence_);
++      encoder.endEncoding();
++      break;
++    }
++    case EncoderType::AccelerationStructure: {
++      auto data = static_cast<AccelerationStructureEncoderData *>(current);
++      auto encoder = cmdbuf.accelerationStructureCommandEncoder();
++      encoder.waitForFence(fence_);
++      encoder.encodeCommands(&data->cmd_head);
++      encoder.updateFence(fence_);
++      encoder.endEncoding();
++      break;
++    }
++    case EncoderType::Compute: {
++      auto data = static_cast<ComputeEncoderData *>(current);
++      auto encoder = cmdbuf.computeCommandEncoder(false);
++      encoder.waitForFence(fence_);
++      encoder.encodeCommands(&data->cmd_head);
++      encoder.updateFence(fence_);
++      encoder.endEncoding();
++      break;
++    }
++    case EncoderType::Resolve: {
++      auto data = static_cast<ResolveEncoderData *>(current);
++
++      WMTRenderPassInfo info;
++      WMT::InitializeRenderPassInfo(info);
++      info.colors[0].texture = data->src.texture();
++      info.colors[0].load_action = WMTLoadActionLoad;
++      info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
++      info.colors[0].resolve_texture = data->dst.texture();
++
++      auto encoder = cmdbuf.renderCommandEncoder(info);
++      encoder.waitForFence(fence_, WMTRenderStageFragment);
++      encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
++      encoder.updateFence(fence_, WMTRenderStageFragment);
++      encoder.endEncoding();
++
++      break;
++    }
++    case EncoderType::OcclusionQueryResolve: {
++      auto data = static_cast<OcclusionQueryResolveEncoderData *>(current);
++      auto encoder = cmdbuf.computeCommandEncoder(false);
++      encoder.waitForFence(fence_);
++
++      {
++        wmtcmd_compute_setbytes cmd_setbytes;
++        cmd_setbytes.index = 0;
++        cmd_setbytes.bytes.set(data->info.data());
++        cmd_setbytes.length = data->info.size() * sizeof(OcclusionQueryResolveInfo);
++        cmd_setbytes.type = WMTComputeCommandSetBytes;
++
++        wmtcmd_compute_setbuffer cmd_setbuffer;
++        cmd_setbytes.next.set(&cmd_setbuffer);
++        cmd_setbuffer.type = WMTComputeCommandSetBuffer;
++        cmd_setbuffer.index = 1;
++        cmd_setbuffer.buffer = visibility_buffer;
++        cmd_setbuffer.offset = 0;
++
++        wmtcmd_compute_setpso cmd_setpso;
++        cmd_setbuffer.next.set(&cmd_setpso);
++        cmd_setpso.type = WMTComputeCommandSetPSO;
++        cmd_setpso.threadgroup_size = {1, 1, 1};
++        cmd_setpso.pso = pso_occlusion_query_resolve_;
++
++        wmtcmd_compute_dispatch cmd_dispatch;
++        cmd_setpso.next.set(&cmd_dispatch);
++        cmd_dispatch.type = WMTComputeCommandDispatch;
++        cmd_dispatch.size = {data->info.size(), 1, 1};
++
++        cmd_dispatch.next.set(nullptr);
++        encoder.encodeCommands((wmtcmd_compute_nop *)&cmd_setbytes);
++      }
++
++      encoder.updateFence(fence_);
++      encoder.endEncoding();
++      break;
++    }
++    case EncoderType::TimestampQuery: {
++      EncodeTimestampQuery(batch, static_cast<TimestampQueryEncoderData *>(current));
++      break;
++    }
+     }
+-    if (visibility_buffer)
+-      batch.visibility_buffers.push_back(std::move(visibility_buffer));
+-    ResolvePendingTimestamps(batch);
+   }
+ };
+ 
+diff --git a/src/d3d12/d3d12_profile.cpp b/src/d3d12/d3d12_profile.cpp
+index adb2f6e..b807d70 100644
+--- a/src/d3d12/d3d12_profile.cpp
++++ b/src/d3d12/d3d12_profile.cpp
+@@ -1004,31 +1004,31 @@ describe_clear(Batch &batch, Pass &pass, const ClearEncoderData &data) {
+ }
+ 
+ static void
+-describe_render(Batch &batch, Pass &pass, const RenderEncoderData &data) {
++describe_render(Batch &batch, Pass &pass, const RenderEncoderData &data, const WMTRenderPassInfo &info) {
+   pass.width = data.render_target_width;
+   pass.height = data.render_target_height;
+   pass.layers = std::max(1u, (unsigned)data.render_target_array_length);
+   pass.samples = data.default_raster_sample_count;
+   TargetSet targets;
+   bool loads_cleared = false;
+-  auto attachment = [&](const char *name, auto &a, WMTPixelFormat format, unsigned planes) {
++  auto attachment = [&](const char *name, auto &a, auto &action, WMTPixelFormat format, unsigned planes) {
+     if (!a.attachment)
+       return;
+-    add_target(pass, name, a.attachment, format, planes, a.load_action, a.store_action);
++    add_target(pass, name, a.attachment, format, planes, action.load_action, action.store_action);
+     if (a.load_action == WMTLoadActionDontCare && a.store_action == WMTStoreActionDontCare)
+       return; // a placeholder
+     std::pair<obj_handle_t, uint64_t> target = {
+         a.attachment.texture().handle, place(a.level, a.slice, a.depth_plane)
+     };
+-    if (a.load_action == WMTLoadActionLoad && contains(batch.cleared, target))
++    if (action.load_action == WMTLoadActionLoad && contains(batch.cleared, target))
+       loads_cleared = true;
+     targets.push_back(target);
+   };
+   static const char *const names[] = {"c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"};
+   for (unsigned i = 0; i < data.colors.size(); i++)
+-    attachment(names[i], data.colors[i], data.color_formats[i], 3);
+-  attachment("d", data.depth, WMTPixelFormatInvalid, 1);
+-  attachment("s", data.stencil, WMTPixelFormatInvalid, 2);
++    attachment(names[i], data.colors[i], info.colors[i], data.color_formats[i], 3);
++  attachment("d", data.depth, info.depth, WMTPixelFormatInvalid, 1);
++  attachment("s", data.stencil, info.stencil, WMTPixelFormatInvalid, 2);
+   pass.merge_clear = loads_cleared;
+   if (!targets.empty() && targets == batch.last_render) {
+     pass.merge_render = !batch.others && batch.cleared.empty();
+@@ -1040,7 +1040,7 @@ describe_render(Batch &batch, Pass &pass, const RenderEncoderData &data) {
+ }
+ 
+ void
+-begin_pass(Batch *batch, const EncoderData *encoder) {
++begin_pass(Batch *batch, const EncoderData *encoder, const WMTRenderPassInfo *info) {
+   const char *kind;
+   bool render = false;
+   switch (encoder->type) {
+@@ -1087,7 +1087,7 @@ begin_pass(Batch *batch, const EncoderData *encoder) {
+     break;
+   case EncoderType::Render: {
+     auto &data = *static_cast<const RenderEncoderData *>(encoder);
+-    describe_render(*batch, pass, data);
++    describe_render(*batch, pass, data, *info);
+     count_render(pass, (const wmtcmd_base *)&data.cmd_head);
+     break;
+   }
+@@ -1129,6 +1129,18 @@ begin_prepass(Batch *batch, const wmtcmd_base *commands) {
+   arm_samples(*batch, pass);
+ }
+ 
++void
++continue_pass(Batch *batch, const EncoderData *encoder) {
++  auto &pass = batch->passes.back();
++  pass.split = Split(encoder->split);
++  count_render(pass, (const wmtcmd_base *)&static_cast<const RenderEncoderData *>(encoder)->cmd_head);
++}
++
++void
++continue_prepass(Batch *batch, const wmtcmd_base *commands) {
++  count_compute(batch->passes.back(), commands);
++}
++
+ void
+ begin_other_pass(Batch *batch, const char *kind, bool sampled) {
+   bool render = !strcmp(kind, "present");
+diff --git a/src/d3d12/d3d12_profile.hpp b/src/d3d12/d3d12_profile.hpp
+index 120bb97..fa5c815 100644
+--- a/src/d3d12/d3d12_profile.hpp
++++ b/src/d3d12/d3d12_profile.hpp
+@@ -163,8 +163,12 @@ Batch *begin_batch(uint64_t queue, unsigned type, WMT::Device device);
+ void begin_list(Batch *batch);
+ /* Before a pass's Metal encoder is made on this thread, which then takes the
+    samples. Draws, dispatches, attachments and the like come from `encoder`. */
+-void begin_pass(Batch *batch, const EncoderData *encoder);
++/* `info`: of a render pass, how it is really loaded and stored */
++void begin_pass(Batch *batch, const EncoderData *encoder, const WMTRenderPassInfo *info = nullptr);
+ void begin_prepass(Batch *batch, const wmtcmd_base *commands);
++/* The commands of another recorded pass follow in the same encoder */
++void continue_pass(Batch *batch, const EncoderData *encoder);
++void continue_prepass(Batch *batch, const wmtcmd_base *commands);
+ /* sampled: its encoder is the next one this thread makes. "present" is a
+    render pass, any other kind is not. */
+ void begin_other_pass(Batch *batch, const char *kind, bool sampled);

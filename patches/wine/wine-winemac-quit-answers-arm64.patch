@@ -1,0 +1,297 @@
+
+winemac: End a program that agreed to quit, whatever its windows do.
+
+"Quit" in the Dock asked every window from the thread that got the request and
+waited without limit. A window whose thread does not respond, or a program that
+does not come back from WM_ENDSESSION, kept the program running and its windows
+frozen. Ask from a thread of its own, one window after the other, stop at the
+first refusal, and give the program the time Windows gives it to end.
+
+AppKit waits for the answer only when the Mac logs out, restarts or shuts down.
+
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -361,6 +361,10 @@
+     static void PerformRequest(void *info);
+ 
+ @end
++
++
++/* AppKit waits for macdrv_quit_reply(); main thread only */
++static BOOL quitReplyPending;
+ 
+ 
+ @implementation WineApplicationController
+@@ -3850,7 +3854,15 @@
+         {
+             for (queue in eventQueues)
+                 [queue postEvent:event];
+-            ret = NSTerminateLater;
++
++            /* A program that agrees ends itself. Only the end of the session has to
++               wait for it: windows stay as they are while AppKit waits. */
++            if (event->app_quit_requested.reason == QUIT_REASON_NONE) ret = NSTerminateCancel;
++            else
++            {
++                ret = NSTerminateLater;
++                quitReplyPending = TRUE;
++            }
+         }
+ 
+         [eventQueuesLock unlock];
+@@ -4394,6 +4406,8 @@
+ void macdrv_quit_reply(int reply)
+ {
+     OnMainThread(^{
++        if (!quitReplyPending) return;
++        quitReplyPending = FALSE;
+         [NSApp replyToApplicationShouldTerminate:reply];
+     });
+ }
+--- a/dlls/winemac.drv/dllmain.c
++++ b/dlls/winemac.drv/dllmain.c
+@@ -32,18 +32,23 @@
+ 
+ 
+ static HMODULE macdrv_module = 0;
++static LONG quit_started;  /* when the windows were asked last, 0 if they all answered */
+ 
+ struct quit_info {
+     HWND               *wins;
+     UINT                capacity;
+     UINT                count;
+-    UINT                done;
+     DWORD               flags;
+-    BOOL                result;
+-    BOOL                replied;
+ };
+ 
++/* one question to one window; freed by whoever is last */
++struct quit_question {
++    BOOL                done;
++    BOOL                abandoned;
++    LRESULT             result;
++};
+ 
++
+ static BOOL CALLBACK get_process_windows(HWND hwnd, LPARAM lp)
+ {
+     struct quit_info *qi = (struct quit_info*)lp;
+@@ -100,80 +105,90 @@
+ 
+ static void CALLBACK quit_callback(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT result)
+ {
+-    struct quit_info *qi = (struct quit_info*)data;
++    struct quit_question *question = (struct quit_question *)data;
+ 
+-    qi->done++;
++    TRACE("msg %04x result %Id from win %p\n", msg, result, hwnd);
++    question->result = result;
++    question->done = TRUE;
++    if (question->abandoned) HeapFree(GetProcessHeap(), 0, question);
++}
+ 
+-    if (msg == WM_QUERYENDSESSION)
+-    {
+-        TRACE("got WM_QUERYENDSESSION result %Id from win %p (%u of %u done)\n", result,
+-              hwnd, qi->done, qi->count);
+ 
+-        if (!result && !IsWindow(hwnd))
+-        {
+-            TRACE("win %p no longer exists; ignoring apparent refusal\n", hwnd);
+-            result = TRUE;
+-        }
++/***********************************************************************
++ *              ask_window
++ *
++ * Send a window one of the session messages. Like Windows, wait for as long as
++ * its thread looks at its messages, which it does while it asks the user
++ * something. A window that is gone or whose thread does not respond agrees.
++ */
++static BOOL ask_window(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, ULONGLONG deadline)
++{
++    struct quit_question *question;
++    BOOL ret = TRUE;
++    MSG m;
+ 
+-        if (!result && qi->result)
+-        {
+-            qi->result = FALSE;
++    if (!IsWindow(hwnd)) return TRUE;
++    if (!(question = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*question)))) return TRUE;
+ 
+-            /* On the first FALSE from WM_QUERYENDSESSION, we already know the
+-               ultimate reply.  Might as well tell Cocoa now. */
+-            if (!qi->replied)
+-            {
+-                qi->replied = TRUE;
+-                TRACE("giving quit reply %d\n", qi->result);
+-                quit_reply(qi->result);
+-            }
+-        }
++    if (!SendMessageCallbackW(hwnd, msg, wparam, lparam, quit_callback, (ULONG_PTR)question))
++    {
++        HeapFree(GetProcessHeap(), 0, question);
++        return TRUE;
++    }
+ 
+-        if (qi->done >= qi->count)
++    for (;;)
++    {
++        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
++        if (question->done)
+         {
+-            UINT i;
+-
+-            qi->done = 0;
+-            for (i = 0; i < qi->count; i++)
+-            {
+-                TRACE("sending WM_ENDSESSION to win %p result %d flags 0x%08lx\n", qi->wins[i],
+-                      qi->result, qi->flags);
+-                if (!SendMessageCallbackW(qi->wins[i], WM_ENDSESSION, qi->result, qi->flags,
+-                                          quit_callback, (ULONG_PTR)qi))
+-                {
+-                    DWORD error = RtlGetLastWin32Error();
+-                    BOOL invalid = (error == ERROR_INVALID_WINDOW_HANDLE);
+-                    if (invalid)
+-                        TRACE("failed to send WM_ENDSESSION to win %p because it's invalid; assuming success\n",
+-                            qi->wins[i]);
+-                    else
+-                        WARN("failed to send WM_ENDSESSION to win %p; error 0x%08lx; assuming refusal\n",
+-                            qi->wins[i], error);
+-                    quit_callback(qi->wins[i], WM_ENDSESSION, (ULONG_PTR)qi, invalid);
+-                }
+-            }
++            ret = question->result || !IsWindow(hwnd);
++            HeapFree(GetProcessHeap(), 0, question);
++            return ret;
+         }
++        if (!IsWindow(hwnd) || IsHungAppWindow(hwnd) || (deadline && GetTickCount64() > deadline)) break;
++        MsgWaitForMultipleObjects(0, NULL, FALSE, 100, QS_ALLINPUT);
+     }
+-    else /* WM_ENDSESSION */
+-    {
+-        TRACE("finished WM_ENDSESSION for win %p (%u of %u done)\n", hwnd, qi->done, qi->count);
+ 
+-        if (qi->done >= qi->count)
+-        {
+-            if (!qi->replied)
+-            {
+-                TRACE("giving quit reply %d\n", qi->result);
+-                quit_reply(qi->result);
+-            }
++    WARN("no answer to %04x from win %p\n", msg, hwnd);
++    question->abandoned = TRUE;
++    return TRUE;
++}
+ 
+-            TRACE("%sterminating process\n", qi->result ? "" : "not ");
+-            if (qi->result)
+-                TerminateProcess(GetCurrentProcess(), 0);
+ 
+-            HeapFree(GetProcessHeap(), 0, qi->wins);
+-            HeapFree(GetProcessHeap(), 0, qi);
+-        }
++/***********************************************************************
++ *              quit_thread
++ *
++ * The questions come from a thread of their own, so that it does not matter
++ * which threads of the program have windows, and which of them respond.
++ */
++static DWORD WINAPI quit_thread(void *arg)
++{
++    struct quit_info *qi = arg;
++    ULONGLONG deadline;
++    BOOL result = TRUE;
++    UINT i, asked;
++
++    for (asked = 0; asked < qi->count && result; asked++)
++        result = ask_window(qi->wins[asked], WM_QUERYENDSESSION, 0, qi->flags, 0);
++
++    TRACE("giving quit reply %d\n", result);
++    if (!result) quit_reply(FALSE);
++
++    /* the time Windows gives a program, WaitToKillAppTimeout */
++    deadline = GetTickCount64() + 20000;
++    for (i = 0; i < asked; i++)
++        ask_window(qi->wins[i], WM_ENDSESSION, result, qi->flags, deadline);
++
++    if (result)
++    {
++        quit_reply(TRUE);
++        TerminateProcess(GetCurrentProcess(), 0);
+     }
++
++    HeapFree(GetProcessHeap(), 0, qi->wins);
++    HeapFree(GetProcessHeap(), 0, qi);
++    InterlockedExchange(&quit_started, 0);
++    return 0;
+ }
+ 
+ 
+@@ -184,51 +199,38 @@
+ {
+     struct app_quit_request_params *params = arg;
+     struct quit_info *qi;
+-    UINT i;
++    HANDLE thread;
++    LONG now = GetTickCount() | 1, last = quit_started;
+ 
+-    qi = HeapAlloc(GetProcessHeap(), 0, sizeof(*qi));
++    /* Every thread gets the request; one of them asks. A later request asks again,
++       also when the program never answered the one before. */
++    if (last && (ULONG)(now - last) < 20000) return STATUS_SUCCESS;
++    if (InterlockedCompareExchange(&quit_started, now, last) != last) return STATUS_SUCCESS;
++
++    qi = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*qi));
+     if (!qi)
+         goto fail;
+ 
+     qi->capacity = 32;
+     qi->wins = HeapAlloc(GetProcessHeap(), 0, qi->capacity * sizeof(*qi->wins));
+-    qi->count = qi->done = 0;
++    qi->flags = params->flags;
+ 
+     if (!qi->wins || !EnumWindows(get_process_windows, (LPARAM)qi))
+         goto fail;
+ 
+-    qi->flags = params->flags;
+-    qi->result = TRUE;
+-    qi->replied = FALSE;
+-
+-    for (i = 0; i < qi->count; i++)
+-    {
+-        TRACE("sending WM_QUERYENDSESSION to win %p\n", qi->wins[i]);
+-        if (!SendMessageCallbackW(qi->wins[i], WM_QUERYENDSESSION, 0, qi->flags,
+-                                  quit_callback, (ULONG_PTR)qi))
+-        {
+-            DWORD error = RtlGetLastWin32Error();
+-            BOOL invalid = (error == ERROR_INVALID_WINDOW_HANDLE);
+-            if (invalid)
+-                TRACE("failed to send WM_QUERYENDSESSION to win %p because it's invalid; assuming success\n",
+-                     qi->wins[i]);
+-            else
+-                WARN("failed to send WM_QUERYENDSESSION to win %p; error 0x%08lx; assuming refusal\n",
+-                     qi->wins[i], error);
+-            quit_callback(qi->wins[i], WM_QUERYENDSESSION, (ULONG_PTR)qi, invalid);
+-        }
+-    }
+-
+-    /* quit_callback() will clean up qi */
++    if (!(thread = CreateThread(NULL, 0, quit_thread, qi, 0, NULL)))
++        goto fail;
++    CloseHandle(thread);
+     return STATUS_SUCCESS;
+ 
+ fail:
+-    WARN("failed to allocate window list\n");
++    WARN("failed to ask the windows\n");
+     if (qi)
+     {
+         HeapFree(GetProcessHeap(), 0, qi->wins);
+         HeapFree(GetProcessHeap(), 0, qi);
+     }
++    InterlockedExchange(&quit_started, 0);
+     quit_reply(FALSE);
+     return STATUS_SUCCESS;
+ }

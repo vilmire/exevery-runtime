@@ -1,0 +1,245 @@
+Let Direct3D 11 command lists keep the memory of their commands.
+
+A recycled command list gave its 2 MB blocks back to malloc, which maps and
+unmaps blocks of about 512 KB and more each time, and every mapping stops the
+other threads of the process. The blocks are 256 KB now, which come from the
+heap, and a recycled list keeps up to eight of them for its next recording (two
+in 32-bit processes).
+
+All idle lists together keep at most 128 MB (16 MB). What was not used for two
+seconds is given back at the next commit or when a list is recycled.
+
+diff --git a/src/d3d11/d3d11_context.hpp b/src/d3d11/d3d11_context.hpp
+index 52b10d30..4946ec9e 100644
+--- a/src/d3d11/d3d11_context.hpp
++++ b/src/d3d11/d3d11_context.hpp
+@@ -22,6 +22,8 @@ public:
+   virtual ~MTLD3D11CommandListPoolBase() {}
+   virtual void RecycleCommandList(ID3D11CommandList *cmdlist) = 0;
+   virtual void CreateCommandList(ID3D11CommandList **ppCommandList) = 0;
++  /** Gives memory of lists that have been idle for a while back to the system */
++  virtual void TrimIdle() = 0;
+ };
+ 
+ std::unique_ptr<MTLD3D11CommandListPoolBase> InitializeCommandListPool(MTLD3D11Device *device);
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index 800f1929..f997450b 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -590,15 +590,27 @@ public:
+   void
+   RecycleCommandList(ID3D11CommandList *cmdlist) override {
+     std::unique_lock<dxmt::mutex> lock(mutex);
+-    free_commandlist.push_back((MTLD3D11CommandList *)cmdlist);
++    auto list = (MTLD3D11CommandList *)cmdlist;
++    free_commandlist.push_back({list, clock::now()});
++    kept_memory += list->KeptMemory();
++    Trim();
++  };
++
++  void
++  TrimIdle() override {
++    std::unique_lock<dxmt::mutex> lock(mutex);
++    Trim();
+   };
+ 
+   void
+   CreateCommandList(ID3D11CommandList **ppCommandList) override {
+     std::unique_lock<dxmt::mutex> lock(mutex);
+     if (!free_commandlist.empty()) {
+-      free_commandlist.back()->QueryInterface(IID_PPV_ARGS(ppCommandList));
++      auto list = free_commandlist.back().list;
++      kept_memory -= list->KeptMemory();
++      list->QueryInterface(IID_PPV_ARGS(ppCommandList));
+       free_commandlist.pop_back();
++      trimmed = std::min(trimmed, free_commandlist.size());
+       return;
+     }
+     auto instance = std::make_unique<MTLD3D11CommandList>(device, this, 0);
+@@ -608,7 +620,34 @@ public:
+   };
+ 
+ private:
+-  std::vector<MTLD3D11CommandList *> free_commandlist;
++  void
++  Trim() {
++    if (trimmed == free_commandlist.size())
++      return;
++    auto now = clock::now();
++    // The list recycled last is used first, so the ones in front have been idle the longest
++    while (trimmed < free_commandlist.size()) {
++      auto &oldest = free_commandlist[trimmed];
++      if (kept_memory <= kMaxKeptMemory && now - oldest.since < kMaxIdleTime)
++        break;
++      kept_memory -= oldest.list->KeptMemory();
++      oldest.list->TrimMemory();
++      trimmed++;
++    }
++  }
++
++  /** Limits for the memory that lists waiting for their next recording keep */
++  static constexpr size_t kMaxKeptMemory = sizeof(void *) == 4 ? 0x1000000 : 0x8000000; // 16 MB, 128 MB
++  static constexpr auto kMaxIdleTime = std::chrono::seconds(2);
++
++  struct FreeCommandList {
++    MTLD3D11CommandList *list;
++    clock::time_point since;
++  };
++
++  std::vector<FreeCommandList> free_commandlist;
++  size_t kept_memory = 0;
++  size_t trimmed = 0; // so many lists at the front keep nothing
+   std::vector<std::unique_ptr<MTLD3D11CommandList>> instances;
+   MTLD3D11Device *device;
+   dxmt::mutex mutex;
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 4df8f7e4..dd1f892e 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -639,6 +639,7 @@ public:
+     promote_flush = false;
+     D3D11_ASSERT(cmdbuf_state == CommandBufferState::Idle);
+     ctx_state.cmd_queue.CommitCurrentChunk();
++    device->TrimCommandLists();
+     ctx_state.has_dirty_op_since_last_event = false;
+   };
+ 
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 46ee517e..99681c18 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -6540,6 +6540,14 @@ struct used_dynamic_lineartexture {
+   bool borrowed = false;
+ };
+ 
++/**
++Command memory of a list comes in blocks of this size: most lists are short, and malloc maps and unmaps blocks of
++about 512 kB and more each time, which stalls every thread of the process.
++*/
++constexpr size_t kCommandListBlockSize = 0x40000; // 256 kB
++/** Blocks a recycled command list keeps for its next recording */
++constexpr size_t kCommandListKeptBlocks = sizeof(void *) == 4 ? 2 : 8;
++
+ class MTLD3D11CommandList : public ManagedDeviceChild<ID3D11CommandList> {
+ public:
+   MTLD3D11CommandList(MTLD3D11Device *pDevice, MTLD3D11CommandListPoolBase *pPool, UINT context_flag) :
+@@ -6560,6 +6568,15 @@ public:
+     cmdlist_pool->RecycleCommandList(this);
+   }
+ 
++  /** Size of the command memory kept for the next recording */
++  size_t KeptMemory() const { return kept_memory_; }
++
++  /** Gives that memory back to the system */
++  void TrimMemory() {
++    cpu_command_allocator.free_blocks(~0uLL);
++    kept_memory_ = 0;
++  }
++
+   void
+   Reset() {
+     auto current_seq_id = m_parent->GetDXMTDevice().queue().CurrentSeqId();
+@@ -6585,7 +6602,8 @@ public:
+     issued_stream_output_query.clear();
+     list.reset();
+     staging_allocator.free_blocks(~0uLL);
+-    cpu_command_allocator.free_blocks(~0uLL);
++    // The commands are destroyed, so nothing reads this memory any more: keep it for the next recording
++    kept_memory_ = cpu_command_allocator.rewind(kCommandListKeptBlocks);
+ 
+     promote_flush = false;
+   };
+@@ -6631,7 +6649,7 @@ public:
+ 
+   void *
+   allocate_cpu_heap(size_t size, size_t alignment) {
+-    auto [block, offset] = cpu_command_allocator.allocate(1, 0, size, alignment);
++    auto [block, offset] = cpu_command_allocator.allocate(2, 1, size, alignment);
+     return ptr_add(block.ptr, offset);
+   }
+ 
+@@ -6673,11 +6691,12 @@ public:
+ private:
+   UINT context_flag;
+   MTLD3D11CommandListPoolBase *cmdlist_pool;
++  size_t kept_memory_ = 0;
+ 
+   CommandList<ArgumentEncodingContext> list;
+ 
+   RingBumpState<StagingBufferBlockAllocator, kStagingBlockSizeForDeferredContext> staging_allocator;
+-  RingBumpState<HostBufferBlockAllocator, kStagingBlockSizeForDeferredContext, dxmt::null_mutex> cpu_command_allocator; 
++  RingBumpState<HostBufferBlockAllocator, kCommandListBlockSize, dxmt::null_mutex> cpu_command_allocator; 
+ 
+ };
+ 
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 3ae6f363..bca4d0f1 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1403,6 +1403,10 @@ public:
+ 
+   Device &GetDXMTDevice() override { return device_; };
+ 
++  void TrimCommandLists() final {
++    commandlist_pool_->TrimIdle();
++  }
++
+   void CreateCommandList(ID3D11CommandList** pCommandList) final {
+     commandlist_pool_->CreateCommandList(pCommandList);
+   };
+diff --git a/src/d3d11/d3d11_device.hpp b/src/d3d11/d3d11_device.hpp
+index 13fc2cca..a2dcbf31 100644
+--- a/src/d3d11/d3d11_device.hpp
++++ b/src/d3d11/d3d11_device.hpp
+@@ -64,6 +64,7 @@ public:
+   virtual Device& GetDXMTDevice() = 0;
+ 
+   virtual void CreateCommandList(ID3D11CommandList** pCommandList) = 0;
++  virtual void TrimCommandLists() = 0;
+ 
+   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+ 
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 5c92d92f..90b8bdc9 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -26,6 +26,13 @@ public:
+ 
+   void free_blocks(uint64_t coherent_id);
+ 
++  /**
++  Makes up to `max_blocks` of the blocks used since the last call available again, gives the others back to the system
++  and returns the size kept. Only for memory nobody reads any more. Allocate with a `coherent_id` of at least 1 and a
++  larger `seq_id`: a block kept here is marked with 0.
++  */
++  size_t rewind(size_t max_blocks);
++
+ private:
+   struct Allocation {
+     size_t allocated_size;
+@@ -205,6 +212,25 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
+   }
+ };
+ 
++template <typename Allocator, size_t BlockSize, class mutex>
++size_t
++RingBumpState<Allocator, BlockSize, mutex>::rewind(size_t max_blocks) {
++  std::lock_guard<mutex> lock(mutex_);
++  size_t kept = 0;
++  for (size_t n = fifo.size(); n; n--) {
++    auto &front = fifo.front();
++    if (kept < max_blocks && front.total_size == BlockSize && front.last_used_seq_id) {
++      front.allocated_size = 0;
++      front.last_used_seq_id = 0;
++      front.inc_time_to_live = 0;
++      fifo.push(std::move(front));
++      kept++;
++    }
++    fifo.pop();
++  }
++  return kept * BlockSize;
++};
++
+ template <typename Allocator, size_t BlockSize, class mutex>
+ RingBumpState<Allocator, BlockSize, mutex>::Allocation &
+ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(

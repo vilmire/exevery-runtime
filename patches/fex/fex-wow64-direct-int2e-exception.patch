@@ -1,0 +1,100 @@
+Dispatch WoW64 guest service interrupts through Wine.
+
+The two emulator bridges are called with return addresses on the stack, while a
+direct x86 service interrupt has a different calling convention. The same WoW64
+dispatcher now validates and runs the service and preserves its return status.
+The guest stack stays in place, and execution resumes after the full
+instruction.
+
+An unrecognised transition keeps the guest exception, instead of retrying the
+same instruction or dispatching an aliased service number.
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -118,6 +118,9 @@
+ }
+ 
+ struct FrontendThreadData {
++  // NtRaiseException builds a dispatch frame on the saved entry stack. Keep
++  // its input record off that stack, where the new frame can overwrite it.
++  EXCEPTION_RECORD SyscallException {};
+   bool InLockedRWXRead {};
+   // Set while the thread processes the cross-process work, see ProcessCrossProcessWork
+   bool InCrossProcessWork {};
+@@ -771,14 +774,47 @@
+   WowSyscallHandler() = default;
+ 
+   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
+-    const uint64_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
+-    uint64_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
+-    uint64_t ReturnRAX = 0;
+-
+     // Native code may change FPCR before the thread enters the JIT again, see RestoreGuestFPCR.
+     Context::SaveGuestFPCR(Frame->Thread, Context::ReadFPCR());
+
+-    if (Frame->State.rip == (uint64_t)BridgeInstrs::UnixCall) {
++    const auto Rip = Frame->State.rip;
++    const bool UnixCall = Rip == reinterpret_cast<uint64_t>(BridgeInstrs::UnixCall);
++    const bool Direct = !UnixCall && Rip != reinterpret_cast<uint64_t>(BridgeInstrs::Syscall);
++    uint32_t Length = 0;
++    if (Direct) {
++      // Direct x86 NT calls have no bridge return address. Only accept
++      // the service interrupt and Wine's NT and window service selectors.
++      // Never let an invalid high bit alias an entry in a lower table.
++      uint8_t Instruction[16] {};
++      FEX::Windows::ReadGuestInstruction(ThreadCreationMutex, Rip, Instruction);
++      const auto* Op = FEX::Windows::SkipPrefixes<uint32_t>(Instruction);
++      if (Op && Op - Instruction <= 13 && Op[0] == 0xcd && Op[1] == 0x2e && Frame->State.gregs[FEXCore::X86State::REG_RAX] < 0x2000) {
++        Length = static_cast<uint32_t>(Op - Instruction) + 2;
++      }
++    }
++    if (Direct && !Length) {
++      // An unrecognized transition still raises a guest fault.
++      auto& Exception = GetFrontendThreadData(Frame->Thread)->SyscallException;
++      Exception = {};
++      Exception.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
++      Exception.ExceptionAddress = reinterpret_cast<void*>(Rip);
++      Exception.NumberParameters = 2;
++      Exception.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
++      Exception.ExceptionInformation[1] = ~ULONG_PTR {0};
++      Context::FlushThreadStateContext();
++      Context::UnlockJITContext();
++      const auto Status = NtRaiseException(&Exception, GetTLS().EntryContext(), TRUE);
++      // A successful dispatch does not return. If dispatch fails, do not re-enter the same instruction.
++      NtTerminateProcess(NtCurrentProcess(), Status);
++      return;
++    }
++
++    const auto Stack = Frame->State.gregs[FEXCore::X86State::REG_RSP];
++    const uint64_t ReturnRIP = Direct ? static_cast<uint32_t>(Rip + Length) : *reinterpret_cast<uint32_t*>(Stack);
++    const uint64_t ReturnRSP = Direct ? Stack : Stack + sizeof(uint32_t);
++    uint64_t ReturnRAX = 0;
++
++    if (UnixCall) {
+       struct StackLayout {
+         unixlib_handle_t Handle;
+         UINT32 ID;
+@@ -797,9 +833,12 @@
+       ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+-    } else if (Frame->State.rip == (uint64_t)BridgeInstrs::Syscall) {
++    } else {
+       const uint64_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
+ 
++      // The direct ABI supplies the argument list in EDX. Dispatch through
++      // Wine's existing WoW64 thunks with the same context and TSO handling.
++      const auto Args = Direct ? Frame->State.gregs[FEXCore::X86State::REG_RDX] : ReturnRSP + sizeof(uint32_t);
+       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
+       Frame->State.rip = ReturnRIP;
+
+@@ -818,7 +857,7 @@
+       if (!HardwareTSOKeepOnInUnixCalls) {
+         FEX::Windows::HardwareTSO::EnsureOff(Frame);
+       }
+-      ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
++      ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ULongToPtr(static_cast<uint32_t>(Args)))));
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     }

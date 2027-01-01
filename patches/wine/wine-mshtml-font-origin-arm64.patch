@@ -1,0 +1,264 @@
+mshtml: load fonts of other servers only when these allow it
+
+Gecko leaves this check to its own network channels, which are not used here. A
+font request now says for which origin it is, and Internet Explorer's rule holds:
+the font of another server, also of one that the page's own server leads to,
+needs an Access-Control-Allow-Origin that names the origin or everybody. The
+connection of a refused font is closed, so that the page does not wait for it.
+Fonts in the page, in files and of a program's own protocol are not affected.
+
+diff --git a/dlls/mshtml/binding.h b/dlls/mshtml/binding.h
+--- a/dlls/mshtml/binding.h
++++ b/dlls/mshtml/binding.h
+@@ -59,6 +59,8 @@ typedef struct {
+     REQUEST_METHOD request_method;
+     struct list response_headers;
+     struct list request_headers;
++    WCHAR *font_origin; /* of the page that loads a font, "null" if it has none */
++    BOOL font_needs_leave; /* another server is asked, which has to allow it */
+ 
+     nsChannelBSC *binding;
+ } nsChannel;
+@@ -142,6 +144,8 @@ typedef struct {
+ #define BINDING_NOWRITECACHE 0x0080
+ 
+ HRESULT set_http_header(struct list*,const WCHAR*,int,const WCHAR*,int);
++BOOL is_font_allowed(nsChannel*);
++void redirect_font_channel(nsChannel*,const WCHAR*);
+ HRESULT create_redirect_nschannel(const WCHAR*,nsChannel*,nsChannel**);
+ 
+ HRESULT hlink_frame_navigate(HTMLDocumentObj*,LPCWSTR,nsChannel*,DWORD,BOOL*);
+diff --git a/dlls/mshtml/mshtml_private.h b/dlls/mshtml/mshtml_private.h
+--- a/dlls/mshtml/mshtml_private.h
++++ b/dlls/mshtml/mshtml_private.h
+@@ -61,6 +61,7 @@
+ #define NS_ERROR_UNEXPECTED       ((nsresult)0x8000ffffL)
+ #define NS_ERROR_DOM_NO_MODIFICATION_ALLOWED_ERR ((nsresult)0x80530007)
+ #define NS_ERROR_DOM_SYNTAX_ERR   ((nsresult)0x8053000c)
++#define NS_ERROR_DOM_BAD_URI      ((nsresult)0x805303f4)
+ 
+ #define NS_ERROR_MODULE_NETWORK    6
+ 
+diff --git a/dlls/mshtml/navigate.c b/dlls/mshtml/navigate.c
+--- a/dlls/mshtml/navigate.c
++++ b/dlls/mshtml/navigate.c
+@@ -1044,6 +1044,11 @@ static HRESULT on_start_nsrequest(nsChannelBSC *This)
+     if(!This->nschannel->response_status)
+         This->nschannel->response_status = 200;
+ 
++    if(!is_font_allowed(This->nschannel)) {
++        This->nschannel->status = NS_ERROR_DOM_BAD_URI;
++        return E_ABORT;
++    }
++
+     nsres = nsIStreamListener_OnStartRequest(This->nslistener,
+             (nsIRequest*)&This->nschannel->nsIHttpChannel_iface, This->nscontext);
+     if(NS_FAILED(nsres)) {
+@@ -1084,6 +1089,8 @@ static void on_stop_nsrequest(nsChannelBSC *This, HRESULT result)
+     default:
+         request_result = NS_ERROR_FAILURE;
+     }
++    if(This->nschannel && This->nschannel->status == NS_ERROR_DOM_BAD_URI)
++        request_result = NS_ERROR_DOM_BAD_URI;
+ 
+     if(This->nslistener) {
+         nsres = nsIStreamListener_OnStopRequest(This->nslistener,
+@@ -1216,8 +1223,12 @@ static HRESULT read_stream_data(nsChannelBSC *This, IStream *stream)
+             }
+ 
+             hres = on_start_nsrequest(This);
+-            if(FAILED(hres))
++            if(FAILED(hres)) {
++                /* do not wait for the rest of a refused answer */
++                if(This->nschannel->status == NS_ERROR_DOM_BAD_URI && This->bsc.binding)
++                    IBinding_Abort(This->bsc.binding);
+                 return hres;
++            }
+         }
+ 
+         notify_progress(This);
+@@ -1616,6 +1627,8 @@ static HRESULT handle_redirect(nsChannelBSC *This, const WCHAR *new_url)
+     IMoniker_Release(This->bsc.mon);
+     This->bsc.mon = mon;
+ 
++    if(This->nschannel)
++        redirect_font_channel(This->nschannel, new_url);
+     if(!This->nschannel || !This->nschannel->notif_callback)
+         return S_OK;
+ 
+diff --git a/dlls/mshtml/nsio.c b/dlls/mshtml/nsio.c
+--- a/dlls/mshtml/nsio.c
++++ b/dlls/mshtml/nsio.c
+@@ -593,6 +593,7 @@ static nsrefcnt NSAPI nsChannel_Release(nsIHttpChannel *iface)
+ 
+         free(This->content_type);
+         free(This->charset);
++        free(This->font_origin);
+         free(This);
+     }
+ 
+@@ -1070,6 +1071,128 @@ static nsresult async_open(nsChannel *This, HTMLOuterWindow *window, BOOL is_doc
+     return NS_OK;
+ }
+ 
++#define SEC_REQUIRE_CORS_DATA_INHERITS 0x10
++#define TYPE_FONT 14
++
++/* ddc65bf9-2f60-41ab-b22a-4f1ae9efcd36, nsILoadInfo as Gecko 47 has it */
++static const nsIID IID_nsILoadInfo_47 =
++    { 0xddc65bf9, 0x2f60, 0x41ab, { 0xb2, 0x2a, 0x4f, 0x1a, 0xe9, 0xef, 0xcd, 0x36 } };
++
++/* Gecko says what a channel is for in its load info. The interface gets another id when it
++ * changes. Then its methods are not called, and fonts load as if they were not known. */
++static BOOL is_font_channel(nsChannel *This)
++{
++    typedef nsresult (NSAPI *get_uint32_t)(nsISupports*,UINT32*);
++    enum { SecurityFlags = 9, ExternalContentPolicyType = 18 };  /* in the vtable of nsILoadInfo */
++    UINT32 flags = 0, type = 0;
++    nsISupports *load_info;
++    nsresult nsres;
++    void **vtbl;
++
++    if(!This->load_info)
++        return FALSE;
++    if(NS_FAILED(nsISupports_QueryInterface(This->load_info, &IID_nsILoadInfo_47, (void**)&load_info))) {
++        ERR("not the load info of Gecko 47, fonts of other servers are not checked\n");
++        return FALSE;
++    }
++    vtbl = *(void***)load_info;
++    nsres = ((get_uint32_t)vtbl[SecurityFlags])(load_info, &flags);
++    if(NS_SUCCEEDED(nsres))
++        nsres = ((get_uint32_t)vtbl[ExternalContentPolicyType])(load_info, &type);
++    nsISupports_Release(load_info);
++    if(NS_FAILED(nsres))
++        return FALSE;
++    TRACE("(%p) security flags %x, content type %u\n", This, flags, type);
++    return type == TYPE_FONT && (flags & SEC_REQUIRE_CORS_DATA_INHERITS);
++}
++
++/* "null" for an address that is not one of a server */
++static WCHAR *get_origin(IUri *uri)
++{
++    BSTR scheme_name = NULL, host = NULL;
++    DWORD scheme = URL_SCHEME_UNKNOWN, port = 0;
++    WCHAR *ret;
++    int len;
++
++    if(!uri || IUri_GetScheme(uri, &scheme) != S_OK || (scheme != URL_SCHEME_HTTP && scheme != URL_SCHEME_HTTPS))
++        return wcsdup(L"null");
++
++    IUri_GetSchemeName(uri, &scheme_name);
++    IUri_GetHost(uri, &host);
++    if(IUri_GetPort(uri, &port) != S_OK)
++        port = 0;
++    len = SysStringLen(scheme_name) + SysStringLen(host) + 16;
++    if(scheme_name && host && (ret = malloc(len * sizeof(WCHAR)))) {
++        if(!port || port == (scheme == URL_SCHEME_HTTPS ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT))
++            swprintf(ret, len, L"%s://%s", scheme_name, host);
++        else
++            swprintf(ret, len, L"%s://%s:%u", scheme_name, host, port);
++    }else {
++        ret = NULL;
++    }
++    SysFreeString(scheme_name);
++    SysFreeString(host);
++    return ret;
++}
++
++/* called for the address of a font and for all that its server leads to */
++static void check_font_uri(nsChannel *This, IUri *uri)
++{
++    WCHAR *origin = get_origin(uri);
++
++    if(!origin || wcscmp(origin, This->font_origin) || !wcscmp(origin, L"null"))
++        This->font_needs_leave = TRUE;
++    free(origin);
++}
++
++/* Internet Explorer asks other servers for a font as W3C's Cross-Origin Resource Sharing says. */
++static nsresult prepare_font_channel(nsChannel *This, HTMLOuterWindow *window)
++{
++    HTMLOuterWindow *owner = window;
++    DWORD scheme;
++
++    /* a frame without an address of its own belongs to its parent */
++    while(owner->parent && (!owner->uri || (IUri_GetScheme(owner->uri, &scheme) == S_OK && scheme == URL_SCHEME_ABOUT)))
++        owner = owner->parent;
++
++    free(This->font_origin);
++    if(!(This->font_origin = get_origin(owner->uri)))
++        return NS_ERROR_OUT_OF_MEMORY;
++    check_font_uri(This, ensure_uri(This->uri) ? This->uri->uri : NULL);
++    /* also for the page's own server, as its answer may lead to another one */
++    set_http_header(&This->request_headers, L"Origin", ARRAY_SIZE(L"Origin")-1,
++                    This->font_origin, lstrlenW(This->font_origin));
++    return NS_OK;
++}
++
++void redirect_font_channel(nsChannel *This, const WCHAR *url)
++{
++    IUri *uri = NULL;
++
++    if(!This->font_origin)
++        return;
++    create_uri(url, 0, &uri);
++    check_font_uri(This, uri);
++    if(uri)
++        IUri_Release(uri);
++}
++
++/* asked when the answer is there, after all redirects */
++BOOL is_font_allowed(nsChannel *This)
++{
++    http_header_t *header;
++
++    if(!This->font_origin || !This->font_needs_leave)
++        return TRUE;
++
++    header = find_http_header(&This->response_headers, L"Access-Control-Allow-Origin",
++                              ARRAY_SIZE(L"Access-Control-Allow-Origin")-1);
++    if(header && (!wcscmp(header->data, L"*") || !wcscmp(header->data, This->font_origin)))
++        return TRUE;
++    WARN("the server does not allow the font for %s\n", debugstr_w(This->font_origin));
++    return FALSE;
++}
++
+ static nsresult NSAPI nsChannel_AsyncOpen(nsIHttpChannel *iface, nsIStreamListener *aListener,
+                                           nsISupports *aContext)
+ {
+@@ -1141,7 +1264,10 @@ static nsresult NSAPI nsChannel_AsyncOpen(nsIHttpChannel *iface, nsIStreamListen
+         }
+     }
+ 
+-    if(!cancel)
++    if(!is_document_channel && is_http_channel(This) && is_font_channel(This))
++        nsres = prepare_font_channel(This, window);
++
++    if(!cancel && NS_SUCCEEDED(nsres))
+         nsres = async_open(This, window, is_document_channel, load_type, aListener, aContext);
+ 
+     if(NS_SUCCEEDED(nsres) && This->load_group) {
+@@ -1162,8 +1288,8 @@ static nsresult NSAPI nsChannel_AsyncOpen2(nsIHttpChannel *iface, nsIStreamListe
+     TRACE("(%p)->(%p)\n", This, aListener);
+ 
+     /* Gecko's own channels check the principals of the load info here. Ours follow
+-     * Internet Explorer: scripts are checked where a request is opened. Fonts of other
+-     * servers are not checked. */
++     * Internet Explorer: scripts are checked where a request is opened, fonts when
++     * the answer is there. */
+     return nsIHttpChannel_AsyncOpen(&This->nsIHttpChannel_iface, aListener, NULL);
+ }
+ 
+@@ -3659,6 +3785,12 @@ HRESULT create_redirect_nschannel(const WCHAR *url, nsChannel *orig_channel, nsC
+     if(orig_channel->request_method == METHOD_POST)
+         FIXME("unsupported POST method\n");
+ 
++    if(orig_channel->font_origin && !(channel->font_origin = wcsdup(orig_channel->font_origin))) {
++        nsIHttpChannel_Release(&channel->nsIHttpChannel_iface);
++        return E_OUTOFMEMORY;
++    }
++    channel->font_needs_leave = orig_channel->font_needs_leave;
++
+     if(orig_channel->original_uri) {
+         nsIURI_AddRef(orig_channel->original_uri);
+         channel->original_uri = orig_channel->original_uri;

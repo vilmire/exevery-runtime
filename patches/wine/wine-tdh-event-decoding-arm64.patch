@@ -1,0 +1,1445 @@
+tdh: Decode TraceLogging events, and the properties and maps of events.
+
+What needs the format files of WPP, or a filter on the data of events, is
+refused with an error.
+
+diff --git a/dlls/tdh/Makefile.in b/dlls/tdh/Makefile.in
+--- a/dlls/tdh/Makefile.in
++++ b/dlls/tdh/Makefile.in
+@@ -7,5 +7,6 @@ SOURCES = \
+ VER_PRODUCTVERSION      = 10,0,16299,15
+ 
+ SOURCES = \
++	decode.c \
+ 	manifest.c \
+ 	tdh_main.c
+diff --git a/dlls/tdh/decode.c b/dlls/tdh/decode.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/tdh/decode.c
+@@ -0,0 +1,923 @@
++/*
++ * Decoding of events
++ *
++ * Copyright 2026 the Wine project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winsock2.h"
++#include "ws2tcpip.h"
++#include "ip2string.h"
++#include "objbase.h"
++#include "relogger.h"
++#include "evntcons.h"
++#include "tdh.h"
++#include "tdh_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(tdh);
++
++/* a field in the metadata of a TraceLogging event */
++#define TLG_IN_TYPE_MASK  0x1f
++#define TLG_IN_CCOUNT     0x20   /* the count is in the metadata */
++#define TLG_IN_VCOUNT     0x40   /* the count is a 16-bit value in front of the data */
++#define TLG_IN_CUSTOM     0x60   /* data of a format of its own */
++#define TLG_IN_CHAIN      0x80   /* an output type follows */
++#define TLG_IN_STRUCT     24
++#define TLG_OUT_CHAIN     0x80   /* tags follow */
++#define TLG_OUT_TYPE_MASK 0x7f   /* for a structure, the number of its fields */
++
++struct field
++{
++    const char *name;
++    const char *suffix;     /* for the count or length in front of the data */
++    USHORT      in, out;
++    USHORT      count, length;
++    ULONG       flags;
++    ULONG       tags;
++    int         parent;
++    int         count_field;
++    int         length_field;
++    USHORT      members;
++    USHORT      order;
++};
++
++struct metadata
++{
++    const char   *name;
++    const char   *provider;
++    struct field *fields;
++    ULONG         count;
++};
++
++static const EVENT_HEADER_EXTENDED_DATA_ITEM *find_ext_item( const EVENT_RECORD *event, USHORT type )
++{
++    USHORT i;
++
++    for (i = 0; i < event->ExtendedDataCount; i++)
++        if (event->ExtendedData[i].ExtType == type) return &event->ExtendedData[i];
++    return NULL;
++}
++
++static const char *read_string( const BYTE **ptr, const BYTE *end )
++{
++    const char *ret = (const char *)*ptr;
++
++    while (*ptr < end) if (!*(*ptr)++) return ret;
++    return NULL;
++}
++
++/* seven bits in each byte, the highest one says whether there are more */
++static BOOL read_tags( const BYTE **ptr, const BYTE *end, ULONG *tags )
++{
++    BYTE byte;
++
++    *tags = 0;
++    do
++    {
++        if (*ptr >= end) return FALSE;
++        byte = *(*ptr)++;
++        *tags = (*tags << 7) | (byte & 0x7f);
++    } while (byte & 0x80);
++    return TRUE;
++}
++
++static USHORT get_type_size( USHORT type )
++{
++    switch (type)
++    {
++    case TDH_INTYPE_INT8:
++    case TDH_INTYPE_UINT8:      return 1;
++    case TDH_INTYPE_INT16:
++    case TDH_INTYPE_UINT16:     return 2;
++    case TDH_INTYPE_INT32:
++    case TDH_INTYPE_UINT32:
++    case TDH_INTYPE_FLOAT:
++    case TDH_INTYPE_BOOLEAN:
++    case TDH_INTYPE_HEXINT32:   return 4;
++    case TDH_INTYPE_INT64:
++    case TDH_INTYPE_UINT64:
++    case TDH_INTYPE_DOUBLE:
++    case TDH_INTYPE_FILETIME:
++    case TDH_INTYPE_HEXINT64:   return 8;
++    case TDH_INTYPE_GUID:
++    case TDH_INTYPE_SYSTEMTIME: return 16;
++    default:                    return 0;
++    }
++}
++
++static USHORT get_default_out_type( USHORT type )
++{
++    static const BYTE types[] =
++    {
++        [TDH_INTYPE_UNICODESTRING]              = TDH_OUTTYPE_STRING,
++        [TDH_INTYPE_ANSISTRING]                 = TDH_OUTTYPE_STRING,
++        [TDH_INTYPE_INT8]                       = TDH_OUTTYPE_BYTE,
++        [TDH_INTYPE_UINT8]                      = TDH_OUTTYPE_UNSIGNEDBYTE,
++        [TDH_INTYPE_INT16]                      = TDH_OUTTYPE_SHORT,
++        [TDH_INTYPE_UINT16]                     = TDH_OUTTYPE_UNSIGNEDSHORT,
++        [TDH_INTYPE_INT32]                      = TDH_OUTTYPE_INT,
++        [TDH_INTYPE_UINT32]                     = TDH_OUTTYPE_UNSIGNEDINT,
++        [TDH_INTYPE_INT64]                      = TDH_OUTTYPE_LONG,
++        [TDH_INTYPE_UINT64]                     = TDH_OUTTYPE_UNSIGNEDLONG,
++        [TDH_INTYPE_FLOAT]                      = TDH_OUTTYPE_FLOAT,
++        [TDH_INTYPE_DOUBLE]                     = TDH_OUTTYPE_DOUBLE,
++        [TDH_INTYPE_BOOLEAN]                    = TDH_OUTTYPE_BOOLEAN,
++        [TDH_INTYPE_BINARY]                     = TDH_OUTTYPE_HEXBINARY,
++        [TDH_INTYPE_GUID]                       = TDH_OUTTYPE_GUID,
++        [TDH_INTYPE_FILETIME]                   = TDH_OUTTYPE_DATETIME,
++        [TDH_INTYPE_SYSTEMTIME]                 = TDH_OUTTYPE_DATETIME,
++        [TDH_INTYPE_SID]                        = TDH_OUTTYPE_STRING,
++        [TDH_INTYPE_HEXINT32]                   = TDH_OUTTYPE_HEXINT32,
++        [TDH_INTYPE_HEXINT64]                   = TDH_OUTTYPE_HEXINT64,
++        [TDH_INTYPE_MANIFEST_COUNTEDSTRING]     = TDH_OUTTYPE_STRING,
++        [TDH_INTYPE_MANIFEST_COUNTEDANSISTRING] = TDH_OUTTYPE_STRING,
++        [TDH_INTYPE_MANIFEST_COUNTEDBINARY]     = TDH_OUTTYPE_HEXBINARY,
++    };
++    return type < ARRAY_SIZE(types) ? types[type] : TDH_OUTTYPE_NULL;
++}
++
++/* add a field for the 16-bit value that is in front of the data of the next one */
++static struct field *add_field( struct metadata *data, const char *name, const char *suffix, int parent )
++{
++    struct field *field = &data->fields[data->count++];
++
++    memset( field, 0, sizeof(*field) );
++    field->name         = name;
++    field->suffix       = suffix;
++    field->parent       = parent;
++    field->count        = 1;
++    field->count_field  = -1;
++    field->length_field = -1;
++    field->order        = 0xffff;
++    if (parent != -1) data->fields[parent].members++;
++    if (suffix)
++    {
++        field->in     = TDH_INTYPE_UINT16;
++        field->out    = TDH_OUTTYPE_UNSIGNEDSHORT;
++        field->length = sizeof(USHORT);
++    }
++    return field;
++}
++
++/* fields up to the end, or as many as a structure has */
++static BOOL parse_fields( struct metadata *data, const BYTE **ptr, const BYTE *end, int parent, int left, int depth )
++{
++    while (*ptr < end && left)
++    {
++        USHORT count = 1;
++        BYTE in, out = 0;
++        ULONG tags = 0;
++        BOOL has_tags = FALSE;
++        int count_field = -1, length_field = -1, self;
++        struct field *field;
++        const char *name;
++
++        if (left > 0) left--;
++        if (!(name = read_string( ptr, end )) || *ptr >= end) return FALSE;
++        in = *(*ptr)++;
++        if (in & TLG_IN_CHAIN)
++        {
++            if (*ptr >= end) return FALSE;
++            out = *(*ptr)++;
++            if (out & TLG_OUT_CHAIN)
++            {
++                if (!read_tags( ptr, end, &tags )) return FALSE;
++                has_tags = TRUE;
++            }
++            out &= TLG_OUT_TYPE_MASK;
++        }
++        if ((in & TLG_IN_CUSTOM) == TLG_IN_CUSTOM) return FALSE;  /* only the provider knows the format */
++        if (in & TLG_IN_CCOUNT)
++        {
++            if (end - *ptr < sizeof(count)) return FALSE;
++            memcpy( &count, *ptr, sizeof(count) );
++            *ptr += sizeof(count);
++        }
++        if (in & TLG_IN_VCOUNT)
++        {
++            count_field = data->count;
++            add_field( data, name, ".Count", parent );
++        }
++        if ((in & TLG_IN_TYPE_MASK) == TDH_INTYPE_BINARY && (in & TLG_IN_CUSTOM))
++            in += TDH_INTYPE_MANIFEST_COUNTEDBINARY - TDH_INTYPE_BINARY;  /* every element has a length */
++        if ((in & TLG_IN_TYPE_MASK) == TDH_INTYPE_BINARY)
++        {
++            length_field = data->count;
++            add_field( data, name, ".Length", parent );
++        }
++        self  = data->count;
++        field = add_field( data, name, NULL, parent );
++        field->count        = count;
++        field->count_field  = count_field;
++        field->length_field = length_field;
++        field->tags         = tags;
++        if (in & TLG_IN_CCOUNT) field->flags |= PropertyParamFixedCount;
++        if (in & TLG_IN_VCOUNT) field->flags |= PropertyParamCount;
++        if (length_field != -1) field->flags |= PropertyParamLength;
++        if (has_tags) field->flags |= PropertyHasTags;
++        if ((in & TLG_IN_TYPE_MASK) == TLG_IN_STRUCT)
++        {
++            field->flags |= PropertyStruct;
++            if (depth > 16 || !parse_fields( data, ptr, end, self, out, depth + 1 )) return FALSE;
++            continue;
++        }
++        field->in = in & TLG_IN_TYPE_MASK;
++        if (field->in > TDH_INTYPE_MANIFEST_COUNTEDBINARY || field->in == TDH_INTYPE_POINTER) return FALSE;
++        field->out    = out ? out : get_default_out_type( field->in );
++        field->length = get_type_size( field->in );
++    }
++    return left <= 0;
++}
++
++/* read what a TraceLogging event says about itself */
++static ULONG parse_metadata( const EVENT_RECORD *event, struct metadata *data )
++{
++    const EVENT_HEADER_EXTENDED_DATA_ITEM *item = find_ext_item( event, EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL );
++    const BYTE *ptr, *end;
++    USHORT size;
++    ULONG tags, i, pos, first;
++
++    memset( data, 0, sizeof(*data) );
++    if (!item) return ERROR_NOT_FOUND;
++    ptr = (const BYTE *)(ULONG_PTR)item->DataPtr;
++    if (item->DataSize < 4) return ERROR_INVALID_DATA;
++    memcpy( &size, ptr, sizeof(size) );
++    if (size > item->DataSize) return ERROR_INVALID_DATA;
++    end = ptr + size;
++    ptr += sizeof(size);
++    if (!read_tags( &ptr, end, &tags ) || !(data->name = read_string( &ptr, end ))) return ERROR_INVALID_DATA;
++
++    /* a field takes two bytes at least, and can need two entries more */
++    if (!(data->fields = malloc( ((end - ptr) / 2 + 1) * 3 * sizeof(*data->fields) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    if (!parse_fields( data, &ptr, end, -1, -1, 0 ))
++    {
++        free( data->fields );
++        return ERROR_INVALID_DATA;
++    }
++
++    /* the members of a structure are next to each other, after everything that is above them */
++    for (i = pos = 0; i < data->count; i++) if (data->fields[i].parent == -1) data->fields[i].order = pos++;
++    for (first = 0; first < pos; first++)
++    {
++        ULONG parent;
++
++        for (parent = 0; parent < data->count; parent++) if (data->fields[parent].order == first) break;
++        if (parent == data->count || !(data->fields[parent].flags & PropertyStruct)) continue;
++        for (i = 0; i < data->count; i++) if (data->fields[i].parent == parent) data->fields[i].order = pos++;
++    }
++
++    if ((item = find_ext_item( event, EVENT_HEADER_EXT_TYPE_PROV_TRAITS )) && item->DataSize > 2)
++    {
++        ptr = (const BYTE *)(ULONG_PTR)item->DataPtr;
++        end = ptr + item->DataSize;
++        ptr += sizeof(size);
++        data->provider = read_string( &ptr, end );
++    }
++    return ERROR_SUCCESS;
++}
++
++static ULONG add_utf8( struct info_buffer *buffer, const char *str, const char *suffix )
++{
++    int len, suffix_len = suffix ? strlen( suffix ) : 0, i;
++    WCHAR *strW;
++    ULONG ret;
++
++    if (!str) return 0;
++    len = MultiByteToWideChar( CP_UTF8, 0, str, -1, NULL, 0 );
++    if (!(strW = malloc( (len + suffix_len) * sizeof(WCHAR) ))) return 0;
++    MultiByteToWideChar( CP_UTF8, 0, str, -1, strW, len );
++    for (i = 0; i < suffix_len; i++) strW[len - 1 + i] = suffix[i];
++    strW[len - 1 + suffix_len] = 0;
++    ret = add_string( buffer, strW );
++    free( strW );
++    return ret;
++}
++
++static ULONG get_tracelogging_info( const EVENT_RECORD *event, TRACE_EVENT_INFO *info, ULONG *size )
++{
++    struct info_buffer buffer = { (char *)info, *size };
++    TRACE_EVENT_INFO header = { 0 };
++    struct metadata data;
++    ULONG i, j, ret;
++
++    if ((ret = parse_metadata( event, &data ))) return ret;
++    header.ProviderGuid    = event->EventHeader.ProviderId;
++    header.EventDescriptor = event->EventHeader.EventDescriptor;
++    header.DecodingSource  = DecodingSourceTlg;
++    header.PropertyCount   = data.count;
++    header.Flags           = TEMPLATE_EVENT_DATA;
++    buffer.pos = offsetof( TRACE_EVENT_INFO, EventPropertyInfoArray[data.count] );
++    header.ProviderNameOffset = add_utf8( &buffer, data.provider, NULL );
++    header.TaskNameOffset     = add_utf8( &buffer, data.name, NULL );
++    header.EventNameOffset    = header.TaskNameOffset;
++
++    for (i = 0; i < data.count; i++)
++    {
++        const struct field *field = &data.fields[i];
++        EVENT_PROPERTY_INFO prop = { 0 };
++
++        if (field->parent == -1) header.TopLevelPropertyCount++;
++        prop.Flags      = field->flags;
++        prop.NameOffset = add_utf8( &buffer, field->name, field->suffix );
++        prop.Reserved   = field->tags;
++        prop.count      = field->count_field == -1 ? field->count : data.fields[field->count_field].order;
++        prop.length     = field->length_field == -1 ? field->length : data.fields[field->length_field].order;
++        if (field->flags & PropertyStruct)
++        {
++            prop.structType.NumOfStructMembers = field->members;
++            for (j = i + 1; j < data.count; j++) if (data.fields[j].parent == i) break;
++            if (j < data.count) prop.structType.StructStartIndex = data.fields[j].order;
++        }
++        else
++        {
++            prop.nonStructType.InType  = field->in;
++            prop.nonStructType.OutType = field->out;
++        }
++        if (offsetof( TRACE_EVENT_INFO, EventPropertyInfoArray[field->order + 1] ) <= *size)
++            info->EventPropertyInfoArray[field->order] = prop;
++    }
++    free( data.fields );
++    ret = *size < buffer.pos ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS;
++    *size = buffer.pos;
++    if (!ret) memcpy( info, &header, offsetof( TRACE_EVENT_INFO, EventPropertyInfoArray ));
++    return ret;
++}
++
++static ULONG get_event_info( EVENT_RECORD *event, TRACE_EVENT_INFO *info, ULONG *size )
++{
++    if (find_ext_item( event, EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL )) return get_tracelogging_info( event, info, size );
++    return get_manifest_event_info( event, info, size );
++}
++
++/***********************************************************************
++ *           TdhGetEventInformation   (tdh.@)
++ */
++ULONG WINAPI TdhGetEventInformation( EVENT_RECORD *event, ULONG count, TDH_CONTEXT *context, TRACE_EVENT_INFO *buffer,
++                                     ULONG *buffer_size )
++{
++    TRACE( "%p %lu %p %p %p\n", event, count, context, buffer, buffer_size );
++
++    if (!event || !buffer_size || (*buffer_size && !buffer)) return ERROR_INVALID_PARAMETER;
++    return get_event_info( event, buffer, buffer_size );
++}
++
++/* the size of one value; FALSE if there are not enough data */
++static BOOL get_value_size( USHORT in, USHORT out, USHORT length, ULONG pointer_size, const BYTE *data, ULONG avail,
++                            ULONG *size )
++{
++    USHORT count;
++
++    switch (in)
++    {
++    case TDH_INTYPE_UNICODESTRING:
++        if (length) *size = length * sizeof(WCHAR);
++        else
++        {
++            /* the last string does not have to have an end */
++            for (*size = 0; *size + sizeof(WCHAR) <= avail; *size += sizeof(WCHAR))
++                if (!data[*size] && !data[*size + 1]) break;
++            *size = *size + sizeof(WCHAR) <= avail ? *size + sizeof(WCHAR) : avail;
++        }
++        break;
++    case TDH_INTYPE_ANSISTRING:
++        if (length) *size = length;
++        else
++        {
++            for (*size = 0; *size < avail; ++*size) if (!data[*size]) break;
++            if (*size < avail) ++*size;
++        }
++        break;
++    case TDH_INTYPE_BINARY:
++        *size = !length && out == TDH_OUTTYPE_IPV6 ? 16 : length;
++        break;
++    case TDH_INTYPE_POINTER:
++        *size = pointer_size;
++        break;
++    case TDH_INTYPE_SID:
++        if (avail < 2) return FALSE;
++        *size = 8 + 4 * data[1];
++        break;
++    case TDH_INTYPE_MANIFEST_COUNTEDSTRING:
++    case TDH_INTYPE_MANIFEST_COUNTEDANSISTRING:
++    case TDH_INTYPE_MANIFEST_COUNTEDBINARY:
++        if (avail < sizeof(count)) return FALSE;
++        memcpy( &count, data, sizeof(count) );
++        *size = sizeof(count) + count;
++        break;
++    default:
++        if (!(*size = get_type_size( in ))) return FALSE;
++        break;
++    }
++    return *size <= avail;
++}
++
++struct walk
++{
++    const TRACE_EVENT_INFO *info;
++    ULONG                   pointer_size;
++    const BYTE             *data;
++    ULONG                   avail;
++    ULONG                  *values;     /* of the properties that can be a count or a length */
++    const WCHAR            *names[2];   /* what is looked for, a member after its structure */
++    ULONG                   indexes[2];
++    ULONG                   depth;
++    const BYTE             *found;
++    ULONG                   found_size;
++};
++
++static const WCHAR *get_prop_name( const TRACE_EVENT_INFO *info, ULONG index )
++{
++    return (const WCHAR *)((const char *)info + info->EventPropertyInfoArray[index].NameOffset);
++}
++
++/* go through the data of a range of properties; level is that of the name that they are compared with */
++static BOOL walk_properties( struct walk *walk, ULONG first, ULONG count, ULONG level, int nesting )
++{
++    const TRACE_EVENT_INFO *info = walk->info;
++    ULONG i, j, size;
++
++    if (nesting > 16 || first + count > info->PropertyCount) return FALSE;
++    for (i = first; i < first + count; i++)
++    {
++        const EVENT_PROPERTY_INFO *prop = &info->EventPropertyInfoArray[i];
++        ULONG elements = prop->count, length = prop->length;
++        BOOL match = level < walk->depth && !wcsicmp( get_prop_name( info, i ), walk->names[level] );
++        const BYTE *start = walk->data;
++
++        if (prop->Flags & PropertyParamCount) elements = prop->count < info->PropertyCount ? walk->values[prop->count] : 0;
++        if (prop->Flags & PropertyParamLength) length = prop->length < info->PropertyCount ? walk->values[prop->length] : 0;
++
++        for (j = 0; j < elements; j++)
++        {
++            const BYTE *element = walk->data;
++            BOOL wanted = match && (walk->indexes[level] == ~0u || walk->indexes[level] == j);
++
++            if (prop->Flags & PropertyStruct)
++            {
++                if (!walk_properties( walk, prop->structType.StructStartIndex, prop->structType.NumOfStructMembers,
++                                      wanted ? level + 1 : walk->depth, nesting + 1 )) return FALSE;
++                if (walk->found) return TRUE;
++            }
++            else
++            {
++                if (!get_value_size( prop->nonStructType.InType, prop->nonStructType.OutType, length, walk->pointer_size,
++                                     walk->data, walk->avail, &size )) return FALSE;
++                if (size <= sizeof(ULONG) && get_type_size( prop->nonStructType.InType ))
++                {
++                    walk->values[i] = 0;
++                    memcpy( &walk->values[i], walk->data, size );
++                }
++                walk->data  += size;
++                walk->avail -= size;
++            }
++            if (wanted && level == walk->depth - 1 && walk->indexes[level] != ~0u)
++            {
++                walk->found = element;
++                walk->found_size = walk->data - element;
++                return TRUE;
++            }
++        }
++        if (match && level == walk->depth - 1 && walk->indexes[level] == ~0u)
++        {
++            walk->found = start;
++            walk->found_size = walk->data - start;
++            return TRUE;
++        }
++    }
++    return TRUE;
++}
++
++static ULONG find_property( EVENT_RECORD *event, ULONG context_count, const TDH_CONTEXT *context, ULONG count,
++                            const PROPERTY_DATA_DESCRIPTOR *names, const BYTE **data, ULONG *size )
++{
++    TRACE_EVENT_INFO *info;
++    struct walk walk = { 0 };
++    ULONG i, ret, info_size = 0;
++
++    if (!event || !count || !names) return ERROR_INVALID_PARAMETER;
++    if (count > ARRAY_SIZE(walk.names)) return ERROR_INVALID_PARAMETER;
++    for (i = 0; i < count; i++) if (!names[i].PropertyName) return ERROR_INVALID_PARAMETER;
++    ret = get_event_info( event, NULL, &info_size );
++    if (ret != ERROR_INSUFFICIENT_BUFFER) return ret;
++    if (!(info = malloc( info_size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    if (!(ret = get_event_info( event, info, &info_size )))
++    {
++        if (!(walk.values = calloc( info->PropertyCount + 1, sizeof(*walk.values) ))) ret = ERROR_NOT_ENOUGH_MEMORY;
++        else
++        {
++            walk.info         = info;
++            walk.data         = event->UserData;
++            walk.avail        = event->UserDataLength;
++            walk.pointer_size = (event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
++            walk.depth        = count;
++            for (i = 0; i < context_count && context; i++)
++                if (context[i].ParameterType == TDH_CONTEXT_POINTERSIZE) walk.pointer_size = context[i].ParameterValue;
++            for (i = 0; i < count; i++)
++            {
++                walk.names[i]   = (const WCHAR *)(ULONG_PTR)names[i].PropertyName;
++                walk.indexes[i] = names[i].ArrayIndex;
++            }
++            if (!walk_properties( &walk, 0, info->TopLevelPropertyCount, 0, 0 )) ret = ERROR_EVT_INVALID_EVENT_DATA;
++            else if (!walk.found) ret = ERROR_NOT_FOUND;
++            *data = walk.found;
++            *size = walk.found_size;
++            free( walk.values );
++        }
++    }
++    free( info );
++    return ret;
++}
++
++/***********************************************************************
++ *           TdhGetPropertySize   (tdh.@)
++ */
++ULONG WINAPI TdhGetPropertySize( EVENT_RECORD *event, ULONG context_count, TDH_CONTEXT *context, ULONG count,
++                                 PROPERTY_DATA_DESCRIPTOR *names, ULONG *size )
++{
++    const BYTE *data;
++
++    TRACE( "%p %lu %p %lu %p %p\n", event, context_count, context, count, names, size );
++
++    if (!size) return ERROR_INVALID_PARAMETER;
++    return find_property( event, context_count, context, count, names, &data, size );
++}
++
++/***********************************************************************
++ *           TdhGetProperty   (tdh.@)
++ */
++ULONG WINAPI TdhGetProperty( EVENT_RECORD *event, ULONG context_count, TDH_CONTEXT *context, ULONG count,
++                             PROPERTY_DATA_DESCRIPTOR *names, ULONG buffer_size, BYTE *buffer )
++{
++    const BYTE *data;
++    ULONG size, ret;
++
++    TRACE( "%p %lu %p %lu %p %lu %p\n", event, context_count, context, count, names, buffer_size, buffer );
++
++    if (!buffer) return ERROR_INVALID_PARAMETER;
++    if ((ret = find_property( event, context_count, context, count, names, &data, &size ))) return ret;
++    if (size > buffer_size) return ERROR_INSUFFICIENT_BUFFER;
++    memcpy( buffer, data, size );
++    return ERROR_SUCCESS;
++}
++
++static WCHAR *format_string( const WCHAR *format, ... )
++{
++    WCHAR *ret;
++    va_list args;
++    int len;
++
++    va_start( args, format );
++    len = _vscwprintf( format, args );
++    va_end( args );
++    if (!(ret = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    va_start( args, format );
++    _vsnwprintf( ret, len + 1, format, args );
++    va_end( args );
++    return ret;
++}
++
++static WCHAR *format_map( const EVENT_MAP_INFO *map, ULONG value )
++{
++    ULONG i, len = 1;
++    WCHAR *ret;
++
++#define ENTRY(i) ((const WCHAR *)((const char *)map + map->MapEntryArray[i].OutputOffset))
++    if (map->Flag & (EVENTMAP_INFO_FLAG_MANIFEST_BITMAP | EVENTMAP_INFO_FLAG_WBEM_BITMAP))
++    {
++        for (i = 0; i < map->EntryCount; i++) if (map->MapEntryArray[i].Value & value) len += wcslen( ENTRY(i) ) + 1;
++        if (len == 1) return format_string( L"0x%X", value );
++        if (!(ret = calloc( len, sizeof(WCHAR) ))) return NULL;
++        for (i = 0; i < map->EntryCount; i++)
++        {
++            if (!(map->MapEntryArray[i].Value & value)) continue;
++            if (ret[0]) wcscat( ret, L"|" );
++            wcscat( ret, ENTRY(i) );
++        }
++        return ret;
++    }
++    if (map->Flag & EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP)
++        for (i = 0; i < map->EntryCount; i++) if (map->MapEntryArray[i].Value == value) return wcsdup( ENTRY(i) );
++#undef ENTRY
++    return format_string( L"%u", value );
++}
++
++static WCHAR *format_chars( const BYTE *data, ULONG size, BOOL wide, UINT codepage )
++{
++    WCHAR *ret;
++    ULONG len;
++
++    if (wide)
++    {
++        len = size / sizeof(WCHAR);
++        if (!(ret = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++        memcpy( ret, data, len * sizeof(WCHAR) );
++    }
++    else
++    {
++        len = MultiByteToWideChar( codepage, 0, (const char *)data, size, NULL, 0 );
++        if (!(ret = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++        MultiByteToWideChar( codepage, 0, (const char *)data, size, ret, len );
++    }
++    ret[len] = 0;
++    return ret;
++}
++
++static WCHAR *format_binary( const BYTE *data, ULONG size )
++{
++    WCHAR *ret = malloc( (2 * size + 3) * sizeof(WCHAR) );
++    ULONG i;
++
++    if (!ret) return NULL;
++    wcscpy( ret, L"0x" );
++    for (i = 0; i < size; i++) swprintf( ret + 2 + 2 * i, 3, L"%02X", data[i] );
++    return ret;
++}
++
++static WCHAR *format_time( const SYSTEMTIME *time, ULONG fraction, USHORT out )
++{
++    return format_string( L"%04u-%02u-%02uT%02u:%02u:%02u.%07u%s", time->wYear, time->wMonth, time->wDay, time->wHour,
++                          time->wMinute, time->wSecond, fraction, out == TDH_OUTTYPE_DATETIME_UTC ? L"Z" : L"" );
++}
++
++static WCHAR *format_value( const EVENT_MAP_INFO *map, USHORT in, USHORT out, ULONG pointer_size, const BYTE *data, ULONG size )
++{
++    ULONGLONG value = 0;
++    BOOL is_signed = FALSE;
++    UNICODE_STRING str;
++    SYSTEMTIME time;
++    float flt;
++    double dbl;
++    WCHAR *ret;
++
++    switch (in)
++    {
++    case TDH_INTYPE_UNICODESTRING:
++        return format_chars( data, size, TRUE, 0 );
++    case TDH_INTYPE_ANSISTRING:
++        return format_chars( data, size, FALSE, out == TDH_OUTTYPE_UTF8 || out == TDH_OUTTYPE_XML ||
++                             out == TDH_OUTTYPE_JSON ? CP_UTF8 : CP_ACP );
++    case TDH_INTYPE_MANIFEST_COUNTEDSTRING:
++        return format_chars( data + 2, size - 2, TRUE, 0 );
++    case TDH_INTYPE_MANIFEST_COUNTEDANSISTRING:
++        return format_chars( data + 2, size - 2, FALSE, out == TDH_OUTTYPE_UTF8 || out == TDH_OUTTYPE_XML ||
++                             out == TDH_OUTTYPE_JSON ? CP_UTF8 : CP_ACP );
++    case TDH_INTYPE_MANIFEST_COUNTEDBINARY:
++        return format_binary( data + 2, size - 2 );
++    case TDH_INTYPE_BINARY:
++        if (out == TDH_OUTTYPE_IPV6 && size == 16)
++        {
++            WCHAR buffer[46];
++
++            RtlIpv6AddressToStringW( (const IN6_ADDR *)data, buffer );
++            return wcsdup( buffer );
++        }
++        return format_binary( data, size );
++    case TDH_INTYPE_FLOAT:
++        memcpy( &flt, data, sizeof(flt) );
++        return format_string( L"%.9g", flt );
++    case TDH_INTYPE_DOUBLE:
++        memcpy( &dbl, data, sizeof(dbl) );
++        return format_string( L"%.17g", dbl );
++    case TDH_INTYPE_BOOLEAN:
++        memcpy( &value, data, size );
++        if (map) return format_map( map, value );
++        return wcsdup( value ? L"true" : L"false" );
++    case TDH_INTYPE_GUID:
++        if (RtlStringFromGUID( (const GUID *)data, &str )) return NULL;
++        ret = wcsdup( str.Buffer );
++        RtlFreeUnicodeString( &str );
++        return ret;
++    case TDH_INTYPE_SID:
++        if (RtlConvertSidToUnicodeString( &str, (void *)data, TRUE )) return NULL;
++        ret = wcsdup( str.Buffer );
++        RtlFreeUnicodeString( &str );
++        return ret;
++    case TDH_INTYPE_FILETIME:
++        memcpy( &value, data, size );
++        if (!FileTimeToSystemTime( (const FILETIME *)&value, &time )) return format_string( L"%I64u", value );
++        return format_time( &time, value % 10000000, out );
++    case TDH_INTYPE_SYSTEMTIME:
++        memcpy( &time, data, sizeof(time) );
++        return format_time( &time, time.wMilliseconds * 10000, out );
++    }
++
++    memcpy( &value, data, size );
++    if (map) return format_map( map, value );
++    switch (in)
++    {
++    case TDH_INTYPE_INT8:  value = (LONGLONG)(signed char)value; is_signed = TRUE; break;
++    case TDH_INTYPE_INT16: value = (LONGLONG)(SHORT)value; is_signed = TRUE; break;
++    case TDH_INTYPE_INT32: value = (LONGLONG)(LONG)value; is_signed = TRUE; break;
++    case TDH_INTYPE_INT64: is_signed = TRUE; break;
++    case TDH_INTYPE_POINTER:
++    case TDH_INTYPE_HEXINT32:
++    case TDH_INTYPE_HEXINT64:
++        if (out != TDH_OUTTYPE_WIN32ERROR && out != TDH_OUTTYPE_IPV4) return format_string( L"0x%I64X", value );
++        break;
++    }
++    switch (out)
++    {
++    case TDH_OUTTYPE_STRING:
++        if (size <= 2) return format_string( L"%c", (WCHAR)value );
++        break;
++    case TDH_OUTTYPE_BOOLEAN:
++        return wcsdup( value ? L"true" : L"false" );
++    case TDH_OUTTYPE_HEXINT8:
++    case TDH_OUTTYPE_HEXINT16:
++    case TDH_OUTTYPE_HEXINT32:
++    case TDH_OUTTYPE_HEXINT64:
++    case TDH_OUTTYPE_ERRORCODE:
++    case TDH_OUTTYPE_NTSTATUS:
++    case TDH_OUTTYPE_HRESULT:
++    case TDH_OUTTYPE_CODE_POINTER:
++        if (size < sizeof(value)) value &= ((ULONGLONG)1 << (8 * size)) - 1;
++        return format_string( L"0x%I64X", value );
++    case TDH_OUTTYPE_PORT:
++        return format_string( L"%u", data[0] << 8 | data[1] );
++    case TDH_OUTTYPE_IPV4:
++        return format_string( L"%u.%u.%u.%u", data[0], data[1], data[2], data[3] );
++    }
++    return format_string( is_signed ? L"%I64d" : L"%I64u", value );
++}
++
++/***********************************************************************
++ *           TdhFormatProperty   (tdh.@)
++ */
++ULONG WINAPI TdhFormatProperty( TRACE_EVENT_INFO *event, EVENT_MAP_INFO *map, ULONG pointer_size, USHORT in,
++                                USHORT out, USHORT length, USHORT avail, BYTE *data, ULONG *buffer_size,
++                                WCHAR *buffer, USHORT *consumed )
++{
++    ULONG size, needed;
++    WCHAR *str;
++
++    TRACE( "%p %p %lu %u %u %u %u %p %p %p %p\n", event, map, pointer_size, in, out, length, avail, data, buffer_size,
++           buffer, consumed );
++
++    if (!buffer_size || !consumed || (avail && !data) || (*buffer_size && !buffer)) return ERROR_INVALID_PARAMETER;
++    if (in == TDH_INTYPE_POINTER && pointer_size != 4 && pointer_size != 8) return ERROR_INVALID_PARAMETER;
++    /* the length of a number is only for information */
++    if (get_type_size( in )) length = 0;
++    if (!get_value_size( in, out, length, pointer_size, data, avail, &size ))
++    {
++        if (!get_type_size( in ) && in > TDH_INTYPE_MANIFEST_COUNTEDBINARY)
++        {
++            FIXME( "type %u is not supported\n", in );
++            return ERROR_NOT_SUPPORTED;
++        }
++        return ERROR_EVT_INVALID_EVENT_DATA;
++    }
++    if (out == TDH_OUTTYPE_NULL) out = get_default_out_type( in );
++    if (!(str = format_value( map, in, out, pointer_size, data, size ))) return ERROR_NOT_ENOUGH_MEMORY;
++    needed = (wcslen( str ) + 1) * sizeof(WCHAR);
++    if (*buffer_size >= needed)
++    {
++        memcpy( buffer, str, needed );
++        *consumed = size;
++    }
++    free( str );
++    size = *buffer_size;
++    *buffer_size = needed;
++    return size < needed ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS;
++}
++
++/* Decoding of WPP messages needs the format files or debug information of the program. */
++
++/***********************************************************************
++ *           TdhOpenDecodingHandle   (tdh.@)
++ */
++ULONG WINAPI TdhOpenDecodingHandle( TDH_HANDLE *handle )
++{
++    FIXME( "%p: not supported\n", handle );
++    if (!handle) return ERROR_INVALID_PARAMETER;
++    *handle = NULL;
++    return ERROR_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           TdhCloseDecodingHandle   (tdh.@)
++ */
++ULONG WINAPI TdhCloseDecodingHandle( TDH_HANDLE handle )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           TdhSetDecodingParameter   (tdh.@)
++ */
++ULONG WINAPI TdhSetDecodingParameter( TDH_HANDLE handle, TDH_CONTEXT *context )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           TdhGetDecodingParameter   (tdh.@)
++ */
++ULONG WINAPI TdhGetDecodingParameter( TDH_HANDLE handle, TDH_CONTEXT *context )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           TdhGetWppMessage   (tdh.@)
++ */
++ULONG WINAPI TdhGetWppMessage( TDH_HANDLE handle, EVENT_RECORD *event, ULONG *size, BYTE *buffer )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           TdhGetWppProperty   (tdh.@)
++ */
++ULONG WINAPI TdhGetWppProperty( TDH_HANDLE handle, EVENT_RECORD *event, WCHAR *name, ULONG *size, BYTE *buffer )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/* Sessions do not look into the data of events. */
++
++/***********************************************************************
++ *           TdhCreatePayloadFilter   (tdh.@)
++ */
++ULONG WINAPI TdhCreatePayloadFilter( const GUID *provider, const EVENT_DESCRIPTOR *event, BOOLEAN match_any, ULONG count,
++                                     void *predicates, void **filter )
++{
++    FIXME( "%s %p: not supported\n", debugstr_guid(provider), event );
++    if (!provider || !event || !predicates || !filter) return ERROR_INVALID_PARAMETER;
++    *filter = NULL;
++    return ERROR_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           TdhDeletePayloadFilter   (tdh.@)
++ */
++ULONG WINAPI TdhDeletePayloadFilter( void **filter )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           TdhAggregatePayloadFilters   (tdh.@)
++ */
++ULONG WINAPI TdhAggregatePayloadFilters( ULONG count, void **filters, BOOLEAN *match_all, EVENT_FILTER_DESCRIPTOR *filter )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           TdhCleanupPayloadEventFilterDescriptor   (tdh.@)
++ */
++ULONG WINAPI TdhCleanupPayloadEventFilterDescriptor( EVENT_FILTER_DESCRIPTOR *filter )
++{
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           TdhEnumerateProviderFilters   (tdh.@)
++ */
++ULONG WINAPI TdhEnumerateProviderFilters( GUID *provider, ULONG context_count, TDH_CONTEXT *context, ULONG *filter_count,
++                                          void **filters, ULONG *size )
++{
++    FIXME( "%s: not supported\n", debugstr_guid(provider) );
++    return ERROR_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           TdhEnumerateRemoteWBEMProviders   (tdh.@)
++ */
++ULONG WINAPI TdhEnumerateRemoteWBEMProviders( WCHAR *machine, PROVIDER_ENUMERATION_INFO *buffer, ULONG *size )
++{
++    FIXME( "%s: not supported\n", debugstr_w(machine) );
++    return ERROR_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           TdhEnumerateRemoteWBEMProviderFieldInformation   (tdh.@)
++ */
++ULONG WINAPI TdhEnumerateRemoteWBEMProviderFieldInformation( WCHAR *machine, GUID *provider, EVENT_FIELD_TYPE type,
++                                                             PROVIDER_FIELD_INFOARRAY *buffer, ULONG *size )
++{
++    FIXME( "%s %s: not supported\n", debugstr_w(machine), debugstr_guid(provider) );
++    return ERROR_NOT_SUPPORTED;
++}
+diff --git a/dlls/tdh/manifest.c b/dlls/tdh/manifest.c
+--- a/dlls/tdh/manifest.c
++++ b/dlls/tdh/manifest.c
+@@ -32,12 +32,13 @@
+ #include "xmllite.h"
+ #include "relogger.h"
+ #include "tdh.h"
++#include "tdh_private.h"
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(tdh);
+ 
+-enum name_type { NAME_LEVEL, NAME_CHANNEL, NAME_KEYWORD, NAME_TASK, NAME_OPCODE, NAME_STRING };
++enum name_type { NAME_LEVEL, NAME_CHANNEL, NAME_KEYWORD, NAME_TASK, NAME_OPCODE, NAME_STRING, NAME_VALUEMAP, NAME_BITMAP };
+ 
+ struct name
+ {
+@@ -46,7 +47,7 @@ struct name
+     ULONGLONG      value;
+     WCHAR         *name;
+     WCHAR         *text;     /* message, or the text of a string */
+-    WCHAR         *task;     /* the task that an opcode belongs to */
++    WCHAR         *task;     /* the task that an opcode belongs to, or the map of an entry */
+ };
+ 
+ struct property
+@@ -328,7 +329,7 @@ static BOOL add_name( struct provider *provider, IXmlR
+         }
+         free( value );
+     }
+-    return ret && name->name;
++    return ret && (name->name || type == NAME_VALUEMAP || type == NAME_BITMAP);
+ }
+ 
+ static BOOL add_property( struct template *template, IXmlReader *reader, BOOL is_struct, int parent )
+@@ -442,7 +443,8 @@ static ULONG parse_manifest( IStream *stream, const WC
+     struct template *template = NULL;
+     struct name *string, *new;
+     struct list strings = LIST_INIT( strings );
+-    WCHAR *task = NULL, *str;
++    WCHAR *task = NULL, *map = NULL, *str;
++    enum name_type map_type = NAME_VALUEMAP;
+     int parent = -1, count = 0;
+     const WCHAR *name;
+     XmlNodeType node;
+@@ -469,6 +471,11 @@ static ULONG parse_manifest( IStream *stream, const WC
+                 free( task );
+                 task = NULL;
+             }
++            else if (!wcscmp( name, L"valueMap" ) || !wcscmp( name, L"bitMap" ))
++            {
++                free( map );
++                map = NULL;
++            }
+             continue;
+         }
+         if (!wcscmp( name, L"provider" ))
+@@ -519,6 +526,13 @@ static ULONG parse_manifest( IStream *stream, const WC
+             parent = -1;
+             if (IXmlReader_IsEmptyElement( reader )) template = NULL;
+         }
++        else if (!wcscmp( name, L"valueMap" ) || !wcscmp( name, L"bitMap" ))
++        {
++            map_type = wcscmp( name, L"bitMap" ) ? NAME_VALUEMAP : NAME_BITMAP;
++            free( map );
++            map = IXmlReader_IsEmptyElement( reader ) ? NULL : get_attribute( reader, L"name" );
++        }
++        else if (map && !wcscmp( name, L"map" )) ok = add_name( provider, reader, map_type, L"value", map );
+         else if (template && !wcscmp( name, L"UserData" )) template->user_data = TRUE;
+         else if (template && !wcscmp( name, L"struct" ))
+         {
+@@ -533,6 +547,7 @@ static ULONG parse_manifest( IStream *stream, const WC
+         }
+         else if (!wcscmp( name, L"event" )) ok = add_event( provider, reader );
+     }
++    free( map );
+     free( task );
+     IXmlReader_Release( reader );
+     if (hr != S_FALSE) ok = FALSE;
+@@ -707,15 +722,8 @@ ULONG WINAPI TdhEnumerateManifestProviderEvents( GUID 
+     return ret;
+ }
+ 
+-struct info_buffer
+-{
+-    char *data;
+-    ULONG size;  /* of data */
+-    ULONG pos;   /* what is needed so far */
+-};
+-
+ /* add a string; the result is its offset */
+-static ULONG add_string( struct info_buffer *buffer, const WCHAR *str )
++ULONG add_string( struct info_buffer *buffer, const WCHAR *str )
+ {
+     ULONG ret = buffer->pos, size;
+ 
+@@ -905,19 +913,143 @@ ULONG WINAPI TdhGetManifestEventInformation( GUID *gui
+     return ret;
+ }
+ 
+-/***********************************************************************
+- *           TdhGetEventInformation   (tdh.@)
+- */
+-ULONG WINAPI TdhGetEventInformation( EVENT_RECORD *event, ULONG count, TDH_CONTEXT *context, TRACE_EVENT_INFO *buffer,
+-                                     ULONG *buffer_size )
++ULONG get_manifest_event_info( EVENT_RECORD *event, TRACE_EVENT_INFO *info, ULONG *size )
+ {
+     ULONG ret;
+ 
+-    TRACE( "%p %lu %p %p %p\n", event, count, context, buffer, buffer_size );
+-
+-    if (!event || !buffer_size || (*buffer_size && !buffer)) return ERROR_INVALID_PARAMETER;
+     AcquireSRWLockShared( &providers_lock );
+-    ret = get_event_info( &event->EventHeader.ProviderId, &event->EventHeader.EventDescriptor, buffer, buffer_size );
++    ret = get_event_info( &event->EventHeader.ProviderId, &event->EventHeader.EventDescriptor, info, size );
++    ReleaseSRWLockShared( &providers_lock );
++    return ret;
++}
++
++/***********************************************************************
++ *           TdhGetEventMapInformation   (tdh.@)
++ */
++ULONG WINAPI TdhGetEventMapInformation( EVENT_RECORD *event, WCHAR *map, EVENT_MAP_INFO *info, ULONG *size )
++{
++    struct info_buffer buffer;
++    EVENT_MAP_INFO header = { 0 };
++    struct provider *provider;
++    struct name *name;
++    ULONG count = 0, ret = ERROR_NOT_FOUND;
++
++    TRACE( "%p %s %p %p\n", event, debugstr_w(map), info, size );
++
++    if (!event || !map || !size || (*size && !info)) return ERROR_INVALID_PARAMETER;
++
++    AcquireSRWLockShared( &providers_lock );
++    if ((provider = find_provider( &event->EventHeader.ProviderId )))
++    {
++        LIST_FOR_EACH_ENTRY( name, &provider->names, struct name, entry )
++        {
++            if ((name->type != NAME_VALUEMAP && name->type != NAME_BITMAP) || wcscmp( name->task, map )) continue;
++            header.Flag = name->type == NAME_BITMAP ? EVENTMAP_INFO_FLAG_MANIFEST_BITMAP : EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP;
++            count++;
++        }
++    }
++    if (count)
++    {
++        buffer.data = (char *)info;
++        buffer.size = *size;
++        buffer.pos  = offsetof( EVENT_MAP_INFO, MapEntryArray[count] );
++        header.EntryCount = count;
++        header.MapEntryValueType = EVENTMAP_ENTRY_VALUETYPE_ULONG;
++        header.NameOffset = add_string( &buffer, map );
++        count = 0;
++        LIST_FOR_EACH_ENTRY( name, &provider->names, struct name, entry )
++        {
++            const WCHAR *text;
++            ULONG offset;
++
++            if ((name->type != NAME_VALUEMAP && name->type != NAME_BITMAP) || wcscmp( name->task, map )) continue;
++            text = get_message( provider, name->text );
++            offset = add_string( &buffer, text ? text : L"" );
++            if (offsetof( EVENT_MAP_INFO, MapEntryArray[count + 1] ) <= *size)
++            {
++                info->MapEntryArray[count].OutputOffset = offset;
++                info->MapEntryArray[count].Value = name->value;
++            }
++            count++;
++        }
++        ret = *size < buffer.pos ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS;
++        *size = buffer.pos;
++        if (!ret) memcpy( info, &header, offsetof( EVENT_MAP_INFO, MapEntryArray ));
++    }
+     ReleaseSRWLockShared( &providers_lock );
+     return ret;
+ }
++
++/* the names of the kind, all or the ones for a value */
++static ULONG get_field_info( const GUID *guid, EVENT_FIELD_TYPE field, const ULONGLONG *value,
++                             PROVIDER_FIELD_INFOARRAY *info, ULONG *size )
++{
++    static const enum name_type types[] = { NAME_KEYWORD, NAME_LEVEL, NAME_CHANNEL, NAME_TASK, NAME_OPCODE };
++    struct info_buffer buffer;
++    struct provider *provider;
++    struct name *name;
++    ULONG count = 0, ret;
++
++    if (!guid || !size || (*size && !info) || field >= ARRAY_SIZE(types)) return ERROR_INVALID_PARAMETER;
++
++    AcquireSRWLockShared( &providers_lock );
++    if (!(provider = find_provider( guid )))
++    {
++        ReleaseSRWLockShared( &providers_lock );
++        return ERROR_NOT_FOUND;
++    }
++#define MATCH(name) ((name)->type == types[field] && \
++                     (!value || (field == EventKeywordInformation ? ((name)->value & *value) != 0 : (name)->value == *value)))
++    LIST_FOR_EACH_ENTRY( name, &provider->names, struct name, entry ) if (MATCH( name )) count++;
++    if (count)
++    {
++        ULONG needed = count;
++
++        buffer.data = (char *)info;
++        buffer.size = *size;
++        buffer.pos  = offsetof( PROVIDER_FIELD_INFOARRAY, FieldInfoArray[count] );
++        count = 0;
++        LIST_FOR_EACH_ENTRY( name, &provider->names, struct name, entry )
++        {
++            PROVIDER_FIELD_INFO entry = { 0 };
++
++            if (!MATCH( name )) continue;
++            entry.Value = name->value;
++            entry.NameOffset = add_string( &buffer, name->name );
++            entry.DescriptionOffset = add_string( &buffer, get_message( provider, name->text ));
++            if (offsetof( PROVIDER_FIELD_INFOARRAY, FieldInfoArray[count + 1] ) <= *size) info->FieldInfoArray[count] = entry;
++            count++;
++        }
++        ret = *size < buffer.pos ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS;
++        *size = buffer.pos;
++        if (!ret)
++        {
++            info->NumberOfElements = needed;
++            info->FieldType = field;
++        }
++    }
++    else ret = ERROR_NOT_FOUND;
++#undef MATCH
++    ReleaseSRWLockShared( &providers_lock );
++    return ret;
++}
++
++/***********************************************************************
++ *           TdhEnumerateProviderFieldInformation   (tdh.@)
++ */
++ULONG WINAPI TdhEnumerateProviderFieldInformation( GUID *guid, EVENT_FIELD_TYPE type, PROVIDER_FIELD_INFOARRAY *buffer,
++                                                   ULONG *size )
++{
++    TRACE( "%s %u %p %p\n", debugstr_guid(guid), type, buffer, size );
++    return get_field_info( guid, type, NULL, buffer, size );
++}
++
++/***********************************************************************
++ *           TdhQueryProviderFieldInformation   (tdh.@)
++ */
++ULONG WINAPI TdhQueryProviderFieldInformation( GUID *guid, ULONGLONG value, EVENT_FIELD_TYPE type,
++                                               PROVIDER_FIELD_INFOARRAY *buffer, ULONG *size )
++{
++    TRACE( "%s %s %u %p %p\n", debugstr_guid(guid), wine_dbgstr_longlong(value), type, buffer, size );
++    return get_field_info( guid, type, &value, buffer, size );
++}
+diff --git a/dlls/tdh/tdh.spec b/dlls/tdh/tdh.spec
+--- a/dlls/tdh/tdh.spec
++++ b/dlls/tdh/tdh.spec
+@@ -1,32 +1,32 @@
+-@ stub TdhAggregatePayloadFilters
++@ stdcall TdhAggregatePayloadFilters(long ptr ptr ptr)
+ @ stub TdhApplyPayloadFilter
+-@ stub TdhCleanupPayloadEventFilterDescriptor
+-@ stub TdhCloseDecodingHandle
+-@ stub TdhCreatePayloadFilter
+-@ stub TdhDeletePayloadFilter
++@ stdcall TdhCleanupPayloadEventFilterDescriptor(ptr)
++@ stdcall TdhCloseDecodingHandle(ptr)
++@ stdcall TdhCreatePayloadFilter(ptr ptr long long ptr ptr)
++@ stdcall TdhDeletePayloadFilter(ptr)
+ @ stdcall TdhEnumerateManifestProviderEvents(ptr ptr ptr)
+-@ stub TdhEnumerateProviderFieldInformation
+-@ stub TdhEnumerateProviderFilters
++@ stdcall TdhEnumerateProviderFieldInformation(ptr long ptr ptr)
++@ stdcall TdhEnumerateProviderFilters(ptr long ptr ptr ptr ptr)
+ @ stdcall TdhEnumerateProviders(ptr ptr)
+-@ stub TdhEnumerateRemoteWBEMProviderFieldInformation
+-@ stub TdhEnumerateRemoteWBEMProviders
+-@ stub TdhFormatProperty
++@ stdcall TdhEnumerateRemoteWBEMProviderFieldInformation(wstr ptr long ptr ptr)
++@ stdcall TdhEnumerateRemoteWBEMProviders(wstr ptr ptr)
++@ stdcall TdhFormatProperty(ptr ptr long long long long long ptr ptr ptr ptr)
+ @ stub TdhGetAllEventsInformation
+-@ stub TdhGetDecodingParameter
++@ stdcall TdhGetDecodingParameter(ptr ptr)
+ @ stdcall TdhGetEventInformation(ptr long ptr ptr ptr)
+-@ stub TdhGetEventMapInformation
++@ stdcall TdhGetEventMapInformation(ptr wstr ptr ptr)
+ @ stdcall TdhGetManifestEventInformation(ptr ptr ptr ptr)
+-@ stub TdhGetProperty
++@ stdcall TdhGetProperty(ptr long ptr long ptr long ptr)
+ @ stub TdhGetPropertyOffsetAndSize
+-@ stub TdhGetPropertySize
+-@ stub TdhGetWppMessage
+-@ stub TdhGetWppProperty
++@ stdcall TdhGetPropertySize(ptr long ptr long ptr ptr)
++@ stdcall TdhGetWppMessage(ptr ptr ptr ptr)
++@ stdcall TdhGetWppProperty(ptr ptr wstr ptr ptr)
+ @ stdcall TdhLoadManifest(wstr)
+ @ stdcall TdhLoadManifestFromBinary(wstr)
+-@ stub TdhOpenDecodingHandle
+-@ stub TdhQueryProviderFieldInformation
++@ stdcall TdhOpenDecodingHandle(ptr)
++@ stdcall TdhQueryProviderFieldInformation(ptr int64 long ptr ptr)
+ @ stub TdhQueryRemoteWBEMProviderFieldInformation
+-@ stub TdhSetDecodingParameter
++@ stdcall TdhSetDecodingParameter(ptr ptr)
+ @ stdcall TdhUnloadManifest(wstr)
+ @ stub TdhValidatePayloadFilter
+ @ stub TdhpFindMatchClassFromWBEM
+diff --git a/dlls/tdh/tdh_private.h b/dlls/tdh/tdh_private.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/tdh/tdh_private.h
+@@ -0,0 +1,29 @@
++/*
++ * Event trace helper library
++ *
++ * Copyright 2026 the Wine project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++struct info_buffer
++{
++    char *data;
++    ULONG size;  /* of data */
++    ULONG pos;   /* what is needed so far */
++};
++
++extern ULONG add_string( struct info_buffer *buffer, const WCHAR *str );
++extern ULONG get_manifest_event_info( EVENT_RECORD *event, TRACE_EVENT_INFO *info, ULONG *size );
+diff --git a/include/tdh.h b/include/tdh.h
+--- a/include/tdh.h
++++ b/include/tdh.h
+@@ -77,6 +77,10 @@ typedef enum _TDH_IN_TYPE
+     TDH_INTYPE_SID,
+     TDH_INTYPE_HEXINT32,
+     TDH_INTYPE_HEXINT64,
++    TDH_INTYPE_MANIFEST_COUNTEDSTRING,
++    TDH_INTYPE_MANIFEST_COUNTEDANSISTRING,
++    TDH_INTYPE_RESERVED24,
++    TDH_INTYPE_MANIFEST_COUNTEDBINARY,
+ } TDH_IN_TYPE;
+ 
+ typedef enum _TDH_OUT_TYPE
+@@ -115,6 +119,11 @@ typedef enum _TDH_OUT_TYPE
+     TDH_OUTTYPE_NTSTATUS,
+     TDH_OUTTYPE_HRESULT,
+     TDH_OUTTYPE_CULTURE_INSENSITIVE_DATETIME,
++    TDH_OUTTYPE_JSON,
++    TDH_OUTTYPE_UTF8,
++    TDH_OUTTYPE_PKCS7_WITH_TYPE_INFO,
++    TDH_OUTTYPE_CODE_POINTER,
++    TDH_OUTTYPE_DATETIME_UTC,
+ } TDH_OUT_TYPE;
+ 
+ typedef enum _PROPERTY_FLAGS
+@@ -125,6 +134,8 @@ typedef enum _PROPERTY_FLAGS
+     PropertyWBEMXmlFragment  = 0x08,
+     PropertyParamFixedLength = 0x10,
+     PropertyParamFixedCount  = 0x20,
++    PropertyHasTags          = 0x40,
++    PropertyHasCustomSchema  = 0x80,
+ } PROPERTY_FLAGS;
+ 
+ typedef struct _EVENT_PROPERTY_INFO
+@@ -190,8 +201,16 @@ typedef struct _TRACE_EVENT_INFO
+     ULONG ProviderMessageOffset;
+     ULONG BinaryXMLOffset;
+     ULONG BinaryXMLSize;
+-    ULONG ActivityIDNameOffset;
+-    ULONG RelatedActivityIDNameOffset;
++    union
++    {
++        ULONG EventNameOffset;
++        ULONG ActivityIDNameOffset;
++    } DUMMYUNIONNAME;
++    union
++    {
++        ULONG EventAttributesOffset;
++        ULONG RelatedActivityIDNameOffset;
++    } DUMMYUNIONNAME2;
+     ULONG PropertyCount;
+     ULONG TopLevelPropertyCount;
+     TEMPLATE_FLAGS Flags;
+@@ -199,6 +218,89 @@ TRACE_EVENT_INFO;
+ }
+ TRACE_EVENT_INFO;
+ 
++typedef struct _PROPERTY_DATA_DESCRIPTOR
++{
++    ULONGLONG PropertyName;
++    ULONG ArrayIndex;
++    ULONG Reserved;
++} PROPERTY_DATA_DESCRIPTOR;
++
++typedef enum _MAP_FLAGS
++{
++    EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP   = 0x01,
++    EVENTMAP_INFO_FLAG_MANIFEST_BITMAP     = 0x02,
++    EVENTMAP_INFO_FLAG_MANIFEST_PATTERNMAP = 0x04,
++    EVENTMAP_INFO_FLAG_WBEM_VALUEMAP       = 0x08,
++    EVENTMAP_INFO_FLAG_WBEM_BITMAP         = 0x10,
++    EVENTMAP_INFO_FLAG_WBEM_FLAG           = 0x20,
++    EVENTMAP_INFO_FLAG_WBEM_NO_MAP         = 0x40,
++} MAP_FLAGS;
++
++typedef enum _MAP_VALUETYPE
++{
++    EVENTMAP_ENTRY_VALUETYPE_ULONG,
++    EVENTMAP_ENTRY_VALUETYPE_STRING,
++} MAP_VALUETYPE;
++
++typedef struct _EVENT_MAP_ENTRY
++{
++    ULONG OutputOffset;
++    union
++    {
++        ULONG Value;
++        ULONG InputOffset;
++    } DUMMYUNIONNAME;
++} EVENT_MAP_ENTRY;
++
++typedef struct _EVENT_MAP_INFO
++{
++    ULONG NameOffset;
++    MAP_FLAGS Flag;
++    ULONG EntryCount;
++    union
++    {
++        MAP_VALUETYPE MapEntryValueType;
++        ULONG FormatStringOffset;
++    } DUMMYUNIONNAME;
++    EVENT_MAP_ENTRY MapEntryArray[ANYSIZE_ARRAY];
++} EVENT_MAP_INFO;
++
++typedef enum _EVENT_FIELD_TYPE
++{
++    EventKeywordInformation,
++    EventLevelInformation,
++    EventChannelInformation,
++    EventTaskInformation,
++    EventOpcodeInformation,
++    EventInformationMax
++} EVENT_FIELD_TYPE;
++
++typedef struct _PROVIDER_FIELD_INFO
++{
++    ULONG NameOffset;
++    ULONG DescriptionOffset;
++    ULONGLONG Value;
++} PROVIDER_FIELD_INFO;
++
++typedef struct _PROVIDER_FIELD_INFOARRAY
++{
++    ULONG NumberOfElements;
++    EVENT_FIELD_TYPE FieldType;
++    PROVIDER_FIELD_INFO FieldInfoArray[ANYSIZE_ARRAY];
++} PROVIDER_FIELD_INFOARRAY;
++
++typedef HANDLE TDH_HANDLE, *PTDH_HANDLE;
++
++typedef enum _TDH_CONTEXT_TYPE
++{
++    TDH_CONTEXT_WPP_TMFFILE,
++    TDH_CONTEXT_WPP_TMFSEARCHPATH,
++    TDH_CONTEXT_WPP_GMT,
++    TDH_CONTEXT_POINTERSIZE,
++    TDH_CONTEXT_PDB_PATH,
++    TDH_CONTEXT_MAXIMUM
++} TDH_CONTEXT_TYPE;
++
+ typedef struct _TDH_CONTEXT
+ {
+     ULONGLONG ParameterValue;
+@@ -212,5 +314,18 @@ ULONG WINAPI TdhGetManifestEventInformation( GUID *pro
+                                      TRACE_EVENT_INFO *buffer, ULONG *buffer_size );
+ ULONG WINAPI TdhGetManifestEventInformation( GUID *provider, EVENT_DESCRIPTOR *event, TRACE_EVENT_INFO *buffer,
+                                              ULONG *buffer_size );
++ULONG WINAPI TdhEnumerateProviderFieldInformation( GUID *provider, EVENT_FIELD_TYPE type,
++                                                   PROVIDER_FIELD_INFOARRAY *buffer, ULONG *buffer_size );
++ULONG WINAPI TdhFormatProperty( TRACE_EVENT_INFO *event, EVENT_MAP_INFO *map, ULONG pointer_size, USHORT in_type,
++                                USHORT out_type, USHORT length, USHORT data_size, BYTE *data, ULONG *buffer_size,
++                                WCHAR *buffer, USHORT *consumed );
++ULONG WINAPI TdhGetEventMapInformation( struct _EVENT_RECORD *event, WCHAR *name, EVENT_MAP_INFO *buffer,
++                                        ULONG *buffer_size );
++ULONG WINAPI TdhGetProperty( struct _EVENT_RECORD *event, ULONG context_count, TDH_CONTEXT *context, ULONG count,
++                             PROPERTY_DATA_DESCRIPTOR *names, ULONG buffer_size, BYTE *buffer );
++ULONG WINAPI TdhGetPropertySize( struct _EVENT_RECORD *event, ULONG context_count, TDH_CONTEXT *context, ULONG count,
++                                 PROPERTY_DATA_DESCRIPTOR *names, ULONG *size );
++ULONG WINAPI TdhQueryProviderFieldInformation( GUID *provider, ULONGLONG value, EVENT_FIELD_TYPE type,
++                                               PROVIDER_FIELD_INFOARRAY *buffer, ULONG *buffer_size );
+ 
+ #endif

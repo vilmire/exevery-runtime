@@ -1,0 +1,623 @@
+wbemprox: Tell of processes that start and end.
+
+ExecNotificationQuery failed, and its asynchronous form ran the query once as an
+ordinary one. Both now give the events of Win32_ProcessStartTrace,
+Win32_ProcessStopTrace and Win32_ProcessTrace.
+
+The list of processes is compared every 200 ms, so a process that lives shorter
+than that may be missed. Instance events (__InstanceCreationEvent and so on) are
+still refused.
+
+diff --git a/dlls/wbemprox/Makefile.in b/dlls/wbemprox/Makefile.in
+index 3abfac8..826f88b 100644
+--- a/dlls/wbemprox/Makefile.in
++++ b/dlls/wbemprox/Makefile.in
+@@ -4,6 +4,7 @@ IMPORTS   = winspool version iphlpapi setupapi oleaut32 ole32 advapi32 user32 gd
+ SOURCES = \
+ 	builtin.c \
+ 	class.c \
++	event.c \
+ 	main.c \
+ 	process.c \
+ 	qualifier.c \
+diff --git a/dlls/wbemprox/builtin.c b/dlls/wbemprox/builtin.c
+index e2073a4..7d354d5 100644
+--- a/dlls/wbemprox/builtin.c
++++ b/dlls/wbemprox/builtin.c
+@@ -412,6 +412,14 @@ static const struct column col_process[] =
+     { L"Create",          CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+     { L"GetOwner",        CIM_FLAG_ARRAY|COL_FLAG_METHOD },
+ };
++static const struct column col_processtrace[] =
++{
++    { L"ParentProcessID",     CIM_UINT32 },
++    { L"ProcessID",           CIM_UINT32 },
++    { L"ProcessName",         CIM_STRING|COL_FLAG_DYNAMIC },
++    { L"SessionID",           CIM_UINT32 },
++    { L"TIME_CREATED",        CIM_UINT64 },
++};
+ static const struct column col_processor[] =
+ {
+     { L"AddressWidth",              CIM_UINT16 },
+@@ -5136,6 +5144,9 @@ static struct table cimv2_builtin_classes[] =
+     { L"Win32_PnPEntity", C(col_pnpentity), 0, 0, NULL, fill_pnpentity },
+     { L"Win32_Printer", C(col_printer), 0, 0, NULL, fill_printer },
+     { L"Win32_Process", C(col_process), 0, 0, NULL, fill_process },
++    { L"Win32_ProcessStartTrace", C(col_processtrace), 0, 0, NULL, NULL },
++    { L"Win32_ProcessStopTrace", C(col_processtrace), 0, 0, NULL, NULL },
++    { L"Win32_ProcessTrace", C(col_processtrace), 0, 0, NULL, NULL },
+     { L"Win32_Processor", C(col_processor), 0, 0, NULL, fill_processor },
+     { L"Win32_QuickFixEngineering", C(col_quickfixengineering), D(data_quickfixengineering) },
+     { L"Win32_SID", C(col_sid), 0, 0, NULL, fill_sid },
+diff --git a/dlls/wbemprox/event.c b/dlls/wbemprox/event.c
+new file mode 100644
+index 0000000..019bbc1
+--- /dev/null
++++ b/dlls/wbemprox/event.c
+@@ -0,0 +1,486 @@
++/*
++ * Notification queries: events of processes that start and end
++ *
++ * Copyright 2026 The Exevery authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "objbase.h"
++#include "wbemcli.h"
++
++#include "wine/debug.h"
++#include "wbemprox_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wbemprox);
++
++/* Processes are found by comparing two looks at the list. One that starts and
++ * ends between them is not seen. */
++#define LOOK_INTERVAL 200
++
++/* a subscriber that does not fetch its events loses the later ones */
++#define MAX_QUEUED 4096
++
++struct process
++{
++    DWORD    pid;
++    DWORD    parent;
++    DWORD    session;
++    LONGLONG created;
++    WCHAR   *name;
++};
++
++struct process_list
++{
++    struct process *processes;
++    UINT            count;
++};
++
++struct event
++{
++    struct list    entry;
++    struct process process;
++    LONGLONG       time;
++    BOOL           ended;
++};
++
++/* shared by the enumerator and the thread that looks for changes */
++struct subscription
++{
++    LONG               refs;
++    enum wbm_namespace ns;
++    WCHAR             *query;
++    BOOL               starts;
++    BOOL               ends;
++    HANDLE             stop;
++    HANDLE             available;   /* set while events are queued */
++    CRITICAL_SECTION   cs;
++    struct list        events;
++    UINT               count;
++    struct process_list known;
++};
++
++struct event_enum
++{
++    IEnumWbemClassObject IEnumWbemClassObject_iface;
++    LONG                 refs;
++    struct subscription *sub;
++};
++
++static inline struct event_enum *impl_from_IEnumWbemClassObject( IEnumWbemClassObject *iface )
++{
++    return CONTAINING_RECORD( iface, struct event_enum, IEnumWbemClassObject_iface );
++}
++
++static void free_process_list( struct process_list *list )
++{
++    UINT i;
++    for (i = 0; i < list->count; i++) free( list->processes[i].name );
++    free( list->processes );
++    list->processes = NULL;
++    list->count = 0;
++}
++
++static BOOL get_process_list( struct process_list *list )
++{
++    SYSTEM_PROCESS_INFORMATION *info;
++    ULONG size = 0x10000, offset;
++    char *buffer = NULL, *tmp;
++    NTSTATUS status;
++    UINT count = 0;
++
++    list->processes = NULL;
++    list->count = 0;
++    do
++    {
++        if (!(tmp = realloc( buffer, size ))) goto failed;
++        buffer = tmp;
++        status = NtQuerySystemInformation( SystemProcessInformation, buffer, size, NULL );
++        size *= 2;
++    } while (status == STATUS_INFO_LENGTH_MISMATCH);
++    if (status) goto failed;
++
++    for (offset = 0, info = (SYSTEM_PROCESS_INFORMATION *)buffer;; info = (SYSTEM_PROCESS_INFORMATION *)(buffer + offset))
++    {
++        count++;
++        if (!info->NextEntryOffset) break;
++        offset += info->NextEntryOffset;
++    }
++    if (!(list->processes = calloc( count, sizeof(*list->processes) ))) goto failed;
++
++    for (offset = 0;; offset += info->NextEntryOffset)
++    {
++        struct process *process = &list->processes[list->count];
++        UINT len;
++
++        info = (SYSTEM_PROCESS_INFORMATION *)(buffer + offset);
++        len = info->ProcessName.Length / sizeof(WCHAR);
++        if (!(process->name = calloc( len + 1, sizeof(WCHAR) ))) goto failed;
++        if (len) memcpy( process->name, info->ProcessName.Buffer, len * sizeof(WCHAR) );
++        process->pid     = HandleToULong( info->UniqueProcessId );
++        process->parent  = HandleToULong( info->ParentProcessId );
++        process->session = info->SessionId;
++        process->created = info->CreationTime.QuadPart;
++        list->count++;
++        if (!info->NextEntryOffset) break;
++    }
++    free( buffer );
++    return TRUE;
++
++failed:
++    free_process_list( list );
++    free( buffer );
++    return FALSE;
++}
++
++static BOOL is_listed( const struct process_list *list, const struct process *process )
++{
++    UINT i;
++    /* an id is used again, but not with the same time */
++    for (i = 0; i < list->count; i++)
++        if (list->processes[i].pid == process->pid && list->processes[i].created == process->created) return TRUE;
++    return FALSE;
++}
++
++static void queue_event( struct subscription *sub, const struct process *process, BOOL ended )
++{
++    struct event *event;
++    FILETIME now;
++
++    if (!(event = calloc( 1, sizeof(*event) ))) return;
++    event->process = *process;
++    event->ended   = ended;
++    if (!(event->process.name = wcsdup( process->name )))
++    {
++        free( event );
++        return;
++    }
++    GetSystemTimeAsFileTime( &now );
++    event->time = ended ? ((LONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime) : process->created;
++
++    EnterCriticalSection( &sub->cs );
++    if (sub->count < MAX_QUEUED)
++    {
++        list_add_tail( &sub->events, &event->entry );
++        sub->count++;
++        SetEvent( sub->available );
++        event = NULL;
++    }
++    LeaveCriticalSection( &sub->cs );
++
++    if (event)
++    {
++        WARN( "queue is full, event of %s lost\n", debugstr_w(event->process.name) );
++        free( event->process.name );
++        free( event );
++    }
++}
++
++static struct event *dequeue_event( struct subscription *sub )
++{
++    struct event *event = NULL;
++    struct list *entry;
++
++    EnterCriticalSection( &sub->cs );
++    if ((entry = list_head( &sub->events )))
++    {
++        event = LIST_ENTRY( entry, struct event, entry );
++        list_remove( entry );
++        sub->count--;
++    }
++    if (list_empty( &sub->events )) ResetEvent( sub->available );
++    LeaveCriticalSection( &sub->cs );
++    return event;
++}
++
++static void release_subscription( struct subscription *sub )
++{
++    struct event *event;
++
++    if (InterlockedDecrement( &sub->refs )) return;
++    while ((event = dequeue_event( sub )))
++    {
++        free( event->process.name );
++        free( event );
++    }
++    free_process_list( &sub->known );
++    if (sub->stop) CloseHandle( sub->stop );
++    if (sub->available) CloseHandle( sub->available );
++    sub->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &sub->cs );
++    free( sub->query );
++    free( sub );
++}
++
++static DWORD CALLBACK look_thread( void *arg )
++{
++    struct subscription *sub = arg;
++    struct process_list now;
++    HMODULE module;
++    UINT i;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_wbemprox_process_events" );
++    while (WaitForSingleObject( sub->stop, LOOK_INTERVAL ) == WAIT_TIMEOUT)
++    {
++        if (!get_process_list( &now )) continue;
++        if (sub->ends)
++            for (i = 0; i < sub->known.count; i++)
++                if (!is_listed( &now, &sub->known.processes[i] )) queue_event( sub, &sub->known.processes[i], TRUE );
++        if (sub->starts)
++            for (i = 0; i < now.count; i++)
++                if (!is_listed( &sub->known, &now.processes[i] )) queue_event( sub, &now.processes[i], FALSE );
++        free_process_list( &sub->known );
++        sub->known = now;
++    }
++    release_subscription( sub );
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                        (const WCHAR *)look_thread, &module );
++    FreeLibraryAndExitThread( module, 0 );
++}
++
++static HRESULT set_event_value( struct table *table, const WCHAR *name, LONGLONG value, CIMTYPE type )
++{
++    UINT column;
++    if (get_column_index( table, name, &column ) != S_OK) return S_OK;
++    return set_value( table, 0, column, value, type );
++}
++
++/* The object of an event is the one row of a table of its own, so that the
++ * condition and the property list of the query work as in any other query.
++ * Without an event it only checks the query. S_FALSE: the condition is not met. */
++static HRESULT create_event_object( struct subscription *sub, struct event *event, IWbemClassObject **ret )
++{
++    IEnumWbemClassObject *iter;
++    struct query *query;
++    struct table *table;
++    ULONG count;
++    HRESULT hr;
++
++    if (!(query = create_query( sub->ns ))) return E_OUTOFMEMORY;
++    query->view = NULL;
++    if ((hr = parse_query( sub->ns, sub->query, &query->view, &query->mem )) != S_OK) goto done;
++    if (query->view->type != VIEW_TYPE_SELECT || !query->view->table_count)
++    {
++        hr = WBEM_E_INVALID_CLASS;
++        goto done;
++    }
++    table = query->view->table[0];
++    if (!wcsicmp( table->name, L"Win32_ProcessStartTrace" )) sub->starts = TRUE;
++    else if (!wcsicmp( table->name, L"Win32_ProcessStopTrace" )) sub->ends = TRUE;
++    else if (!wcsicmp( table->name, L"Win32_ProcessTrace" )) sub->starts = sub->ends = TRUE;
++    else
++    {
++        hr = WBEM_E_NOT_EVENT_CLASS;
++        goto done;
++    }
++    if (!event) goto done;
++
++    if (!(table->data = calloc( table->num_cols, sizeof(LONGLONG) )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    table->num_rows = table->num_rows_allocated = 1;
++    set_event_value( table, L"ParentProcessID", event->process.parent, CIM_UINT32 );
++    set_event_value( table, L"ProcessID", event->process.pid, CIM_UINT32 );
++    set_event_value( table, L"SessionID", event->process.session, CIM_UINT32 );
++    set_event_value( table, L"TIME_CREATED", event->time, CIM_UINT64 );
++    if ((hr = set_event_value( table, L"ProcessName", (INT_PTR)event->process.name, CIM_STRING )) == S_OK)
++        event->process.name = NULL;  /* the table has it now */
++
++    if ((hr = execute_view( query->view )) != S_OK) goto done;
++    if ((hr = EnumWbemClassObject_create( query, (void **)&iter )) != S_OK) goto done;
++    hr = IEnumWbemClassObject_Next( iter, WBEM_INFINITE, 1, ret, &count );
++    IEnumWbemClassObject_Release( iter );
++
++done:
++    release_query( query );
++    return hr;
++}
++
++static HRESULT WINAPI event_enum_QueryInterface( IEnumWbemClassObject *iface, REFIID riid, void **obj )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( riid ), obj );
++
++    if (IsEqualGUID( riid, &IID_IEnumWbemClassObject ) || IsEqualGUID( riid, &IID_IUnknown ))
++    {
++        *obj = iface;
++        IEnumWbemClassObject_AddRef( iface );
++        return S_OK;
++    }
++    if (IsEqualGUID( riid, &IID_IClientSecurity ))
++    {
++        *obj = &client_security;
++        return S_OK;
++    }
++    TRACE( "no interface %s\n", debugstr_guid( riid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI event_enum_AddRef( IEnumWbemClassObject *iface )
++{
++    struct event_enum *events = impl_from_IEnumWbemClassObject( iface );
++    return InterlockedIncrement( &events->refs );
++}
++
++static ULONG WINAPI event_enum_Release( IEnumWbemClassObject *iface )
++{
++    struct event_enum *events = impl_from_IEnumWbemClassObject( iface );
++    LONG refs = InterlockedDecrement( &events->refs );
++
++    if (!refs)
++    {
++        TRACE( "destroying %p\n", events );
++        SetEvent( events->sub->stop );
++        release_subscription( events->sub );
++        free( events );
++    }
++    return refs;
++}
++
++static HRESULT WINAPI event_enum_Reset( IEnumWbemClassObject *iface )
++{
++    TRACE( "%p\n", iface );
++    return WBEM_E_INVALID_OPERATION;  /* forward only */
++}
++
++static HRESULT WINAPI event_enum_Next( IEnumWbemClassObject *iface, LONG timeout, ULONG count,
++                                       IWbemClassObject **objects, ULONG *returned )
++{
++    struct event_enum *events = impl_from_IEnumWbemClassObject( iface );
++    struct subscription *sub = events->sub;
++    ULONGLONG end = GetTickCount64() + (timeout < 0 ? 0 : timeout), now;
++    struct event *event;
++    HRESULT hr;
++
++    TRACE( "%p, %ld, %lu, %p, %p\n", iface, timeout, count, objects, returned );
++
++    if (!objects || !returned || (timeout < 0 && timeout != WBEM_INFINITE)) return WBEM_E_INVALID_PARAMETER;
++
++    *returned = 0;
++    while (*returned < count)
++    {
++        if (!(event = dequeue_event( sub )))
++        {
++            DWORD wait = INFINITE;
++            if (timeout != WBEM_INFINITE) wait = (now = GetTickCount64()) < end ? end - now : 0;
++            if (WaitForSingleObject( sub->available, wait ) == WAIT_TIMEOUT) return WBEM_S_TIMEDOUT;
++            continue;
++        }
++        hr = create_event_object( sub, event, &objects[*returned] );
++        free( event->process.name );
++        free( event );
++        if (hr == S_OK) (*returned)++;
++        else if (FAILED( hr ))
++        {
++            while (*returned) IWbemClassObject_Release( objects[--*returned] );
++            return hr;
++        }
++    }
++    return WBEM_S_NO_ERROR;
++}
++
++static HRESULT WINAPI event_enum_NextAsync( IEnumWbemClassObject *iface, ULONG count, IWbemObjectSink *sink )
++{
++    FIXME( "%p, %lu, %p\n", iface, count, sink );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_enum_Clone( IEnumWbemClassObject *iface, IEnumWbemClassObject **ret )
++{
++    TRACE( "%p, %p\n", iface, ret );
++    return WBEM_E_INVALID_OPERATION;  /* forward only */
++}
++
++static HRESULT WINAPI event_enum_Skip( IEnumWbemClassObject *iface, LONG timeout, ULONG count )
++{
++    IWbemClassObject *obj;
++    ULONG returned;
++    HRESULT hr = S_OK;
++
++    TRACE( "%p, %ld, %lu\n", iface, timeout, count );
++
++    while (count-- && (hr = IEnumWbemClassObject_Next( iface, timeout, 1, &obj, &returned )) == S_OK)
++        IWbemClassObject_Release( obj );
++    return hr;
++}
++
++static const IEnumWbemClassObjectVtbl event_enum_vtbl =
++{
++    event_enum_QueryInterface,
++    event_enum_AddRef,
++    event_enum_Release,
++    event_enum_Reset,
++    event_enum_Next,
++    event_enum_NextAsync,
++    event_enum_Clone,
++    event_enum_Skip
++};
++
++HRESULT exec_notification_query( enum wbm_namespace ns, const WCHAR *str, IEnumWbemClassObject **ret )
++{
++    struct event_enum *events;
++    struct subscription *sub;
++    HMODULE module = NULL;
++    HANDLE thread;
++    HRESULT hr = E_OUTOFMEMORY;
++
++    if (!(sub = calloc( 1, sizeof(*sub) ))) return E_OUTOFMEMORY;
++    sub->refs = 1;
++    sub->ns   = ns;
++    list_init( &sub->events );
++    InitializeCriticalSectionEx( &sub->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    sub->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": subscription.cs");
++    if (!(events = calloc( 1, sizeof(*events) ))) goto failed;
++    if (!(sub->query = wcsdup( str ))) goto failed;
++    if (!(sub->stop = CreateEventW( NULL, TRUE, FALSE, NULL ))) goto failed;
++    if (!(sub->available = CreateEventW( NULL, TRUE, FALSE, NULL ))) goto failed;
++    if ((hr = create_event_object( sub, NULL, NULL )) != S_OK) goto failed;
++
++    /* what runs already is no event */
++    hr = WBEM_E_FAILED;
++    if (!get_process_list( &sub->known )) goto failed;
++
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)look_thread, &module );
++    sub->refs++;
++    if (!(thread = CreateThread( NULL, 0, look_thread, sub, 0, NULL )))
++    {
++        sub->refs--;
++        FreeLibrary( module );
++        goto failed;
++    }
++    CloseHandle( thread );
++
++    events->IEnumWbemClassObject_iface.lpVtbl = &event_enum_vtbl;
++    events->refs = 1;
++    events->sub  = sub;
++    *ret = &events->IEnumWbemClassObject_iface;
++    return S_OK;
++
++failed:
++    release_subscription( sub );
++    free( events );
++    return hr;
++}
+diff --git a/dlls/wbemprox/services.c b/dlls/wbemprox/services.c
+index d006eca..304a471 100644
+--- a/dlls/wbemprox/services.c
++++ b/dlls/wbemprox/services.c
+@@ -809,8 +809,52 @@ static HRESULT WINAPI wbem_services_ExecNotificationQuery(
+     IWbemContext *pCtx,
+     IEnumWbemClassObject **ppEnum )
+ {
+-    FIXME( "%s, %#lx\n", debugstr_w(strQuery), lFlags );
+-    return WBEM_E_FAILED;
++    struct wbem_services *services = impl_from_IWbemServices( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %s, %s, %#lx, %p, %p\n", iface, debugstr_w(strQueryLanguage), debugstr_w(strQuery),
++           lFlags, pCtx, ppEnum );
++
++    if (!strQueryLanguage || !strQuery || !strQuery[0] || !ppEnum) return WBEM_E_INVALID_PARAMETER;
++    *ppEnum = NULL;
++    if (wcsicmp( strQueryLanguage, L"WQL" )) return WBEM_E_INVALID_QUERY_TYPE;
++    if ((lFlags & (WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY)) !=
++        (WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY)) return WBEM_E_INVALID_PARAMETER;
++
++    hr = exec_notification_query( services->ns, strQuery, ppEnum );
++    if (FAILED( hr )) FIXME( "%s, %#lx: %#lx\n", debugstr_w(strQuery), lFlags, hr );
++    return hr;
++}
++
++static void async_exec_notification_query( struct async_header *hdr )
++{
++    struct async_query *query = (struct async_query *)hdr;
++    IEnumWbemClassObject *events;
++    IWbemClassObject *obj;
++    ULONG count;
++    HRESULT hr;
++
++    hr = exec_notification_query( query->ns, query->str, &events );
++    if (hr == S_OK)
++    {
++        while (WaitForSingleObject( hdr->cancel, 0 ) == WAIT_TIMEOUT)
++        {
++            hr = IEnumWbemClassObject_Next( events, 200, 1, &obj, &count );
++            if (FAILED( hr )) break;
++            if (!count) continue;
++            IWbemObjectSink_Indicate( hdr->sink, 1, &obj );
++            IWbemClassObject_Release( obj );
++        }
++        IEnumWbemClassObject_Release( events );
++        if (SUCCEEDED( hr ))
++        {
++            SetEvent( hdr->cancel );  /* the caller waits for it as well */
++            hr = WBEM_E_CALL_CANCELLED;
++        }
++    }
++    else FIXME( "%s: %#lx\n", debugstr_w(query->str), hr );
++    IWbemObjectSink_SetStatus( hdr->sink, WBEM_STATUS_COMPLETE, hr, NULL, NULL );
++    free( query->str );
+ }
+ 
+ static HRESULT WINAPI wbem_services_ExecNotificationQueryAsync(
+@@ -847,7 +891,7 @@ static HRESULT WINAPI wbem_services_ExecNotificationQueryAsync(
+     query->ns = services->ns;
+     async = (struct async_header *)query;
+ 
+-    if (!(init_async( async, sink, async_exec_query )))
++    if (!(init_async( async, sink, async_exec_notification_query )))
+     {
+         free_async( async );
+         goto done;
+diff --git a/dlls/wbemprox/wbemprox_private.h b/dlls/wbemprox/wbemprox_private.h
+index 17a6d50..18dc876 100644
+--- a/dlls/wbemprox/wbemprox_private.h
++++ b/dlls/wbemprox/wbemprox_private.h
+@@ -253,6 +253,7 @@ HRESULT WbemContext_create(void **, REFIID);
+ HRESULT create_class_object(enum wbm_namespace ns, const WCHAR *, IEnumWbemClassObject *, UINT,
+                             struct record *, IWbemClassObject **);
+ HRESULT EnumWbemClassObject_create(struct query *, LPVOID *);
++HRESULT exec_notification_query( enum wbm_namespace, const WCHAR *, IEnumWbemClassObject ** );
+ HRESULT WbemQualifierSet_create(enum wbm_namespace, const WCHAR *, const WCHAR *, LPVOID *);
+ 
+ HRESULT process_get_owner(IWbemClassObject *obj, IWbemContext *context, IWbemClassObject *in, IWbemClassObject **out);

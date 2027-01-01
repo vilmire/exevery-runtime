@@ -1,0 +1,809 @@
+ntoskrnl.exe: Serve Wine's own drivers and those of others from two queues.
+
+With all drivers in one host, a driver that keeps the thread of its request
+waiting would also stop drives, network and controllers. Devices of drivers that
+are not Wine's, and of the keyboard and mouse drivers made to work with them,
+get a second device manager and a thread of its own, from the first such driver
+on. The server keeps the kernel objects of both managers with the first, so that
+every pointer is valid in both.
+
+What the host did differently for all devices once a driver of others was there
+is now decided for each device stack: IRP_MJ_CLEANUP and the late IRP_MJ_CLOSE,
+and the longer plug and play order. A request is handed over to another thread
+among Wine's own only for a driver of others in one of their stacks: Wine's
+drivers expect one request at a time. Drives may now be of the same host, so
+opening one counts as opening a device.
+
+Driver and device objects have the type and size they have on Windows.
+
+--- a/dlls/ntoskrnl.exe/input_drivers.h
++++ b/dlls/ntoskrnl.exe/input_drivers.h
+@@ -98,22 +98,31 @@
+ /* Windows starts the drivers of keyboard and mouse before those that attach to
+  * them. They come with Exevery's kernel modules; without them there is no stack.
+  * Their service keys are volatile, so an environment is left as it was. */
++static const WCHAR *const input_driver_names[] = { L"exkbdprt", L"Kbdclass", L"exmouprt", L"Mouclass" };
++
++static BOOL is_input_driver( const WCHAR *name )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(input_driver_names); i++) if (!wcsicmp( name, input_driver_names[i] )) return TRUE;
++    return FALSE;
++}
++
+ static void load_input_drivers(void)
+ {
+-    static const WCHAR *const names[] = { L"exkbdprt", L"Kbdclass", L"exmouprt", L"Mouclass" };
+     static LONG loaded;
+     WCHAR buffer[128];
+     unsigned int i;
+ 
+     if (InterlockedExchange( &loaded, 1 )) return;
+-    for (i = 0; i < ARRAY_SIZE(names); i++)
++    for (i = 0; i < ARRAY_SIZE(input_driver_names); i++)
+     {
+         UNICODE_STRING name;
+         NTSTATUS status;
+         HKEY key;
+         DWORD value;
+ 
+-        swprintf( buffer, ARRAY_SIZE(buffer), L"System\\CurrentControlSet\\Services\\%s", names[i] );
++        swprintf( buffer, ARRAY_SIZE(buffer), L"System\\CurrentControlSet\\Services\\%s", input_driver_names[i] );
+         if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, buffer, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, &value ))
+             return;
+         if (value == REG_CREATED_NEW_KEY)
+@@ -126,7 +135,7 @@
+             RegSetValueExW( key, L"ErrorControl", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+         }
+         RegCloseKey( key );
+-        swprintf( buffer, ARRAY_SIZE(buffer), L"\\Driver\\%s", names[i] );
++        swprintf( buffer, ARRAY_SIZE(buffer), L"\\Driver\\%s", input_driver_names[i] );
+         RtlInitUnicodeString( &name, buffer );
+         if ((status = IoCreateDriver( &name, init_driver )))
+         {
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -119,12 +119,31 @@
+ DECLARE_CRITICAL_SECTION(dpc_call_cs);
+ static DWORD dpc_call_tls_index;
+ 
+-/* tid of the thread running client request */
+-static DWORD request_thread;
++/* A driver host takes the requests of its clients from two queues: those for
++ * Wine's own drivers, and those for drivers that are not Wine's and what works
++ * with them. One of the latter that keeps its thread waiting then does not hold
++ * up drives, network and controllers. */
++struct request_queue
++{
++    HANDLE                   manager;   /* device manager in the server */
++    DWORD                    thread;    /* tid of the thread running client request */
++    DWORD                    client;    /* tid of the client thread */
++    struct dispatch_context *serving;   /* of the thread that takes the requests */
++    struct irp_data         *handed;    /* handed over, not yet reported */
++    unsigned int             waiting;   /* threads that wait to take them */
++};
++static struct request_queue own_queue, foreign_queue;
+ 
+-/* tid of the client thread */
+-static DWORD client_tid;
++/* the queue whose request this thread runs */
++static struct request_queue *get_current_queue(void)
++{
++    DWORD tid = GetCurrentThreadId();
+ 
++    if (own_queue.thread == tid) return &own_queue;
++    if (foreign_queue.thread == tid) return &foreign_queue;
++    return NULL;
++}
++
+ static HANDLE ntoskrnl_heap;
+ 
+ /* Kernel memory. Drivers run in the driver host's user address space, and
+@@ -371,12 +390,15 @@
+     return NULL;
+ }
+ 
+-static HANDLE get_device_manager(void)
++DECLARE_CRITICAL_SECTION(queues_cs);
++
++/* The server keeps the kernel objects of both queues with the first. */
++static HANDLE get_queue_manager( struct request_queue *queue )
+ {
+-    static HANDLE device_manager;
+-    HANDLE handle = 0, ret = device_manager;
++    HANDLE handle = 0;
+ 
+-    if (!ret)
++    EnterCriticalSection( &queues_cs );
++    if (!queue->manager)
+     {
+         SERVER_START_REQ( create_device_manager )
+         {
+@@ -385,21 +407,30 @@
+             if (!wine_server_call( req )) handle = wine_server_ptr_handle( reply->handle );
+         }
+         SERVER_END_REQ;
+-
+-        if (!handle)
+-        {
+-            ERR( "failed to create the device manager\n" );
+-            return 0;
+-        }
+-        if (!(ret = InterlockedCompareExchangePointer( &device_manager, handle, 0 )))
+-            ret = handle;
+-        else
+-            NtClose( handle );  /* somebody beat us to it */
++        if (!handle) ERR( "failed to create the device manager\n" );
++        InterlockedExchangePointer( &queue->manager, handle );
+     }
+-    return ret;
++    handle = queue->manager;
++    LeaveCriticalSection( &queues_cs );
++    return handle;
+ }
+ 
++static HANDLE get_device_manager(void)
++{
++    HANDLE manager = InterlockedCompareExchangePointer( &own_queue.manager, NULL, NULL );
++    return manager ? manager : get_queue_manager( &own_queue );
++}
+ 
++/* whether a driver of the device's stack is not Wine's, or made to work with such */
++BOOL is_foreign_stack( DEVICE_OBJECT *device )
++{
++    while (device->DeviceObjectExtension->AttachedTo) device = device->DeviceObjectExtension->AttachedTo;
++    for (; device; device = device->AttachedDevice)
++        if (CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj )->foreign) return TRUE;
++    return FALSE;
++}
++
++
+ struct object_header
+ {
+     LONG ref;
+@@ -1302,7 +1333,7 @@
+      * closed, for which it ends the requests it still has, and once the last of
+      * them has ended that the file is. */
+     if (cleanup) ((struct wine_file_object *)file)->cleaned_up = TRUE;
+-    else if (GetModuleHandleW( L"exevery_ntoskrnl.dll" ))
++    else if (GetModuleHandleW( L"exevery_ntoskrnl.dll" ) && is_foreign_stack( device ))
+     {
+         BOOL later;
+ 
+@@ -1804,43 +1835,54 @@
+ 
+ static void stop_lifecycle_service(void);
+ 
+-/* One thread at a time takes the requests for the devices of this host. When a
+- * driver that handles one waits for another device of this host, that thread
+- * hands the taking over to another one, and what it handles is pending. */
++/* whether an address is not of an image of Wine's */
++static BOOL is_foreign_code( void *addr )
++{
++    LDR_DATA_TABLE_ENTRY *ldr;
++    BOOL ret = TRUE;
++    ULONG_PTR magic;
++
++    LdrLockLoaderLock( 0, NULL, &magic );
++    if (!LdrFindEntryForAddress( addr, &ldr )) ret = !(ldr->Flags & LDR_WINE_INTERNAL);
++    LdrUnlockLoaderLock( 0, magic );
++    return ret;
++}
++
++/* One thread at a time takes the requests of a queue. When a driver that
++ * handles one waits for another device of this host, that thread hands the
++ * taking over to another one, and what it handles is pending. */
+ DECLARE_CRITICAL_SECTION(serve_cs);
+ static CONDITION_VARIABLE serve_cv = CONDITION_VARIABLE_INIT;
+-static struct dispatch_context *serving;    /* of the thread that takes them */
+-static struct irp_data *handed_irp;         /* handed over, not yet reported */
+-static unsigned int serve_waiting, serve_threads;
++static unsigned int serve_threads;
+ static BOOL serve_stopped;
+-static HANDLE serve_handles[2];             /* stop event and device manager */
++static HANDLE serve_stop_event;
+ 
+-static BOOL start_serving( struct dispatch_context *context )
++static BOOL start_serving( struct request_queue *queue, struct dispatch_context *context )
+ {
+     BOOL ret;
+ 
+     EnterCriticalSection( &serve_cs );
+-    serve_waiting++;
+-    while (serving && !serve_stopped) SleepConditionVariableCS( &serve_cv, &serve_cs, INFINITE );
+-    serve_waiting--;
++    queue->waiting++;
++    while (queue->serving && !serve_stopped) SleepConditionVariableCS( &serve_cv, &serve_cs, INFINITE );
++    queue->waiting--;
+     if ((ret = !serve_stopped))
+     {
+-        serving = context;
+-        context->irp_data = handed_irp;
++        queue->serving = context;
++        context->irp_data = queue->handed;
+         context->handle = 0;
+         context->handed_over = FALSE;
+-        handed_irp = NULL;
+-        request_thread = GetCurrentThreadId();
++        queue->handed = NULL;
++        queue->thread = GetCurrentThreadId();
+     }
+     LeaveCriticalSection( &serve_cs );
+     return ret;
+ }
+ 
+-static void serve_requests(void);
++static void serve_requests( struct request_queue *queue );
+ 
+ static DWORD CALLBACK serve_thread( void *arg )
+ {
+-    serve_requests();
++    serve_requests( arg );
+     EnterCriticalSection( &serve_cs );
+     serve_threads--;
+     LeaveCriticalSection( &serve_cs );
+@@ -1848,48 +1890,92 @@
+     return 0;
+ }
+ 
++/* serve_cs is held */
++static BOOL add_serve_thread( struct request_queue *queue )
++{
++    HANDLE thread = CreateThread( NULL, 0, serve_thread, queue, 0, NULL );
++
++    if (!thread)
++    {
++        ERR( "no thread to take requests, error %lu\n", GetLastError() );
++        return FALSE;
++    }
++    CloseHandle( thread );
++    serve_threads++;
++    return TRUE;
++}
++
++/* before the first driver that is not Wine's runs */
++static void start_foreign_queue(void)
++{
++    static BOOL started;
++
++    EnterCriticalSection( &serve_cs );
++    /* the first driver may come before the main loop has begun */
++    while (!serve_stop_event && SleepConditionVariableCS( &serve_cv, &serve_cs, 10000 )) ;
++    if (!started && !serve_stopped && serve_stop_event && get_device_manager() && get_queue_manager( &foreign_queue ))
++        started = add_serve_thread( &foreign_queue );
++    LeaveCriticalSection( &serve_cs );
++    if (!started) WARN( "drivers share one queue of requests\n" );
++}
++
++/* the device manager for a new device of the driver */
++static HANDLE get_driver_manager( DRIVER_OBJECT *driver )
++{
++    if (CONTAINING_RECORD( driver, struct wine_driver, driver_obj )->foreign)
++    {
++        HANDLE manager = InterlockedCompareExchangePointer( &foreign_queue.manager, NULL, NULL );
++        if (manager) return manager;
++    }
++    return get_device_manager();
++}
++
+ /* before a driver waits for a device of this host */
+ static void hand_over_requests(void)
+ {
+-    HANDLE thread;
++    struct request_queue *queue = get_current_queue();
+ 
+-    if (GetCurrentThreadId() != request_thread) return;
++    if (!queue) return;
+     KeGetCurrentThread();  /* stays the one of the request */
+ 
+     EnterCriticalSection( &serve_cs );
+-    if (serving && serving->irp_data)
++    if (queue->serving && queue->serving->irp_data)
+     {
+-        if (!serve_waiting)
++        if (!queue->waiting && !add_serve_thread( queue ))
+         {
+-            if (!(thread = CreateThread( NULL, 0, serve_thread, NULL, 0, NULL )))
+-            {
+-                ERR( "no thread to take requests, error %lu\n", GetLastError() );
+-                LeaveCriticalSection( &serve_cs );
+-                return;
+-            }
+-            CloseHandle( thread );
+-            serve_threads++;
++            LeaveCriticalSection( &serve_cs );
++            return;
+         }
+-        TRACE( "irp %p goes on beside others\n", serving->irp_data->irp );
+-        handed_irp = serving->irp_data;
+-        serving->irp_data = NULL;
+-        serving->handed_over = TRUE;
+-        serving = NULL;
+-        request_thread = 0;
++        TRACE( "irp %p goes on beside others\n", queue->serving->irp_data->irp );
++        queue->handed = queue->serving->irp_data;
++        queue->serving->irp_data = NULL;
++        queue->serving->handed_over = TRUE;
++        queue->serving = NULL;
++        queue->thread = 0;
+     }
+     LeaveCriticalSection( &serve_cs );
+     WakeAllConditionVariable( &serve_cv );
+ }
+ 
+-/* Only drivers that are not Wine's may do it. Drives are of another host. */
+-static void before_open( const OBJECT_ATTRIBUTES *attr )
++/* Whether the driver that waits may have its requests handed over. Wine's own
++ * expect one at a time, so among their requests only a driver attached to one
++ * of their devices may. */
++static BOOL may_hand_over( void *caller )
+ {
++    struct request_queue *queue = get_current_queue();
++
++    if (!queue || !GetModuleHandleW( L"exevery_ntoskrnl.dll" )) return FALSE;
++    return queue == &foreign_queue || is_foreign_code( caller );
++}
++
++static void before_open( const OBJECT_ATTRIBUTES *attr, void *caller )
++{
+     static const WCHAR *const prefixes[] = { L"\\??\\", L"\\DosDevices\\", L"\\GLOBAL??\\", L"\\Device\\" };
+     static const WCHAR volume[] = L"HarddiskVolume";
+     const WCHAR *name;
+     unsigned int i, len, skip;
+ 
+-    if (GetCurrentThreadId() != request_thread || !GetModuleHandleW( L"exevery_ntoskrnl.dll" )) return;
++    if (!may_hand_over( caller )) return;
+     if (!attr || !attr->ObjectName || attr->RootDirectory) return;
+     name = attr->ObjectName->Buffer;
+     len = attr->ObjectName->Length / sizeof(WCHAR);
+@@ -1899,16 +1985,18 @@
+         if (len > skip && !wcsnicmp( name, prefixes[i], skip )) break;
+     }
+     if (i == ARRAY_SIZE(prefixes)) return;
+-    if (len > skip + 1 && name[skip + 1] == ':') return;
+-    if (len - skip >= ARRAY_SIZE(volume) - 1 && !wcsnicmp( name + skip, volume, ARRAY_SIZE(volume) - 1 )) return;
++    /* no driver is asked for a file on a drive */
++    if (len > skip + 2 && name[skip + 1] == ':') return;
++    if (len - skip >= ARRAY_SIZE(volume) - 1 && !wcsnicmp( name + skip, volume, ARRAY_SIZE(volume) - 1 ))
++        for (i = skip; i < len; i++) if (name[i] == '\\') return;
+     hand_over_requests();
+ }
+ 
+-static void before_io( HANDLE handle )
++static void before_io( HANDLE handle, void *caller )
+ {
+     struct wine_file_object *file = NULL;
+ 
+-    if (GetCurrentThreadId() != request_thread || !GetModuleHandleW( L"exevery_ntoskrnl.dll" )) return;
++    if (!may_hand_over( caller )) return;
+     SERVER_START_REQ( get_kernel_object_ptr )
+     {
+         req->manager = wine_server_obj_handle( get_device_manager() );
+@@ -1926,7 +2014,7 @@
+                                        IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes,
+                                        ULONG sharing, ULONG disposition, ULONG options, void *ea, ULONG ea_size )
+ {
+-    before_open( attr );
++    before_open( attr, __builtin_return_address(0) );
+     return NtCreateFile( handle, access, attr, io, alloc_size, attributes, sharing, disposition, options, ea, ea_size );
+ }
+ 
+@@ -1936,7 +2024,7 @@
+ NTSTATUS WINAPI NTOSKRNL_ZwOpenFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                      IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
+ {
+-    before_open( attr );
++    before_open( attr, __builtin_return_address(0) );
+     return NtOpenFile( handle, access, attr, io, sharing, options );
+ }
+ 
+@@ -1946,7 +2034,7 @@
+ NTSTATUS WINAPI NTOSKRNL_ZwReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+                                      IO_STATUS_BLOCK *io, void *buffer, ULONG size, LARGE_INTEGER *offset, ULONG *key )
+ {
+-    before_io( handle );
++    before_io( handle, __builtin_return_address(0) );
+     return NtReadFile( handle, event, apc, apc_context, io, buffer, size, offset, key );
+ }
+ 
+@@ -1956,7 +2044,7 @@
+ NTSTATUS WINAPI NTOSKRNL_ZwWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
+                                       IO_STATUS_BLOCK *io, const void *buffer, ULONG size, LARGE_INTEGER *offset, ULONG *key )
+ {
+-    before_io( handle );
++    before_io( handle, __builtin_return_address(0) );
+     return NtWriteFile( handle, event, apc, apc_context, io, buffer, size, offset, key );
+ }
+ 
+@@ -1967,17 +2055,17 @@
+                                                 IO_STATUS_BLOCK *io, ULONG code, void *in, ULONG in_size,
+                                                 void *out, ULONG out_size )
+ {
+-    before_io( handle );
++    before_io( handle, __builtin_return_address(0) );
+     return NtDeviceIoControlFile( handle, event, apc, apc_context, io, code, in, in_size, out, out_size );
+ }
+ 
+-static void serve_requests(void)
++static void serve_requests( struct request_queue *queue )
+ {
+-    HANDLE manager = serve_handles[1];
++    HANDLE handles[2] = { serve_stop_event, queue->manager };
+     struct dispatch_context context = {.in_size = 4096};
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+-    if (!start_serving( &context )) return;
++    if (!start_serving( queue, &context )) return;
+     if (context.irp_data) status = STATUS_PENDING;
+ 
+     for (;;)
+@@ -1993,7 +2081,7 @@
+ 
+         SERVER_START_REQ( get_next_device_request )
+         {
+-            req->manager  = wine_server_obj_handle( manager );
++            req->manager  = wine_server_obj_handle( queue->manager );
+             req->prev     = wine_server_obj_handle( context.handle );
+ 
+             if (context.irp_data)
+@@ -2035,7 +2123,7 @@
+                 context.handle  = wine_server_ptr_handle( reply->next );
+                 context.params  = reply->params;
+                 context.in_size = reply->in_size;
+-                client_tid = reply->client_tid;
++                queue->client = reply->client_tid;
+                 set_current_kthread( wine_server_get_ptr( reply->client_thread ) );
+             }
+             else
+@@ -2081,7 +2169,7 @@
+             if (context.handed_over)
+             {
+                 set_current_kthread( NULL );
+-                if (!start_serving( &context ))
++                if (!start_serving( queue, &context ))
+                 {
+                     kernel_free( context.in_buff );
+                     return;
+@@ -2097,7 +2185,7 @@
+         case STATUS_PENDING:
+             for (;;)
+             {
+-                DWORD ret = WaitForMultipleObjectsEx( 2, serve_handles, FALSE, INFINITE, TRUE );
++                DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
+                 if (ret == WAIT_OBJECT_0)
+                 {
+                     kernel_free( context.in_buff );
+@@ -2112,7 +2200,7 @@
+ done:
+     EnterCriticalSection( &serve_cs );
+     serve_stopped = TRUE;
+-    serving = NULL;
++    queue->serving = NULL;
+     LeaveCriticalSection( &serve_cs );
+     WakeAllConditionVariable( &serve_cv );
+ }
+@@ -2123,16 +2211,19 @@
+ 
+     /* Set the system process global before setting up the request thread trickery  */
+     PsInitialSystemProcess = IoGetCurrentProcess();
+-    request_thread = GetCurrentThreadId();
++    own_queue.thread = GetCurrentThreadId();
++    if (!get_device_manager()) return STATUS_UNSUCCESSFUL;
++    EnterCriticalSection( &serve_cs );
++    serve_stop_event = stop_event;
++    LeaveCriticalSection( &serve_cs );
++    WakeAllConditionVariable( &serve_cv );
+     activate_running_processes( NULL );
+ 
+     load_boot_drivers();
+ 
+     pnp_manager_start();
+ 
+-    serve_handles[0] = stop_event;
+-    serve_handles[1] = get_device_manager();
+-    serve_requests();
++    serve_requests( &own_queue );
+ 
+     /* the thread that saw the stop event, and those still in a driver */
+     EnterCriticalSection( &serve_cs );
+@@ -2143,7 +2234,7 @@
+         break;
+     }
+     LeaveCriticalSection( &serve_cs );
+-    request_thread = 0;  /* what follows is done for no client */
++    own_queue.thread = foreign_queue.thread = 0;  /* what follows is done for no client */
+ 
+     io_shutdown_system();  /* IRP_MJ_SHUTDOWN to the devices registered for it, as at a Windows shutdown */
+     /* Native PnP drivers expect that all of their devices will be removed when
+@@ -2769,6 +2860,9 @@
+ POBJECT_TYPE IoDriverObjectType = &driver_type;
+ 
+ 
++static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING *keyname );
++static BOOL is_input_driver( const WCHAR *name );
++
+ /***********************************************************************
+  *           IoCreateDriver   (NTOSKRNL.EXE.@)
+  */
+@@ -2790,6 +2884,7 @@
+         return status;
+     }
+ 
++    driver->driver_obj.Type            = IO_TYPE_DRIVER;
+     driver->driver_obj.Size            = sizeof(driver->driver_obj);
+     driver->driver_obj.DriverInit      = init;
+     driver->driver_obj.DriverExtension = &driver->driver_extension;
+@@ -2800,6 +2895,7 @@
+     list_init( &driver->root_pnp_devices );
+     list_init( &driver->client_extensions );
+     list_init( &driver->reinitializations );
++    if (init != init_driver) driver->foreign = is_foreign_code( init );
+ 
+     if ((status = create_driver_object( driver )))
+     {
+@@ -2960,7 +3056,7 @@
+     NTSTATUS status;
+     struct wine_device *wine_device;
+     DEVICE_OBJECT *device;
+-    HANDLE manager = get_device_manager();
++    HANDLE manager = get_driver_manager( driver );
+     static unsigned int auto_idx = 0;
+     WCHAR autoW[17];
+ 
+@@ -2971,6 +3067,8 @@
+         return STATUS_NO_MEMORY;
+     device = &wine_device->device_obj;
+ 
++    device->Type            = IO_TYPE_DEVICE;
++    device->Size            = sizeof(*device) + ext_size;
+     device->DriverObject    = driver;
+     device->Characteristics = characteristics;
+     device->DeviceExtension = wine_device + 1;
+@@ -4591,9 +4689,10 @@
+     if (!thread)
+     {
+         HANDLE handle = GetCurrentThread();
++        struct request_queue *queue;
+ 
+         /* FIXME: we shouldn't need it, GetCurrentThread() should be client thread already */
+-        if (GetCurrentThreadId() == request_thread && !(handle = OpenThread( MAXIMUM_ALLOWED, FALSE, client_tid )))
++        if ((queue = get_current_queue()) && !(handle = OpenThread( MAXIMUM_ALLOWED, FALSE, queue->client )))
+             handle = GetCurrentThread();  /* the client's has ended */
+ 
+         kernel_object_from_handle( handle, PsThreadType, (void**)&thread );
+@@ -7479,6 +7578,9 @@
+ 
+     TRACE_(relay)( "\1Call driver init %p (obj=%p,str=%s)\n",
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer) );
++
++    if (is_foreign_code( module ) || is_input_driver( driver_name ))
++        CONTAINING_RECORD( driver_object, struct wine_driver, driver_obj )->foreign = TRUE;
+ 
+     /* before the driver runs: see exevery_thunks.h */
+     if ((status = exevery_prepare_driver( module, driver_name, &extension ))) return status;
+@@ -7637,7 +7739,7 @@
+     if (context && context->Size < FIELD_OFFSET( IO_DRIVER_CREATE_CONTEXT, TxnParameters )) return STATUS_INVALID_PARAMETER;
+     if (context && context->ExtraCreateParameter) WARN( "extra create parameters are not passed on\n" );
+     if (context && context->DeviceObjectHint) WARN( "the whole stack sees the request, not only from %p on\n", context->DeviceObjectHint );
+-    before_open( attr );
++    before_open( attr, __builtin_return_address(0) );
+     if (file_type == CreateFileTypeNamedPipe)
+     {
+         const NAMED_PIPE_CREATE_PARAMETERS *pipe = parameters;
+@@ -9479,6 +9581,7 @@
+ 
+     *available = TRUE;
+     if (ldr && (ldr->Flags & LDR_WINE_INTERNAL)) return STATUS_SUCCESS;
++    start_foreign_queue();
+ 
+     RtlInitUnicodeString( &str, L"exevery_ntoskrnl.dll" );
+     if (!(status = LdrLoadDll( NULL, 0, &str, &ext )))
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -173,6 +173,7 @@
+     DRIVER_EXTENSION driver_extension;
+     SERVICE_STATUS_HANDLE service_handle;
+     BOOL key_only;  /* loaded by its registry key: the service manager does not know it */
++    BOOL foreign;   /* not Wine's, or made to work with such */
+     struct wine_rb_entry entry;
+     struct list root_pnp_devices;
+     struct list client_extensions;  /* IoAllocateDriverObjectExtension */
+@@ -198,6 +199,7 @@
+ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name );
+ 
+ struct wine_driver *get_driver( const WCHAR *name );
++BOOL is_foreign_stack( DEVICE_OBJECT *device );
+ 
+ /* Routines exevery_ntoskrnl.dll implements, called from here through
+  * ntoskrnl's own thunks (exevery_thunks_arm64.h). */
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -61,11 +61,11 @@
+ #define PNP_DEVICE_FAILED  0x00000004
+ #define PNP_DEVICE_REMOVED 0x00000008
+ 
+-/* With drivers of somebody else in the host, devices go through the steps they
+- * go through on Windows: filter drivers, resources, state and children after
+- * the start, a question before an orderly removal. Wine's own drivers were
+- * written for the shorter way, and a host with only those keeps it. */
+-static BOOL full_pnp_order(void)
++/* A device with a driver of somebody else goes through the steps it goes
++ * through on Windows: resources, state and children after the start, a question
++ * before an orderly removal. Wine's own drivers were written for the shorter
++ * way, and a device with only those keeps it. */
++static BOOL has_foreign_drivers(void)
+ {
+     return GetModuleHandleW( L"exevery_ntoskrnl.dll" ) != NULL;
+ }
+@@ -628,13 +628,17 @@
+             ERR( "Failed to set install date, error %#lx.\n", GetLastError() );
+     }
+ 
+-    if (full_pnp_order())
++    if (!has_foreign_drivers()) load_function_driver( device, set, sp_device );
++    else load_drivers( device, set, sp_device, &problem );
++
++    /* the function driver may have been the first of somebody else */
++    if (has_foreign_drivers() && (problem || is_foreign_stack( device )))
+     {
+         DEVICE_CAPABILITIES caps;
+ 
+         status |= DN_DRIVER_LOADED;
+         if (root_enumerated) status |= DN_ROOT_ENUMERATED;
+-        if (!load_drivers( device, set, sp_device, &problem ))
++        if (!problem)
+         {
+             if (needs_resources( device )) problem = CM_PROB_NORMAL_CONFLICT;
+             else if (!NT_SUCCESS( send_pnp_irp( device, IRP_MN_START_DEVICE ) )) problem = CM_PROB_FAILED_START;
+@@ -652,7 +656,6 @@
+         return;
+     }
+ 
+-    load_function_driver( device, set, sp_device );
+     if (device->DriverObject)
+     {
+         status |= DN_DRIVER_LOADED;
+@@ -1163,7 +1166,7 @@
+         wine_device->dyn_data_key = 0;
+     }
+ 
+-    if (full_pnp_order())
++    if (has_foreign_drivers() && (wine_device->failed || wine_device->removed || is_foreign_stack( device )))
+     {
+         take_pending_removal( device );
+         if (!wine_device->failed)
+--- a/server/device.c
++++ b/server/device.c
+@@ -81,7 +81,15 @@
+     struct list            requests;       /* list of pending irps across all devices */
+     struct irp_call       *current_call;   /* call currently executed on client side */
+     struct wine_rb_tree    kernel_objects; /* map of objects that have client side pointer associated */
++    struct process        *process;        /* process that created it (not referenced) */
++    struct list            entry;          /* entry in list of first managers */
++    struct device_manager *first;          /* first manager of the process, or NULL if this is it */
++    struct device_manager *second;         /* second manager of the process (not referenced) */
+ };
++
++/* A driver host may have a second manager, whose requests another thread takes: a driver that keeps the thread
++ * waiting then does not hold up the devices of the first. The kernel objects are all in the first. */
++static struct list first_managers = LIST_INIT( first_managers );
+ 
+ static void device_manager_dump( struct object *obj, int verbose );
+ static struct object *device_manager_get_sync( struct object *obj );
+@@ -117,6 +125,7 @@
+ {
+     struct object          obj;           /* object header */
+     struct device_manager *manager;       /* manager for this device (or NULL if deleted) */
++    int                    in_second;     /* it is, or was, in the second manager of the process */
+     char                  *unix_path;     /* path to unix device if any */
+     struct list            kernel_object; /* list of kernel object pointers */
+     struct list            entry;         /* entry in device manager list */
+@@ -250,6 +259,11 @@
+     struct list             list_entry;
+     struct wine_rb_entry    rb_entry;
+ };
++
++static struct device_manager *get_first_manager( struct device_manager *manager )
++{
++    return manager->first ? manager->first : manager;
++}
+ 
+ static int compare_kernel_object( const void *k, const struct wine_rb_entry *entry )
+ {
+@@ -262,6 +276,7 @@
+     struct kernel_object *kernel_object;
+     struct list *list;
+ 
++    manager = get_first_manager( manager );
+     if (!obj->ops->get_kernel_obj_list) return NULL;
+     if (!(list = obj->ops->get_kernel_obj_list( obj ))) return NULL;
+     LIST_FOR_EACH_ENTRY( kernel_object, list, struct kernel_object, list_entry )
+@@ -283,6 +298,7 @@
+     struct kernel_object *kernel_object;
+     struct list *list;
+ 
++    manager = get_first_manager( manager );
+     if (!obj->ops->get_kernel_obj_list) return NULL;
+     if (!(list = obj->ops->get_kernel_obj_list( obj ))) return NULL;
+ 
+@@ -305,7 +321,7 @@
+ 
+ static struct kernel_object *kernel_object_from_ptr( struct device_manager *manager, client_ptr_t client_ptr )
+ {
+-    struct wine_rb_entry *entry = wine_rb_get( &manager->kernel_objects, &client_ptr );
++    struct wine_rb_entry *entry = wine_rb_get( &get_first_manager( manager )->kernel_objects, &client_ptr );
+     return entry ? WINE_RB_ENTRY_VALUE( entry, struct kernel_object, rb_entry ) : NULL;
+ }
+ 
+@@ -420,8 +436,10 @@
+     list_init( &device->files );
+ 
+     device->unix_path = data->unix_path ? strdup( data->unix_path ) : NULL;
++    device->in_second = 0;
+     if ((device->manager = data->manager))
+     {
++        device->in_second = device->manager->first != NULL;
+         grab_object( device );
+         list_add_tail( &device->manager->devices, &device->entry );
+     }
+@@ -879,17 +897,34 @@
+         release_object( irp );
+     }
+ 
++    if (manager->first)
++    {
++        manager->first->second = NULL;
++        release_object( manager->first );
++    }
++    else list_remove( &manager->entry );
+     if (manager->sync) release_object( manager->sync );
+ }
+ 
+ static struct device_manager *create_device_manager(void)
+ {
+-    struct device_manager *manager;
++    struct device_manager *manager, *first;
+ 
+     if ((manager = alloc_object( &device_manager_ops )))
+     {
+         manager->sync         = NULL;
+         manager->current_call = NULL;
++        manager->process      = current->process;
++        manager->first        = NULL;
++        manager->second       = NULL;
++        LIST_FOR_EACH_ENTRY( first, &first_managers, struct device_manager, entry )
++        {
++            if (first->process != current->process || first->second) continue;
++            manager->first = (struct device_manager *)grab_object( first );
++            first->second = manager;
++            break;
++        }
++        if (!manager->first) list_add_tail( &first_managers, &manager->entry );
+         list_init( &manager->devices );
+         list_init( &manager->requests );
+         wine_rb_init( &manager->kernel_objects, compare_kernel_object );
+@@ -903,6 +938,14 @@
+     return manager;
+ }
+ 
++/* the queue for the release of an object's pointer: that of the last requests which used it */
++static struct device_manager *get_free_queue( struct device_manager *manager, struct object *obj )
++{
++    if (obj->ops == &device_file_ops && ((struct device_file *)obj)->device->in_second && manager->second)
++        return manager->second;
++    return manager;
++}
++
+ void free_kernel_objects( struct object *obj )
+ {
+     struct list *ptr, *list;
+@@ -924,7 +967,7 @@
+ 
+         if ((irp = create_irp( NULL, &params, NULL )))
+         {
+-            add_irp_to_queue( kernel_object->manager, irp, NULL );
++            add_irp_to_queue( get_free_queue( kernel_object->manager, obj ), irp, NULL );
+             release_object( irp );
+         }
+ 

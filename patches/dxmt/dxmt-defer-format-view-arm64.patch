@@ -1,0 +1,202 @@
+Keep lossless compression for typeless color render targets.
+
+Every typeless texture was created with PixelFormatView usage, which turns off
+Metal's lossless compression. Metal needs that usage only for a view that is
+more than the sRGB or linear form of the texture's format.
+
+Such a texture is now created without it and moved to an allocation that has
+it, in command order, before the first view that needs it is bound. Depth
+formats lose nothing with the usage and are left alone.
+DXMT_DEFER_FORMAT_VIEW=0 turns this off. Needs
+dxmt-defer-shader-write-arm64.patch.
+
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1089,6 +1089,7 @@
+         }
+         return ClearRenderTargetView(rtv, Color);
+       }
++      EnsureViewFormat(rtv->texture());
+       InvalidateCurrentPass(true);
+       EmitST([texture = rtv->texture(), view = rtv->viewId(), plane = rtv->description().DepthPlane](ArgumentEncodingContext &enc) {
+         enc.clear_rt_cmd.begin(texture, view, plane);
+@@ -1220,6 +1221,7 @@
+       }
+       if (!(misc_flags & D3D11_RESOURCE_MISC_GENERATE_MIPS))
+         return;
++      EnsureViewFormat(srv->texture());
+       SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+       EmitOP([tex = srv->texture(), viewId = srv->viewId()](ArgumentEncodingContext &enc) {
+         // workaround: mipmap generation of a8unorm is borked, so use a r8unorm view
+@@ -1273,6 +1275,14 @@
+       ERR("ResolveSubresource: invalid format ", Format);
+       return;
+     }
++    // The resolve makes views in this format, and may use the source's render target format for both.
++    for (auto resource : {pSrcResource, pDstResource}) {
++      auto texture = static_cast<D3D11ResourceCommon *>(resource)->texture();
++      auto source = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture();
++      if (texture && (texture->needsFormatView(format_desc.PixelFormat) || source->viewFormatPending() ||
++                      texture->needsFormatView(source->pixelFormat())))
++        EnsureShaderWrite(texture);
++    }
+     InvalidateCurrentPass();
+     EmitOP([src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture(),
+             dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(),
+@@ -3307,6 +3317,7 @@
+           if (BoundRTVs[rtv_index].ptr() == rtv)
+             continue;
+           BoundRTVs[rtv_index] = rtv;
++          EnsureViewFormat(rtv->texture());
+           should_invalidate_pass = true;
+           OMResolveSRVHazard(rtv);
+         } else {
+@@ -4054,6 +4065,7 @@
+         if (!replaced)
+           continue;
+         entry.SRV = pView;
++        EnsureViewFormat(pView->texture());
+         if (auto buffer = entry.SRV->buffer()) {
+           EmitST([=, buffer = std::move(buffer), viewId = pView->viewId(),
+                 slice = pView->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+@@ -4982,6 +4994,7 @@
+ 
+   void
+   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
++    EnsureViewFormat(pRenderTargetView->texture());
+     InvalidateCurrentPass();
+     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
+     auto &props = pRenderTargetView->description();
+@@ -5229,6 +5242,16 @@
+   }
+ 
+   /**
++  Before a view is bound or drawn to: a typeless texture made without PixelFormatView usage moves to
++  an allocation that has it once a view needs it (Texture::viewFormatPending).
++  */
++  void
++  EnsureViewFormat(const Rc<Texture> &texture) {
++    if (unlikely(texture && texture->viewFormatPending()))
++      EnsureShaderWrite(texture);
++  }
++
++  /**
+   Switch to compute encoder and set all states (expect for pipeline state)
+   */
+   void
+@@ -6184,6 +6207,8 @@
+ 
+     // MetalFX and the sharpening pass write the output without a UAV binding.
+     ctx_->EnsureShaderWrite(output);
++    if (motion_vector->needsFormatView(motion_vector_format))
++      ctx_->EnsureShaderWrite(motion_vector);
+     ctx_->InvalidateCurrentPass();
+     ctx_->EmitOP([input = std::move(input), output = std::move(output),
+                   depth = std::move(depth),
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -466,13 +466,26 @@
+     deferred_usage = (WMTTextureUsage)(info.usage & (WMTTextureUsageShaderWrite | WMTTextureUsageShaderAtomic));
+     info.usage = (WMTTextureUsage)(info.usage & ~deferred_usage);
+   }
+-  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
+-  if (deferred_usage)
+-    texture->deferShaderWrite(deferred_usage);
+ 
+   MTL_DXGI_FORMAT_DESC format_desc;
+   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
+ 
++  // Texture::viewFormatPending; DXMT_DEFER_FORMAT_VIEW=0 turns it off. Only the typeless formats
++  // whose storage is the format they are nearly always viewed in. Depth formats keep their
++  // compression with the usage.
++  static const bool defer_format_view = env::getEnvVar("DXMT_DEFER_FORMAT_VIEW") != "0";
++  if (defer_format_view && tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D &&
++      (finalDesc.BindFlags & D3D11_BIND_RENDER_TARGET) && (format_desc.Flag & MTL_DXGI_FORMAT_TYPELESS) &&
++      (format_desc.PixelFormat == WMTPixelFormatRGBA8Unorm || format_desc.PixelFormat == WMTPixelFormatBGRA8Unorm ||
++       format_desc.PixelFormat == WMTPixelFormatRGBA16Float) &&
++      !(info.usage & WMTTextureUsageShaderWrite) && !finalDesc.CPUAccessFlags && !(finalDesc.MiscFlags & shared_flag)) {
++    deferred_usage = (WMTTextureUsage)(deferred_usage | (info.usage & WMTTextureUsagePixelFormatView));
++    info.usage = (WMTTextureUsage)(info.usage & ~WMTTextureUsagePixelFormatView);
++  }
++  auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
++  if (deferred_usage)
++    texture->deferShaderWrite(deferred_usage);
++
+   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
+ 
+   auto initialize = [&](Rc<TextureAllocation> &&allocation) {
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -315,6 +315,20 @@
+   }
+ 
+   /**
++  PixelFormatView usage turns the compression off as well, and a typeless texture only needs it for
++  a view that is more than the sRGB or linear form of its own format. Where deferShaderWrite() took
++  that usage away, createView() notes such a view, and a context moves the texture to an allocation
++  that has the usage before it binds one (MTLD3D11ContextImpl::EnsureViewFormat).
++  */
++  bool
++  viewFormatPending() const {
++    return view_format_pending_.load(std::memory_order_acquire) && shaderWriteDeferred();
++  }
++
++  /** Whether a view in this format needs PixelFormatView usage that the texture lacks for now. */
++  bool needsFormatView(WMTPixelFormat format) const;
++
++  /**
+   \warning encode thread only; allocations made afterwards allow shader writes
+   */
+   void
+@@ -338,6 +352,7 @@
+   uint32_t version_ = 0;
+   std::atomic<uint32_t> refcount_ = {0u};
+   std::atomic<bool> shader_write_deferred_ = {false};
++  std::atomic<bool> view_format_pending_ = {false};
+   WMTTextureUsage deferred_usage_ = (WMTTextureUsage)0;
+ 
+   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxmt_texture.hpp"
++#include "dxmt_format.hpp"
+ #include "dxmt_residency.hpp"
+ #include "wsi_platform.hpp"
+ #include <atomic>
+@@ -104,13 +105,20 @@
+   }
+   std::shared_lock<dxmt::shared_mutex> lock(mutex_);
+   for (unsigned version = allocation->version_; version < version_; version++) {
+-    allocation->cached_view_.push_back(new TextureView(allocation, version, viewDescriptors_[version]));
++    auto descriptor = viewDescriptors_[version];
++    // Not bound before the texture moves to an allocation with the usage for it; Metal does not
++    // allow the view on this one, so its place is held by one in the texture's own format.
++    if (needsFormatView(descriptor.format))
++      descriptor.format = ORIGINAL_FORMAT(info_.pixel_format);
++    allocation->cached_view_.push_back(new TextureView(allocation, version, descriptor));
+   }
+   allocation->version_ = version_;
+ }
+ 
+ TextureViewKey
+ Texture::createView(TextureViewDescriptor const &descriptor) {
++  if (needsFormatView(descriptor.format))
++    view_format_pending_.store(true, std::memory_order_release);
+   std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+   unsigned i = 0;
+   for (; i < version_; i++) {
+@@ -322,6 +330,11 @@
+   return key;
+ }
+ 
++bool Texture::needsFormatView(WMTPixelFormat format) const {
++  return shaderWriteDeferred() && (deferred_usage_ & WMTTextureUsagePixelFormatView) &&
++         Forget_sRGB(ORIGINAL_FORMAT(format)) != Forget_sRGB(ORIGINAL_FORMAT(info_.pixel_format));
++}
++
+ TextureViewKey Texture::checkViewUseFormat(TextureViewKey key, WMTPixelFormat format) {
+   std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
+   auto view = viewDescriptors_[key.index];

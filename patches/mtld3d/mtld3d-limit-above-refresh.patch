@@ -1,0 +1,172 @@
+Hold a frame rate limit above the display's rate.
+
+A limit goes to Metal as presentDrawable:afterMinimumDuration:, which shows a
+frame on a refresh, so 100 frames per second gave 60 on a 60 Hz display. When
+the duration is shorter than a refresh of the panel the window is on, the
+presenter now holds the program on its own clock, as it does for a hidden
+window, and presents without a duration. Slower limits, vsync and the divided
+intervals stay with Metal.
+
+DXMT decides the same way (dxmt_present_minimum_duration in its
+frame_generation.c). Changes mtld3d.so only.
+
+diff --git a/unix/unix/src/metal/command.rs b/unix/unix/src/metal/command.rs
+index dde2044..f2a10bd 100644
+--- a/unix/unix/src/metal/command.rs
++++ b/unix/unix/src/metal/command.rs
+@@ -870,7 +870,10 @@ pub fn encode_present(
+         // `min_duration`: this frame is finished once the GPU has drawn it.
+         return false;
+     }
+-    if min_duration > 0.0 {
++    // A limit faster than the panel was held by the presenter before this
++    // present, which goes out like a free-running one.
++    let paced = min_duration > 0.0 && attachment.is_some_and(|att| att.display_keeps_pace());
++    if paced {
+         cmd_buf.presentDrawable_afterMinimumDuration(drawable_obj, min_duration);
+     } else {
+         cmd_buf.presentDrawable(drawable_obj);
+@@ -883,7 +886,7 @@ pub fn encode_present(
+         (args.source.width(), args.source.height()),
+         args.drawable_wait_ns,
+     );
+-    min_duration > 0.0
++    paced
+ }
+ 
+ /// Log a drawable about to be presented and register the cadence probe on it, at debug only.
+diff --git a/unix/unix/src/metal/layer.rs b/unix/unix/src/metal/layer.rs
+index d811f02..ac83070 100644
+--- a/unix/unix/src/metal/layer.rs
++++ b/unix/unix/src/metal/layer.rs
+@@ -96,6 +96,18 @@ pub fn min_present_duration(panel_max_hz: f64, pacing: &PresentPacing) -> f64 {
+     vsync_duration.max(cap_duration).max(mode_duration)
+ }
+ 
++/// Whether the display holds a game to a present duration of `duration` seconds.
++///
++/// Metal shows a present with a minimum duration on a refresh, so one shorter
++/// than a refresh is rounded up to it: a limit of 100 fps gave 60 on a 60 Hz
++/// panel. The presenter keeps such a pace on its own clock and presents
++/// without a duration. A refresh itself (vsync) and anything longer stay with
++/// the display, as does everything where the panel's rate is unknown (0). The
++/// margin takes a rate that is a little off its nominal value.
++pub fn display_keeps_pace(duration: f64, panel_max_hz: f64) -> bool {
++    panel_max_hz <= 0.0 || duration * panel_max_hz > 0.95
++}
++
+ /// The widest mode rate [`pack_pacing`] keeps, the 31 bits left above the request and the cap.
+ const PACKED_MODE_HZ_MAX: u32 = (1 << 31) - 1;
+ 
+diff --git a/unix/unix/src/metal/macdrv.rs b/unix/unix/src/metal/macdrv.rs
+index f2fe3b8..d5d1761 100644
+--- a/unix/unix/src/metal/macdrv.rs
++++ b/unix/unix/src/metal/macdrv.rs
+@@ -288,6 +288,7 @@ fn finish_attach(
+             screen_profile_name: hint.screen_profile_name,
+         },
+     );
++    att.set_panel_max_hz(hint.panel_max_hz);
+     att.set_min_present_duration(min_present_duration);
+     att.set_display_rate(micro_hz(hint.display_hz));
+     att.set_clock_rate(request.clock_micro_hz);
+@@ -1607,6 +1608,9 @@ fn follow_screen_layer_mode(
+ fn follow_screen_present_throttle(att: &Arc<Attachment>, screen: &objc2_app_kit::NSScreen) {
+     let pacing = unpack_pacing(att.pacing_bits());
+     let panel_max_hz = screen_max_hz(screen);
++    // Before the early return: a frame cap keeps its duration on every panel,
++    // and who holds the game to it still changes with the panel.
++    att.set_panel_max_hz(panel_max_hz);
+     let was_micro_hz = att.display_rate();
+     if let Some(now_micro_hz) =
+         display_rate_change(was_micro_hz, micro_hz(screen_refresh_hz(screen)))
+diff --git a/unix/unix/src/metal/macdrv/attachment.rs b/unix/unix/src/metal/macdrv/attachment.rs
+index 0ae84bb..94f6fbc 100644
+--- a/unix/unix/src/metal/macdrv/attachment.rs
++++ b/unix/unix/src/metal/macdrv/attachment.rs
+@@ -241,7 +241,11 @@ pub struct Attachment {
+     /// for the panel the window is on now whenever the display or the pacing
+     /// a Reset latched moved.
+     min_present_duration_bits: AtomicU64,
+-    /// When the presenter last released a paced present the compositor did not show.
++    /// The highest rate of the panel under the window in Hz, as `f64::to_bits`; `0.0` = unknown.
++    ///
++    /// Written with the duration, at attach and by the reconciliation.
++    panel_max_hz_bits: AtomicU64,
++    /// When the presenter last released a paced present the display does not pace.
+     ///
+     /// Nanoseconds after `attached_at`, `0` = none yet. The display paces a
+     /// shown window per layer, so the presenter's own pace for an unshown one
+@@ -352,6 +356,7 @@ impl Attachment {
+             headroom_refresh_pending: AtomicBool::new(false),
+             presents_since_headroom_refresh: AtomicU64::new(HEADROOM_REFRESH_PRESENTS),
+             min_present_duration_bits: AtomicU64::new(0),
++            panel_max_hz_bits: AtomicU64::new(0),
+             unshown_release_ns: AtomicU64::new(0),
+             undisplayed_paced: AtomicU32::new(0),
+             present_clock_bits: AtomicU64::new(0),
+@@ -609,7 +614,25 @@ impl Attachment {
+             .store(seconds.to_bits(), Ordering::Relaxed);
+     }
+ 
+-    /// When the next paced present into this window may go while the compositor shows none of it.
++    pub fn set_panel_max_hz(&self, hz: f64) {
++        self.panel_max_hz_bits
++            .store(hz.to_bits(), Ordering::Relaxed);
++    }
++
++    /// Whether the window's display holds its presents to the throttle, once it shows them.
++    ///
++    /// [`display_keeps_pace`](crate::metal::layer::display_keeps_pace) of the
++    /// throttle and the panel; `false` for a limit faster than the panel,
++    /// which the presenter keeps itself.
++    #[must_use]
++    pub fn display_keeps_pace(&self) -> bool {
++        crate::metal::layer::display_keeps_pace(
++            self.min_present_duration_sec(),
++            f64::from_bits(self.panel_max_hz_bits.load(Ordering::Relaxed)),
++        )
++    }
++
++    /// When the next present the presenter paces in this window itself may go.
+     ///
+     /// What [`next_unshown_release`] answers for the previous release and the
+     /// time the frame was `ready`; the answer then replaces the previous one.
+diff --git a/unix/unix/src/metal/presenter.rs b/unix/unix/src/metal/presenter.rs
+index 5f6d141..242a4a7 100644
+--- a/unix/unix/src/metal/presenter.rs
++++ b/unix/unix/src/metal/presenter.rs
+@@ -303,6 +303,8 @@ impl Drop for Slot {
+ /// ([`attachment::Attachment::displays_nothing`]) is held the same way, but
+ /// its presents still go to the display, and such a frame finishes when the
+ /// drawable's presented handler reports; the first one shown ends the hold.
++/// A limit faster than the panel is held the same way in any window, and its
++/// frame finishes with its GPU work.
+ /// A window under a present clock is paced at the clock's period, whatever
+ /// it shows: the presenter holds each frame to a tick and the frame
+ /// finishes there. Any other frame finishes with its GPU work.
+@@ -320,9 +322,12 @@ pub fn pacing(attachment: Option<&attachment::Attachment>) -> Option<Duration> {
+ /// A paced present into an occluded window, or into a visible one whose
+ /// recent paced presents the display all let go unshown, has nothing on
+ /// screen to count its duration from, so the presenter keeps it on its own
+-/// clock. Into a window that displays, the display keeps the pace.
++/// clock. Into a window that displays, the display keeps the pace, unless
++/// the pace is faster than the panel
++/// ([`attachment::Attachment::display_keeps_pace`]): the display would round
++/// it to a refresh, so the presenter holds it too.
+ fn own_clock_pace(att: &attachment::Attachment) -> Option<Duration> {
+-    if att.window_occluded() || att.displays_nothing() {
++    if att.window_occluded() || att.displays_nothing() || !att.display_keeps_pace() {
+         pacing(Some(att))
+     } else {
+         None
+@@ -974,7 +979,8 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+     }
+     // Nothing of an occluded window is displayed, nor of a visible one whose
+     // paced presents keep coming back undisplayed, so nothing enforces their
+-    // present's minimum duration: the presenter holds the present to it.
++    // present's minimum duration: the presenter holds the present to it. So it
++    // does with a limit faster than the panel, which the display rounds.
+     if let Some(att) = attachment.as_deref()
+         && let Some(duration) = own_clock_pace(att)
+         && !hold_until(state, att.unshown_release_at(ready_at, duration))

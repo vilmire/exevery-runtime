@@ -1,0 +1,898 @@
+Draw what the Exevery app shows during a game into the game's own frame.
+
+A window over a full-screen game makes the window server compose the picture,
+ends the direct path to the display and can take the keyboard from the game.
+The app now has shared memory for each program (frame_surfaces.c): rectangles of
+up to four pictures are drawn with the overlay, after frame generation. The app
+can ask for a picture of the frame before anything is drawn over it, and gets the
+mouse and keys while it shows something that takes them.
+
+It is used only while the app is there. Without it the memory is looked for twice
+a second.
+
+--- /dev/null
++++ b/src/winemetal/unix/frame_surfaces.c
+@@ -0,0 +1,709 @@
++/* See frame_surfaces.h. Objective-C without ARC, like the rest of this side. */
++#import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
++#import <objc/runtime.h>
++#include <fcntl.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include "frame_surfaces.h"
++
++#define FS_MAGIC "EXFRAME1"
++#define FS_SHEETS 4     /* pictures the app draws */
++#define FS_PIECES 48    /* rectangles of them that are shown */
++#define FS_TEXTURES 3   /* the GPU may still read the last two */
++#define FS_EVENTS 128
++#define FS_PIXELS 16384u
++#define FS_MAX_SIDE 4096u
++#define FS_MAX_SIZE ((off_t)256 << 20)
++#define FS_STALE 0.5 /* seconds without the app: nothing is shown or taken */
++
++enum { FS_PIECE_TAKES_MOUSE = 1, FS_PIECE_FOLLOWS_POINTER = 2 };
++enum { FS_INPUT_MOUSE_OVER = 1, FS_INPUT_MOUSE_ALL = 2, FS_INPUT_KEYS = 4, FS_INPUT_ESCAPE = 8 };
++enum { FS_MOVE = 1, FS_DOWN, FS_UP, FS_SCROLL, FS_KEY_DOWN, FS_KEY_UP, FS_FLAGS, FS_LEAVE };
++
++struct fs_rect {
++  double x, y, w, h;
++};
++struct fs_sheet {
++  uint32_t width, height, offset, version;
++};
++struct fs_piece {
++  float x, y, w, h;     /* in the game's picture, from its upper left corner, 0 to 1 */
++  float sx, sy, sw, sh; /* in the sheet, the same way */
++  uint32_t sheet, flags;
++};
++struct fs_event {
++  uint32_t type, button; /* or the key code */
++  uint32_t modifiers, clicks;
++  float x, y, dx, dy;
++  uint16_t text[8];
++};
++struct fs_shared {
++  char magic[8];
++  /* what is shown; the app writes, the sequence is odd meanwhile */
++  _Atomic uint32_t sequence;
++  uint32_t pieces, input, pad0;
++  double written_at;
++  /* what became of it; the engine writes */
++  _Atomic double drawn_at;
++  _Atomic uint32_t picture_width, picture_height;
++  /* a picture of the game: the app raises `asked`, the engine answers with the same number */
++  _Atomic uint32_t asked;
++  uint32_t ask_width, ask_height; /* at most */
++  uint32_t shot_offset, shot_room;
++  _Atomic uint32_t answered;
++  uint32_t shot_width, shot_height;
++  /* mouse and keys; the engine writes at `head`, the app reads up to it */
++  _Atomic uint32_t head;
++  _Atomic uint32_t tail;
++  uint32_t pad1[2];
++  struct fs_sheet sheets[FS_SHEETS];
++  struct fs_piece piece[FS_PIECES];
++  struct fs_event events[FS_EVENTS];
++};
++_Static_assert(sizeof(struct fs_sheet) == 16 && sizeof(struct fs_piece) == 40 && sizeof(struct fs_event) == 48 &&
++                   offsetof(struct fs_shared, sheets) == 96 && offsetof(struct fs_shared, piece) == 160 &&
++                   offsetof(struct fs_shared, events) == 2080 && sizeof(struct fs_shared) <= FS_PIXELS,
++               "shared with the app");
++
++/* One mapping, held by whoever uses it: the drawing thread, a picture on its
++   way to the app, and the main thread with an event. */
++struct fs_map {
++  atomic_int users;
++  size_t size;
++  struct fs_shared *shared;
++};
++
++static pthread_mutex_t fs_lock = PTHREAD_MUTEX_INITIALIZER; /* fs_current and the input state */
++static struct fs_map *fs_current;
++
++static struct {
++  double looked_at, accepted_at;
++  id<MTLDevice> device;
++  uint32_t count;
++  struct fs_sheet sheets[FS_SHEETS];
++  struct fs_piece pieces[FS_PIECES];
++  struct {
++    id<MTLTexture> ring[FS_TEXTURES];
++    unsigned current;
++  } pictures[FS_SHEETS];
++} fs;
++
++/* What the main thread needs of it, under fs_lock. */
++static struct {
++  uint32_t input, count;
++  bool shown;
++  struct fs_piece pieces[FS_PIECES];
++  struct fs_rect frame; /* the game's picture in the layer */
++  CALayer *layer;
++  float x, y; /* the pointer in that picture */
++  bool placed; /* x and y are known since the app began to take input */
++  uint32_t held; /* buttons pressed on the app's surfaces */
++  uint32_t keys[8]; /* and keys */
++  bool over;
++} fs_in;
++static atomic_bool fs_picture_wanted;
++
++static struct fs_map *
++fs_hold(void) {
++  pthread_mutex_lock(&fs_lock);
++  struct fs_map *map = fs_current;
++  if (map)
++    atomic_fetch_add(&map->users, 1);
++  pthread_mutex_unlock(&fs_lock);
++  return map;
++}
++
++static void
++fs_drop(struct fs_map *map) {
++  if (map && atomic_fetch_sub(&map->users, 1) == 1) {
++    munmap(map->shared, map->size);
++    free(map);
++  }
++}
++
++static void
++fs_replace(struct fs_map *map) {
++  pthread_mutex_lock(&fs_lock);
++  struct fs_map *old = fs_current;
++  fs_current = map;
++  fs_in.shown = false;
++  pthread_mutex_unlock(&fs_lock);
++  fs_drop(old);
++  fs.count = 0;
++  atomic_store(&fs_picture_wanted, false);
++}
++
++static bool
++fs_alive(const struct fs_shared *s, double now) {
++  double at = s->written_at;
++  return at > 0 && now - at < FS_STALE;
++}
++
++/* ---------------------------------------------------------- mouse and keys */
++
++static const struct fs_piece *
++fs_piece_at(float x, float y) {
++  for (uint32_t i = fs_in.count; i-- > 0;) {
++    const struct fs_piece *p = &fs_in.pieces[i];
++    if ((p->flags & FS_PIECE_TAKES_MOUSE) && x >= p->x && y >= p->y && x < p->x + p->w && y < p->y + p->h)
++      return p;
++  }
++  return NULL;
++}
++
++/* A full ring loses the event, except that a move takes the place of a move. */
++static void
++fs_tell(struct fs_shared *s, const struct fs_event *event) {
++  uint32_t head = atomic_load_explicit(&s->head, memory_order_relaxed);
++  uint32_t tail = atomic_load_explicit(&s->tail, memory_order_acquire);
++  if (head - tail >= FS_EVENTS)
++    return;
++  s->events[head % FS_EVENTS] = *event;
++  atomic_store_explicit(&s->head, head + 1, memory_order_release);
++}
++
++/* Wine hides the pointer by giving it an empty picture, which macOS still calls
++   visible. A game may do the same with a cursor of its own. */
++static bool
++fs_cursor_empty(NSCursor *cursor) {
++  static NSCursor *last;
++  static bool empty;
++  if (!cursor || cursor == last)
++    return cursor && empty;
++  [last release];
++  last = [cursor retain];
++  uint8_t alpha[32 * 32] = {0};
++  NSRect place = NSMakeRect(0, 0, 32, 32);
++  CGImageRef image = [cursor.image CGImageForProposedRect:&place context:nil hints:nil];
++  CGContextRef context = image ? CGBitmapContextCreate(alpha, 32, 32, 8, 32, NULL, (CGBitmapInfo)kCGImageAlphaOnly) : NULL;
++  empty = context != NULL;
++  if (context) {
++    CGContextDrawImage(context, CGRectMake(0, 0, 32, 32), image);
++    CGContextRelease(context);
++  }
++  for (size_t i = 0; empty && i < sizeof(alpha); i++)
++    empty = alpha[i] < 8;
++  return empty;
++}
++
++/* On the main thread. */
++static bool
++fs_cursor_shown(void) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++  return CGCursorIsVisible() /* nothing newer tells */ && !fs_cursor_empty([NSCursor currentCursor]);
++#pragma clang diagnostic pop
++}
++
++/* Where the layer is on the screen. It can have margins in its window, or be in
++   another one than the window that gets the events. */
++static NSRect
++fs_layer_place(NSWindow *window) {
++  for (CALayer *l = fs_in.layer; l; l = l.superlayer) {
++    NSView *view = (NSView *)l.delegate;
++    if (![view isKindOfClass:[NSView class]] || view.layer != l)
++      continue;
++    if (!view.window)
++      break;
++    NSRect r = [view convertRectFromLayer:[fs_in.layer convertRect:fs_in.layer.bounds toLayer:l]];
++    r = [view.window convertRectToScreen:[view convertRect:r toView:nil]];
++    if (r.size.width > 0 && r.size.height > 0)
++      return r;
++  }
++  NSView *view = window.contentView;
++  return view ? [window convertRectToScreen:[view convertRect:view.bounds toView:nil]] : NSZeroRect;
++}
++
++/* The pointer in the game's picture. A game that hides the cursor also keeps it
++   in place, so from there the movement is added up. */
++static bool
++fs_point(NSEvent *e) {
++  NSRect place = fs_layer_place(e.window);
++  NSSize size = place.size;
++  struct fs_rect frame = fs_in.frame;
++  if (size.width <= 0 || size.height <= 0 || frame.w <= 0 || frame.h <= 0)
++    return false;
++  if (!fs_in.placed || fs_cursor_shown()) {
++    NSPoint at = e.window ? [e.window convertPointToScreen:e.locationInWindow] : e.locationInWindow;
++    fs_in.x = ((at.x - place.origin.x) / size.width - frame.x) / frame.w;
++    fs_in.y = ((NSMaxY(place) - at.y) / size.height - frame.y) / frame.h;
++  } else if (e.type != NSEventTypeScrollWheel) {
++    fs_in.x += e.deltaX / size.width / frame.w;
++    fs_in.y += e.deltaY / size.height / frame.h;
++  }
++  fs_in.x = fminf(1, fmaxf(0, fs_in.x));
++  fs_in.y = fminf(1, fmaxf(0, fs_in.y));
++  fs_in.placed = true;
++  return true;
++}
++
++/* True when the app takes the event and the game must not see it. */
++static bool
++fs_event_taken(NSEvent *e, struct fs_shared *s) {
++  struct fs_event out = {.modifiers = (uint32_t)(e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask)};
++  uint32_t input = fs_in.input;
++  NSEventType type = e.type;
++  if (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp || type == NSEventTypeFlagsChanged) {
++    bool escape = type != NSEventTypeFlagsChanged && e.keyCode == 53 && (input & FS_INPUT_ESCAPE);
++    /* The game gets the release of a key that was pressed in the game. */
++    uint32_t *keys = &fs_in.keys[(e.keyCode >> 5) & 7], bit = 1u << (e.keyCode & 31);
++    bool ours = *keys & bit;
++    if (type == NSEventTypeKeyUp) {
++      *keys &= ~bit;
++      if (!ours)
++        return false;
++    } else if (!(input & FS_INPUT_KEYS) && !escape)
++      return false;
++    if (type == NSEventTypeKeyDown)
++      *keys |= bit;
++    out.type = type == NSEventTypeKeyDown ? FS_KEY_DOWN : type == NSEventTypeKeyUp ? FS_KEY_UP : FS_FLAGS;
++    out.button = e.keyCode;
++    if (type != NSEventTypeFlagsChanged) {
++      NSString *text = e.characters;
++      [text getCharacters:out.text range:NSMakeRange(0, MIN(text.length, (NSUInteger)8))];
++    }
++    fs_tell(s, &out);
++    return type != NSEventTypeFlagsChanged; /* both keep the state of these */
++  }
++  if (!(input & (FS_INPUT_MOUSE_OVER | FS_INPUT_MOUSE_ALL)) && !fs_in.held)
++    return false;
++  if (!fs_point(e))
++    return false;
++  bool over = (input & FS_INPUT_MOUSE_ALL) || fs_piece_at(fs_in.x, fs_in.y);
++  bool was_over = fs_in.over;
++  fs_in.over = over;
++  out.x = fs_in.x;
++  out.y = fs_in.y;
++  switch (type) {
++  case NSEventTypeLeftMouseDown:
++  case NSEventTypeRightMouseDown:
++  case NSEventTypeOtherMouseDown:
++    if (!over)
++      return false;
++    out.type = FS_DOWN;
++    out.button = (uint32_t)e.buttonNumber;
++    out.clicks = (uint32_t)e.clickCount;
++    fs_in.held |= 1u << (out.button & 31);
++    break;
++  case NSEventTypeLeftMouseUp:
++  case NSEventTypeRightMouseUp:
++  case NSEventTypeOtherMouseUp:
++    out.type = FS_UP;
++    out.button = (uint32_t)e.buttonNumber;
++    out.clicks = (uint32_t)e.clickCount;
++    /* The game gets the release of what was pressed in the game. */
++    if (!(fs_in.held & 1u << (out.button & 31)))
++      return false;
++    fs_in.held &= ~(1u << (out.button & 31));
++    break;
++  case NSEventTypeScrollWheel:
++    if (!over)
++      return false;
++    out.type = FS_SCROLL;
++    out.dx = e.scrollingDeltaX;
++    out.dy = e.scrollingDeltaY;
++    out.clicks = e.hasPreciseScrollingDeltas;
++    break;
++  default:
++    if (!over && !fs_in.held) {
++      if (was_over) {
++        out.type = FS_LEAVE;
++        fs_tell(s, &out);
++      }
++      return false;
++    }
++    out.type = FS_MOVE;
++    out.dx = e.deltaX;
++    out.dy = e.deltaY;
++    break;
++  }
++  fs_tell(s, &out);
++  return true;
++}
++
++static void (*fs_send_event)(id, SEL, NSEvent *);
++
++/* An event monitor is too late: Wine's application hands the mouse to the game
++   before AppKit asks the monitors. */
++static void
++fs_event_first(id app, SEL selector, NSEvent *e) {
++  bool taken = false;
++  NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskScrollWheel | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
++                     NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp |
++                     NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp |
++                     NSEventMaskOtherMouseDragged | NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
++  struct fs_map *map = NSEventMaskFromType(e.type) & mask ? fs_hold() : NULL;
++  if (map) {
++    pthread_mutex_lock(&fs_lock);
++    /* By the app's clock and not by the frames: a game that stands still has
++       the app's surfaces on its last picture, and must not get their clicks. */
++    bool live = fs_in.shown && fs_alive(map->shared, CACurrentMediaTime());
++    if (!map->shared->input)
++      fs_in.input = 0;
++    /* What is no longer shown still gets the releases of what it was given. */
++    taken = live && fs_event_taken(e, map->shared);
++    if (!live) {
++      fs_in.held = 0;
++      memset(fs_in.keys, 0, sizeof(fs_in.keys));
++    }
++    pthread_mutex_unlock(&fs_lock);
++    fs_drop(map);
++  }
++  if (!taken)
++    fs_send_event(app, selector, e);
++}
++
++static void
++fs_watch_input(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    dispatch_async(dispatch_get_main_queue(), ^{
++      Class class = object_getClass(NSApp);
++      Method method = class_getInstanceMethod(class, @selector(sendEvent:));
++      if (!method)
++        return;
++      fs_send_event = (void (*)(id, SEL, NSEvent *))method_getImplementation(method);
++      class_replaceMethod(class, @selector(sendEvent:), (IMP)fs_event_first, method_getTypeEncoding(method));
++    });
++  });
++}
++
++/* --------------------------------------------------------------- surfaces */
++
++/* Twice a second while the app is not there. */
++static void
++fs_look(double now) {
++  if (fs_current && fs_alive(fs_current->shared, now))
++    return;
++  char name[32];
++  struct stat st;
++  snprintf(name, sizeof(name), "/exevery.frame.%d", getpid());
++  int fd = shm_open(name, O_RDWR, 0);
++  if (fd < 0) {
++    if (fs_current)
++      fs_replace(NULL);
++    return;
++  }
++  struct fs_map *map = NULL;
++  if (!fstat(fd, &st) && st.st_uid == getuid() && st.st_size > FS_PIXELS && st.st_size <= FS_MAX_SIZE) {
++    void *memory = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (memory != MAP_FAILED) {
++      if (!memcmp(memory, FS_MAGIC, 8) && (map = malloc(sizeof(*map)))) {
++        atomic_init(&map->users, 1);
++        map->size = st.st_size;
++        map->shared = memory;
++      } else {
++        munmap(memory, st.st_size);
++      }
++    }
++  }
++  close(fd);
++  fs_replace(map);
++}
++
++static bool
++fs_sheet_ok(const struct fs_sheet *t, size_t size) {
++  return t->version && t->width && t->height && t->width <= FS_MAX_SIDE && t->height <= FS_MAX_SIDE &&
++         t->offset >= FS_PIXELS && (uint64_t)t->offset + (uint64_t)t->width * t->height * 4 <= size;
++}
++
++static bool
++fs_piece_ok(const struct fs_piece *p) {
++  const float *v = &p->x;
++  for (int i = 0; i < 8; i++)
++    if (!isfinite(v[i]))
++      return false;
++  return p->sheet < FS_SHEETS && p->w > 0 && p->h > 0 && p->sw > 0 && p->sh > 0;
++}
++
++/* A change that is only half written: what was shown stays, for a moment. */
++static bool
++fs_previous(id<MTLDevice> device, double now) {
++  if (fs.device != device || !(now >= fs.accepted_at && now - fs.accepted_at < FS_STALE))
++    fs.count = 0;
++  return fs.count > 0;
++}
++
++static bool
++fs_upload(id<MTLDevice> device, unsigned i, const struct fs_sheet *t, const struct fs_shared *s, unsigned *slot) {
++  *slot = fs.pictures[i].current;
++  if (device == fs.device && fs.pictures[i].ring[*slot] && !memcmp(&fs.sheets[i], t, sizeof(*t)))
++    return true;
++  *slot = (*slot + 1) % FS_TEXTURES;
++  id<MTLTexture> texture = fs.pictures[i].ring[*slot];
++  if (!texture || texture.width != t->width || texture.height != t->height || texture.device != device) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                 width:t->width
++                                                                                height:t->height
++                                                                             mipmapped:NO];
++    d.storageMode = MTLStorageModeShared;
++    [texture release];
++    texture = fs.pictures[i].ring[*slot] = [device newTextureWithDescriptor:d];
++    if (!texture)
++      return false;
++  }
++  [texture replaceRegion:MTLRegionMake2D(0, 0, t->width, t->height)
++             mipmapLevel:0
++               withBytes:(const char *)s + t->offset
++             bytesPerRow:t->width * 4];
++  return true;
++}
++
++bool
++dxmt_surfaces_update(id<MTLDevice> device, double now) {
++  if (now - fs.looked_at >= 0.5 || now < fs.looked_at) {
++    fs.looked_at = now;
++    fs_look(now);
++  }
++  /* Only this thread replaces the mapping. */
++  struct fs_map *map = fs_current;
++  struct fs_shared *s = map ? map->shared : NULL;
++  if (!s)
++    return false;
++  if (!fs_alive(s, now)) {
++    atomic_store(&fs_picture_wanted, false);
++    fs.count = 0;
++    return false;
++  }
++  atomic_store(&fs_picture_wanted, atomic_load_explicit(&s->asked, memory_order_acquire) !=
++                                       atomic_load_explicit(&s->answered, memory_order_relaxed));
++  uint32_t before = atomic_load_explicit(&s->sequence, memory_order_acquire);
++  if (before & 1)
++    return fs_previous(device, now);
++  uint32_t count = s->pieces, input = s->input;
++  double written_at = s->written_at;
++  struct fs_sheet sheets[FS_SHEETS];
++  struct fs_piece pieces[FS_PIECES];
++  if (count > FS_PIECES)
++    return fs.count = 0;
++  memcpy(sheets, s->sheets, sizeof(sheets));
++  memcpy(pieces, s->piece, count * sizeof(pieces[0]));
++  atomic_thread_fence(memory_order_acquire);
++  if (atomic_load_explicit(&s->sequence, memory_order_relaxed) != before)
++    return fs_previous(device, now);
++  unsigned slots[FS_SHEETS];
++  bool used[FS_SHEETS] = {false};
++  for (uint32_t i = 0; i < count; i++) {
++    if (!fs_piece_ok(&pieces[i]))
++      return fs.count = 0;
++    used[pieces[i].sheet] = true;
++  }
++  /* Into textures that are not shown. They count once everything has arrived whole. */
++  for (unsigned i = 0; i < FS_SHEETS; i++)
++    if (used[i] && (!fs_sheet_ok(&sheets[i], map->size) || !fs_upload(device, i, &sheets[i], s, &slots[i])))
++      return fs.count = 0;
++  atomic_thread_fence(memory_order_acquire);
++  if (atomic_load_explicit(&s->sequence, memory_order_relaxed) != before)
++    return fs_previous(device, now);
++  for (unsigned i = 0; i < FS_SHEETS; i++)
++    if (used[i]) {
++      fs.pictures[i].current = slots[i];
++      fs.sheets[i] = sheets[i];
++    }
++  fs.device = device;
++  fs.accepted_at = written_at;
++  fs.count = count;
++  memcpy(fs.pieces, pieces, count * sizeof(pieces[0]));
++  if (input)
++    fs_watch_input();
++  pthread_mutex_lock(&fs_lock);
++  fs_in.input = input;
++  if (!input)
++    fs_in.placed = false;
++  fs_in.count = count;
++  fs_in.shown = true;
++  memcpy(fs_in.pieces, pieces, count * sizeof(pieces[0]));
++  for (uint32_t i = 0; i < count; i++)
++    if (fs.pieces[i].flags & FS_PIECE_FOLLOWS_POINTER) {
++      fs.pieces[i].x += fs_in.x;
++      fs.pieces[i].y += fs_in.y;
++    }
++  pthread_mutex_unlock(&fs_lock);
++  return count > 0;
++}
++
++bool
++dxmt_surfaces_open(void) {
++  for (uint32_t i = 0; i < fs.count; i++)
++    if (fs.pieces[i].flags & FS_PIECE_TAKES_MOUSE)
++      return true;
++  return false;
++}
++
++double
++dxmt_surfaces_next_probe(void) {
++  return fs_current ? 0 : fs.looked_at + 0.5;
++}
++
++void
++dxmt_surfaces_ready(double now, MTLViewport picture, unsigned width, unsigned height, CALayer *layer) {
++  struct fs_shared *s = fs_current ? fs_current->shared : NULL;
++  if (!s || !width || !height)
++    return;
++  pthread_mutex_lock(&fs_lock);
++  fs_in.frame = (struct fs_rect){picture.originX / width, picture.originY / height, picture.width / width,
++                                 picture.height / height};
++  CALayer *before = NULL;
++  if (fs_in.layer != layer) {
++    before = fs_in.layer;
++    fs_in.layer = [layer retain];
++  }
++  pthread_mutex_unlock(&fs_lock);
++  /* The last hold on a layer is let go where layers belong. */
++  if (before)
++    dispatch_async(dispatch_get_main_queue(), ^{
++      [before release];
++    });
++  atomic_store_explicit(&s->picture_width, (uint32_t)picture.width, memory_order_relaxed);
++  atomic_store_explicit(&s->picture_height, (uint32_t)picture.height, memory_order_relaxed);
++  atomic_store_explicit(&s->drawn_at, now, memory_order_release);
++}
++
++void
++dxmt_surfaces_draw(id<MTLRenderCommandEncoder> encoder) {
++  for (uint32_t i = 0; i < fs.count; i++) {
++    const struct fs_piece *p = &fs.pieces[i];
++    id<MTLTexture> texture = fs.pictures[p->sheet].ring[fs.pictures[p->sheet].current];
++    float place[4] = {-1 + 2 * p->x, 1 - 2 * p->y, -1 + 2 * (p->x + p->w), 1 - 2 * (p->y + p->h)};
++    float part[4] = {p->sx, p->sy, p->sx + p->sw, p->sy + p->sh};
++    [encoder setVertexBytes:place length:sizeof(place) atIndex:0];
++    [encoder setVertexBytes:part length:sizeof(part) atIndex:1];
++    [encoder setFragmentTexture:texture atIndex:0];
++    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++  }
++  float whole[4] = {0, 0, 1, 1};
++  [encoder setVertexBytes:whole length:sizeof(whole) atIndex:1];
++}
++
++/* ------------------------------------------------------ a picture of the game */
++
++static NSString *const fs_shader =
++    @"#include <metal_stdlib>\n"
++     "using namespace metal;\n"
++     "struct V { float4 pos [[position]]; float2 uv; };\n"
++     "vertex V fs_vs(uint vid [[vertex_id]], constant float4 &r [[buffer(0)]]) {\n"
++     "  float2 c = float2((vid & 1) ? 1.0 : 0.0, (vid & 2) ? 1.0 : 0.0);\n"
++     "  V o; o.pos = float4(c.x * 2 - 1, 1 - c.y * 2, 0, 1); o.uv = r.xy + r.zw * c; return o;\n"
++     "}\n"
++     /* Four samples a pixel: small text stays legible when the picture is made smaller. */
++     "fragment float4 fs_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
++     "  constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
++     "  float2 d = 0.25 * float2(length(dfdx(in.uv)), length(dfdy(in.uv)));\n"
++     "  float3 c = t.sample(s, in.uv + float2(-d.x, -d.y)).rgb + t.sample(s, in.uv + float2(d.x, -d.y)).rgb +\n"
++     "             t.sample(s, in.uv + float2(-d.x, d.y)).rgb + t.sample(s, in.uv + d).rgb;\n"
++     "  return float4(c * 0.25, 1);\n"
++     "}\n";
++
++/* The copy keeps the values of the frame. A float frame holds linear ones,
++   which the target encodes. */
++static id<MTLRenderPipelineState>
++fs_picture_pipeline(id<MTLDevice> device, MTLPixelFormat target) {
++  static struct {
++    id<MTLDevice> device;
++    id<MTLRenderPipelineState> state[2];
++  } made; /* only the presenting thread */
++  if (made.device != device) {
++    [made.state[0] release];
++    [made.state[1] release];
++    made.state[0] = made.state[1] = nil;
++    made.device = device;
++  }
++  id<MTLRenderPipelineState> *state = &made.state[target == MTLPixelFormatBGRA8Unorm_sRGB];
++  if (*state)
++    return *state;
++  id<MTLLibrary> library = [device newLibraryWithSource:fs_shader options:nil error:NULL];
++  id<MTLFunction> vs = [library newFunctionWithName:@"fs_vs"], fs_ = [library newFunctionWithName:@"fs_fs"];
++  MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
++  d.vertexFunction = vs;
++  d.fragmentFunction = fs_;
++  d.colorAttachments[0].pixelFormat = target;
++  if (vs && fs_)
++    *state = [device newRenderPipelineStateWithDescriptor:d error:NULL];
++  [d release];
++  [vs release];
++  [fs_ release];
++  [library release];
++  return *state;
++}
++
++bool
++dxmt_surfaces_wants_picture(void) {
++  return atomic_load_explicit(&fs_picture_wanted, memory_order_relaxed);
++}
++
++void
++dxmt_surfaces_take_picture(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> frame, double x, double y, double w, double h) {
++  static atomic_bool busy;
++  if (!dxmt_surfaces_wants_picture() || !cmdbuf || !frame || frame.framebufferOnly || frame.sampleCount != 1 ||
++      frame.textureType != MTLTextureType2D || !(frame.usage & MTLTextureUsageShaderRead) || w <= 0 || h <= 0 ||
++      atomic_exchange(&busy, true))
++    return;
++  struct fs_map *map = fs_hold();
++  if (!map) {
++    atomic_store(&busy, false);
++    return;
++  }
++  struct fs_shared *s = map->shared;
++  uint32_t asked = atomic_load_explicit(&s->asked, memory_order_acquire);
++  uint32_t max_w = MIN(s->ask_width, FS_MAX_SIDE), max_h = MIN(s->ask_height, FS_MAX_SIDE);
++  uint32_t offset = s->shot_offset, room = s->shot_room;
++  double fit = fmin(1, fmin(max_w / w, max_h / h));
++  uint32_t out_w = (uint32_t)(w * fit), out_h = (uint32_t)(h * fit);
++  id<MTLTexture> copy = nil;
++  if (asked != atomic_load_explicit(&s->answered, memory_order_relaxed) && out_w && out_h && offset >= FS_PIXELS &&
++      (uint64_t)out_w * out_h * 4 <= room && (uint64_t)offset + room <= map->size) {
++    @autoreleasepool {
++      MTLPixelFormat format = frame.pixelFormat == MTLPixelFormatRGBA16Float || frame.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
++                                      frame.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB
++                                  ? MTLPixelFormatBGRA8Unorm_sRGB
++                                  : MTLPixelFormatBGRA8Unorm;
++      id<MTLRenderPipelineState> state = fs_picture_pipeline(frame.device, format);
++      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:out_w height:out_h mipmapped:NO];
++      d.storageMode = MTLStorageModeShared;
++      d.usage = MTLTextureUsageRenderTarget;
++      copy = state ? [frame.device newTextureWithDescriptor:d] : nil;
++      MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++      pass.colorAttachments[0].texture = copy;
++      pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++      pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++      id<MTLRenderCommandEncoder> encoder = copy ? [cmdbuf renderCommandEncoderWithDescriptor:pass] : nil;
++      if (encoder) {
++        float part[4] = {x / frame.width, y / frame.height, w / frame.width, h / frame.height};
++        [encoder setRenderPipelineState:state];
++        [encoder setVertexBytes:part length:sizeof(part) atIndex:0];
++        [encoder setFragmentTexture:frame atIndex:0];
++        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++        [encoder endEncoding];
++      } else {
++        [copy release];
++        copy = nil;
++      }
++    }
++  }
++  if (!copy) {
++    fs_drop(map);
++    atomic_store(&busy, false);
++    return;
++  }
++  [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> done) {
++    bool whole = done.status == MTLCommandBufferStatusCompleted;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++      if (whole && atomic_load_explicit(&s->asked, memory_order_acquire) == asked) {
++        [copy getBytes:(char *)s + offset bytesPerRow:out_w * 4 fromRegion:MTLRegionMake2D(0, 0, out_w, out_h) mipmapLevel:0];
++        s->shot_width = out_w;
++        s->shot_height = out_h;
++        atomic_store_explicit(&s->answered, asked, memory_order_release);
++      }
++      [copy release];
++      fs_drop(map);
++      atomic_store(&busy, false);
++    });
++  }];
++}
+--- /dev/null
++++ b/src/winemetal/unix/frame_surfaces.h
+@@ -0,0 +1,40 @@
++/*
++ * What the Exevery app shows inside a game (dxmt-frame-surfaces-arm64).
++ *
++ * A window over a full-screen game makes the window server compose the game's
++ * picture, ends the direct path to the display and can take the keyboard from
++ * the game. So the app draws into shared memory, and that is drawn into the
++ * frame here. The same memory carries pictures of the game to the app when it
++ * asks for one, without the overlay on them, and the mouse and keys while the
++ * app shows something that takes them.
++ *
++ * It is a POSIX shared memory object of the user's own, one for each process,
++ * so no picture of a game reaches a disk. The other side is the Exevery app.
++ */
++#ifndef DXMT_FRAME_SURFACES_H
++#define DXMT_FRAME_SURFACES_H
++
++#include <stdbool.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
++
++/* These are for the one thread that draws (stats_overlay.c's draw lock).
++   Takes what the app shows now; true when there is something to draw. */
++__attribute__((visibility("hidden"))) bool dxmt_surfaces_update(id<MTLDevice> device, double now);
++/* The app shows something to click on. */
++__attribute__((visibility("hidden"))) bool dxmt_surfaces_open(void);
++/* When to look again; zero while the memory is mapped. */
++__attribute__((visibility("hidden"))) double dxmt_surfaces_next_probe(void);
++/* Tells the app that its surfaces are drawn, and where the game's picture is in the frame. */
++__attribute__((visibility("hidden"))) void dxmt_surfaces_ready(double now, MTLViewport picture, unsigned width,
++                                                               unsigned height, CALayer *layer);
++/* With the pipeline and sampler of stats_overlay.c set on the encoder. */
++__attribute__((visibility("hidden"))) void dxmt_surfaces_draw(id<MTLRenderCommandEncoder> encoder);
++
++/* The app waits for a picture: drawables have to be readable. */
++__attribute__((visibility("hidden"))) bool dxmt_surfaces_wants_picture(void);
++/* Before anything is drawn over the frame. x, y, w and h: the game's picture in it. */
++__attribute__((visibility("hidden"))) void dxmt_surfaces_take_picture(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> frame,
++                                                                      double x, double y, double w, double h);
++
++#endif
+--- a/src/winemetal/unix/meson.build
++++ b/src/winemetal/unix/meson.build
+@@ -6,6 +6,7 @@
+   'frame_generation.c',
+   'present_capture.c',
+   'present_bridge.c',
++  'frame_surfaces.c',
+   'stats_overlay.c',
+   'input_display.c',
+ ]
+--- a/src/winemetal/unix/present_capture.c
++++ b/src/winemetal/unix/present_capture.c
+@@ -6,7 +6,9 @@
+ #include <stdlib.h>
+ #include <sys/stat.h>
+ #include "frame_generation.h"
++#include "frame_surfaces.h"
+ #include "present_capture.h"
++#include "stats_overlay.h"
+ 
+ /* Capture is a development tool. Only load its extension when a request
+    is present, so normal games do no extra library loads on their first present. */
+@@ -74,6 +76,8 @@
+ 
+ bool
+ dxmt_capture_wanted(void) {
++  if (dxmt_surfaces_wants_picture())
++    return true;
+   if (atomic_load_explicit(&wanted, memory_order_relaxed))
+     return true;
+   double now;
+@@ -85,6 +89,8 @@
+ 
+ void
+ dxmt_capture_present(id<MTLCommandBuffer> cmdbuf, id drawable) {
++  if (dxmt_surfaces_wants_picture())
++    dxmt_overlay_take_picture(cmdbuf, drawable);
+   exevery_capture_present_v1_fn capture = atomic_load_explicit(&capture_present, memory_order_acquire);
+   if (!capture) {
+     double now;
+--- a/src/winemetal/unix/stats_overlay.c
++++ b/src/winemetal/unix/stats_overlay.c
+@@ -34,6 +34,7 @@
+ #include "stats_overlay.h"
+ #include "presented_time.h"
+ #include "frame_generation.h"
++#include "frame_surfaces.h"
+ #include "input_display.h"
+ 
+ static const struct exevery_render_api *ov_render_api;
+@@ -1810,9 +1811,9 @@
+     @"#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "struct V { float4 pos [[position]]; float2 uv; };\n"
+-     "vertex V ov_vs(uint vid [[vertex_id]], constant float4 &r [[buffer(0)]]) {\n"
++     "vertex V ov_vs(uint vid [[vertex_id]], constant float4 &r [[buffer(0)]], constant float4 &part [[buffer(1)]]) {\n"
+      "  float2 c = float2((vid & 1) ? 1.0 : 0.0, (vid & 2) ? 1.0 : 0.0);\n"
+-     "  V o; o.pos = float4(mix(r.xy, r.zw, c), 0, 1); o.uv = c; return o;\n"
++     "  V o; o.pos = float4(mix(r.xy, r.zw, c), 0, 1); o.uv = mix(part.xy, part.zw, c); return o;\n"
+      "}\n"
+      "fragment float4 ov_fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+      "  return t.sample(s, in.uv);\n"
+@@ -2321,6 +2322,15 @@
+ }
+ 
+ void
++dxmt_overlay_take_picture(id<MTLCommandBuffer> cmdbuf, id drawable) {
++  id<MTLTexture> frame = [drawable respondsToSelector:@selector(texture)] ? [(id<CAMetalDrawable>)drawable texture] : nil;
++  if (!frame)
++    return;
++  struct ov_picture pic = ov_picture_of(drawable, (uint32_t)frame.width, (uint32_t)frame.height);
++  dxmt_surfaces_take_picture(cmdbuf, frame, pic.x, pic.y, pic.w, pic.h);
++}
++
++void
+ dxmt_overlay_draw(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, id<MTLDrawable> drawable) {
+   if (!ov_on() || !target)
+     return;
+@@ -2351,8 +2361,8 @@
+   id<MTLDevice> device = target.device;
+   int version = atomic_load(&ov_cfg_version);
+   double every = state == OV_SUMMARY && !settings ? 0.5 : 0.25; /* the graph moves */
+-  bool input = dxmt_input_display_update(device, now);
+-  double next_probe = dxmt_input_display_next_probe();
++  bool input = dxmt_input_display_update(device, now), surfaces = dxmt_surfaces_update(device, now);
++  double next_probe = fmin(dxmt_input_display_next_probe(), dxmt_surfaces_next_probe());
+   atomic_store_explicit(&probe_at, next_probe, memory_order_relaxed);
+   if (panel && (ov_draw.layer || ov_draw.target_h != (int)pic.h || ov_draw.tex[ov_draw.cur].device != device ||
+        state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
+@@ -2372,7 +2382,11 @@
+   bool ready = (panel || mapped) && ov_pipeline(device, target.pixelFormat);
+   if (ready && mapped && !input)
+     dxmt_input_display_ready(now);
+-  if (ready && (panel || input)) {
++  if (ready && mapped)
++    dxmt_surfaces_ready(now, (MTLViewport){pic.x, pic.y, pic.w, pic.h, 0, 1}, (unsigned)target.width,
++                        (unsigned)target.height,
++                        [drawable respondsToSelector:@selector(layer)] ? ((id<CAMetalDrawable>)drawable).layer : nil);
++  if (ready && (panel || input || surfaces)) {
+     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+     rp.colorAttachments[0].texture = target;
+     rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+@@ -2387,6 +2401,8 @@
+     [enc setViewport:(MTLViewport){pic.x, pic.y, pic.w, pic.h, 0, 1}];
+     [enc setRenderPipelineState:ov_draw.pso];
+     [enc setFragmentSamplerState:ov_draw.sampler atIndex:0];
++    float whole[4] = {0, 0, 1, 1};
++    [enc setVertexBytes:whole length:sizeof(whole) atIndex:1];
+     if (input && enc) {
+       dxmt_input_display_draw(enc);
+       dxmt_input_display_ready(now);
+@@ -2396,6 +2412,8 @@
+       [enc setFragmentTexture:ov_draw.tex[ov_draw.cur] atIndex:0];
+       [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+     }
++    if (surfaces && enc)
++      dxmt_surfaces_draw(enc);
+     [enc endEncoding];
+   }
+   pthread_mutex_unlock(&ov_draw_lock);
+--- a/src/winemetal/unix/stats_overlay.h
++++ b/src/winemetal/unix/stats_overlay.h
+@@ -31,6 +31,8 @@
+ 
+ /* Draws the panel into `target` in `cmdbuf` when it is visible, and counts
+    `drawable` towards the shown frame rate. Call before presenting it. */
++/* For the app, when it asked for a picture: the frame as the game drew it. */
++DXMT_OVERLAY_HIDDEN void dxmt_overlay_take_picture(id<MTLCommandBuffer> cmdbuf, id drawable);
+ DXMT_OVERLAY_HIDDEN void dxmt_overlay_draw(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, id<MTLDrawable> drawable);
+ 
+ /* The game's picture is only this rectangle of a `target_w` x `target_h` frame

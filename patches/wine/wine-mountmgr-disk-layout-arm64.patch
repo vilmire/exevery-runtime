@@ -1,0 +1,667 @@
+mountmgr.sys: the partitions, the size and the SMART codes of disks
+
+Answers IOCTL_DISK_GET_PARTITION_INFO_EX, GET_DRIVE_LAYOUT_EX and
+GET_LENGTH_INFO and gives the volume extents and the extended geometry in full.
+A volume is a GPT partition of its disk; volumes that share their space, like the
+drives on one APFS container, are the same partition. Sizes come from the mount
+table of the host at mount time, so that no query waits for a file system
+that does not answer. A disc has its own length as extent; a volume of
+unknown size is refused. The SMART codes check their buffers and are refused with
+STATUS_INVALID_DEVICE_REQUEST, as Windows' disk driver does for a disk whose port
+driver has no SMART.
+
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -101,6 +101,8 @@ struct volume
+     WCHAR                 label[256];  /* volume label */
+     DWORD                 serial;      /* volume serial number */
+     enum fs_type          fs_type;     /* file system type */
++    ULONGLONG             length;      /* size in bytes when it was mounted, 0 if it is not known */
++    ULONGLONG             storage;     /* the same for volumes that share their space */
+ };
+ 
+ struct dos_drive
+@@ -1053,6 +1055,18 @@ static NTSTATUS set_volume_info( struct volume *volume, struct dos_drive *drive,
+     free( volume->unix_mount );
+     volume->unix_mount = strdup( mount_point );
+ 
++    volume->length = volume->storage = 0;
++    if (volume->unix_mount)
++    {
++        struct get_volume_extent_params extent = { volume->unix_mount };
++
++        if (!MOUNTMGR_CALL( get_volume_extent, &extent ))
++        {
++            volume->length = extent.length;
++            volume->storage = extent.storage;
++        }
++    }
++
+     set_dos_devices_disk_serial( volume );
+ 
+     if (!get_volume_device_info( volume ))
+@@ -2167,6 +2181,251 @@ done:
+     return status;
+ }
+ 
++/* The disks have a GPT partition table. Volumes that share their space, like C: and Z:
++ * on one Mac disk, are the same partition. What is told here is from the time of
++ * mounting: a file system that does not answer must not hold up a query. */
++struct disk_partition
++{
++    ULONG        number;
++    ULONGLONG    offset;
++    ULONGLONG    length;
++    ULONGLONG    storage;
++    const GUID  *guid;
++};
++
++#define PARTITION_ALIGNMENT  0x100000
++#define MAX_PARTITIONS       32
++
++static BOOL is_disk( const struct disk_device *dev )
++{
++    return dev->type == DEVICE_HARDDISK || dev->type == DEVICE_HARDDISK_VOL;
++}
++
++/* finds the partitions of a disk and returns the size of the disk, 0 if it is not known */
++static ULONGLONG get_disk_partitions( const struct disk_device *dev, struct disk_partition *partitions, UINT *count )
++{
++    ULONGLONG end = PARTITION_ALIGNMENT;
++    struct volume *volume;
++    UINT i;
++
++    *count = 0;
++    if (!is_disk( dev )) return 0;
++
++    LIST_FOR_EACH_ENTRY( volume, &volumes_list, struct volume, entry )
++    {
++        const struct disk_device *other = volume->device;
++        struct disk_partition partition;
++
++        if (!volume->length || !other || !is_disk( other )) continue;
++        if (other->devnum.DeviceNumber != dev->devnum.DeviceNumber) continue;
++        partition.number = other->devnum.PartitionNumber ? other->devnum.PartitionNumber : 1;
++        partition.length = volume->length;
++        partition.storage = volume->storage;
++        partition.guid = &volume->guid;
++
++        for (i = 0; i < *count; i++) if (partitions[i].storage == partition.storage) break;
++        if (i < *count)  /* it has the number of the first of its volumes */
++        {
++            if (partitions[i].number <= partition.number) continue;
++            memmove( &partitions[i], &partitions[i + 1], (--*count - i) * sizeof(*partitions) );
++        }
++        if (*count == MAX_PARTITIONS) continue;
++        for (i = *count; i && partitions[i - 1].number > partition.number; i--) partitions[i] = partitions[i - 1];
++        partitions[i] = partition;
++        ++*count;
++    }
++    for (i = 0; i < *count; i++)
++    {
++        partitions[i].offset = end;
++        end += (partitions[i].length + PARTITION_ALIGNMENT - 1) & ~(ULONGLONG)(PARTITION_ALIGNMENT - 1);
++    }
++    return *count ? end + PARTITION_ALIGNMENT : 0;  /* the copy of the table is at the end */
++}
++
++/* the partition that is opened with this device, none for a whole disk */
++static const struct disk_partition *get_device_partition( const struct disk_device *dev,
++                                                          const struct disk_partition *partitions, UINT count )
++{
++    UINT i;
++
++    if (dev->volume && dev->volume->length)
++        for (i = 0; i < count; i++) if (partitions[i].storage == dev->volume->storage) return &partitions[i];
++    return NULL;
++}
++
++/* A disk is known by the first volume on it. */
++static GUID get_disk_guid( const struct disk_partition *partitions )
++{
++    GUID guid = *partitions[0].guid;
++
++    guid.Data1 ^= 0x6b736964;
++    return guid;
++}
++
++static void fill_partition_info( PARTITION_INFORMATION_EX *info, const struct disk_partition *partition )
++{
++    static const GUID basic_data = { 0xebd0a0a2, 0xb9e5, 0x4433, { 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7 }};
++
++    memset( info, 0, sizeof(*info) );
++    info->PartitionStyle = PARTITION_STYLE_GPT;
++    info->StartingOffset.QuadPart = partition->offset;
++    info->PartitionLength.QuadPart = partition->length;
++    info->PartitionNumber = partition->number;
++    info->Gpt.PartitionType = basic_data;
++    info->Gpt.PartitionId = *partition->guid;
++    wcscpy( info->Gpt.Name, L"Basic data partition" );
++}
++
++static NTSTATUS disk_layout_ioctl( const struct disk_device *dev, IRP *irp )
++{
++    IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
++    ULONG size = irpsp->Parameters.DeviceIoControl.OutputBufferLength;
++    struct disk_partition partitions[MAX_PARTITIONS];
++    const struct disk_partition *partition;
++    ULONGLONG disk_size;
++    UINT i, count;
++
++    if (!(disk_size = get_disk_partitions( dev, partitions, &count ))) return STATUS_INVALID_DEVICE_REQUEST;
++    partition = get_device_partition( dev, partitions, count );
++
++    switch (irpsp->Parameters.DeviceIoControl.IoControlCode)
++    {
++    case IOCTL_DISK_GET_LENGTH_INFO:
++    {
++        GET_LENGTH_INFORMATION *info = irp->AssociatedIrp.SystemBuffer;
++
++        if (size < sizeof(*info)) return STATUS_BUFFER_TOO_SMALL;
++        info->Length.QuadPart = partition ? partition->length : disk_size;
++        irp->IoStatus.Information = sizeof(*info);
++        return STATUS_SUCCESS;
++    }
++    case IOCTL_DISK_GET_PARTITION_INFO_EX:
++    {
++        PARTITION_INFORMATION_EX *info = irp->AssociatedIrp.SystemBuffer;
++
++        if (size < sizeof(*info)) return STATUS_BUFFER_TOO_SMALL;
++        if (partition) fill_partition_info( info, partition );
++        else
++        {
++            memset( info, 0, sizeof(*info) );
++            info->PartitionStyle = PARTITION_STYLE_GPT;
++            info->PartitionLength.QuadPart = disk_size;
++        }
++        irp->IoStatus.Information = sizeof(*info);
++        return STATUS_SUCCESS;
++    }
++    case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
++    {
++        DRIVE_LAYOUT_INFORMATION_EX *info = irp->AssociatedIrp.SystemBuffer;
++        ULONG needed = offsetof( DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry[count] );
++
++        if (size < needed) return STATUS_BUFFER_TOO_SMALL;
++        memset( info, 0, needed );
++        info->PartitionStyle = PARTITION_STYLE_GPT;
++        info->PartitionCount = count;
++        info->Gpt.DiskId = get_disk_guid( partitions );
++        info->Gpt.StartingUsableOffset.QuadPart = 34 * 512;   /* behind the table */
++        info->Gpt.UsableLength.QuadPart = disk_size - (34 + 33) * 512;
++        info->Gpt.MaxPartitionCount = 128;
++        for (i = 0; i < count; i++) fill_partition_info( &info->PartitionEntry[i], &partitions[i] );
++        irp->IoStatus.Information = needed;
++        return STATUS_SUCCESS;
++    }
++    }
++    return STATUS_INVALID_DEVICE_REQUEST;
++}
++
++/* The length of a disc: of its file system, or up to the lead-out if none is mounted. */
++static ULONGLONG get_disc_length( const struct disk_device *dev, const IRP *irp )
++{
++    CDROM_TOC toc;
++    struct cdrom_ioctl_params params = { 0 };
++
++    if (dev->volume && dev->volume->length) return dev->volume->length;
++    if (!(params.cdrom = IoGetCurrentIrpStackLocation( (IRP *)irp )->FileObject->FsContext)) return 0;
++
++    params.code = IOCTL_CDROM_READ_TOC;
++    params.output = &toc;
++    params.output_size = sizeof(toc);
++    if (MOUNTMGR_CALL( cdrom_ioctl, &params ) || toc.LastTrack < toc.FirstTrack || toc.LastTrack >= MAXIMUM_NUMBER_TRACKS) return 0;
++    /* addresses begin two seconds before the first sector */
++    return (ULONGLONG)(FRAME_OF_TOC( &toc, toc.LastTrack + 1 ) - 2 * CDFRAMES_PERSEC) * 2048;
++}
++
++static NTSTATUS volume_extents_ioctl( const struct disk_device *dev, IRP *irp )
++{
++    struct disk_partition partitions[MAX_PARTITIONS];
++    const struct disk_partition *partition;
++    VOLUME_DISK_EXTENTS info = { 0 };
++    UINT count;
++
++    if (!dev->volume) return STATUS_INVALID_DEVICE_REQUEST;
++    if (IoGetCurrentIrpStackLocation( irp )->Parameters.DeviceIoControl.OutputBufferLength < sizeof(info))
++        return STATUS_INVALID_PARAMETER;
++
++    info.NumberOfDiskExtents = 1;
++    info.Extents[0].DiskNumber = dev->devnum.DeviceNumber;
++    if (dev->type == DEVICE_CDROM || dev->type == DEVICE_DVD)
++    {
++        if (!(info.Extents[0].ExtentLength.QuadPart = get_disc_length( dev, irp ))) return STATUS_NO_MEDIA_IN_DEVICE;
++    }
++    else if (is_disk( dev ))
++    {
++        get_disk_partitions( dev, partitions, &count );
++        if (!(partition = get_device_partition( dev, partitions, count ))) return STATUS_DEVICE_NOT_READY;
++        info.Extents[0].StartingOffset.QuadPart = partition->offset;
++        info.Extents[0].ExtentLength.QuadPart = partition->length;
++    }
++    else if (!(info.Extents[0].ExtentLength.QuadPart = dev->volume->length)) return STATUS_DEVICE_NOT_READY;
++
++    memcpy( irp->AssociatedIrp.SystemBuffer, &info, sizeof(info) );
++    irp->IoStatus.Information = sizeof(info);
++    return STATUS_SUCCESS;
++}
++
++static ULONGLONG get_disk_geometry( const struct disk_device *dev, DISK_GEOMETRY *info )
++{
++    struct disk_partition partitions[MAX_PARTITIONS];
++    ULONGLONG size;
++    UINT count;
++
++    info->MediaType = (dev->devnum.DeviceType == FILE_DEVICE_DISK) ? FixedMedia : RemovableMedia;
++    info->TracksPerCylinder = 255;
++    info->SectorsPerTrack = 63;
++    info->BytesPerSector = 512;
++    if ((size = get_disk_partitions( dev, partitions, &count )))
++        info->Cylinders.QuadPart = size / (255 * 63 * 512);
++    else
++    {
++        info->Cylinders.QuadPart = 10000;
++        size = 10000ull * 255 * 63 * 512;
++    }
++    return size;
++}
++
++/* disk.sys checks the buffers and asks the disk. The disks here are NVMe disks or images, which have no ATA commands,
++ * and the port driver refuses them. */
++static NTSTATUS smart_ioctl( const IO_STACK_LOCATION *irpsp )
++{
++    ULONG in = irpsp->Parameters.DeviceIoControl.InputBufferLength, out = irpsp->Parameters.DeviceIoControl.OutputBufferLength;
++
++    switch (irpsp->Parameters.DeviceIoControl.IoControlCode)
++    {
++    case SMART_GET_VERSION:
++        if (out < sizeof(GETVERSIONINPARAMS)) return STATUS_BUFFER_TOO_SMALL;
++        break;
++    case SMART_RCV_DRIVE_DATA:  /* SENDCMDINPARAMS and SENDCMDOUTPARAMS without the first byte of their buffers */
++        if (in < 32) return STATUS_INVALID_PARAMETER;
++        if (out < 16 + 512) return STATUS_BUFFER_TOO_SMALL;
++        break;
++    case SMART_SEND_DRIVE_COMMAND:
++        if (in < 32) return STATUS_INVALID_PARAMETER;
++        if (out < 16) return STATUS_BUFFER_TOO_SMALL;
++        break;
++    }
++    return STATUS_INVALID_DEVICE_REQUEST;
++}
++
+ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+ {
+     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
+@@ -2187,11 +2446,7 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+         DISK_GEOMETRY info;
+         DWORD len = min( sizeof(info), irpsp->Parameters.DeviceIoControl.OutputBufferLength );
+ 
+-        info.Cylinders.QuadPart = 10000;
+-        info.MediaType = (dev->devnum.DeviceType == FILE_DEVICE_DISK) ? FixedMedia : RemovableMedia;
+-        info.TracksPerCylinder = 255;
+-        info.SectorsPerTrack = 63;
+-        info.BytesPerSector = 512;
++        get_disk_geometry( dev, &info );
+         memcpy( irp->AssociatedIrp.SystemBuffer, &info, len );
+         irp->IoStatus.Information = len;
+         status = STATUS_SUCCESS;
+@@ -2199,19 +2454,34 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+     }
+     case IOCTL_DISK_GET_DRIVE_GEOMETRY_EX:
+     {
+-        DISK_GEOMETRY_EX info;
++        struct
++        {
++            DISK_GEOMETRY       geometry;
++            LARGE_INTEGER       size;
++            DISK_PARTITION_INFO partition;
++            DISK_DETECTION_INFO detection;   /* stays empty: only a BIOS detects disks */
++        } info;
++        struct disk_partition partitions[MAX_PARTITIONS];
+         DWORD len = min( sizeof(info), irpsp->Parameters.DeviceIoControl.OutputBufferLength );
++        UINT count;
+ 
+-        FIXME("The DISK_PARTITION_INFO and DISK_DETECTION_INFO structures will not be filled\n");
+-
++        if (len < offsetof( DISK_GEOMETRY_EX, Data ))
++        {
++            status = STATUS_BUFFER_TOO_SMALL;
++            break;
++        }
+         memset( &info, 0, sizeof(info) );
+-        info.Geometry.Cylinders.QuadPart = 10000;
+-        info.Geometry.MediaType = (dev->devnum.DeviceType == FILE_DEVICE_DISK) ? FixedMedia : RemovableMedia;
+-        info.Geometry.TracksPerCylinder = 255;
+-        info.Geometry.SectorsPerTrack = 63;
+-        info.Geometry.BytesPerSector = 512;
+-        info.DiskSize.QuadPart = info.Geometry.Cylinders.QuadPart * info.Geometry.TracksPerCylinder *
+-                                 info.Geometry.SectorsPerTrack * info.Geometry.BytesPerSector;
++        info.size.QuadPart = get_disk_geometry( dev, &info.geometry );
++        if (get_disk_partitions( dev, partitions, &count ))
++        {
++            info.partition.SizeOfPartitionInfo = sizeof(info.partition);
++            info.partition.PartitionStyle = PARTITION_STYLE_GPT;
++            info.partition.Gpt.DiskId = get_disk_guid( partitions );
++        }
++        info.detection.SizeOfDetectInfo = sizeof(info.detection);
++        /* without the parts that do not fit as a whole */
++        if (len < offsetof( DISK_GEOMETRY_EX, Data ) + sizeof(info.partition)) memset( &info.partition, 0, sizeof(info.partition) );
++        else if (len < sizeof(info)) len = offsetof( DISK_GEOMETRY_EX, Data ) + sizeof(info.partition);
+         memcpy( irp->AssociatedIrp.SystemBuffer, &info, len );
+         irp->IoStatus.Information = len;
+         status = STATUS_SUCCESS;
+@@ -2220,52 +2490,38 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+     case IOCTL_STORAGE_GET_DEVICE_NUMBER:
+     {
+         DWORD len = min( sizeof(dev->devnum), irpsp->Parameters.DeviceIoControl.OutputBufferLength );
+-
+-        memcpy( irp->AssociatedIrp.SystemBuffer, &dev->devnum, len );
++        STORAGE_DEVICE_NUMBER info = dev->devnum;
++        struct disk_partition partitions[MAX_PARTITIONS];
++        const struct disk_partition *partition;
++        UINT count;
++
++        get_disk_partitions( dev, partitions, &count );
++        if (info.PartitionNumber && (partition = get_device_partition( dev, partitions, count )))
++            info.PartitionNumber = partition->number;
++        memcpy( irp->AssociatedIrp.SystemBuffer, &info, len );
+         irp->IoStatus.Information = len;
+         status = STATUS_SUCCESS;
+         break;
+     }
+     case IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS:
+-    {
+-        struct size_info size_info = { 0, 0, 0, 0, 0 };
+-        struct get_volume_size_info_params params;
+-        VOLUME_DISK_EXTENTS info = { 0 };
+-
+-        if (!dev->volume)
+-        {
+-            status = STATUS_INVALID_DEVICE_REQUEST;
+-            break;
+-        }
+-
+-        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(info))
+-        {
+-            TRACE( "len %lu is too small.\n", irpsp->Parameters.DeviceIoControl.OutputBufferLength );
+-            status = STATUS_INVALID_PARAMETER;
+-            break;
+-        }
+-        /* a volume here is always a disk of its own */
+-        info.NumberOfDiskExtents = 1;
+-        info.Extents[0].DiskNumber = dev->devnum.DeviceNumber;
+-        info.Extents[0].StartingOffset.QuadPart = 0;
+-
+-        params.unix_mount = dev->volume->unix_mount;
+-        params.info = &size_info;
+-
+-        if ((status = MOUNTMGR_CALL( get_volume_size_info, &params )) == STATUS_SUCCESS)
+-        {
+-            info.Extents[0].ExtentLength.QuadPart = size_info.total_allocation_units
+-                                                    * size_info.sectors_per_allocation_unit
+-                                                    * size_info.bytes_per_sector;
+-        }
+-        memcpy( irp->AssociatedIrp.SystemBuffer, &info, sizeof(info) );
+-        irp->IoStatus.Information = sizeof(info);
+-        status = STATUS_SUCCESS;
++        status = volume_extents_ioctl( dev, irp );
+         break;
+-    }
+     case IOCTL_STORAGE_QUERY_PROPERTY:
+         status = query_property( dev, irp );
+         break;
++    case IOCTL_DISK_GET_LENGTH_INFO:
++    case IOCTL_DISK_GET_PARTITION_INFO_EX:
++    case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
++        status = disk_layout_ioctl( dev, irp );
++        break;
++    case IOCTL_DISK_GET_PARTITION_INFO:  /* cannot describe a partition of a GPT disk */
++        status = STATUS_INVALID_DEVICE_REQUEST;
++        break;
++    case SMART_GET_VERSION:
++    case SMART_SEND_DRIVE_COMMAND:
++    case SMART_RCV_DRIVE_DATA:
++        status = smart_ioctl( irpsp );
++        break;
+     case FSCTL_DISMOUNT_VOLUME:
+     {
+         struct dismount_params params = {0};
+diff --git a/dlls/mountmgr.sys/unixlib.c b/dlls/mountmgr.sys/unixlib.c
+--- a/dlls/mountmgr.sys/unixlib.c
++++ b/dlls/mountmgr.sys/unixlib.c
+@@ -1101,6 +1101,72 @@ static NTSTATUS get_volume_hw_identity( void *args )
+     return STATUS_SUCCESS;
+ }
+ 
++/* The size of a file system, and what it takes its space from. Where the host has a table
++ * of them it answers, so that a disk that has stalled is not waited for. */
++static NTSTATUS get_volume_extent( void *args )
++{
++    struct get_volume_extent_params *params = args;
++    NTSTATUS status = STATUS_SUCCESS;
++    char *path;
++
++    params->length = params->storage = 0;
++    if (!params->path || !params->path[0]) return STATUS_INVALID_PARAMETER;
++    if (params->path[0] == '/') path = strdup( params->path );
++    else path = get_dosdevices_path( params->path );
++    if (!path) return STATUS_NO_MEMORY;
++
++#ifdef __APPLE__
++    {
++        const struct statfs *found = NULL;
++        struct statfs *mounts;
++        size_t len, best = 0;
++        unsigned int disk;
++        int i, count = getfsstat( NULL, 0, MNT_NOWAIT ) + 8;
++
++        if (!(mounts = malloc( count * sizeof(*mounts) )))
++        {
++            free( path );
++            return STATUS_NO_MEMORY;
++        }
++        count = getfsstat( mounts, count * sizeof(*mounts), MNT_NOWAIT );
++        for (i = 0; i < count; i++)
++        {
++            len = strlen( mounts[i].f_mntonname );
++            if (len <= best || strncasecmp( path, mounts[i].f_mntonname, len )) continue;
++            if (len > 1 && path[len] && path[len] != '/') continue;
++            best = len;
++            found = &mounts[i];
++        }
++        if (found)
++        {
++            params->length = (ULONGLONG)found->f_blocks * found->f_bsize;
++            if (found->f_bsize != 2048) params->length &= ~(ULONGLONG)0xfff;  /* whole clusters, see get_volume_size_info */
++            memcpy( &params->storage, &found->f_fsid, sizeof(params->storage) );
++            /* the volumes of an APFS container, diskNsM, each have all of its space */
++            if (!strcmp( found->f_fstypename, "apfs" ) && sscanf( found->f_mntfromname, "/dev/disk%u", &disk ) == 1)
++                params->storage = ~(ULONGLONG)disk;
++        }
++        else status = STATUS_NO_SUCH_DEVICE;
++        free( mounts );
++    }
++#else
++    {
++        struct statvfs stfs;
++        struct stat st;
++
++        if (!stat( path, &st ) && !statvfs( path, &stfs ))
++        {
++            params->length = (ULONGLONG)stfs.f_frsize * stfs.f_blocks;
++            if (stfs.f_frsize != 2048) params->length &= ~(ULONGLONG)0xfff;
++            params->storage = st.st_dev;
++        }
++        else status = errno_to_status( errno );
++    }
++#endif
++    free( path );
++    return status;
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     run_loop,
+@@ -1130,6 +1196,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     get_volume_hw_identity,
+     get_host_devices,
+     repair_drives,
++    get_volume_extent,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+diff --git a/dlls/mountmgr.sys/unixlib.h b/dlls/mountmgr.sys/unixlib.h
+--- a/dlls/mountmgr.sys/unixlib.h
++++ b/dlls/mountmgr.sys/unixlib.h
+@@ -103,6 +103,13 @@ struct get_volume_size_info_params
+     struct size_info *info;
+ };
+ 
++struct get_volume_extent_params
++{
++    const char *path;            /* a mount point, absolute or relative to dosdevices */
++    ULONGLONG   length;          /* of the file system in bytes */
++    ULONGLONG   storage;         /* the same for file systems that share their space */
++};
++
+ struct get_dosdev_symlink_params
+ {
+     const char *dev;
+@@ -293,6 +300,7 @@ enum mountmgr_funcs
+     unix_get_volume_hw_identity,
+     unix_get_host_devices,
+     unix_repair_drives,
++    unix_get_volume_extent,
+     unix_funcs_count
+ };
+ 
+diff --git a/include/winioctl.h b/include/winioctl.h
+--- a/include/winioctl.h
++++ b/include/winioctl.h
+@@ -552,6 +552,125 @@ typedef struct _DRIVE_LAYOUT_INFORMATION {
+     PARTITION_INFORMATION PartitionEntry[1];
+ } DRIVE_LAYOUT_INFORMATION, *PDRIVE_LAYOUT_INFORMATION;
+ 
++typedef enum _PARTITION_STYLE {
++    PARTITION_STYLE_MBR,
++    PARTITION_STYLE_GPT,
++    PARTITION_STYLE_RAW
++} PARTITION_STYLE;
++
++typedef struct _PARTITION_INFORMATION_MBR {
++    BYTE                PartitionType;
++    BOOLEAN             BootIndicator;
++    BOOLEAN             RecognizedPartition;
++    DWORD               HiddenSectors;
++    GUID                PartitionId;
++} PARTITION_INFORMATION_MBR, *PPARTITION_INFORMATION_MBR;
++
++typedef struct _PARTITION_INFORMATION_GPT {
++    GUID                PartitionType;
++    GUID                PartitionId;
++    DWORD64             Attributes;
++    WCHAR               Name[36];
++} PARTITION_INFORMATION_GPT, *PPARTITION_INFORMATION_GPT;
++
++typedef struct _PARTITION_INFORMATION_EX {
++    PARTITION_STYLE     PartitionStyle;
++    LARGE_INTEGER       StartingOffset;
++    LARGE_INTEGER       PartitionLength;
++    DWORD               PartitionNumber;
++    BOOLEAN             RewritePartition;
++    BOOLEAN             IsServicePartition;
++    union {
++        PARTITION_INFORMATION_MBR Mbr;
++        PARTITION_INFORMATION_GPT Gpt;
++    } DUMMYUNIONNAME;
++} PARTITION_INFORMATION_EX, *PPARTITION_INFORMATION_EX;
++
++typedef struct _DRIVE_LAYOUT_INFORMATION_MBR {
++    DWORD               Signature;
++    DWORD               CheckSum;
++} DRIVE_LAYOUT_INFORMATION_MBR, *PDRIVE_LAYOUT_INFORMATION_MBR;
++
++typedef struct _DRIVE_LAYOUT_INFORMATION_GPT {
++    GUID                DiskId;
++    LARGE_INTEGER       StartingUsableOffset;
++    LARGE_INTEGER       UsableLength;
++    DWORD               MaxPartitionCount;
++} DRIVE_LAYOUT_INFORMATION_GPT, *PDRIVE_LAYOUT_INFORMATION_GPT;
++
++typedef struct _DRIVE_LAYOUT_INFORMATION_EX {
++    DWORD               PartitionStyle;
++    DWORD               PartitionCount;
++    union {
++        DRIVE_LAYOUT_INFORMATION_MBR Mbr;
++        DRIVE_LAYOUT_INFORMATION_GPT Gpt;
++    } DUMMYUNIONNAME;
++    PARTITION_INFORMATION_EX PartitionEntry[1];
++} DRIVE_LAYOUT_INFORMATION_EX, *PDRIVE_LAYOUT_INFORMATION_EX;
++
++typedef struct _GET_LENGTH_INFORMATION {
++    LARGE_INTEGER       Length;
++} GET_LENGTH_INFORMATION, *PGET_LENGTH_INFORMATION;
++
++typedef struct _DISK_PARTITION_INFO {
++    DWORD               SizeOfPartitionInfo;
++    PARTITION_STYLE     PartitionStyle;
++    union {
++        struct {
++            DWORD       Signature;
++            DWORD       CheckSum;
++        } Mbr;
++        struct {
++            GUID        DiskId;
++        } Gpt;
++    } DUMMYUNIONNAME;
++} DISK_PARTITION_INFO, *PDISK_PARTITION_INFO;
++
++typedef enum _DETECTION_TYPE {
++    DetectNone,
++    DetectInt13,
++    DetectExInt13
++} DETECTION_TYPE;
++
++typedef struct _DISK_INT13_INFO {
++    WORD                DriveSelect;
++    DWORD               MaxCylinders;
++    WORD                SectorsPerTrack;
++    WORD                MaxHeads;
++    WORD                NumberDrives;
++} DISK_INT13_INFO, *PDISK_INT13_INFO;
++
++typedef struct _DISK_EX_INT13_INFO {
++    WORD                ExBufferSize;
++    WORD                ExFlags;
++    DWORD               ExCylinders;
++    DWORD               ExHeads;
++    DWORD               ExSectorsPerTrack;
++    DWORD64             ExSectorsPerDrive;
++    WORD                ExSectorSize;
++    WORD                ExReserved;
++} DISK_EX_INT13_INFO, *PDISK_EX_INT13_INFO;
++
++typedef struct _DISK_DETECTION_INFO {
++    DWORD               SizeOfDetectInfo;
++    DETECTION_TYPE      DetectionType;
++    union {
++        struct {
++            DISK_INT13_INFO    Int13;
++            DISK_EX_INT13_INFO ExInt13;
++        } DUMMYSTRUCTNAME;
++    } DUMMYUNIONNAME;
++} DISK_DETECTION_INFO, *PDISK_DETECTION_INFO;
++
++typedef struct _GETVERSIONINPARAMS {
++    BYTE                bVersion;
++    BYTE                bRevision;
++    BYTE                bReserved;
++    BYTE                bIDEDeviceMap;
++    DWORD               fCapabilities;
++    DWORD               dwReserved[4];
++} GETVERSIONINPARAMS, *PGETVERSIONINPARAMS, *LPGETVERSIONINPARAMS;
++
+ typedef struct _VERIFY_INFORMATION {
+     LARGE_INTEGER       StartingOffset;
+     DWORD               Length;

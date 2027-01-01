@@ -1,0 +1,1300 @@
+tdh: load event manifests
+
+TdhLoadManifest reported success without reading the file. It now parses the
+manifest, and the providers and their events can be listed and queried until
+it is unloaded. Manifests belong to the process that loaded them. Compiled
+manifests inside a module are refused.
+
+diff --git a/dlls/tdh/Makefile.in b/dlls/tdh/Makefile.in
+--- a/dlls/tdh/Makefile.in
++++ b/dlls/tdh/Makefile.in
+@@ -1,8 +1,11 @@
+ MODULE    = tdh.dll
+ IMPORTLIB = tdh
++IMPORTS   = advapi32
++DELAYIMPORTS = ole32 shlwapi xmllite
+ 
+ VER_FILEDESCRIPTION_STR = "Wine Event Trace Helper Library"
+ VER_PRODUCTVERSION      = 10,0,16299,15
+ 
+ SOURCES = \
++	manifest.c \
+ 	tdh_main.c
+diff --git a/dlls/tdh/manifest.c b/dlls/tdh/manifest.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/tdh/manifest.c
+@@ -0,0 +1,923 @@
++/*
++ * Event manifests
++ *
++ * Copyright 2026 the Wine project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "initguid.h"
++#include "objbase.h"
++#include "shlwapi.h"
++#include "xmllite.h"
++#include "relogger.h"
++#include "tdh.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(tdh);
++
++enum name_type { NAME_LEVEL, NAME_CHANNEL, NAME_KEYWORD, NAME_TASK, NAME_OPCODE, NAME_STRING };
++
++struct name
++{
++    struct list    entry;
++    enum name_type type;
++    ULONGLONG      value;
++    WCHAR         *name;
++    WCHAR         *text;     /* message, or the text of a string */
++    WCHAR         *task;     /* the task that an opcode belongs to */
++};
++
++struct property
++{
++    struct list entry;
++    WCHAR      *name;
++    WCHAR      *map;
++    WCHAR      *count;       /* number or name of a property */
++    WCHAR      *length;
++    USHORT      in, out;
++    int         parent;      /* index of the structure that it is in, or -1 */
++    BOOL        is_struct;
++};
++
++struct template
++{
++    struct list entry;
++    WCHAR      *id;
++    struct list properties;
++    BOOL        user_data;
++};
++
++struct event
++{
++    struct list      entry;
++    EVENT_DESCRIPTOR desc;
++    WCHAR           *template;
++    WCHAR           *message;
++    WCHAR           *level;
++    WCHAR           *channel;
++    WCHAR           *keywords;
++    WCHAR           *task;
++    WCHAR           *opcode;
++};
++
++struct provider
++{
++    struct list entry;
++    WCHAR      *file;        /* full path of the manifest */
++    GUID        guid;
++    WCHAR      *name;
++    WCHAR      *message;
++    struct list names;
++    struct list templates;
++    struct list events;
++};
++
++static struct list providers = LIST_INIT( providers );
++static SRWLOCK providers_lock = SRWLOCK_INIT;
++
++/* what every manifest can use */
++static const struct { enum name_type type; const WCHAR *name; ULONGLONG value; } builtin_names[] =
++{
++    { NAME_LEVEL,   L"win:LogAlways",     0 },
++    { NAME_LEVEL,   L"win:Critical",      1 },
++    { NAME_LEVEL,   L"win:Error",         2 },
++    { NAME_LEVEL,   L"win:Warning",       3 },
++    { NAME_LEVEL,   L"win:Informational", 4 },
++    { NAME_LEVEL,   L"win:Verbose",       5 },
++    { NAME_OPCODE,  L"win:Info",          0 },
++    { NAME_OPCODE,  L"win:Start",         1 },
++    { NAME_OPCODE,  L"win:Stop",          2 },
++    { NAME_OPCODE,  L"win:DC_Start",      3 },
++    { NAME_OPCODE,  L"win:DC_Stop",       4 },
++    { NAME_OPCODE,  L"win:Extension",     5 },
++    { NAME_OPCODE,  L"win:Reply",         6 },
++    { NAME_OPCODE,  L"win:Resume",        7 },
++    { NAME_OPCODE,  L"win:Suspend",       8 },
++    { NAME_OPCODE,  L"win:Send",          9 },
++    { NAME_OPCODE,  L"win:Receive",       240 },
++    { NAME_TASK,    L"win:None",          0 },
++    { NAME_KEYWORD, L"win:AnyKeyword",    0 },
++    { NAME_KEYWORD, L"win:ResponseTime",  0x0001000000000000 },
++    { NAME_KEYWORD, L"win:WDIContext",    0x0002000000000000 },
++    { NAME_KEYWORD, L"win:WDIDiag",       0x0004000000000000 },
++    { NAME_KEYWORD, L"win:SQM",           0x0008000000000000 },
++    { NAME_KEYWORD, L"win:AuditFailure",  0x0010000000000000 },
++    { NAME_KEYWORD, L"win:AuditSuccess",  0x0020000000000000 },
++    { NAME_KEYWORD, L"win:CorrelationHint", 0x0040000000000000 },
++    { NAME_KEYWORD, L"win:EventlogClassic", 0x0080000000000000 },
++};
++
++static const struct { const WCHAR *name; USHORT type, size, out; } in_types[] =
++{
++    { L"win:UnicodeString", TDH_INTYPE_UNICODESTRING, 0, TDH_OUTTYPE_STRING },
++    { L"win:AnsiString",    TDH_INTYPE_ANSISTRING,    0, TDH_OUTTYPE_STRING },
++    { L"win:Int8",          TDH_INTYPE_INT8,          1, TDH_OUTTYPE_BYTE },
++    { L"win:UInt8",         TDH_INTYPE_UINT8,         1, TDH_OUTTYPE_UNSIGNEDBYTE },
++    { L"win:Int16",         TDH_INTYPE_INT16,         2, TDH_OUTTYPE_SHORT },
++    { L"win:UInt16",        TDH_INTYPE_UINT16,        2, TDH_OUTTYPE_UNSIGNEDSHORT },
++    { L"win:Int32",         TDH_INTYPE_INT32,         4, TDH_OUTTYPE_INT },
++    { L"win:UInt32",        TDH_INTYPE_UINT32,        4, TDH_OUTTYPE_UNSIGNEDINT },
++    { L"win:Int64",         TDH_INTYPE_INT64,         8, TDH_OUTTYPE_LONG },
++    { L"win:UInt64",        TDH_INTYPE_UINT64,        8, TDH_OUTTYPE_UNSIGNEDLONG },
++    { L"win:Float",         TDH_INTYPE_FLOAT,         4, TDH_OUTTYPE_FLOAT },
++    { L"win:Double",        TDH_INTYPE_DOUBLE,        8, TDH_OUTTYPE_DOUBLE },
++    { L"win:Boolean",       TDH_INTYPE_BOOLEAN,       4, TDH_OUTTYPE_BOOLEAN },
++    { L"win:Binary",        TDH_INTYPE_BINARY,        0, TDH_OUTTYPE_HEXBINARY },
++    { L"win:GUID",          TDH_INTYPE_GUID,         16, TDH_OUTTYPE_GUID },
++    { L"win:Pointer",       TDH_INTYPE_POINTER,       8, TDH_OUTTYPE_HEXINT64 },
++    { L"win:FILETIME",      TDH_INTYPE_FILETIME,      8, TDH_OUTTYPE_DATETIME },
++    { L"win:SYSTEMTIME",    TDH_INTYPE_SYSTEMTIME,   16, TDH_OUTTYPE_DATETIME },
++    { L"win:SID",           TDH_INTYPE_SID,           0, TDH_OUTTYPE_STRING },
++    { L"win:HexInt32",      TDH_INTYPE_HEXINT32,      4, TDH_OUTTYPE_HEXINT32 },
++    { L"win:HexInt64",      TDH_INTYPE_HEXINT64,      8, TDH_OUTTYPE_HEXINT64 },
++};
++
++static const struct { const WCHAR *name; USHORT type; } out_types[] =
++{
++    { L"xs:string",         TDH_OUTTYPE_STRING },
++    { L"xs:dateTime",       TDH_OUTTYPE_DATETIME },
++    { L"xs:byte",           TDH_OUTTYPE_BYTE },
++    { L"xs:unsignedByte",   TDH_OUTTYPE_UNSIGNEDBYTE },
++    { L"xs:short",          TDH_OUTTYPE_SHORT },
++    { L"xs:unsignedShort",  TDH_OUTTYPE_UNSIGNEDSHORT },
++    { L"xs:int",            TDH_OUTTYPE_INT },
++    { L"xs:unsignedInt",    TDH_OUTTYPE_UNSIGNEDINT },
++    { L"xs:long",           TDH_OUTTYPE_LONG },
++    { L"xs:unsignedLong",   TDH_OUTTYPE_UNSIGNEDLONG },
++    { L"xs:float",          TDH_OUTTYPE_FLOAT },
++    { L"xs:double",         TDH_OUTTYPE_DOUBLE },
++    { L"xs:boolean",        TDH_OUTTYPE_BOOLEAN },
++    { L"xs:GUID",           TDH_OUTTYPE_GUID },
++    { L"xs:hexBinary",      TDH_OUTTYPE_HEXBINARY },
++    { L"win:HexInt8",       TDH_OUTTYPE_HEXINT8 },
++    { L"win:HexInt16",      TDH_OUTTYPE_HEXINT16 },
++    { L"win:HexInt32",      TDH_OUTTYPE_HEXINT32 },
++    { L"win:HexInt64",      TDH_OUTTYPE_HEXINT64 },
++    { L"win:PID",           TDH_OUTTYPE_PID },
++    { L"win:TID",           TDH_OUTTYPE_TID },
++    { L"win:Port",          TDH_OUTTYPE_PORT },
++    { L"win:IPv4",          TDH_OUTTYPE_IPV4 },
++    { L"win:IPv6",          TDH_OUTTYPE_IPV6 },
++    { L"win:SocketAddress", TDH_OUTTYPE_SOCKETADDRESS },
++    { L"win:CIMDateTime",   TDH_OUTTYPE_CIMDATETIME },
++    { L"win:ETWTIME",       TDH_OUTTYPE_ETWTIME },
++    { L"win:Xml",           TDH_OUTTYPE_XML },
++    { L"win:ErrorCode",     TDH_OUTTYPE_ERRORCODE },
++    { L"win:Win32Error",    TDH_OUTTYPE_WIN32ERROR },
++    { L"win:NTSTATUS",      TDH_OUTTYPE_NTSTATUS },
++    { L"win:HResult",       TDH_OUTTYPE_HRESULT },
++    { L"win:DateTimeCultureInsensitive", TDH_OUTTYPE_CULTURE_INSENSITIVE_DATETIME },
++};
++
++static void free_provider( struct provider *provider )
++{
++    struct template *template, *next_template;
++    struct property *prop, *next_prop;
++    struct event *event, *next_event;
++    struct name *name, *next_name;
++
++    LIST_FOR_EACH_ENTRY_SAFE( name, next_name, &provider->names, struct name, entry )
++    {
++        free( name->name );
++        free( name->text );
++        free( name->task );
++        free( name );
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( template, next_template, &provider->templates, struct template, entry )
++    {
++        LIST_FOR_EACH_ENTRY_SAFE( prop, next_prop, &template->properties, struct property, entry )
++        {
++            free( prop->name );
++            free( prop->map );
++            free( prop->count );
++            free( prop->length );
++            free( prop );
++        }
++        free( template->id );
++        free( template );
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( event, next_event, &provider->events, struct event, entry )
++    {
++        free( event->template );
++        free( event->message );
++        free( event->level );
++        free( event->channel );
++        free( event->keywords );
++        free( event->task );
++        free( event->opcode );
++        free( event );
++    }
++    free( provider->file );
++    free( provider->name );
++    free( provider->message );
++    free( provider );
++}
++
++static WCHAR *get_attribute( IXmlReader *reader, const WCHAR *name )
++{
++    const WCHAR *value;
++    WCHAR *ret = NULL;
++
++    if (IXmlReader_MoveToAttributeByName( reader, name, NULL ) == S_OK &&
++        SUCCEEDED( IXmlReader_GetValue( reader, &value, NULL ))) ret = wcsdup( value );
++    IXmlReader_MoveToElement( reader );
++    return ret;
++}
++
++static BOOL parse_number( const WCHAR *str, ULONGLONG *value )
++{
++    WCHAR *end;
++
++    if (!str || !*str) return FALSE;
++    *value = _wcstoui64( str, &end, 0 );
++    return !*end;
++}
++
++static struct name *find_name( struct provider *provider, enum name_type type, const WCHAR *str )
++{
++    struct name *name;
++
++    LIST_FOR_EACH_ENTRY( name, &provider->names, struct name, entry )
++        if (name->type == type && name->name && !wcscmp( name->name, str )) return name;
++    return NULL;
++}
++
++/* the value of a name; an unknown one makes the manifest invalid */
++static BOOL get_name_value( struct provider *provider, enum name_type type, const WCHAR *str, ULONGLONG *value )
++{
++    struct name *name;
++    unsigned int i;
++
++    *value = 0;
++    if (!str) return TRUE;
++    for (i = 0; i < ARRAY_SIZE(builtin_names); i++)
++    {
++        if (builtin_names[i].type != type || wcscmp( builtin_names[i].name, str )) continue;
++        *value = builtin_names[i].value;
++        return TRUE;
++    }
++    if (!(name = find_name( provider, type, str )))
++    {
++        WARN( "%s is not defined\n", debugstr_w(str) );
++        return FALSE;
++    }
++    *value = name->value;
++    return TRUE;
++}
++
++static BOOL add_name( struct provider *provider, IXmlReader *reader, enum name_type type, const WCHAR *value_attr,
++                      const WCHAR *task )
++{
++    struct name *name;
++    WCHAR *value;
++    BOOL ret = TRUE;
++
++    if (!(name = calloc( 1, sizeof(*name) ))) return FALSE;
++    list_add_tail( &provider->names, &name->entry );
++    name->type = type;
++    name->name = get_attribute( reader, type == NAME_STRING ? L"id" : L"name" );
++    if (type == NAME_CHANNEL)
++    {
++        WCHAR *id = get_attribute( reader, L"chid" );  /* events can use either */
++        if (id)
++        {
++            name->text = name->name;
++            name->name = id;
++        }
++    }
++    else name->text = get_attribute( reader, type == NAME_STRING ? L"value" : L"message" );
++    if (task) name->task = wcsdup( task );
++    if (value_attr)
++    {
++        value = get_attribute( reader, value_attr );
++        if (!parse_number( value, &name->value ))
++        {
++            /* a channel without a number gets the next one */
++            if (type == NAME_CHANNEL && !value)
++            {
++                struct name *other;
++
++                name->value = 16;
++                LIST_FOR_EACH_ENTRY( other, &provider->names, struct name, entry )
++                    if (other != name && other->type == NAME_CHANNEL && other->value >= name->value)
++                        name->value = other->value + 1;
++            }
++            else ret = FALSE;
++        }
++        free( value );
++    }
++    return ret && name->name;
++}
++
++static BOOL add_property( struct template *template, IXmlReader *reader, BOOL is_struct, int parent )
++{
++    struct property *prop;
++    WCHAR *type;
++    unsigned int i;
++
++    if (!(prop = calloc( 1, sizeof(*prop) ))) return FALSE;
++    list_add_tail( &template->properties, &prop->entry );
++    prop->is_struct = is_struct;
++    prop->parent = parent;
++    prop->name   = get_attribute( reader, L"name" );
++    prop->map    = get_attribute( reader, L"map" );
++    prop->count  = get_attribute( reader, L"count" );
++    prop->length = get_attribute( reader, L"length" );
++    if (!prop->name) return FALSE;
++    if (is_struct) return TRUE;
++
++    if (!(type = get_attribute( reader, L"inType" ))) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(in_types); i++)
++    {
++        if (wcscmp( in_types[i].name, type )) continue;
++        prop->in = in_types[i].type;
++        prop->out = in_types[i].out;
++    }
++    free( type );
++    if ((type = get_attribute( reader, L"outType" )))
++    {
++        for (i = 0; i < ARRAY_SIZE(out_types); i++) if (!wcscmp( out_types[i].name, type )) break;
++        if (i < ARRAY_SIZE(out_types)) prop->out = out_types[i].type;
++        else WARN( "unknown output type %s\n", debugstr_w(type) );
++        free( type );
++    }
++    return prop->in != TDH_INTYPE_NULL;
++}
++
++static BOOL add_event( struct provider *provider, IXmlReader *reader )
++{
++    struct event *event;
++    ULONGLONG value;
++    WCHAR *str;
++    BOOL ret;
++
++    if (!(event = calloc( 1, sizeof(*event) ))) return FALSE;
++    list_add_tail( &provider->events, &event->entry );
++    str = get_attribute( reader, L"value" );
++    ret = parse_number( str, &value ) && value <= 0xffff;
++    if (ret) event->desc.Id = value;
++    free( str );
++    if ((str = get_attribute( reader, L"version" )))
++    {
++        if (parse_number( str, &value ) && value <= 0xff) event->desc.Version = value;
++        else ret = FALSE;
++        free( str );
++    }
++    event->template = get_attribute( reader, L"template" );
++    event->message  = get_attribute( reader, L"message" );
++    event->level    = get_attribute( reader, L"level" );
++    event->channel  = get_attribute( reader, L"channel" );
++    event->keywords = get_attribute( reader, L"keywords" );
++    event->task     = get_attribute( reader, L"task" );
++    event->opcode   = get_attribute( reader, L"opcode" );
++    return ret;
++}
++
++static struct template *find_template( struct provider *provider, const WCHAR *id )
++{
++    struct template *template;
++
++    LIST_FOR_EACH_ENTRY( template, &provider->templates, struct template, entry )
++        if (template->id && !wcscmp( template->id, id )) return template;
++    return NULL;
++}
++
++/* the names can be defined after the events that use them */
++static BOOL resolve_events( struct provider *provider )
++{
++    struct event *event;
++    ULONGLONG value;
++    WCHAR *str, *token, *ctx;
++    BOOL ret = TRUE;
++
++    LIST_FOR_EACH_ENTRY( event, &provider->events, struct event, entry )
++    {
++        if (event->template && !find_template( provider, event->template )) return FALSE;
++        if (!get_name_value( provider, NAME_LEVEL, event->level, &value )) return FALSE;
++        event->desc.Level = value;
++        if (!get_name_value( provider, NAME_CHANNEL, event->channel, &value )) return FALSE;
++        event->desc.Channel = value;
++        if (!get_name_value( provider, NAME_TASK, event->task, &value )) return FALSE;
++        event->desc.Task = value;
++        if (!get_name_value( provider, NAME_OPCODE, event->opcode, &value )) return FALSE;
++        event->desc.Opcode = value;
++        if (!event->keywords) continue;
++        if (!(str = wcsdup( event->keywords ))) return FALSE;
++        for (token = wcstok_s( str, L" \t\r\n", &ctx ); token && ret; token = wcstok_s( NULL, L" \t\r\n", &ctx ))
++        {
++            ret = get_name_value( provider, NAME_KEYWORD, token, &value );
++            event->desc.Keyword |= value;
++        }
++        free( str );
++        if (!ret) return FALSE;
++    }
++    return TRUE;
++}
++
++static ULONG parse_manifest( IStream *stream, const WCHAR *path, struct list *result )
++{
++    struct provider *provider = NULL, *other;
++    struct template *template = NULL;
++    struct name *string, *new;
++    struct list strings = LIST_INIT( strings );
++    WCHAR *task = NULL, *str;
++    int parent = -1, count = 0;
++    const WCHAR *name;
++    XmlNodeType node;
++    IXmlReader *reader;
++    BOOL ok = TRUE, in_strings = FALSE;
++    UNICODE_STRING guid_str;
++    HRESULT hr;
++
++    if (FAILED( CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL ))) return ERROR_NOT_ENOUGH_MEMORY;
++    hr = IXmlReader_SetInput( reader, (IUnknown *)stream );
++    while (ok && hr == S_OK && (hr = IXmlReader_Read( reader, &node )) == S_OK)
++    {
++        if (node != XmlNodeType_Element && node != XmlNodeType_EndElement) continue;
++        if (FAILED( hr = IXmlReader_GetLocalName( reader, &name, NULL ))) break;
++
++        if (node == XmlNodeType_EndElement)
++        {
++            if (!wcscmp( name, L"provider" )) provider = NULL;
++            else if (!wcscmp( name, L"template" )) template = NULL;
++            else if (!wcscmp( name, L"struct" )) parent = -1;
++            else if (!wcscmp( name, L"stringTable" )) in_strings = FALSE;
++            else if (!wcscmp( name, L"task" ))
++            {
++                free( task );
++                task = NULL;
++            }
++            continue;
++        }
++        if (!wcscmp( name, L"provider" ))
++        {
++            if (!(provider = calloc( 1, sizeof(*provider) ))) break;
++            list_init( &provider->names );
++            list_init( &provider->templates );
++            list_init( &provider->events );
++            list_add_tail( result, &provider->entry );
++            provider->file = wcsdup( path );
++            provider->name = get_attribute( reader, L"name" );
++            provider->message = get_attribute( reader, L"message" );
++            str = get_attribute( reader, L"guid" );
++            RtlInitUnicodeString( &guid_str, str );
++            ok = provider->name && str && !RtlGUIDFromString( &guid_str, &provider->guid );
++            free( str );
++        }
++        else if (!wcscmp( name, L"stringTable" )) in_strings = !IXmlReader_IsEmptyElement( reader );
++        else if (in_strings && !wcscmp( name, L"string" ))
++        {
++            /* there is one table for each language, the first one with the text is used */
++            if (!(new = calloc( 1, sizeof(*new) ))) break;
++            new->type = NAME_STRING;
++            new->name = get_attribute( reader, L"id" );
++            new->text = get_attribute( reader, L"value" );
++            list_add_tail( &strings, &new->entry );
++        }
++        else if (!provider) continue;
++        else if (!wcscmp( name, L"level" )) ok = add_name( provider, reader, NAME_LEVEL, L"value", NULL );
++        else if (!wcscmp( name, L"keyword" )) ok = add_name( provider, reader, NAME_KEYWORD, L"mask", NULL );
++        else if (!wcscmp( name, L"opcode" )) ok = add_name( provider, reader, NAME_OPCODE, L"value", task );
++        else if (!wcscmp( name, L"channel" ) || !wcscmp( name, L"importChannel" ))
++            ok = add_name( provider, reader, NAME_CHANNEL, L"value", NULL );
++        else if (!wcscmp( name, L"task" ))
++        {
++            ok = add_name( provider, reader, NAME_TASK, L"value", NULL );
++            free( task );
++            task = IXmlReader_IsEmptyElement( reader ) ? NULL : get_attribute( reader, L"name" );
++        }
++        else if (!wcscmp( name, L"template" ))
++        {
++            if (!(template = calloc( 1, sizeof(*template) ))) break;
++            template->id = get_attribute( reader, L"tid" );
++            list_init( &template->properties );
++            list_add_tail( &provider->templates, &template->entry );
++            ok = !!template->id;
++            count = 0;
++            parent = -1;
++            if (IXmlReader_IsEmptyElement( reader )) template = NULL;
++        }
++        else if (template && !wcscmp( name, L"UserData" )) template->user_data = TRUE;
++        else if (template && !wcscmp( name, L"struct" ))
++        {
++            ok = add_property( template, reader, TRUE, -1 );
++            if (!IXmlReader_IsEmptyElement( reader )) parent = count;
++            count++;
++        }
++        else if (template && !wcscmp( name, L"data" ))
++        {
++            ok = add_property( template, reader, FALSE, parent );
++            count++;
++        }
++        else if (!wcscmp( name, L"event" )) ok = add_event( provider, reader );
++    }
++    free( task );
++    IXmlReader_Release( reader );
++    if (hr != S_FALSE) ok = FALSE;
++    if (list_empty( result )) ok = FALSE;
++
++    LIST_FOR_EACH_ENTRY( other, result, struct provider, entry )
++    {
++        if (!ok) break;
++        LIST_FOR_EACH_ENTRY( string, &strings, struct name, entry )
++        {
++            if (!string->name || !string->text || find_name( other, NAME_STRING, string->name )) continue;
++            if (!(new = calloc( 1, sizeof(*new) ))) continue;
++            new->type = NAME_STRING;
++            new->name = wcsdup( string->name );
++            new->text = wcsdup( string->text );
++            list_add_tail( &other->names, &new->entry );
++        }
++        ok = resolve_events( other );
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( string, new, &strings, struct name, entry )
++    {
++        free( string->name );
++        free( string->text );
++        free( string );
++    }
++    return ok ? ERROR_SUCCESS : ERROR_XML_PARSE_ERROR;
++}
++
++static void free_providers( struct list *list )
++{
++    struct provider *provider, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( provider, next, list, struct provider, entry )
++    {
++        list_remove( &provider->entry );
++        free_provider( provider );
++    }
++}
++
++/* take the providers of a file from the list */
++static void remove_file( const WCHAR *path, struct list *removed )
++{
++    struct provider *provider, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( provider, next, &providers, struct provider, entry )
++    {
++        if (wcsicmp( provider->file, path )) continue;
++        list_remove( &provider->entry );
++        list_add_tail( removed, &provider->entry );
++    }
++}
++
++/***********************************************************************
++ *           TdhLoadManifest   (tdh.@)
++ *
++ * The providers can be used by this process only.
++ */
++ULONG WINAPI TdhLoadManifest( WCHAR *manifest )
++{
++    struct list new = LIST_INIT( new ), old = LIST_INIT( old );
++    WCHAR path[MAX_PATH];
++    IStream *stream;
++    DWORD len;
++    HRESULT hr;
++    ULONG ret;
++
++    TRACE( "%s\n", debugstr_w(manifest) );
++
++    if (!manifest) return ERROR_INVALID_PARAMETER;
++    len = GetFullPathNameW( manifest, ARRAY_SIZE(path), path, NULL );
++    if (!len || len >= ARRAY_SIZE(path)) return ERROR_INVALID_PARAMETER;
++    if (FAILED( hr = SHCreateStreamOnFileW( path, STGM_READ | STGM_SHARE_DENY_WRITE, &stream )))
++        return HRESULT_FACILITY( hr ) == FACILITY_WIN32 ? HRESULT_CODE( hr ) : ERROR_FILE_NOT_FOUND;
++    ret = parse_manifest( stream, path, &new );
++    IStream_Release( stream );
++    if (!ret)
++    {
++        AcquireSRWLockExclusive( &providers_lock );
++        remove_file( path, &old );
++        list_move_tail( &providers, &new );
++        ReleaseSRWLockExclusive( &providers_lock );
++    }
++    free_providers( &new );
++    free_providers( &old );
++    return ret;
++}
++
++/***********************************************************************
++ *           TdhUnloadManifest   (tdh.@)
++ */
++ULONG WINAPI TdhUnloadManifest( WCHAR *manifest )
++{
++    struct list old = LIST_INIT( old );
++    WCHAR path[MAX_PATH];
++    DWORD len;
++    ULONG ret;
++
++    TRACE( "%s\n", debugstr_w(manifest) );
++
++    if (!manifest) return ERROR_INVALID_PARAMETER;
++    len = GetFullPathNameW( manifest, ARRAY_SIZE(path), path, NULL );
++    if (!len || len >= ARRAY_SIZE(path)) return ERROR_INVALID_PARAMETER;
++    AcquireSRWLockExclusive( &providers_lock );
++    remove_file( path, &old );
++    ReleaseSRWLockExclusive( &providers_lock );
++    ret = list_empty( &old ) ? ERROR_FILE_NOT_FOUND : ERROR_SUCCESS;
++    free_providers( &old );
++    return ret;
++}
++
++/***********************************************************************
++ *           TdhLoadManifestFromBinary   (tdh.@)
++ */
++ULONG WINAPI TdhLoadManifestFromBinary( WCHAR *binary )
++{
++    HMODULE module;
++    HRSRC res;
++    ULONG ret;
++
++    TRACE( "%s\n", debugstr_w(binary) );
++
++    if (!binary) return ERROR_INVALID_PARAMETER;
++    if (!(module = LoadLibraryExW( binary, NULL, LOAD_LIBRARY_AS_DATAFILE ))) return GetLastError();
++    if ((res = FindResourceW( module, MAKEINTRESOURCEW(1), L"WEVT_TEMPLATE" )))
++    {
++        FIXME( "%s: compiled manifests are not supported\n", debugstr_w(binary) );
++        ret = ERROR_NOT_SUPPORTED;
++    }
++    else ret = GetLastError();
++    FreeLibrary( module );
++    return ret;
++}
++
++static struct provider *find_provider( const GUID *guid )
++{
++    struct provider *provider;
++
++    LIST_FOR_EACH_ENTRY( provider, &providers, struct provider, entry )
++        if (IsEqualGUID( &provider->guid, guid )) return provider;
++    return NULL;
++}
++
++/***********************************************************************
++ *           TdhEnumerateManifestProviderEvents   (tdh.@)
++ */
++ULONG WINAPI TdhEnumerateManifestProviderEvents( GUID *guid, PROVIDER_EVENT_INFO *buffer, ULONG *buffer_size )
++{
++    struct provider *provider;
++    struct event *event;
++    ULONG needed, ret = ERROR_SUCCESS;
++
++    TRACE( "%s %p %p\n", debugstr_guid(guid), buffer, buffer_size );
++
++    if (!guid || !buffer_size || (*buffer_size && !buffer)) return ERROR_INVALID_PARAMETER;
++
++    AcquireSRWLockShared( &providers_lock );
++    if (!(provider = find_provider( guid ))) ret = ERROR_NOT_FOUND;
++    else if (list_empty( &provider->events )) ret = ERROR_EMPTY;
++    else
++    {
++        needed = offsetof( PROVIDER_EVENT_INFO, EventDescriptorsArray[list_count( &provider->events )] );
++        if (*buffer_size >= needed)
++        {
++            buffer->NumberOfEvents = buffer->Reserved = 0;
++            LIST_FOR_EACH_ENTRY( event, &provider->events, struct event, entry )
++                buffer->EventDescriptorsArray[buffer->NumberOfEvents++] = event->desc;
++        }
++        else ret = ERROR_INSUFFICIENT_BUFFER;
++        *buffer_size = needed;
++    }
++    ReleaseSRWLockShared( &providers_lock );
++    return ret;
++}
++
++struct info_buffer
++{
++    char *data;
++    ULONG size;  /* of data */
++    ULONG pos;   /* what is needed so far */
++};
++
++/* add a string; the result is its offset */
++static ULONG add_string( struct info_buffer *buffer, const WCHAR *str )
++{
++    ULONG ret = buffer->pos, size;
++
++    if (!str) return 0;
++    size = (wcslen( str ) + 1) * sizeof(WCHAR);
++    if (buffer->pos + size <= buffer->size) memcpy( buffer->data + buffer->pos, str, size );
++    buffer->pos += size;
++    return ret;
++}
++
++/* messages are in the string table */
++static const WCHAR *get_message( struct provider *provider, const WCHAR *message )
++{
++    WCHAR id[256];
++    struct name *name;
++    size_t len;
++
++    if (!message || wcsncmp( message, L"$(string.", 9 )) return message;
++    len = wcslen( message + 9 );
++    if (!len || len > ARRAY_SIZE(id) || message[9 + len - 1] != ')') return message;
++    memcpy( id, message + 9, (len - 1) * sizeof(WCHAR) );
++    id[len - 1] = 0;
++    name = find_name( provider, NAME_STRING, id );
++    return name ? name->text : NULL;
++}
++
++static const WCHAR *get_display_name( struct provider *provider, enum name_type type, const WCHAR *str )
++{
++    struct name *name;
++    const WCHAR *ret;
++
++    if (!str) return NULL;
++    if (!wcsncmp( str, L"win:", 4 )) return str + 4;
++    if ((name = find_name( provider, type, str )) && (ret = get_message( provider, name->text ))) return ret;
++    return str;
++}
++
++/* the keywords are a list of strings with an empty one at the end */
++static ULONG add_keywords( struct info_buffer *buffer, struct provider *provider, const WCHAR *keywords )
++{
++    ULONG ret = buffer->pos;
++    WCHAR *str, *token, *ctx;
++
++    if (!keywords || !(str = wcsdup( keywords ))) return 0;
++    for (token = wcstok_s( str, L" \t\r\n", &ctx ); token; token = wcstok_s( NULL, L" \t\r\n", &ctx ))
++        add_string( buffer, get_display_name( provider, NAME_KEYWORD, token ));
++    free( str );
++    add_string( buffer, L"" );
++    return ret;
++}
++
++/* a count or length is a number or the name of another property */
++static USHORT get_param( struct template *template, const USHORT *order, const WCHAR *str, ULONG *flags,
++                         ULONG param_flag, ULONG fixed_flag, USHORT def )
++{
++    struct property *prop;
++    ULONGLONG value;
++    ULONG i = 0;
++
++    if (!str) return def;
++    if (parse_number( str, &value ))
++    {
++        *flags |= fixed_flag;
++        return value;
++    }
++    LIST_FOR_EACH_ENTRY( prop, &template->properties, struct property, entry )
++    {
++        if (!wcscmp( prop->name, str ))
++        {
++            *flags |= param_flag;
++            return order[i];
++        }
++        i++;
++    }
++    return def;
++}
++
++static ULONG get_event_info( const GUID *guid, const EVENT_DESCRIPTOR *desc, TRACE_EVENT_INFO *info, ULONG *size )
++{
++    struct template *template = NULL;
++    struct info_buffer buffer = { (char *)info, *size };
++    TRACE_EVENT_INFO header = { 0 };
++    ULONG i, j, count = 0, top = 0, pos;
++    struct provider *provider;
++    struct property *prop;
++    struct event *event;
++    USHORT *order;
++
++    if (!(provider = find_provider( guid ))) return ERROR_NOT_FOUND;
++    LIST_FOR_EACH_ENTRY( event, &provider->events, struct event, entry )
++        if (event->desc.Id == desc->Id && event->desc.Version == desc->Version) break;
++    if (&event->entry == &provider->events) return ERROR_NOT_FOUND;
++
++    if (event->template) template = find_template( provider, event->template );
++    if (template) count = list_count( &template->properties );
++
++    /* members of structures go after everything else */
++    if (!(order = malloc( (count + 1) * sizeof(*order) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    i = 0;
++    if (template) LIST_FOR_EACH_ENTRY( prop, &template->properties, struct property, entry )
++    {
++        if (prop->parent == -1) order[i] = top++;
++        i++;
++    }
++    pos = top;
++    i = 0;
++    if (template) LIST_FOR_EACH_ENTRY( prop, &template->properties, struct property, entry )
++    {
++        if (prop->parent != -1) order[i] = pos++;
++        i++;
++    }
++
++    header.ProviderGuid = provider->guid;
++    header.EventDescriptor = event->desc;
++    header.DecodingSource = DecodingSourceXMLFile;
++    header.PropertyCount = count;
++    header.TopLevelPropertyCount = top;
++    header.Flags = template && template->user_data ? TEMPLATE_USER_DATA : TEMPLATE_EVENT_DATA;
++    buffer.pos = offsetof( TRACE_EVENT_INFO, EventPropertyInfoArray[count] );
++    header.ProviderNameOffset = add_string( &buffer, provider->name );
++    header.LevelNameOffset = add_string( &buffer, get_display_name( provider, NAME_LEVEL, event->level ));
++    header.ChannelNameOffset = add_string( &buffer, get_display_name( provider, NAME_CHANNEL, event->channel ));
++    header.KeywordsNameOffset = add_keywords( &buffer, provider, event->keywords );
++    header.TaskNameOffset = add_string( &buffer, get_display_name( provider, NAME_TASK, event->task ));
++    header.OpcodeNameOffset = add_string( &buffer, get_display_name( provider, NAME_OPCODE, event->opcode ));
++    header.EventMessageOffset = add_string( &buffer, get_message( provider, event->message ));
++    header.ProviderMessageOffset = add_string( &buffer, get_message( provider, provider->message ));
++
++    i = 0;
++    if (template) LIST_FOR_EACH_ENTRY( prop, &template->properties, struct property, entry )
++    {
++        EVENT_PROPERTY_INFO prop_info = { 0 };
++        struct property *member;
++        USHORT length = 0;
++        ULONG flags = 0;
++
++        prop_info.NameOffset = add_string( &buffer, prop->name );
++        if (prop->is_struct)
++        {
++            flags |= PropertyStruct;
++            j = 0;
++            LIST_FOR_EACH_ENTRY( member, &template->properties, struct property, entry )
++            {
++                if (member->parent == i && !prop_info.structType.NumOfStructMembers++)
++                    prop_info.structType.StructStartIndex = order[j];
++                j++;
++            }
++        }
++        else
++        {
++            for (j = 0; j < ARRAY_SIZE(in_types); j++) if (in_types[j].type == prop->in) length = in_types[j].size;
++            prop_info.nonStructType.InType = prop->in;
++            prop_info.nonStructType.OutType = prop->out;
++            prop_info.nonStructType.MapNameOffset = add_string( &buffer, prop->map );
++        }
++        prop_info.count = get_param( template, order, prop->count, &flags, PropertyParamCount, PropertyParamFixedCount, 1 );
++        prop_info.length = get_param( template, order, prop->length, &flags, PropertyParamLength,
++                                      PropertyParamFixedLength, length );
++        prop_info.Flags = flags;
++        if (offsetof( TRACE_EVENT_INFO, EventPropertyInfoArray[order[i] + 1] ) <= *size)
++            info->EventPropertyInfoArray[order[i]] = prop_info;
++        i++;
++    }
++    free( order );
++
++    i = *size;
++    *size = buffer.pos;
++    if (i < buffer.pos) return ERROR_INSUFFICIENT_BUFFER;
++    memcpy( info, &header, offsetof( TRACE_EVENT_INFO, EventPropertyInfoArray ));
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *           TdhGetManifestEventInformation   (tdh.@)
++ */
++ULONG WINAPI TdhGetManifestEventInformation( GUID *guid, EVENT_DESCRIPTOR *event, TRACE_EVENT_INFO *buffer,
++                                             ULONG *buffer_size )
++{
++    ULONG ret;
++
++    TRACE( "%s %p %p %p\n", debugstr_guid(guid), event, buffer, buffer_size );
++
++    if (!guid || !event || !buffer_size || (*buffer_size && !buffer)) return ERROR_INVALID_PARAMETER;
++    AcquireSRWLockShared( &providers_lock );
++    ret = get_event_info( guid, event, buffer, buffer_size );
++    ReleaseSRWLockShared( &providers_lock );
++    return ret;
++}
++
++/***********************************************************************
++ *           TdhGetEventInformation   (tdh.@)
++ */
++ULONG WINAPI TdhGetEventInformation( EVENT_RECORD *event, ULONG count, TDH_CONTEXT *context, TRACE_EVENT_INFO *buffer,
++                                     ULONG *buffer_size )
++{
++    ULONG ret;
++
++    TRACE( "%p %lu %p %p %p\n", event, count, context, buffer, buffer_size );
++
++    if (!event || !buffer_size || (*buffer_size && !buffer)) return ERROR_INVALID_PARAMETER;
++    AcquireSRWLockShared( &providers_lock );
++    ret = get_event_info( &event->EventHeader.ProviderId, &event->EventHeader.EventDescriptor, buffer, buffer_size );
++    ReleaseSRWLockShared( &providers_lock );
++    return ret;
++}
+diff --git a/dlls/tdh/tdh.spec b/dlls/tdh/tdh.spec
+--- a/dlls/tdh/tdh.spec
++++ b/dlls/tdh/tdh.spec
+@@ -4,7 +4,7 @@
+ @ stub TdhCloseDecodingHandle
+ @ stub TdhCreatePayloadFilter
+ @ stub TdhDeletePayloadFilter
+-@ stub TdhEnumerateManifestProviderEvents
++@ stdcall TdhEnumerateManifestProviderEvents(ptr ptr ptr)
+ @ stub TdhEnumerateProviderFieldInformation
+ @ stub TdhEnumerateProviderFilters
+ @ stdcall TdhEnumerateProviders(ptr ptr)
+@@ -13,9 +13,9 @@
+ @ stub TdhFormatProperty
+ @ stub TdhGetAllEventsInformation
+ @ stub TdhGetDecodingParameter
+-@ stub TdhGetEventInformation
++@ stdcall TdhGetEventInformation(ptr long ptr ptr ptr)
+ @ stub TdhGetEventMapInformation
+-@ stub TdhGetManifestEventInformation
++@ stdcall TdhGetManifestEventInformation(ptr ptr ptr ptr)
+ @ stub TdhGetProperty
+ @ stub TdhGetPropertyOffsetAndSize
+ @ stub TdhGetPropertySize
+@@ -27,7 +27,7 @@
+ @ stub TdhQueryProviderFieldInformation
+ @ stub TdhQueryRemoteWBEMProviderFieldInformation
+ @ stub TdhSetDecodingParameter
+-@ stub TdhUnloadManifest
++@ stdcall TdhUnloadManifest(wstr)
+ @ stub TdhValidatePayloadFilter
+ @ stub TdhpFindMatchClassFromWBEM
+ @ stub TdhpGetBestTraceEventInfoWBEM
+diff --git a/dlls/tdh/tdh_main.c b/dlls/tdh/tdh_main.c
+--- a/dlls/tdh/tdh_main.c
++++ b/dlls/tdh/tdh_main.c
+@@ -21,36 +21,67 @@
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winbase.h"
++#include "winreg.h"
+ #include "winternl.h"
+ #include "tdh.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(tdh);
+ 
+-ULONG WINAPI TdhLoadManifest(LPWSTR manifest)
+-{
+-    FIXME("(%s): stub\n", debugstr_w(manifest));
+-    return STATUS_SUCCESS;
+-}
+-
+-ULONG WINAPI TdhLoadManifestFromBinary(LPWSTR binary)
+-{
+-    FIXME("(%s): stub\n", debugstr_w(binary));
+-    return STATUS_SUCCESS;
+-}
+-
++/* The providers that programs have registered in the system. The ones of TdhLoadManifest are private. */
+ ULONG WINAPI TdhEnumerateProviders( PROVIDER_ENUMERATION_INFO *buffer, ULONG *buffer_size )
+ {
+-    FIXME( "%p %p semi-stub.\n", buffer, buffer_size );
++    static const WCHAR publishersW[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers";
++    ULONG i, count = 0, pos, needed = offsetof( PROVIDER_ENUMERATION_INFO, TraceProviderInfoArray );
++    WCHAR guid_str[64], name[256];
++    UNICODE_STRING str;
++    GUID guid;
++    DWORD size;
++    HKEY key;
++
++    TRACE( "%p %p.\n", buffer, buffer_size );
+ 
+     if (!buffer_size) return ERROR_INVALID_PARAMETER;
+     if (*buffer_size && !buffer) return ERROR_INVALID_PARAMETER;
+ 
+-    if (*buffer_size < offsetof(PROVIDER_ENUMERATION_INFO, TraceProviderInfoArray))
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, publishersW, 0, KEY_READ | KEY_WOW64_64KEY, &key )) key = NULL;
++
++    /* first the sizes, then the data: the names go after the array */
++    for (i = 0; key && !RegEnumKeyW( key, i, guid_str, ARRAY_SIZE(guid_str) ); i++)
++    {
++        RtlInitUnicodeString( &str, guid_str );
++        size = sizeof(name);
++        if (RtlGUIDFromString( &str, &guid )) continue;
++        if (RegGetValueW( key, guid_str, NULL, RRF_RT_REG_SZ, NULL, name, &size )) continue;
++        needed += sizeof(TRACE_PROVIDER_INFO) + size;
++        count++;
++    }
++    if (*buffer_size < needed)
+     {
+-        *buffer_size = offsetof(PROVIDER_ENUMERATION_INFO, TraceProviderInfoArray);
++        *buffer_size = needed;
++        RegCloseKey( key );
+         return ERROR_INSUFFICIENT_BUFFER;
+     }
+     buffer->NumberOfProviders = 0;
++    buffer->Reserved = 0;
++    pos = offsetof( PROVIDER_ENUMERATION_INFO, TraceProviderInfoArray[count] );
++    for (i = 0; key && buffer->NumberOfProviders < count && !RegEnumKeyW( key, i, guid_str, ARRAY_SIZE(guid_str) ); i++)
++    {
++        TRACE_PROVIDER_INFO *info = &buffer->TraceProviderInfoArray[buffer->NumberOfProviders];
++
++        RtlInitUnicodeString( &str, guid_str );
++        size = sizeof(name);
++        if (RtlGUIDFromString( &str, &guid )) continue;
++        if (RegGetValueW( key, guid_str, NULL, RRF_RT_REG_SZ, NULL, name, &size )) continue;
++        if (pos + size > *buffer_size) break;
++        info->ProviderGuid = guid;
++        info->SchemaSource = 0;  /* a manifest */
++        info->ProviderNameOffset = pos;
++        memcpy( (char *)buffer + pos, name, size );
++        pos += size;
++        buffer->NumberOfProviders++;
++    }
++    *buffer_size = needed;
++    RegCloseKey( key );
+     return ERROR_SUCCESS;
+ }
+diff --git a/include/evntprov.h b/include/evntprov.h
+--- a/include/evntprov.h
++++ b/include/evntprov.h
+@@ -39,6 +39,8 @@ typedef struct _EVENT_DATA_DESCRIPTOR
+     ULONG       Reserved;
+ } EVENT_DATA_DESCRIPTOR, *PEVENT_DATA_DESCRIPTOR;
+ 
++#ifndef EVENT_DESCRIPTOR_DEF
++#define EVENT_DESCRIPTOR_DEF
+ typedef struct _EVENT_DESCRIPTOR
+ {
+     USHORT    Id;
+@@ -52,6 +54,7 @@ typedef struct _EVENT_DESCRIPTOR
+ 
+ typedef       EVENT_DESCRIPTOR *PEVENT_DESCRIPTOR;
+ typedef const EVENT_DESCRIPTOR *PCEVENT_DESCRIPTOR;
++#endif
+ 
+ typedef struct _EVENT_FILTER_DESCRIPTOR
+ {
+diff --git a/include/relogger.idl b/include/relogger.idl
+--- a/include/relogger.idl
++++ b/include/relogger.idl
+@@ -24,6 +24,8 @@ import "ocidl.idl";
+ #define threading(model)
+ #endif
+ 
++cpp_quote("#ifndef EVENT_DESCRIPTOR_DEF")
++cpp_quote("#define EVENT_DESCRIPTOR_DEF")
+ typedef struct _EVENT_DESCRIPTOR
+ {
+     USHORT     Id;
+@@ -35,6 +37,7 @@ typedef struct _EVENT_DESCRIPTOR
+     ULONGLONG  Keyword;
+ } EVENT_DESCRIPTOR, *PEVENT_DESCRIPTOR;
+ typedef const EVENT_DESCRIPTOR *PCEVENT_DESCRIPTOR;
++cpp_quote("#endif")
+ 
+ typedef struct _EVENT_HEADER
+ {
+diff --git a/include/tdh.h b/include/tdh.h
+--- a/include/tdh.h
++++ b/include/tdh.h
+@@ -19,8 +19,13 @@
+ #ifndef __WINE_TDH_H
+ #define __WINE_TDH_H
+ 
++#include <evntprov.h>
++
++struct _EVENT_RECORD;
++
+ ULONG WINAPI TdhLoadManifest( WCHAR *manifest );
+ ULONG WINAPI TdhLoadManifestFromBinary( WCHAR *binary );
++ULONG WINAPI TdhUnloadManifest( WCHAR *manifest );
+ 
+ typedef struct _TRACE_PROVIDER_INFO
+ {
+@@ -39,4 +44,173 @@ typedef struct _PROVIDER_ENUMERATION_INFO
+ PROVIDER_ENUMERATION_INFO;
+ 
+ ULONG WINAPI TdhEnumerateProviders( PROVIDER_ENUMERATION_INFO *buffer, ULONG *buffer_size );
++
++typedef struct _PROVIDER_EVENT_INFO
++{
++    ULONG NumberOfEvents;
++    ULONG Reserved;
++    EVENT_DESCRIPTOR EventDescriptorsArray[ANYSIZE_ARRAY];
++}
++PROVIDER_EVENT_INFO;
++
++typedef enum _TDH_IN_TYPE
++{
++    TDH_INTYPE_NULL,
++    TDH_INTYPE_UNICODESTRING,
++    TDH_INTYPE_ANSISTRING,
++    TDH_INTYPE_INT8,
++    TDH_INTYPE_UINT8,
++    TDH_INTYPE_INT16,
++    TDH_INTYPE_UINT16,
++    TDH_INTYPE_INT32,
++    TDH_INTYPE_UINT32,
++    TDH_INTYPE_INT64,
++    TDH_INTYPE_UINT64,
++    TDH_INTYPE_FLOAT,
++    TDH_INTYPE_DOUBLE,
++    TDH_INTYPE_BOOLEAN,
++    TDH_INTYPE_BINARY,
++    TDH_INTYPE_GUID,
++    TDH_INTYPE_POINTER,
++    TDH_INTYPE_FILETIME,
++    TDH_INTYPE_SYSTEMTIME,
++    TDH_INTYPE_SID,
++    TDH_INTYPE_HEXINT32,
++    TDH_INTYPE_HEXINT64,
++} TDH_IN_TYPE;
++
++typedef enum _TDH_OUT_TYPE
++{
++    TDH_OUTTYPE_NULL,
++    TDH_OUTTYPE_STRING,
++    TDH_OUTTYPE_DATETIME,
++    TDH_OUTTYPE_BYTE,
++    TDH_OUTTYPE_UNSIGNEDBYTE,
++    TDH_OUTTYPE_SHORT,
++    TDH_OUTTYPE_UNSIGNEDSHORT,
++    TDH_OUTTYPE_INT,
++    TDH_OUTTYPE_UNSIGNEDINT,
++    TDH_OUTTYPE_LONG,
++    TDH_OUTTYPE_UNSIGNEDLONG,
++    TDH_OUTTYPE_FLOAT,
++    TDH_OUTTYPE_DOUBLE,
++    TDH_OUTTYPE_BOOLEAN,
++    TDH_OUTTYPE_GUID,
++    TDH_OUTTYPE_HEXBINARY,
++    TDH_OUTTYPE_HEXINT8,
++    TDH_OUTTYPE_HEXINT16,
++    TDH_OUTTYPE_HEXINT32,
++    TDH_OUTTYPE_HEXINT64,
++    TDH_OUTTYPE_PID,
++    TDH_OUTTYPE_TID,
++    TDH_OUTTYPE_PORT,
++    TDH_OUTTYPE_IPV4,
++    TDH_OUTTYPE_IPV6,
++    TDH_OUTTYPE_SOCKETADDRESS,
++    TDH_OUTTYPE_CIMDATETIME,
++    TDH_OUTTYPE_ETWTIME,
++    TDH_OUTTYPE_XML,
++    TDH_OUTTYPE_ERRORCODE,
++    TDH_OUTTYPE_WIN32ERROR,
++    TDH_OUTTYPE_NTSTATUS,
++    TDH_OUTTYPE_HRESULT,
++    TDH_OUTTYPE_CULTURE_INSENSITIVE_DATETIME,
++} TDH_OUT_TYPE;
++
++typedef enum _PROPERTY_FLAGS
++{
++    PropertyStruct           = 0x01,
++    PropertyParamLength      = 0x02,
++    PropertyParamCount       = 0x04,
++    PropertyWBEMXmlFragment  = 0x08,
++    PropertyParamFixedLength = 0x10,
++    PropertyParamFixedCount  = 0x20,
++} PROPERTY_FLAGS;
++
++typedef struct _EVENT_PROPERTY_INFO
++{
++    PROPERTY_FLAGS Flags;
++    ULONG NameOffset;
++    union
++    {
++        struct
++        {
++            USHORT InType;
++            USHORT OutType;
++            ULONG MapNameOffset;
++        } nonStructType;
++        struct
++        {
++            USHORT StructStartIndex;
++            USHORT NumOfStructMembers;
++            ULONG padding;
++        } structType;
++    } DUMMYUNIONNAME;
++    union
++    {
++        USHORT count;
++        USHORT countPropertyIndex;
++    } DUMMYUNIONNAME2;
++    union
++    {
++        USHORT length;
++        USHORT lengthPropertyIndex;
++    } DUMMYUNIONNAME3;
++    ULONG Reserved;
++} EVENT_PROPERTY_INFO;
++
++typedef enum _DECODING_SOURCE
++{
++    DecodingSourceXMLFile,
++    DecodingSourceWbem,
++    DecodingSourceWPP,
++    DecodingSourceTlg,
++    DecodingSourceMax
++} DECODING_SOURCE;
++
++typedef enum _TEMPLATE_FLAGS
++{
++    TEMPLATE_EVENT_DATA = 1,
++    TEMPLATE_USER_DATA  = 2,
++} TEMPLATE_FLAGS;
++
++typedef struct _TRACE_EVENT_INFO
++{
++    GUID ProviderGuid;
++    GUID EventGuid;
++    EVENT_DESCRIPTOR EventDescriptor;
++    DECODING_SOURCE DecodingSource;
++    ULONG ProviderNameOffset;
++    ULONG LevelNameOffset;
++    ULONG ChannelNameOffset;
++    ULONG KeywordsNameOffset;
++    ULONG TaskNameOffset;
++    ULONG OpcodeNameOffset;
++    ULONG EventMessageOffset;
++    ULONG ProviderMessageOffset;
++    ULONG BinaryXMLOffset;
++    ULONG BinaryXMLSize;
++    ULONG ActivityIDNameOffset;
++    ULONG RelatedActivityIDNameOffset;
++    ULONG PropertyCount;
++    ULONG TopLevelPropertyCount;
++    TEMPLATE_FLAGS Flags;
++    EVENT_PROPERTY_INFO EventPropertyInfoArray[ANYSIZE_ARRAY];
++}
++TRACE_EVENT_INFO;
++
++typedef struct _TDH_CONTEXT
++{
++    ULONGLONG ParameterValue;
++    ULONG ParameterType;
++    ULONG ParameterSize;
++}
++TDH_CONTEXT;
++
++ULONG WINAPI TdhEnumerateManifestProviderEvents( GUID *provider, PROVIDER_EVENT_INFO *buffer, ULONG *buffer_size );
++ULONG WINAPI TdhGetEventInformation( struct _EVENT_RECORD *event, ULONG count, TDH_CONTEXT *context,
++                                     TRACE_EVENT_INFO *buffer, ULONG *buffer_size );
++ULONG WINAPI TdhGetManifestEventInformation( GUID *provider, EVENT_DESCRIPTOR *event, TRACE_EVENT_INFO *buffer,
++                                             ULONG *buffer_size );
++
+ #endif

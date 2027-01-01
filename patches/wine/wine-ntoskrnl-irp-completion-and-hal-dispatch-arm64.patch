@@ -1,0 +1,147 @@
+ntoskrnl, hidclass.sys: Build device control IRPs as the I/O manager does.
+
+IoBuildDeviceIoControlRequest passes the input through a system buffer, which
+also carries the output of METHOD_BUFFERED back on completion, and describes the
+output of direct I/O with a locked MDL. HalDispatchTable is exported.
+
+diff --git a/dlls/hidclass.sys/device.c b/dlls/hidclass.sys/device.c
+index 4a28ec0..fe58ca9 100644
+--- a/dlls/hidclass.sys/device.c
++++ b/dlls/hidclass.sys/device.c
+@@ -514,6 +514,9 @@ static NTSTATUS hid_device_xfer_report( struct phys_device *pdo, ULONG code, IRP
+         free( params );
+         return STATUS_NO_MEMORY;
+     }
++    /* minidrivers take the packet from UserBuffer, which IoBuildDeviceIoControlRequest
++     * leaves unset for direct I/O codes; Windows' hidclass builds these IRPs itself */
++    irp->UserBuffer = &params->packet;
+ 
+     IoMarkIrpPending( params->irp );
+     IoSetCompletionRoutine( irp, xfer_completion, params, TRUE, TRUE, TRUE );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index a0fb131..887daa9 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1356,7 +1356,11 @@ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+ 
+     irp->Tail.Overlay.OriginalFileObject = file;
+     irp->RequestorMode = UserMode;
++    /* the request's own buffers stand in for the ones built for a kernel caller */
++    if (irp->Flags & IRP_DEALLOCATE_BUFFER) ExFreePool( irp->AssociatedIrp.SystemBuffer );
++    irp->Flags &= ~(IRP_BUFFERED_IO | IRP_INPUT_OPERATION);
+     irp->AssociatedIrp.SystemBuffer = context->in_buff;
++    irp->UserBuffer = out_buff;
+     context->in_buff = NULL;
+ 
+     irp->Flags |= IRP_DEALLOCATE_BUFFER;  /* deallocate in_buff */
+@@ -2076,34 +2080,58 @@ PIRP WINAPI IoBuildDeviceIoControlRequest( ULONG code, PDEVICE_OBJECT device,
+     irpsp->DeviceObject = NULL;
+     irpsp->CompletionRoutine = NULL;
+ 
++    /* as Windows' I/O manager: the input goes through a system buffer, which
++     * for METHOD_BUFFERED also carries the output back on completion, and the
++     * output of direct I/O is described by a locked MDL */
+     switch (code & 3)
+     {
+     case METHOD_BUFFERED:
+-        irp->AssociatedIrp.SystemBuffer = in_buff;
++        if (in_len || out_len)
++        {
++            if (!(irp->AssociatedIrp.SystemBuffer = ExAllocatePool( NonPagedPoolCacheAligned, max( in_len, out_len ) )))
++            {
++                IoFreeIrp( irp );
++                return NULL;
++            }
++            if (in_buff) memcpy( irp->AssociatedIrp.SystemBuffer, in_buff, in_len );
++            irp->Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
++            if (out_buff) irp->Flags |= IRP_INPUT_OPERATION;
++            irp->UserBuffer = out_buff;
++        }
+         break;
+     case METHOD_IN_DIRECT:
+     case METHOD_OUT_DIRECT:
+-        irp->AssociatedIrp.SystemBuffer = in_buff;
+-
+-        mdl = IoAllocateMdl( out_buff, out_len, FALSE, FALSE, irp );
+-        if (!mdl)
++        if (in_buff)
+         {
+-            IoFreeIrp( irp );
+-            return NULL;
++            if (!(irp->AssociatedIrp.SystemBuffer = ExAllocatePool( NonPagedPoolCacheAligned, in_len )))
++            {
++                IoFreeIrp( irp );
++                return NULL;
++            }
++            memcpy( irp->AssociatedIrp.SystemBuffer, in_buff, in_len );
++            irp->Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
++        }
++        if (out_buff)
++        {
++            if (!(mdl = IoAllocateMdl( out_buff, out_len, FALSE, FALSE, irp )))
++            {
++                if (in_buff) ExFreePool( irp->AssociatedIrp.SystemBuffer );
++                IoFreeIrp( irp );
++                return NULL;
++            }
++            /* probed and locked by the I/O manager, as on Windows */
++            if (fill_mdl_frames( mdl )) mdl->MdlFlags |= MDL_PAGES_LOCKED;
++            mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
++            mdl->MappedSystemVa = out_buff;
+         }
+-
+-        /* probed and locked by the I/O manager, as on Windows */
+-        if (fill_mdl_frames( mdl )) mdl->MdlFlags |= MDL_PAGES_LOCKED;
+-        mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+-        mdl->MappedSystemVa = out_buff;
+         break;
+     case METHOD_NEITHER:
++        irp->UserBuffer = out_buff;
+         irpsp->Parameters.DeviceIoControl.Type3InputBuffer = in_buff;
+         break;
+     }
+ 
+     irp->RequestorMode = KernelMode;
+-    irp->UserBuffer = out_buff;
+     irp->UserIosb = iosb;
+     irp->UserEvent = event;
+     irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
+@@ -3044,12 +3072,7 @@ VOID WINAPI IoCompleteRequest( IRP *irp, UCHAR priority_boost )
+         }
+     }
+ 
+-    if (irp->Flags & IRP_DEALLOCATE_BUFFER)
+-        kernel_free( irp->AssociatedIrp.SystemBuffer );
+-    if (irp->UserIosb) *irp->UserIosb = irp->IoStatus;
+-    if (irp->UserEvent) KeSetEvent( irp->UserEvent, IO_NO_INCREMENT, FALSE );
+-
+-    IoFreeIrp( irp );
++    complete_irp_final( irp, priority_boost );
+ }
+ 
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 535c937..3a20ca7 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -515,7 +515,7 @@
+ 
+ @ stdcall FsRtlUninitializeOplock(ptr) __exevery_FsRtlUninitializeOplock
+ 
+-@ stub HalDispatchTable
++@ extern HalDispatchTable exevery_ntoskrnl.HalDispatchTable
+ @ stub HalPrivateDispatchTable
+ @ stdcall HeadlessDispatch(long ptr long ptr ptr) __exevery_HeadlessDispatch
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index dba6fe4..9ec249a 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -142,6 +142,7 @@ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name );
+ 
+ struct wine_driver *get_driver( const WCHAR *name );
+ void io_shutdown_system(void);
++void complete_irp_final( IRP *irp, UCHAR priority_boost );
+ 
+ /* Routines exevery_ntoskrnl.dll implements, called from here through
+  * ntoskrnl's own thunks (exevery_thunks_arm64.h). */

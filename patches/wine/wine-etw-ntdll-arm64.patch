@@ -1,0 +1,1418 @@
+ntdll: Implement the event tracing functions.
+
+Providers are registered with the server, are told when a session enables
+them, and their events go to the sessions that want them. Without a session
+nothing leaves the process.
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -22,6 +22,7 @@ SOURCES = \
+ 	debugbuffer.c \
+ 	env.c \
+ 	error.c \
++	etw.c \
+ 	exception.c \
+ 	handletable.c \
+ 	heap.c \
+diff --git a/dlls/ntdll/etw.c b/dlls/ntdll/etw.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/ntdll/etw.c
+@@ -0,0 +1,968 @@
++/*
++ * Event tracing for providers
++ *
++ * Copyright 2026 the Wine project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "wmistr.h"
++#include "evntrace.h"
++#include "evntprov.h"
++#include "evntcons.h"
++#include "wine/exception.h"
++#include "wine/server.h"
++#include "wine/debug.h"
++#include "ntdll_misc.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(etw);
++
++/* an event class of a classic provider; its address is the RegHandle */
++struct trace_class
++{
++    GUID  guid;
++    LONG  instance;
++};
++
++struct registration
++{
++    ULONG               generation;   /* odd while the entry is in use */
++    volatile LONG       enabled;
++    BOOL                classic;
++    BOOL                use_types;    /* do the data descriptors have a type? */
++    ULONG               id;           /* of the server */
++    ULONG               serial;       /* of the state below */
++    ULONG               level;
++    ULONG               properties;
++    ULONG               logger;
++    ULONGLONG           match_any;
++    ULONGLONG           match_all;
++    GUID                guid;
++    void               *callback;
++    void               *context;
++    ULONG               calls;        /* callbacks that are running */
++    DWORD               call_thread;
++    void               *traits;
++    ULONG               traits_size;
++    struct trace_class *classes;
++    ULONG               class_count;
++};
++
++/* entries are never freed, so that events can be written without a lock */
++#define CHUNK_SIZE 128
++#define MAX_CHUNKS 128
++
++static struct registration first_chunk[CHUNK_SIZE];
++static struct registration *chunks[MAX_CHUNKS] = { first_chunk };
++
++static RTL_CRITICAL_SECTION etw_section;
++static RTL_CRITICAL_SECTION_DEBUG etw_section_debug =
++{
++    0, 0, &etw_section,
++    { &etw_section_debug.ProcessLocksList, &etw_section_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": etw_section") }
++};
++static RTL_CRITICAL_SECTION etw_section = { &etw_section_debug, -1, 0, 0, 0, 0 };
++
++/* what a TRACEHANDLE of a classic provider consists of */
++union enable_context
++{
++    TRACEHANDLE handle;
++    struct
++    {
++        USHORT logger;
++        UCHAR  level;
++        UCHAR  flag;
++        ULONG  flags;
++    } s;
++};
++
++static struct registration *get_registration( ULONGLONG handle )
++{
++    ULONG index = (ULONG)handle - 1;
++    struct registration *reg;
++
++    if (index >= CHUNK_SIZE * MAX_CHUNKS || !chunks[index / CHUNK_SIZE]) return NULL;
++    reg = &chunks[index / CHUNK_SIZE][index % CHUNK_SIZE];
++    if (reg->generation != (ULONG)(handle >> 32) || !(reg->generation & 1)) return NULL;
++    return reg;
++}
++
++static ULONG error_from_status( NTSTATUS status )
++{
++    switch (status)
++    {
++    case STATUS_BUFFER_OVERFLOW:    return ERROR_MORE_DATA;
++    case STATUS_LOG_FILE_FULL:      return ERROR_LOG_FILE_FULL;
++    case STATUS_NO_MEMORY:          return ERROR_NOT_ENOUGH_MEMORY;
++    default:                        return RtlNtStatusToDosError( status );
++    }
++}
++
++static BOOL match_event( const struct registration *reg, UCHAR level, ULONGLONG keyword )
++{
++    if (level && reg->level && level > reg->level) return FALSE;
++    if (!keyword) return TRUE;
++    return (keyword & reg->match_any) && (keyword & reg->match_all) == reg->match_all;
++}
++
++static void set_state( struct registration *reg, const struct etw_state *state )
++{
++    if ((int)(state->serial - reg->serial) < 0) return;
++    if (!state->enabled) InterlockedExchange( &reg->enabled, FALSE );
++    reg->serial     = state->serial;
++    reg->level      = state->level;
++    reg->properties = state->properties;
++    reg->match_any  = state->match_any;
++    reg->match_all  = state->match_all;
++    if (state->enabled) reg->logger = state->logger;
++    if (state->enabled) InterlockedExchange( &reg->enabled, TRUE );
++}
++
++static void call_provider( struct registration *reg, ULONG code, const struct etw_state *state,
++                           const void *filter_data, ULONG filter_size )
++{
++    TRACE( "%s code %lu level %u any %s all %s\n", debugstr_guid( &reg->guid ), code, state->level,
++           wine_dbgstr_longlong( state->match_any ), wine_dbgstr_longlong( state->match_all ));
++
++    if (!reg->callback) return;
++    if (reg->classic)
++    {
++        WMIDPREQUEST callback = reg->callback;
++        WNODE_HEADER header = { 0 };
++        union enable_context context;
++        ULONG size = sizeof(header);
++
++        context.s.logger = reg->logger;
++        context.s.level  = state->level;
++        context.s.flag   = 0;
++        context.s.flags  = state->match_any;
++        header.BufferSize        = size;
++        header.HistoricalContext = context.handle;
++        header.Guid              = reg->guid;
++        header.Flags             = WNODE_FLAG_TRACED_GUID;
++        callback( code ? WMI_ENABLE_EVENTS : WMI_DISABLE_EVENTS, reg->context, &size, &header );
++    }
++    else
++    {
++        PENABLECALLBACK callback = reg->callback;
++        EVENT_FILTER_DESCRIPTOR filter;
++        GUID source;
++
++        memcpy( &source, &state->source, sizeof(source) );
++        filter.Ptr  = (ULONG_PTR)filter_data;
++        filter.Size = filter_size;
++        filter.Type = state->filter_type;
++        callback( &source, code, state->level, state->match_any, state->match_all,
++                  filter_size ? &filter : NULL, reg->context );
++    }
++}
++
++/* called without the lock */
++static void run_callback( struct registration *reg, ULONG code, const struct etw_state *state,
++                          const void *filter_data, ULONG filter_size )
++{
++    __TRY
++    {
++        call_provider( reg, code, state, filter_data, filter_size );
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        ERR( "callback of %s failed\n", debugstr_guid( &reg->guid ));
++    }
++    __ENDTRY
++
++    RtlEnterCriticalSection( &etw_section );
++    reg->calls--;
++    RtlLeaveCriticalSection( &etw_section );
++}
++
++/* the server starts it when there are notifications */
++static void WINAPI notification_thread( void *arg )
++{
++    struct registration *reg;
++    struct
++    {
++        struct etw_state state;
++        char             filter[MAX_EVENT_FILTER_DATA_SIZE];
++    } result;
++    unsigned int status, size, cookie, code;
++
++    for (;;)
++    {
++        SERVER_START_REQ( get_trace_notification )
++        {
++            wine_server_set_reply( req, &result, sizeof(result) );
++            status = wine_server_call( req );
++            size   = wine_server_reply_size( reply );
++            cookie = reply->cookie;
++            code   = reply->code;
++        }
++        SERVER_END_REQ;
++        if (status || size < sizeof(result.state)) break;
++
++        RtlEnterCriticalSection( &etw_section );
++        reg = chunks[((cookie & 0xffff) - 1) / CHUNK_SIZE] + ((cookie & 0xffff) - 1) % CHUNK_SIZE;
++        if (!(reg->generation & 1) || (reg->generation & 0xffff) != cookie >> 16) reg = NULL;
++        else
++        {
++            set_state( reg, &result.state );
++            reg->calls++;
++            reg->call_thread = GetCurrentThreadId();
++        }
++        RtlLeaveCriticalSection( &etw_section );
++        if (reg) run_callback( reg, code, &result.state, result.filter, size - sizeof(result.state) );
++    }
++    RtlExitUserThread( 0 );
++}
++
++static struct registration *alloc_registration( ULONG *index )
++{
++    ULONG i, j;
++
++    for (i = 0; i < MAX_CHUNKS; i++)
++    {
++        if (!chunks[i] && !(chunks[i] = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY,
++                                                         CHUNK_SIZE * sizeof(**chunks) ))) return NULL;
++        for (j = 0; j < CHUNK_SIZE; j++)
++        {
++            struct registration *reg = &chunks[i][j];
++
++            if ((reg->generation & 1) || reg->calls) continue;
++            *index = i * CHUNK_SIZE + j;
++            return reg;
++        }
++    }
++    return NULL;
++}
++
++static ULONG register_provider( const GUID *guid, void *callback, void *context, BOOL classic,
++                                struct trace_class *classes, ULONG class_count, ULONGLONG *handle )
++{
++    struct registration *reg;
++    struct
++    {
++        struct etw_state state;
++        char             filter[MAX_EVENT_FILTER_DATA_SIZE];
++    } result;
++    unsigned int status, size;
++    ULONG index;
++    BOOL call = FALSE;
++
++    RtlEnterCriticalSection( &etw_section );
++    if (!(reg = alloc_registration( &index )))
++    {
++        RtlLeaveCriticalSection( &etw_section );
++        return ERROR_NOT_ENOUGH_MEMORY;
++    }
++    reg->enabled     = FALSE;
++    reg->classic     = classic;
++    reg->use_types   = FALSE;
++    reg->guid        = *guid;
++    reg->callback    = callback;
++    reg->context     = context;
++    reg->traits      = NULL;
++    reg->traits_size = 0;
++    reg->classes     = classes;
++    reg->class_count = class_count;
++    reg->serial      = 0;
++    reg->logger      = 0;
++
++    SERVER_START_REQ( register_trace_provider )
++    {
++        req->cookie  = ((reg->generation + 1) << 16) | (index + 1);
++        req->classic = classic;
++        req->notify  = wine_server_client_ptr( notification_thread );
++        wine_server_add_data( req, guid, sizeof(*guid) );
++        wine_server_set_reply( req, &result, sizeof(result) );
++        status  = wine_server_call( req );
++        size    = wine_server_reply_size( reply );
++        reg->id = reply->id;
++    }
++    SERVER_END_REQ;
++
++    if (!status)
++    {
++        reg->serial = result.state.serial;
++        set_state( reg, &result.state );
++        reg->generation++;
++        *handle = ((ULONGLONG)reg->generation << 32) | (index + 1);
++        if ((call = result.state.enabled))
++        {
++            reg->calls++;
++            reg->call_thread = GetCurrentThreadId();
++        }
++    }
++    RtlLeaveCriticalSection( &etw_section );
++
++    TRACE( "%s -> %s, status %x\n", debugstr_guid( guid ), status ? "" : wine_dbgstr_longlong( *handle ), status );
++    /* there is a session already */
++    if (call) run_callback( reg, EVENT_CONTROL_CODE_ENABLE_PROVIDER, &result.state, result.filter,
++                            size - sizeof(result.state) );
++    return error_from_status( status );
++}
++
++static ULONG unregister_provider( ULONGLONG handle, BOOL classic )
++{
++    struct registration *reg;
++    LARGE_INTEGER delay = {{ 0 }};
++    ULONG i, id;
++
++    RtlEnterCriticalSection( &etw_section );
++    if (!(reg = get_registration( handle )) || reg->classic != classic)
++    {
++        RtlLeaveCriticalSection( &etw_section );
++        return ERROR_INVALID_HANDLE;
++    }
++    reg->enabled = FALSE;
++    reg->generation++;
++    id = reg->id;
++    SERVER_START_REQ( unregister_trace_provider )
++    {
++        req->id = id;
++        wine_server_call( req );
++    }
++    SERVER_END_REQ;
++
++    /* the module of the provider can be unloaded as soon as this returns */
++    delay.QuadPart = -10000;
++    for (i = 0; i < 5000 && reg->calls && reg->call_thread != GetCurrentThreadId(); i++)
++    {
++        if (RtlDllShutdownInProgress()) break;
++        RtlLeaveCriticalSection( &etw_section );
++        NtDelayExecution( FALSE, &delay );
++        RtlEnterCriticalSection( &etw_section );
++        if (reg->generation != (ULONG)(handle >> 32) + 1) break;
++    }
++    if (reg->generation == (ULONG)(handle >> 32) + 1)
++    {
++        RtlFreeHeap( GetProcessHeap(), 0, reg->traits );
++        RtlFreeHeap( GetProcessHeap(), 0, reg->classes );
++        reg->traits  = NULL;
++        reg->classes = NULL;
++        reg->class_count = 0;
++    }
++    RtlLeaveCriticalSection( &etw_section );
++    return ERROR_SUCCESS;
++}
++
++static ULONG send_event( ULONG id, enum etw_event_kind kind, ULONG flags, ULONGLONG filter, const struct etw_event *event,
++                         const void *ext, ULONG ext_size, const void *data, ULONG size )
++{
++    unsigned int status;
++
++    SERVER_START_REQ( write_trace_event )
++    {
++        req->id      = id;
++        req->kind    = kind;
++        req->flags   = flags;
++        req->ext_len = ext_size;
++        req->filter  = filter;
++        wine_server_add_data( req, event, sizeof(*event) );
++        if (ext_size) wine_server_add_data( req, ext, ext_size );
++        if (size) wine_server_add_data( req, data, size );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return error_from_status( status );
++}
++
++struct buffer
++{
++    char  *ptr;
++    ULONG  size;
++    ULONG  max;
++    char   data[2048];
++};
++
++static void init_buffer( struct buffer *buffer )
++{
++    buffer->ptr  = buffer->data;
++    buffer->size = 0;
++    buffer->max  = sizeof(buffer->data);
++}
++
++static void free_buffer( struct buffer *buffer )
++{
++    if (buffer->ptr != buffer->data) RtlFreeHeap( GetProcessHeap(), 0, buffer->ptr );
++}
++
++static ULONG append( struct buffer *buffer, const void *data, SIZE_T size )
++{
++    ULONG ret = ERROR_SUCCESS;
++
++    if (!size) return ERROR_SUCCESS;
++    if (size > 0x10000 || buffer->size + size > 0x10000) return ERROR_ARITHMETIC_OVERFLOW;
++    if (buffer->size + size > buffer->max)
++    {
++        ULONG max = min( 0x10000, 2 * (buffer->size + size) );
++        char *ptr = RtlAllocateHeap( GetProcessHeap(), 0, max );
++
++        if (!ptr) return ERROR_NOT_ENOUGH_MEMORY;
++        memcpy( ptr, buffer->ptr, buffer->size );
++        free_buffer( buffer );
++        buffer->ptr = ptr;
++        buffer->max = max;
++    }
++    __TRY
++    {
++        memcpy( buffer->ptr + buffer->size, data, size );
++        buffer->size += size;
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        ret = ERROR_NOACCESS;
++    }
++    __ENDTRY
++    return ret;
++}
++
++/* an item of extended data: its whole size, its type, the size of the data */
++static ULONG append_ext_item( struct buffer *buffer, USHORT type, const void *data1, SIZE_T size1,
++                              const void *data2, SIZE_T size2 )
++{
++    static const char zero[8];
++    USHORT header[4];
++    ULONG ret, size = size1 + size2;
++
++    if (size1 > 0xff00 || size2 > 0xff00 || size > 0xff00) return ERROR_ARITHMETIC_OVERFLOW;
++    header[0] = (sizeof(header) + size + 7) & ~7;
++    header[1] = type;
++    header[2] = 0;
++    header[3] = size;
++    if ((ret = append( buffer, header, sizeof(header) ))) return ret;
++    if ((ret = append( buffer, data1, size1 ))) return ret;
++    if ((ret = append( buffer, data2, size2 ))) return ret;
++    return append( buffer, zero, header[0] - sizeof(header) - size );
++}
++
++static ULONG append_metadata( struct buffer *ext, const EVENT_DATA_DESCRIPTOR *data, ULONG count, UCHAR type,
++                              USHORT ext_type, BOOL *found )
++{
++    ULONG i;
++
++    for (i = 0; i < count; i++)
++    {
++        if (data[i].Type != type) continue;
++        *found = TRUE;
++        return append_ext_item( ext, ext_type, (const void *)(ULONG_PTR)data[i].Ptr, data[i].Size, NULL, 0 );
++    }
++    return ERROR_SUCCESS;
++}
++
++static ULONG write_event( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor, USHORT property, ULONG64 filter,
++                          USHORT flags, const GUID *activity, const GUID *related, ULONG count,
++                          const EVENT_DATA_DESCRIPTOR *data )
++{
++    struct registration *reg = get_registration( handle );
++    struct buffer buffer, ext;
++    struct etw_event event;
++    ULONG i, ret = ERROR_SUCCESS;
++
++    if (!reg || reg->classic) return ERROR_INVALID_HANDLE;
++    if (!descriptor || count > MAX_EVENT_DATA_DESCRIPTORS || (count && !data)) return ERROR_INVALID_PARAMETER;
++    if (!reg->enabled || !match_event( reg, descriptor->Level, descriptor->Keyword )) return ERROR_SUCCESS;
++
++    init_buffer( &buffer );
++    init_buffer( &ext );
++    memset( &event, 0, sizeof(event) );
++    memcpy( event.header, descriptor, sizeof(event.header) );
++    if (!activity) activity = &NtCurrentTeb()->ActivityId;
++    memcpy( &event.guid, activity, sizeof(event.guid) );
++
++    if (related) ret = append_ext_item( &ext, EVENT_HEADER_EXT_TYPE_RELATED_ACTIVITYID, related, sizeof(*related), NULL, 0 );
++    if (!ret && (reg->properties & EVENT_ENABLE_PROPERTY_STACK_TRACE))
++    {
++        void *stack[64];
++        ULONG64 match_id = 0;
++        USHORT depth = RtlCaptureStackBackTrace( 1, ARRAY_SIZE(stack), stack, NULL );
++
++        ret = append_ext_item( &ext, sizeof(void *) > sizeof(int) ? EVENT_HEADER_EXT_TYPE_STACK_TRACE64
++                                                                 : EVENT_HEADER_EXT_TYPE_STACK_TRACE32,
++                               &match_id, sizeof(match_id), stack, depth * sizeof(*stack) );
++    }
++    if (reg->use_types)
++    {
++        BOOL found = FALSE, traits = FALSE;
++
++        if (!ret) ret = append_metadata( &ext, data, count, EVENT_DATA_DESCRIPTOR_TYPE_EVENT_METADATA,
++                                         EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL, &found );
++        if (!ret) ret = append_metadata( &ext, data, count, EVENT_DATA_DESCRIPTOR_TYPE_PROVIDER_METADATA,
++                                         EVENT_HEADER_EXT_TYPE_PROV_TRAITS, &traits );
++        if (!ret && !traits && reg->traits)
++            ret = append_ext_item( &ext, EVENT_HEADER_EXT_TYPE_PROV_TRAITS, reg->traits, reg->traits_size, NULL, 0 );
++    }
++    for (i = 0; i < count && !ret; i++)
++    {
++        if (reg->use_types && data[i].Type) continue;
++        ret = append( &buffer, (const void *)(ULONG_PTR)data[i].Ptr, data[i].Size );
++    }
++    if (!ret) ret = send_event( reg->id, ETW_EVENT, flags | ((ULONG)property << 16), filter, &event,
++                                ext.ptr, ext.size, buffer.ptr, buffer.size );
++    /* it was unregistered in between */
++    if (ret == ERROR_INVALID_HANDLE) ret = ERROR_SUCCESS;
++    free_buffer( &buffer );
++    free_buffer( &ext );
++    return ret;
++}
++
++/* an identifier that no other activity on this system has */
++static void create_activity_id( GUID *guid )
++{
++    static LONG counter;
++    LARGE_INTEGER now;
++
++    NtQuerySystemTime( &now );
++    guid->Data1 = InterlockedIncrement( &counter );
++    guid->Data2 = GetCurrentProcessId();
++    guid->Data3 = GetCurrentProcessId() >> 16;
++    memcpy( guid->Data4, &now, sizeof(now) );
++}
++
++/******************************************************************************
++ *                  EtwEventActivityIdControl (NTDLL.@)
++ */
++ULONG WINAPI EtwEventActivityIdControl(ULONG code, GUID *guid)
++{
++    GUID *current = &NtCurrentTeb()->ActivityId, old = *current;
++
++    TRACE("0x%lx, %p\n", code, guid);
++
++    if (!guid) return ERROR_INVALID_PARAMETER;
++    switch (code)
++    {
++    case EVENT_ACTIVITY_CTRL_GET_ID:
++        *guid = old;
++        break;
++    case EVENT_ACTIVITY_CTRL_SET_ID:
++        *current = *guid;
++        break;
++    case EVENT_ACTIVITY_CTRL_CREATE_ID:
++        create_activity_id( guid );
++        break;
++    case EVENT_ACTIVITY_CTRL_GET_SET_ID:
++        *current = *guid;
++        *guid = old;
++        break;
++    case EVENT_ACTIVITY_CTRL_CREATE_SET_ID:
++        create_activity_id( current );
++        *guid = old;
++        break;
++    default:
++        return ERROR_INVALID_PARAMETER;
++    }
++    return ERROR_SUCCESS;
++}
++
++/******************************************************************************
++ *                  EtwEventRegister (NTDLL.@)
++ */
++ULONG WINAPI EtwEventRegister( LPCGUID provider, PENABLECALLBACK callback, PVOID context, PREGHANDLE handle )
++{
++    if (!provider || !handle) return ERROR_INVALID_PARAMETER;
++    return register_provider( provider, callback, context, FALSE, NULL, 0, handle );
++}
++
++/******************************************************************************
++ *                  EtwEventUnregister (NTDLL.@)
++ */
++ULONG WINAPI EtwEventUnregister( REGHANDLE handle )
++{
++    TRACE( "%s\n", wine_dbgstr_longlong( handle ));
++    return unregister_provider( handle, FALSE );
++}
++
++/*********************************************************************
++ *                  EtwEventSetInformation   (NTDLL.@)
++ */
++ULONG WINAPI EtwEventSetInformation( REGHANDLE handle, EVENT_INFO_CLASS class, void *info, ULONG length )
++{
++    struct registration *reg;
++    ULONG ret = ERROR_SUCCESS;
++    USHORT size;
++
++    TRACE( "(%s, %u, %p, %lu)\n", wine_dbgstr_longlong(handle), class, info, length );
++
++    RtlEnterCriticalSection( &etw_section );
++    if (!(reg = get_registration( handle )) || reg->classic) ret = ERROR_INVALID_HANDLE;
++    else switch (class)
++    {
++    case EventProviderBinaryTrackInfo:
++        break;
++    case EventProviderSetTraits:
++        /* they start with their own size and the name of the provider */
++        if (!info || length < sizeof(size) + 1) ret = ERROR_INVALID_PARAMETER;
++        else
++        {
++            memcpy( &size, info, sizeof(size) );
++            if (size > length || size < sizeof(size) + 1) ret = ERROR_INVALID_PARAMETER;
++            else if (reg->traits) ret = ERROR_ALREADY_EXISTS;
++            else if (!(reg->traits = RtlAllocateHeap( GetProcessHeap(), 0, size ))) ret = ERROR_NOT_ENOUGH_MEMORY;
++            else
++            {
++                memcpy( reg->traits, info, size );
++                reg->traits_size = size;
++                reg->use_types = TRUE;
++            }
++        }
++        break;
++    case EventProviderUseDescriptorType:
++        if (!info || length != sizeof(BOOLEAN)) ret = ERROR_INVALID_PARAMETER;
++        else reg->use_types = *(BOOLEAN *)info;
++        break;
++    default:
++        FIXME( "class %u is not supported\n", class );
++        ret = ERROR_NOT_SUPPORTED;
++        break;
++    }
++    RtlLeaveCriticalSection( &etw_section );
++    return ret;
++}
++
++/******************************************************************************
++ *                  EtwEventEnabled (NTDLL.@)
++ */
++BOOLEAN WINAPI EtwEventEnabled( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor )
++{
++    struct registration *reg = get_registration( handle );
++
++    return reg && descriptor && reg->enabled && match_event( reg, descriptor->Level, descriptor->Keyword );
++}
++
++/******************************************************************************
++ *                  EtwEventProviderEnabled (NTDLL.@)
++ */
++BOOLEAN WINAPI EtwEventProviderEnabled( REGHANDLE handle, UCHAR level, ULONGLONG keyword )
++{
++    struct registration *reg = get_registration( handle );
++
++    return reg && reg->enabled && match_event( reg, level, keyword );
++}
++
++/******************************************************************************
++ *                  EtwEventWrite (NTDLL.@)
++ */
++ULONG WINAPI EtwEventWrite( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor, ULONG count,
++                            EVENT_DATA_DESCRIPTOR *data )
++{
++    return write_event( handle, descriptor, 0, 0, 0, NULL, NULL, count, data );
++}
++
++/******************************************************************************
++ *                  EtwEventWriteTransfer   (NTDLL.@)
++ */
++ULONG WINAPI EtwEventWriteTransfer( REGHANDLE handle, PCEVENT_DESCRIPTOR descriptor, LPCGUID activity,
++                                    LPCGUID related, ULONG count, PEVENT_DATA_DESCRIPTOR data )
++{
++    return write_event( handle, descriptor, 0, 0, 0, activity, related, count, data );
++}
++
++/******************************************************************************
++ *                  EtwEventWriteEx (NTDLL.@)
++ */
++ULONG WINAPI EtwEventWriteEx( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor, ULONG64 filter,
++                              ULONG flags, const GUID *activity, const GUID *related,
++                              ULONG count, EVENT_DATA_DESCRIPTOR *data )
++{
++    return write_event( handle, descriptor, 0, filter, 0, activity, related, count, data );
++}
++
++/******************************************************************************
++ *                  EtwEventWriteString   (NTDLL.@)
++ */
++ULONG WINAPI EtwEventWriteString( REGHANDLE handle, UCHAR level, ULONGLONG keyword, PCWSTR string )
++{
++    struct registration *reg = get_registration( handle );
++    EVENT_DESCRIPTOR descriptor = { 0 };
++    EVENT_DATA_DESCRIPTOR data = { 0 };
++
++    if (!reg || reg->classic) return ERROR_INVALID_HANDLE;
++    if (!string) return ERROR_INVALID_PARAMETER;
++    if (!reg->enabled) return ERROR_SUCCESS;
++    descriptor.Level   = level;
++    descriptor.Keyword = keyword;
++    data.Ptr  = (ULONG_PTR)string;
++    data.Size = (wcslen( string ) + 1) * sizeof(WCHAR);
++    return write_event( handle, &descriptor, 0, 0, EVENT_HEADER_FLAG_STRING_ONLY, NULL, NULL, 1, &data );
++}
++
++/******************************************************************************
++ *                  EtwRegisterTraceGuidsW (NTDLL.@)
++ *
++ * Register an event trace provider and the event trace classes that it uses
++ * to generate events.
++ *
++ * PARAMS
++ *  RequestAddress     [I]   ControlCallback function
++ *  RequestContext     [I]   Optional provider-defined context
++ *  ControlGuid        [I]   GUID of the registering provider
++ *  GuidCount          [I]   Number of elements in the TraceGuidReg array
++ *  TraceGuidReg       [I/O] Array of TRACE_GUID_REGISTRATION structures
++ *  MofImagePath       [I]   not supported, set to NULL
++ *  MofResourceName    [I]   not supported, set to NULL
++ *  RegistrationHandle [O]   Provider's registration handle
++ *
++ * RETURNS
++ *  Success: ERROR_SUCCESS
++ *  Failure: System error code
++ */
++ULONG WINAPI EtwRegisterTraceGuidsW( WMIDPREQUEST RequestAddress, void *RequestContext, const GUID *ControlGuid,
++                                     ULONG GuidCount, TRACE_GUID_REGISTRATION *TraceGuidReg,
++                                     const WCHAR *MofImagePath, const WCHAR *MofResourceName,
++                                     TRACEHANDLE *RegistrationHandle )
++{
++    struct trace_class *classes = NULL;
++    ULONG i, ret;
++
++    TRACE( "(%p, %p, %s, %lu, %p, %s, %s, %p)\n", RequestAddress, RequestContext, debugstr_guid(ControlGuid),
++           GuidCount, TraceGuidReg, debugstr_w(MofImagePath), debugstr_w(MofResourceName), RegistrationHandle );
++
++    if (!RequestAddress || !ControlGuid || !RegistrationHandle || GuidCount > 0xffff) return ERROR_INVALID_PARAMETER;
++    if (!TraceGuidReg) GuidCount = 0;
++    for (i = 0; i < GuidCount; i++) if (!TraceGuidReg[i].Guid) return ERROR_INVALID_PARAMETER;
++    if (GuidCount)
++    {
++        if (!(classes = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, GuidCount * sizeof(*classes) )))
++            return ERROR_NOT_ENOUGH_MEMORY;
++        for (i = 0; i < GuidCount; i++)
++        {
++            classes[i].guid = *TraceGuidReg[i].Guid;
++            TraceGuidReg[i].RegHandle = &classes[i];
++        }
++    }
++    ret = register_provider( ControlGuid, RequestAddress, RequestContext, TRUE, classes, GuidCount, RegistrationHandle );
++    if (ret) RtlFreeHeap( GetProcessHeap(), 0, classes );
++    return ret;
++}
++
++/******************************************************************************
++ *                  EtwRegisterTraceGuidsA (NTDLL.@)
++ */
++ULONG WINAPI EtwRegisterTraceGuidsA( WMIDPREQUEST RequestAddress, void *RequestContext, const GUID *ControlGuid,
++                                     ULONG GuidCount, TRACE_GUID_REGISTRATION *TraceGuidReg,
++                                     const char *MofImagePath, const char *MofResourceName,
++                                     TRACEHANDLE *RegistrationHandle )
++{
++    /* the names are not used */
++    return EtwRegisterTraceGuidsW( RequestAddress, RequestContext, ControlGuid, GuidCount, TraceGuidReg,
++                                   NULL, NULL, RegistrationHandle );
++}
++
++/******************************************************************************
++ *                  EtwUnregisterTraceGuids (NTDLL.@)
++ */
++ULONG WINAPI EtwUnregisterTraceGuids( TRACEHANDLE RegistrationHandle )
++{
++    TRACE( "%s\n", wine_dbgstr_longlong( RegistrationHandle ));
++    if (!RegistrationHandle) return ERROR_INVALID_PARAMETER;
++    return unregister_provider( RegistrationHandle, TRUE );
++}
++
++/******************************************************************************
++ *                  EtwGetTraceEnableFlags (NTDLL.@)
++ */
++ULONG WINAPI EtwGetTraceEnableFlags( TRACEHANDLE handle )
++{
++    union enable_context context = { handle };
++    return context.s.flags;
++}
++
++/******************************************************************************
++ *                  EtwGetTraceEnableLevel (NTDLL.@)
++ */
++UCHAR WINAPI EtwGetTraceEnableLevel( TRACEHANDLE handle )
++{
++    union enable_context context = { handle };
++    return context.s.level;
++}
++
++/******************************************************************************
++ *                  EtwGetTraceLoggerHandle (NTDLL.@)
++ */
++TRACEHANDLE WINAPI EtwGetTraceLoggerHandle( PVOID buffer )
++{
++    WNODE_HEADER *header = buffer;
++
++    if (!header || header->BufferSize < sizeof(*header))
++    {
++        RtlSetLastWin32Error( header ? ERROR_BAD_LENGTH : ERROR_INVALID_PARAMETER );
++        return INVALID_PROCESSTRACE_HANDLE;
++    }
++    return header->HistoricalContext;
++}
++
++/* the data of a classic event: what follows the header, or what that points to */
++static ULONG get_classic_data( struct buffer *buffer, const void *header, ULONG header_size, ULONG size, ULONG flags )
++{
++    const MOF_FIELD *fields = (const MOF_FIELD *)((const char *)header + header_size);
++    ULONG i, ret, count = (size - header_size) / sizeof(*fields);
++
++    if (!(flags & WNODE_FLAG_USE_MOF_PTR)) return append( buffer, fields, size - header_size );
++    if (count > MAX_MOF_FIELDS) return ERROR_INVALID_PARAMETER;
++    for (i = 0; i < count; i++)
++        if ((ret = append( buffer, (const void *)(ULONG_PTR)fields[i].DataPtr, fields[i].Length ))) return ret;
++    return ERROR_SUCCESS;
++}
++
++static ULONG send_classic_event( TRACEHANDLE handle, enum etw_event_kind kind, struct etw_event *event,
++                                 const void *header, ULONG header_size, ULONG size, ULONG flags )
++{
++    struct buffer buffer;
++    ULONG ret;
++
++    if (!(USHORT)handle) return ERROR_INVALID_HANDLE;
++    if (size < header_size) return ERROR_INVALID_PARAMETER;
++    if (!(flags & WNODE_FLAG_TRACED_GUID)) return ERROR_INVALID_FLAG_NUMBER;
++    init_buffer( &buffer );
++    ret = get_classic_data( &buffer, header, header_size, size, flags );
++    if (!ret) ret = send_event( (USHORT)handle, kind, 0, 0, event, NULL, 0, buffer.ptr, buffer.size );
++    free_buffer( &buffer );
++    return ret;
++}
++
++/******************************************************************************
++ *                  EtwLogTraceEvent (NTDLL.@)
++ */
++ULONG WINAPI EtwLogTraceEvent( TRACEHANDLE handle, PEVENT_TRACE_HEADER header )
++{
++    struct etw_event event = {{ 0 }};
++    const GUID *guid;
++
++    TRACE( "%s %p\n", wine_dbgstr_longlong(handle), header );
++
++    if (!header) return ERROR_INVALID_PARAMETER;
++    event.header[0] = header->Version;
++    guid = (header->Flags & WNODE_FLAG_USE_GUID_PTR) ? (const GUID *)(ULONG_PTR)header->GuidPtr : &header->Guid;
++    if (!guid) return ERROR_INVALID_PARAMETER;
++    memcpy( &event.guid, guid, sizeof(*guid) );
++    return send_classic_event( handle, ETW_CLASSIC, &event, header, sizeof(*header), header->Size, header->Flags );
++}
++
++static struct trace_class *find_class( HANDLE handle )
++{
++    ULONG i, j, k;
++
++    for (i = 0; i < MAX_CHUNKS && chunks[i]; i++)
++        for (j = 0; j < CHUNK_SIZE; j++)
++            for (k = 0; k < chunks[i][j].class_count; k++)
++                if (&chunks[i][j].classes[k] == handle) return handle;
++    return NULL;
++}
++
++/******************************************************************************
++ *                  EtwCreateTraceInstanceId (NTDLL.@)
++ */
++ULONG WINAPI EtwCreateTraceInstanceId( HANDLE handle, PEVENT_INSTANCE_INFO info )
++{
++    struct trace_class *class;
++    ULONG ret = ERROR_SUCCESS;
++
++    TRACE( "%p %p\n", handle, info );
++
++    if (!handle || !info) return ERROR_INVALID_PARAMETER;
++    RtlEnterCriticalSection( &etw_section );
++    if ((class = find_class( handle )))
++    {
++        if (!++class->instance) class->instance = 1;
++        info->RegHandle  = handle;
++        info->InstanceId = class->instance;
++    }
++    else ret = ERROR_INVALID_PARAMETER;
++    RtlLeaveCriticalSection( &etw_section );
++    return ret;
++}
++
++/******************************************************************************
++ *                  EtwTraceEventInstance (NTDLL.@)
++ */
++ULONG WINAPI EtwTraceEventInstance( TRACEHANDLE handle, PEVENT_INSTANCE_HEADER header,
++                                    PEVENT_INSTANCE_INFO info, PEVENT_INSTANCE_INFO parent )
++{
++    struct etw_event event = {{ 0 }};
++    struct trace_class *class;
++    ULONG ret = ERROR_SUCCESS;
++
++    TRACE( "%s %p %p %p\n", wine_dbgstr_longlong(handle), header, info, parent );
++
++    if (!header || !info) return ERROR_INVALID_PARAMETER;
++    event.header[0] = header->Version;
++    event.instance  = info->InstanceId;
++    RtlEnterCriticalSection( &etw_section );
++    if (!(class = find_class( info->RegHandle ))) ret = ERROR_INVALID_PARAMETER;
++    else memcpy( &event.guid, &class->guid, sizeof(class->guid) );
++    if (!ret && parent)
++    {
++        event.parent_instance = parent->InstanceId;
++        if (!(class = find_class( parent->RegHandle ))) ret = ERROR_INVALID_PARAMETER;
++        else memcpy( &event.parent_guid, &class->guid, sizeof(class->guid) );
++    }
++    RtlLeaveCriticalSection( &etw_section );
++    if (ret) return ret;
++    return send_classic_event( handle, ETW_INSTANCE, &event, header, sizeof(*header), header->Size, header->Flags );
++}
++
++/******************************************************************************
++ *                  EtwTraceMessageVa (NTDLL.@)
++ */
++ULONG WINAPI EtwTraceMessageVa( TRACEHANDLE handle, ULONG flags, LPGUID guid, USHORT number, va_list args )
++{
++    struct etw_event event = {{ 0 }};
++    struct buffer buffer;
++    ULONG ret = ERROR_SUCCESS;
++    const void *data;
++    SIZE_T size;
++
++    TRACE( "(%s %lx %s %d)\n", wine_dbgstr_longlong(handle), flags,
++           (flags & TRACE_MESSAGE_GUID) ? debugstr_guid(guid) : "", number );
++
++    if (!(USHORT)handle) return ERROR_INVALID_HANDLE;
++    event.header[0] = number;
++    event.header[1] = (flags & 0x3f) | (sizeof(void *) > sizeof(int) ? TRACE_MESSAGE_POINTER64 : TRACE_MESSAGE_POINTER32);
++    if (flags & (TRACE_MESSAGE_GUID | TRACE_MESSAGE_COMPONENTID))
++    {
++        if (!guid) return ERROR_INVALID_PARAMETER;
++        memcpy( &event.guid, guid, (flags & TRACE_MESSAGE_GUID) ? sizeof(*guid) : sizeof(ULONG) );
++    }
++    init_buffer( &buffer );
++    while (!ret && (data = va_arg( args, const void * )))
++    {
++        size = va_arg( args, SIZE_T );
++        if ((ret = append( &buffer, data, size )) == ERROR_ARITHMETIC_OVERFLOW) ret = ERROR_MORE_DATA;
++    }
++    if (!ret) ret = send_event( (USHORT)handle, ETW_MESSAGE, 0, 0, &event, NULL, 0, buffer.ptr, buffer.size );
++    free_buffer( &buffer );
++    return ret;
++}
++
++/******************************************************************************
++ *                  EtwTraceMessage (NTDLL.@)
++ */
++ULONG WINAPIV EtwTraceMessage( TRACEHANDLE handle, ULONG flags, LPGUID guid, /*USHORT*/ ULONG number, ... )
++{
++    va_list valist;
++    ULONG ret;
++
++    va_start( valist, number );
++    ret = EtwTraceMessageVa( handle, flags, guid, number, valist );
++    va_end( valist );
++    return ret;
++}
+diff --git a/dlls/ntdll/misc.c b/dlls/ntdll/misc.c
+--- a/dlls/ntdll/misc.c
++++ b/dlls/ntdll/misc.c
+@@ -24,9 +24,6 @@
+ #include "ntstatus.h"
+ #include "wine/debug.h"
+ #include "ntdll_misc.h"
+-#include "wmistr.h"
+-#include "evntrace.h"
+-#include "evntprov.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
+ 
+@@ -278,295 +275,5 @@ void WINAPI WinSqmSetIfMaxDWORD(DWORD unk1, DWORD unk2
+ void WINAPI WinSqmSetIfMaxDWORD(DWORD unk1, DWORD unk2, DWORD unk3)
+ {
+     FIXME("(0x%lx, 0x%lx, 0x%lx): stub\n", unk1, unk2, unk3);
+-}
+-
+-#ifndef EVENT_ACTIVITY_CTRL_GET_ID
+-#define EVENT_ACTIVITY_CTRL_GET_ID        1
+-#define EVENT_ACTIVITY_CTRL_SET_ID        2
+-#define EVENT_ACTIVITY_CTRL_CREATE_ID     3
+-#define EVENT_ACTIVITY_CTRL_GET_SET_ID    4
+-#define EVENT_ACTIVITY_CTRL_CREATE_SET_ID 5
+-#endif
+-
+-/* an identifier that no other activity on this system has */
+-static void create_activity_id( GUID *guid )
+-{
+-    static LONG counter;
+-    LARGE_INTEGER now;
+-
+-    NtQuerySystemTime( &now );
+-    guid->Data1 = InterlockedIncrement( &counter );
+-    guid->Data2 = GetCurrentProcessId();
+-    guid->Data3 = GetCurrentProcessId() >> 16;
+-    memcpy( guid->Data4, &now, sizeof(now) );
+-}
+-
+-/******************************************************************************
+- *                  EtwEventActivityIdControl (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventActivityIdControl(ULONG code, GUID *guid)
+-{
+-    GUID *current = &NtCurrentTeb()->ActivityId, old = *current;
+-
+-    TRACE("0x%lx, %p\n", code, guid);
+-
+-    if (!guid) return ERROR_INVALID_PARAMETER;
+-    switch (code)
+-    {
+-    case EVENT_ACTIVITY_CTRL_GET_ID:
+-        *guid = old;
+-        break;
+-    case EVENT_ACTIVITY_CTRL_SET_ID:
+-        *current = *guid;
+-        break;
+-    case EVENT_ACTIVITY_CTRL_CREATE_ID:
+-        create_activity_id( guid );
+-        break;
+-    case EVENT_ACTIVITY_CTRL_GET_SET_ID:
+-        *current = *guid;
+-        *guid = old;
+-        break;
+-    case EVENT_ACTIVITY_CTRL_CREATE_SET_ID:
+-        create_activity_id( current );
+-        *guid = old;
+-        break;
+-    default:
+-        return ERROR_INVALID_PARAMETER;
+-    }
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwEventProviderEnabled (NTDLL.@)
+- */
+-BOOLEAN WINAPI EtwEventProviderEnabled( REGHANDLE handle, UCHAR level, ULONGLONG keyword )
+-{
+-    WARN("%s, %u, %s: stub\n", wine_dbgstr_longlong(handle), level, wine_dbgstr_longlong(keyword));
+-    return FALSE;
+-}
+-
+-/******************************************************************************
+- *                  EtwEventRegister (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventRegister( LPCGUID provider, PENABLECALLBACK callback, PVOID context,
+-                PREGHANDLE handle )
+-{
+-    WARN("(%s, %p, %p, %p) stub.\n", debugstr_guid(provider), callback, context, handle);
+-
+-    if (!handle) return ERROR_INVALID_PARAMETER;
+-
+-    *handle = 0xdeadbeef;
+-    return ERROR_SUCCESS;
+ }
+ 
+-/******************************************************************************
+- *                  EtwEventUnregister (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventUnregister( REGHANDLE handle )
+-{
+-    WARN("(%s) stub.\n", wine_dbgstr_longlong(handle));
+-    return ERROR_SUCCESS;
+-}
+-
+-/*********************************************************************
+- *                  EtwEventSetInformation   (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventSetInformation( REGHANDLE handle, EVENT_INFO_CLASS class, void *info,
+-                                     ULONG length )
+-{
+-    TRACE("(%s, %u, %p, %lu)\n", wine_dbgstr_longlong(handle), class, info, length);
+-
+-    /* These describe the provider to a trace session; there are none. */
+-    switch (class)
+-    {
+-    case EventProviderBinaryTrackInfo:
+-        return ERROR_SUCCESS;
+-    case EventProviderSetTraits:
+-        return info && length ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+-    case EventProviderUseDescriptorType:
+-        return info && length == sizeof(BOOLEAN) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+-    default:
+-        FIXME("class %u is not supported\n", class);
+-        return ERROR_NOT_SUPPORTED;
+-    }
+-}
+-
+-/******************************************************************************
+- *                  EtwEventWriteString   (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventWriteString( REGHANDLE handle, UCHAR level, ULONGLONG keyword, PCWSTR string )
+-{
+-    FIXME("%s, %u, %s, %s: stub\n", wine_dbgstr_longlong(handle), level,
+-          wine_dbgstr_longlong(keyword), debugstr_w(string));
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwEventWriteTransfer   (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventWriteTransfer( REGHANDLE handle, PCEVENT_DESCRIPTOR descriptor, LPCGUID activity,
+-                                    LPCGUID related, ULONG count, PEVENT_DATA_DESCRIPTOR data )
+-{
+-    FIXME("%s, %p, %s, %s, %lu, %p: stub\n", wine_dbgstr_longlong(handle), descriptor,
+-          debugstr_guid(activity), debugstr_guid(related), count, data);
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwRegisterTraceGuidsW (NTDLL.@)
+- *
+- * Register an event trace provider and the event trace classes that it uses
+- * to generate events.
+- *
+- * PARAMS
+- *  RequestAddress     [I]   ControlCallback function
+- *  RequestContext     [I]   Optional provider-defined context
+- *  ControlGuid        [I]   GUID of the registering provider
+- *  GuidCount          [I]   Number of elements in the TraceGuidReg array
+- *  TraceGuidReg       [I/O] Array of TRACE_GUID_REGISTRATION structures
+- *  MofImagePath       [I]   not supported, set to NULL
+- *  MofResourceName    [I]   not supported, set to NULL
+- *  RegistrationHandle [O]   Provider's registration handle
+- *
+- * RETURNS
+- *  Success: ERROR_SUCCESS
+- *  Failure: System error code
+- */
+-ULONG WINAPI EtwRegisterTraceGuidsW( WMIDPREQUEST RequestAddress,
+-                void *RequestContext, const GUID *ControlGuid, ULONG GuidCount,
+-                TRACE_GUID_REGISTRATION *TraceGuidReg, const WCHAR *MofImagePath,
+-                const WCHAR *MofResourceName, TRACEHANDLE *RegistrationHandle )
+-{
+-    WARN("(%p, %p, %s, %lu, %p, %s, %s, %p): stub\n", RequestAddress, RequestContext,
+-          debugstr_guid(ControlGuid), GuidCount, TraceGuidReg, debugstr_w(MofImagePath),
+-          debugstr_w(MofResourceName), RegistrationHandle);
+-
+-    if (TraceGuidReg)
+-    {
+-        ULONG i;
+-        for (i = 0; i < GuidCount; i++)
+-        {
+-            FIXME("  register trace class %s\n", debugstr_guid(TraceGuidReg[i].Guid));
+-            TraceGuidReg[i].RegHandle = (HANDLE)0xdeadbeef;
+-        }
+-    }
+-    *RegistrationHandle = (TRACEHANDLE)0xdeadbeef;
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwRegisterTraceGuidsA (NTDLL.@)
+- */
+-ULONG WINAPI EtwRegisterTraceGuidsA( WMIDPREQUEST RequestAddress,
+-                void *RequestContext, const GUID *ControlGuid, ULONG GuidCount,
+-                TRACE_GUID_REGISTRATION *TraceGuidReg, const char *MofImagePath,
+-                const char *MofResourceName, TRACEHANDLE *RegistrationHandle )
+-{
+-    WARN("(%p, %p, %s, %lu, %p, %s, %s, %p): stub\n", RequestAddress, RequestContext,
+-          debugstr_guid(ControlGuid), GuidCount, TraceGuidReg, debugstr_a(MofImagePath),
+-          debugstr_a(MofResourceName), RegistrationHandle);
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwUnregisterTraceGuids (NTDLL.@)
+- */
+-ULONG WINAPI EtwUnregisterTraceGuids( TRACEHANDLE RegistrationHandle )
+-{
+-    if (!RegistrationHandle)
+-         return ERROR_INVALID_PARAMETER;
+-
+-    WARN("%s: stub\n", wine_dbgstr_longlong(RegistrationHandle));
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwEventEnabled (NTDLL.@)
+- */
+-BOOLEAN WINAPI EtwEventEnabled( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor )
+-{
+-    WARN("(%s, %p): stub\n", wine_dbgstr_longlong(handle), descriptor);
+-    return FALSE;
+-}
+-
+-/******************************************************************************
+- *                  EtwEventWrite (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventWrite( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor, ULONG count,
+-    EVENT_DATA_DESCRIPTOR *data )
+-{
+-    FIXME("(%s, %p, %lu, %p): stub\n", wine_dbgstr_longlong(handle), descriptor, count, data);
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwEventWriteEx (NTDLL.@)
+- */
+-ULONG WINAPI EtwEventWriteEx( REGHANDLE handle, const EVENT_DESCRIPTOR *descriptor, ULONG64 filter,
+-                            ULONG flags, const GUID *activity_id, const GUID *related_activity_id,
+-                            ULONG data_count, EVENT_DATA_DESCRIPTOR *data )
+-{
+-    FIXME( "(%s, %p, %#I64x, %lu, %p, %p, %lu, %p): stub\n", wine_dbgstr_longlong(handle), descriptor, filter,
+-           flags, activity_id, related_activity_id, data_count, data );
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwGetTraceEnableFlags (NTDLL.@)
+- */
+-ULONG WINAPI EtwGetTraceEnableFlags( TRACEHANDLE handle )
+-{
+-    FIXME("(%s) stub\n", wine_dbgstr_longlong(handle));
+-    return 0;
+-}
+-
+-/******************************************************************************
+- *                  EtwGetTraceEnableLevel (NTDLL.@)
+- */
+-UCHAR WINAPI EtwGetTraceEnableLevel( TRACEHANDLE handle )
+-{
+-    FIXME("(%s) stub\n", wine_dbgstr_longlong(handle));
+-    return TRACE_LEVEL_VERBOSE;
+-}
+-
+-/******************************************************************************
+- *                  EtwGetTraceLoggerHandle (NTDLL.@)
+- */
+-TRACEHANDLE WINAPI EtwGetTraceLoggerHandle( PVOID buf )
+-{
+-    FIXME("(%p) stub\n", buf);
+-    return INVALID_PROCESSTRACE_HANDLE;
+-}
+-
+-/******************************************************************************
+- *                  EtwLogTraceEvent (NTDLL.@)
+- */
+-ULONG WINAPI EtwLogTraceEvent( TRACEHANDLE SessionHandle, PEVENT_TRACE_HEADER EventTrace )
+-{
+-    FIXME("%s %p\n", wine_dbgstr_longlong(SessionHandle), EventTrace);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
+-}
+-
+-/******************************************************************************
+- *                  EtwTraceMessageVa (NTDLL.@)
+- */
+-ULONG WINAPI EtwTraceMessageVa( TRACEHANDLE handle, ULONG flags, LPGUID guid, USHORT number,
+-                                va_list args )
+-{
+-    FIXME("(%s %lx %s %d) : stub\n", wine_dbgstr_longlong(handle), flags, debugstr_guid(guid), number);
+-    return ERROR_SUCCESS;
+-}
+-
+-/******************************************************************************
+- *                  EtwTraceMessage (NTDLL.@)
+- */
+-ULONG WINAPIV EtwTraceMessage( TRACEHANDLE handle, ULONG flags, LPGUID guid, /*USHORT*/ ULONG number, ... )
+-{
+-    va_list valist;
+-    ULONG ret;
+-
+-    va_start( valist, number );
+-    ret = EtwTraceMessageVa( handle, flags, guid, number, valist );
+-    va_end( valist );
+-    return ret;
+-}
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -49,6 +49,7 @@
+ @ stdcall DbgUiStopDebugging(long)
+ @ stdcall DbgUiWaitStateChange(ptr ptr)
+ @ stdcall DbgUserBreakPoint()
++@ stdcall EtwCreateTraceInstanceId(ptr ptr)
+ @ stdcall EtwEventActivityIdControl(long ptr)
+ @ stdcall EtwEventEnabled(int64 ptr)
+ @ stdcall EtwEventProviderEnabled(int64 long int64)
+@@ -65,6 +66,7 @@
+ @ stdcall EtwLogTraceEvent(int64 ptr)
+ @ stdcall EtwRegisterTraceGuidsA(ptr ptr ptr long ptr str str ptr)
+ @ stdcall EtwRegisterTraceGuidsW(ptr ptr ptr long ptr wstr wstr ptr)
++@ stdcall EtwTraceEventInstance(int64 ptr ptr ptr)
+ @ varargs EtwTraceMessage(int64 long ptr long)
+ @ stdcall EtwTraceMessageVa(int64 long ptr long ptr)
+ @ stdcall EtwUnregisterTraceGuids(int64)
+@@ -475,7 +477,7 @@
+ @ stdcall -syscall=0x0053 NtTerminateThread(long long)
+ @ stdcall -syscall NtTestAlert()
+ @ stdcall -syscall NtTraceControl(long ptr long ptr long long)
+-@ stub -syscall=0x005e NtTraceEvent
++@ stdcall -syscall=0x005e NtTraceEvent(ptr long long ptr)
+ # @ stub NtTranslateFilePath
+ @ stdcall -syscall NtUnloadDriver(ptr)
+ @ stdcall -syscall NtUnloadKey(ptr)
+@@ -1596,7 +1598,7 @@
+ @ stdcall -private ZwTerminateThread(long long) NtTerminateThread
+ @ stdcall -private ZwTestAlert() NtTestAlert
+ @ stdcall -private ZwTraceControl(long ptr long ptr long long) NtTraceControl
+-@ stdcall -private ZwTraceEvent() NtTraceEvent
++@ stdcall -private ZwTraceEvent(ptr long long ptr) NtTraceEvent
+ # @ stub ZwTranslateFilePath
+ @ stdcall -private ZwUnloadDriver(ptr) NtUnloadDriver
+ @ stdcall -private ZwUnloadKey(ptr) NtUnloadKey
+diff --git a/dlls/ntdll/ntsyscalls.h b/dlls/ntdll/ntsyscalls.h
+--- a/dlls/ntdll/ntsyscalls.h
++++ b/dlls/ntdll/ntsyscalls.h
+@@ -95,7 +95,7 @@
+     SYSCALL_ENTRY( 0x005b, NtWaitForMultipleObjects, 20 ) \
+     SYSCALL_ENTRY( 0x005c, NtSetInformationObject, 16 ) \
+     SYSCALL_ENTRY( 0x005d, NtCancelIoFile, 8 ) \
+-    SYSCALL_ENTRY( 0x005e, NtTraceEvent, 0 ) \
++    SYSCALL_ENTRY( 0x005e, NtTraceEvent, 16 ) \
+     SYSCALL_ENTRY( 0x005f, NtPowerInformation, 20 ) \
+     SYSCALL_ENTRY( 0x0060, NtSetValueKey, 24 ) \
+     SYSCALL_ENTRY( 0x0061, NtCancelTimer, 8 ) \
+@@ -399,7 +399,7 @@
+     SYSCALL_ENTRY( 0x005b, NtWaitForMultipleObjects, 40 ) \
+     SYSCALL_ENTRY( 0x005c, NtSetInformationObject, 32 ) \
+     SYSCALL_ENTRY( 0x005d, NtCancelIoFile, 16 ) \
+-    SYSCALL_ENTRY( 0x005e, NtTraceEvent, 0 ) \
++    SYSCALL_ENTRY( 0x005e, NtTraceEvent, 32 ) \
+     SYSCALL_ENTRY( 0x005f, NtPowerInformation, 40 ) \
+     SYSCALL_ENTRY( 0x0060, NtSetValueKey, 48 ) \
+     SYSCALL_ENTRY( 0x0061, NtCancelTimer, 16 ) \
+@@ -608,7 +608,6 @@
+     SYSCALL_STUB( NtApphelpCacheControl ) \
+     SYSCALL_STUB( NtCreateProcessEx ) \
+     SYSCALL_STUB( NtMapUserPhysicalPagesScatter ) \
+-    SYSCALL_STUB( NtTraceEvent ) \
+     SYSCALL_STUB( NtWaitForMultipleObjects32 )
+ #define SYSCALL_ENTRY_NtQueryInformationProcess(id,name,args) SYSCALL_ENTRY(id,name,args)
+ #define SYSCALL_ENTRY_NtQuerySystemTime(id,name,args) SYSCALL_ENTRY(id,name,args)
+diff --git a/dlls/ntdll/unix/debug.c b/dlls/ntdll/unix/debug.c
+--- a/dlls/ntdll/unix/debug.c
++++ b/dlls/ntdll/unix/debug.c
+@@ -374,13 +374,24 @@ NTSTATUS WINAPI NtTraceControl( ULONG code, void *inbu
+ NTSTATUS WINAPI NtTraceControl( ULONG code, void *inbuf, ULONG inbuf_len,
+                                 void *outbuf, ULONG outbuf_len, ULONG *size )
+ {
++    /* the structures behind the codes are not documented; EtwEventRegister, StartTraceW and so on do without */
+     FIXME( "code %u, inbuf %p, inbuf_len %u, outbuf %p, outbuf_len %u, size %p\n",
+            code, inbuf, inbuf_len, outbuf, outbuf_len, size );
+-    return STATUS_SUCCESS;
++    return STATUS_NOT_SUPPORTED;
+ }
+ 
+ 
+ /***********************************************************************
++ *              NtTraceEvent  (NTDLL.@)
++ */
++NTSTATUS WINAPI NtTraceEvent( HANDLE handle, ULONG flags, ULONG size, void *data )
++{
++    FIXME( "handle %p, flags %#x, size %u, data %p\n", handle, flags, size, data );
++    return STATUS_NOT_SUPPORTED;
++}
++
++
++/***********************************************************************
+  *              NtSetDebugFilterState  (NTDLL.@)
+  */
+ NTSTATUS WINAPI NtSetDebugFilterState( ULONG component_id, ULONG level, BOOLEAN state )
+diff --git a/dlls/wow64/sync.c b/dlls/wow64/sync.c
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -1660,6 +1660,20 @@ NTSTATUS WINAPI wow64_NtTraceControl( UINT *args )
+     ULONG *size = get_ptr( &args );
+ 
+     return NtTraceControl( code, inbuf, inbuf_len, outbuf, outbuf_len, size );
++}
++
++
++/**********************************************************************
++ *           wow64_NtTraceEvent
++ */
++NTSTATUS WINAPI wow64_NtTraceEvent( UINT *args )
++{
++    HANDLE handle = get_handle( &args );
++    ULONG flags = get_ulong( &args );
++    ULONG size = get_ulong( &args );
++    void *data = get_ptr( &args );
++
++    return NtTraceEvent( handle, flags, size, data );
+ }
+ 
+ 

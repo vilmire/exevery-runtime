@@ -1,0 +1,258 @@
+ntoskrnl.exe: Stop delivering lifecycle events before the driver host exits.
+
+A thread created while a driver watches processes or threads waits until the
+driver host has run the callbacks. When the last driver unloads, the host exits
+with the loader lock held. A thread created during that exit, such as the one
+the x64 emulator uses to stop the others, waited for a callback worker that
+could no longer start, so the host never exited, and every process started
+later in the prefix waited for it as well.
+
+The host now ends the service once its drivers are unloaded. Threads and
+processes that wait at that moment go on, unless a driver that can't unload
+left its callbacks.
+
+diff --git a/dlls/ntoskrnl.exe/lifecycle_notify.h b/dlls/ntoskrnl.exe/lifecycle_notify.h
+--- a/dlls/ntoskrnl.exe/lifecycle_notify.h
++++ b/dlls/ntoskrnl.exe/lifecycle_notify.h
+@@ -20,6 +20,7 @@ static CONDITION_VARIABLE notify_routines_cv = CONDITION_VARIABLE_INIT;
+ static INIT_ONCE notify_once = INIT_ONCE_STATIC_INIT;
+ static DWORD notify_tls;
+ static HANDLE notify_ready;
++static LONG lifecycle_stopped;
+ struct lifecycle_frame { struct lifecycle_frame *previous; struct lifecycle_slot *slot; };
+ struct lifecycle_delivery
+ {
+@@ -207,7 +208,7 @@ static void WINAPI lifecycle_worker( void *arg )
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
+-        if (status) ERR( "lifecycle ack failed %#lx\n", status );
++        if (status && !ReadAcquire( &lifecycle_stopped )) ERR( "lifecycle ack failed %#lx\n", status );
+     }
+     free( event );
+     return;
+@@ -286,6 +287,7 @@ static DWORD WINAPI lifecycle_dispatcher( void *arg )
+         }
+         if (status != STATUS_NO_MORE_ENTRIES)
+         {
++            if (ReadAcquire( &lifecycle_stopped )) return 0;
+             ERR( "lifecycle receive failed %#lx\n", status );
+             TerminateProcess( GetCurrentProcess(), status );
+             return status;
+@@ -329,6 +331,29 @@ static BOOL CALLBACK init_lifecycle_service( INIT_ONCE *once, void *arg, void **
+     return TRUE;
+ }
+ 
++/* The host is about to exit, with its drivers unloaded. From here on no thread
++ * may wait for this process to run its callbacks. That includes the host's own:
++ * one created while the process exits would wait for a worker that can't start
++ * any more, and the exit, which holds the loader lock, for that thread. */
++static void stop_lifecycle_service(void)
++{
++    unsigned int k, i, status = STATUS_SUCCESS;
++
++    /* a driver that can't unload leaves its callbacks, which might have refused */
++    EnterCriticalSection( &notify_routines_cs );
++    for (k = 0; k < 3; ++k) for (i = 0; i < MAX_NOTIFY_ROUTINES; ++i)
++        if (lifecycle_slots[k][i].routine) status = STATUS_PORT_DISCONNECTED;
++    LeaveCriticalSection( &notify_routines_cs );
++
++    WriteRelease( &lifecycle_stopped, TRUE );
++    SERVER_START_REQ( stop_lifecycle )
++    {
++        req->status = status;
++        wine_server_call( req );  /* fails if no driver ever needed the service */
++    }
++    SERVER_END_REQ;
++}
++
+ static NTSTATUS set_lifecycle_routine( unsigned int kind, void *routine, BOOL ex, BOOL remove )
+ {
+     struct lifecycle_slot *slot = NULL;
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1611,6 +1611,8 @@ static void load_boot_drivers(void)
+     if (!LoadLibraryExW( path, 0, 0 )) WARN( "boot driver %s not loaded, error %lu\n", debugstr_w(path), GetLastError() );
+ }
+ 
++static void stop_lifecycle_service(void);
++
+ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+ {
+     HANDLE manager = get_device_manager();
+@@ -1761,6 +1763,7 @@ done:
+         pnp_manager_stop_driver( driver );
+     wine_rb_destroy( &wine_drivers, unload_driver, NULL );
+     pnp_manager_stop();
++    stop_lifecycle_service();
+     return status;
+ }
+ 
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6736,6 +6736,18 @@ struct set_process_display_view_reply
+ };
+ 
+ 
++
++struct stop_lifecycle_request
++{
++    struct request_header __header;
++    unsigned int status;
++};
++struct stop_lifecycle_reply
++{
++    struct reply_header __header;
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -7082,6 +7094,7 @@ enum request
+     REQ_query_file_filter_interest,
+     REQ_alias_process_memory,
+     REQ_set_process_display_view,
++    REQ_stop_lifecycle,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -7433,6 +7446,7 @@ union generic_request
+     struct query_file_filter_interest_request query_file_filter_interest_request;
+     struct alias_process_memory_request alias_process_memory_request;
+     struct set_process_display_view_request set_process_display_view_request;
++    struct stop_lifecycle_request stop_lifecycle_request;
+ };
+ union generic_reply
+ {
+@@ -7782,8 +7796,9 @@ union generic_reply
+     struct query_file_filter_interest_reply query_file_filter_interest_reply;
+     struct alias_process_memory_reply alias_process_memory_reply;
+     struct set_process_display_view_reply set_process_display_view_reply;
++    struct stop_lifecycle_reply stop_lifecycle_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 981
++#define SERVER_PROTOCOL_VERSION 982
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/lifecycle.c b/server/lifecycle.c
+--- a/server/lifecycle.c
++++ b/server/lifecycle.c
+@@ -239,7 +239,7 @@ obj_handle_t lifecycle_process_create( struct thread *thread )
+     return handle;
+ }
+ 
+-static void disconnect_listener(void)
++static void disconnect_listener( unsigned int status )
+ {
+     struct lifecycle_ticket *ticket;
+     if (!listener) return;
+@@ -250,7 +250,7 @@ static void disconnect_listener(void)
+     release_object( listener ); listener = NULL;
+     LIST_FOR_EACH_ENTRY( ticket, &tickets, struct lifecycle_ticket, entry )
+     {
+-        finish_ticket( ticket, STATUS_PORT_DISCONNECTED );
++        finish_ticket( ticket, status );
+         if (ticket->callback) { release_object( ticket->callback ); ticket->callback = NULL; }
+     }
+     collect_tickets();
+@@ -260,7 +260,8 @@ void lifecycle_thread_exit( struct thread *thread )
+ {
+     struct lifecycle_ticket *ticket;
+     unsigned int saved_error = get_error();
+-    if (thread == listener_thread || (thread->process == listener && thread->process->running_threads == 1)) disconnect_listener();
++    if (thread == listener_thread || (thread->process == listener && thread->process->running_threads == 1))
++        disconnect_listener( STATUS_PORT_DISCONNECTED );
+     file_thread_exit(thread);
+     remote_ob_thread_exit(thread);
+     LIST_FOR_EACH_ENTRY( ticket, &tickets, struct lifecycle_ticket, entry )
+@@ -396,3 +397,9 @@ DECL_HANDLER(get_lifecycle_result)
+     release_object( event );
+     collect_tickets();
+ }
++
++DECL_HANDLER(stop_lifecycle)
++{
++    if (current->process != listener) { set_error( STATUS_PORT_DISCONNECTED ); return; }
++    disconnect_listener( req->status );
++}
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4589,3 +4589,9 @@ enum inproc_sync_type
+     int              width;       /* its size, 0 for the monitor itself */
+     int              height;
+ @END
++
++
++/* The driver host stops delivering lifecycle events, before it exits */
++@REQ(stop_lifecycle)
++    unsigned int status;          /* what threads still waiting for a callback get */
++@END
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -351,6 +351,7 @@ DECL_HANDLER(file_filter_cleanup_handle);
+ DECL_HANDLER(query_file_filter_interest);
+ DECL_HANDLER(alias_process_memory);
+ DECL_HANDLER(set_process_display_view);
++DECL_HANDLER(stop_lifecycle);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -699,6 +700,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_query_file_filter_interest,
+     (req_handler)req_alias_process_memory,
+     (req_handler)req_set_process_display_view,
++    (req_handler)req_stop_lifecycle,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -2624,3 +2626,5 @@ C_ASSERT( offsetof(struct set_process_display_view_request, scale) == 12 );
+ C_ASSERT( offsetof(struct set_process_display_view_request, width) == 16 );
+ C_ASSERT( offsetof(struct set_process_display_view_request, height) == 20 );
+ C_ASSERT( sizeof(struct set_process_display_view_request) == 24 );
++C_ASSERT( offsetof(struct stop_lifecycle_request, status) == 12 );
++C_ASSERT( sizeof(struct stop_lifecycle_request) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3864,6 +3864,11 @@ static void dump_set_process_display_view_request( const struct set_process_disp
+     fprintf( stderr, ", height=%d", req->height );
+ }
+ 
++static void dump_stop_lifecycle_request( const struct stop_lifecycle_request *req )
++{
++    fprintf( stderr, " status=%08x", req->status );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -4212,6 +4217,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_query_file_filter_interest_request,
+     (dump_func)dump_alias_process_memory_request,
+     (dump_func)dump_set_process_display_view_request,
++    (dump_func)dump_stop_lifecycle_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4560,6 +4566,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_query_file_filter_interest_reply,
+     NULL,
+     NULL,
++    NULL,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4908,6 +4915,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "query_file_filter_interest",
+     "alias_process_memory",
+     "set_process_display_view",
++    "stop_lifecycle",
+ };
+ 
+ static const struct

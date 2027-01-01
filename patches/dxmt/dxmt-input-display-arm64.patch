@@ -1,0 +1,311 @@
+Draw the app's input display into the program's frame.
+
+The keys, buttons and sticks the Exevery app shows were windows over the
+program. A window over a full-screen program makes the window server compose
+the picture, which can add a frame of latency.
+
+The app now leaves its pictures in a mapped file in the user's own temporary
+folder, one for each process, and they are drawn into each frame with the
+overlay's pipeline, also while the overlay is hidden. The file holds pictures
+and places, a sequence number that is odd while it is written, and when each
+side was last there: after half a second without the app nothing is drawn, and
+without the program the app uses its windows again. Every size and offset is
+checked before use.
+
+diff --git a/src/winemetal/unix/input_display.c b/src/winemetal/unix/input_display.c
+new file mode 100644
+index 00000000..9175f4fe
+--- /dev/null
++++ b/src/winemetal/unix/input_display.c
+@@ -0,0 +1,183 @@
++/* See input_display.h. Objective-C without ARC, like the rest of this side. */
++#include <fcntl.h>
++#include <math.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include "input_display.h"
++
++#define ID_MAGIC "EXINPUT1"
++#define ID_LAYERS 3
++#define ID_TEXTURES 3 /* the GPU may still read the last two */
++#define ID_PIXELS 4096u
++#define ID_MAX_SIDE 4096u
++#define ID_STALE 0.5 /* seconds without the app: nothing is shown */
++
++struct id_layer {
++  float x, y, w, h; /* of the picture, from its upper left corner, 0 to 1 */
++  uint32_t width, height, offset, version;
++  uint64_t reserved;
++};
++struct id_shared {
++  char magic[8];
++  _Atomic uint32_t sequence; /* odd while the app writes */
++  uint32_t count;
++  double written_at;
++  _Atomic double read_at;
++  struct id_layer layers[ID_LAYERS];
++};
++_Static_assert(sizeof(struct id_layer) == 40 && sizeof(struct id_shared) == 152, "shared with the app");
++
++static struct {
++  struct id_shared *map;
++  size_t size;
++  dev_t device;
++  ino_t file;
++  double looked_at;
++  uint32_t count;
++  struct id_layer layers[ID_LAYERS];
++  struct {
++    id<MTLTexture> ring[ID_TEXTURES];
++    unsigned current;
++    uint32_t version;
++  } pictures[ID_LAYERS];
++} id_;
++
++static bool
++id_path(char *path, size_t size) {
++  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, size);
++  if (!n || n > size)
++    return false;
++  size_t length = strlen(path);
++  return snprintf(path + length, size - length, "com.exevery.input-display.%d", getpid()) < (int)(size - length);
++}
++
++static void
++id_close(void) {
++  if (id_.map)
++    munmap(id_.map, id_.size);
++  id_.map = NULL;
++  id_.count = 0;
++}
++
++/* Twice a second: the app makes the file when it has something to show, and
++   removes it afterwards. */
++static void
++id_look(void) {
++  char path[1024];
++  struct stat st;
++  if (!id_path(path, sizeof(path)) || lstat(path, &st)) {
++    id_close();
++    return;
++  }
++  if (id_.map && st.st_dev == id_.device && st.st_ino == id_.file)
++    return;
++  id_close();
++  int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
++  if (fd < 0)
++    return;
++  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_size > ID_PIXELS &&
++      st.st_size <= 64 << 20) {
++    void *map = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (map != MAP_FAILED && !memcmp(map, ID_MAGIC, 8)) {
++      id_.map = map;
++      id_.size = st.st_size;
++      id_.device = st.st_dev;
++      id_.file = st.st_ino;
++      for (int i = 0; i < ID_LAYERS; i++)
++        id_.pictures[i].version = 0;
++    } else if (map != MAP_FAILED) {
++      munmap(map, st.st_size);
++    }
++  }
++  close(fd);
++}
++
++static bool
++id_layer_ok(const struct id_layer *l) {
++  return l->width && l->height && l->width <= ID_MAX_SIDE && l->height <= ID_MAX_SIDE && l->offset >= ID_PIXELS &&
++         (uint64_t)l->offset + (uint64_t)l->width * l->height * 4 <= id_.size && isfinite(l->x) && isfinite(l->y) &&
++         isfinite(l->w) && isfinite(l->h) && l->w > 0 && l->h > 0;
++}
++
++bool
++dxmt_input_display_update(id<MTLDevice> device, double now) {
++  if (now - id_.looked_at > 0.5 || now < id_.looked_at) {
++    id_.looked_at = now;
++    id_look();
++  }
++  struct id_shared *s = id_.map;
++  if (!s)
++    return false;
++  /* The app puts up its window again when this stops. */
++  atomic_store_explicit(&s->read_at, now, memory_order_relaxed);
++  uint32_t before = atomic_load_explicit(&s->sequence, memory_order_acquire);
++  if (before & 1)
++    return id_.count > 0; /* being written: what the last frame had */
++  uint32_t count = s->count;
++  double written_at = s->written_at;
++  struct id_layer layers[ID_LAYERS];
++  memcpy(layers, s->layers, sizeof(layers));
++  atomic_thread_fence(memory_order_acquire);
++  if (atomic_load_explicit(&s->sequence, memory_order_relaxed) != before)
++    return id_.count > 0;
++  if (count > ID_LAYERS || !(now - written_at < ID_STALE)) {
++    id_.count = 0;
++    return false;
++  }
++  for (uint32_t i = 0; i < count; i++) {
++    const struct id_layer *l = &layers[i];
++    if (!id_layer_ok(l)) {
++      id_.count = 0;
++      return false;
++    }
++    if (id_.pictures[i].version == l->version)
++      continue;
++    unsigned next = (id_.pictures[i].current + 1) % ID_TEXTURES;
++    id<MTLTexture> t = id_.pictures[i].ring[next];
++    if (!t || t.width != l->width || t.height != l->height || t.device != device) {
++      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                   width:l->width
++                                                                                  height:l->height
++                                                                               mipmapped:NO];
++      d.storageMode = MTLStorageModeShared;
++      [t release];
++      t = id_.pictures[i].ring[next] = [device newTextureWithDescriptor:d];
++      if (!t) {
++        id_.count = 0;
++        return false;
++      }
++    }
++    [t replaceRegion:MTLRegionMake2D(0, 0, l->width, l->height)
++         mipmapLevel:0
++           withBytes:(const char *)s + l->offset
++         bytesPerRow:l->width * 4];
++    atomic_thread_fence(memory_order_acquire);
++    /* Changed while it was copied: the next frame takes it. This texture is not
++       in use yet, so what is in it does not matter. */
++    if (atomic_load_explicit(&s->sequence, memory_order_relaxed) != before)
++      return id_.count > 0;
++    id_.pictures[i].current = next;
++    id_.pictures[i].version = l->version;
++  }
++  memcpy(id_.layers, layers, sizeof(layers));
++  id_.count = count;
++  return count > 0;
++}
++
++void
++dxmt_input_display_draw(id<MTLRenderCommandEncoder> encoder) {
++  for (uint32_t i = 0; i < id_.count; i++) {
++    const struct id_layer *l = &id_.layers[i];
++    id<MTLTexture> t = id_.pictures[i].ring[id_.pictures[i].current];
++    if (!t)
++      continue;
++    float r[4] = {-1 + 2 * l->x, 1 - 2 * l->y, -1 + 2 * (l->x + l->w), 1 - 2 * (l->y + l->h)};
++    [encoder setVertexBytes:r length:sizeof(r) atIndex:0];
++    [encoder setFragmentTexture:t atIndex:0];
++    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++  }
++}
+diff --git a/src/winemetal/unix/input_display.h b/src/winemetal/unix/input_display.h
+new file mode 100644
+index 00000000..592fa150
+--- /dev/null
++++ b/src/winemetal/unix/input_display.h
+@@ -0,0 +1,24 @@
++/*
++ * The keys, buttons and sticks Exevery shows during a game (dxmt-input-display-arm64).
++ *
++ * The app reads the input and draws the pictures; a window over the game would
++ * make the window server compose the game's picture, which costs up to a frame
++ * and ends the direct path to the display. So the pictures come here through a
++ * file in the user's own temporary folder, mapped by both sides, and are drawn
++ * into the frame. The game is given no input and is asked for none.
++ * The other side is the Exevery app.
++ */
++#ifndef DXMT_INPUT_DISPLAY_H
++#define DXMT_INPUT_DISPLAY_H
++
++#include <stdbool.h>
++#import <Metal/Metal.h>
++
++/* All three are for the one thread that draws (stats_overlay.c's draw lock).
++   Takes what the app shows now; true when there is something to draw. */
++__attribute__((visibility("hidden"))) bool dxmt_input_display_update(id<MTLDevice> device, double now);
++/* Draws it with the pipeline and sampler already set on the encoder: a strip of
++   four vertices, the rectangle in vertex buffer 0, the picture in texture 0. */
++__attribute__((visibility("hidden"))) void dxmt_input_display_draw(id<MTLRenderCommandEncoder> encoder);
++
++#endif
+diff --git a/src/winemetal/unix/meson.build b/src/winemetal/unix/meson.build
+index 19cb7919..feebef23 100644
+--- a/src/winemetal/unix/meson.build
++++ b/src/winemetal/unix/meson.build
+@@ -6,6 +6,7 @@ winemetal_unix_src = [
+   'frame_generation.c',
+   'present_capture.c',
+   'stats_overlay.c',
++  'input_display.c',
+ ]
+ 
+ if wine_build_path != ''
+diff --git a/src/winemetal/unix/stats_overlay.c b/src/winemetal/unix/stats_overlay.c
+index 5cd41530..e057ba14 100644
+--- a/src/winemetal/unix/stats_overlay.c
++++ b/src/winemetal/unix/stats_overlay.c
+@@ -29,6 +29,7 @@
+ #include <objc/runtime.h>
+ #include "stats_overlay.h"
+ #include "frame_generation.h"
++#include "input_display.h"
+ 
+ static const struct exevery_render_api *ov_render_api;
+ 
+@@ -1223,10 +1224,11 @@ dxmt_overlay_draw(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, id<MTLDraw
+   bool settings = atomic_load(&ov_settings_open);
+   int margin = (int)MAX(12.0f, target.height / 48.0f);
+   ov_hud_sync(drawable, state == OV_DETAIL, margin);
+-  if (state == OV_HIDDEN && !settings)
+-    return;
+-  ov_note_sizes(drawable, (int)target.width, (int)target.height);
+-  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
++  bool panel = state != OV_HIDDEN || settings;
++  if (panel)
++    ov_note_sizes(drawable, (int)target.width, (int)target.height);
++  if (panel)
++    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+     double t = d.presentedTime;
+     if (t <= 0)
+       return;
+@@ -1244,7 +1246,8 @@ dxmt_overlay_draw(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, id<MTLDraw
+   id<MTLDevice> device = target.device;
+   int version = atomic_load(&ov_cfg_version);
+   double every = state == OV_SUMMARY && !settings ? 0.5 : 0.25; /* the graph moves */
+-  if ((state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
++  bool input = dxmt_input_display_update(device, now);
++  if (panel && (state != ov_draw.state || settings != ov_draw.settings || version != ov_draw.version ||
+        now - ov_draw.built_at > every || !ov_draw.tex[ov_draw.cur]) &&
+       ov_build(device, state, (int)target.height, now)) {
+     ov_draw.state = state;
+@@ -1252,7 +1255,8 @@ dxmt_overlay_draw(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, id<MTLDraw
+     ov_draw.version = version;
+     ov_draw.built_at = now;
+   }
+-  if (ov_draw.tex[ov_draw.cur] && ov_pipeline(device, target.pixelFormat)) {
++  panel = panel && ov_draw.tex[ov_draw.cur];
++  if ((panel || input) && ov_pipeline(device, target.pixelFormat)) {
+     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+     rp.colorAttachments[0].texture = target;
+     rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+@@ -1265,10 +1269,14 @@ dxmt_overlay_draw(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, id<MTLDraw
+     /* the chosen corner, in clip space */
+     float r[4] = {-1 + 2 * x0 / tw, 1 - 2 * y0 / th, -1 + 2 * (x0 + ov_draw.w) / tw, 1 - 2 * (y0 + ov_draw.h) / th};
+     [enc setRenderPipelineState:ov_draw.pso];
+-    [enc setVertexBytes:r length:sizeof(r) atIndex:0];
+-    [enc setFragmentTexture:ov_draw.tex[ov_draw.cur] atIndex:0];
+     [enc setFragmentSamplerState:ov_draw.sampler atIndex:0];
+-    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++    if (input)
++      dxmt_input_display_draw(enc);
++    if (panel) {
++      [enc setVertexBytes:r length:sizeof(r) atIndex:0];
++      [enc setFragmentTexture:ov_draw.tex[ov_draw.cur] atIndex:0];
++      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++    }
+     [enc endEncoding];
+   }
+   pthread_mutex_unlock(&draw_lock);

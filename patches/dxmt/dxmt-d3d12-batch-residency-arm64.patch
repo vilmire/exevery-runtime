@@ -1,0 +1,231 @@
+Commit residency once per submission, and look addresses up under a read lock.
+
+Each resource created or released committed the residency set, holding the lock
+that address lookups take while a list is recorded. The changes are collected
+and committed at the start of ExecuteCommandLists(), and the address map has a
+lock of its own that lookups share. Memory that is only borrowed, and more than
+32 MB of released memory, is still committed at once.
+
+DXMT_D3D12_BATCH_RESIDENCY=0 commits every change.
+
+diff --git a/src/d3d12/d3d12_deferred_release.hpp b/src/d3d12/d3d12_deferred_release.hpp
+index b32840a..1568609 100644
+--- a/src/d3d12/d3d12_deferred_release.hpp
++++ b/src/d3d12/d3d12_deferred_release.hpp
+@@ -23,8 +23,14 @@ namespace dxmt {
+  */
+ class DeferredRelease {
+ public:
++  /* Runs at the start of every ExecuteCommandLists(), before its lists are
++     handed to the queue's thread; set once, before the first queue */
++  std::function<void()> before_execute;
++
+   uint64_t
+   executed() {
++    if (before_execute)
++      before_execute();
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+     outstanding_.insert(next_);
+     return next_++;
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 7c3af47..d6edf8d 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -166,6 +166,10 @@ IsBarrierLayoutValidForListType(D3D12_COMMAND_LIST_TYPE Type, D3D12_BARRIER_LAYO
+   }
+ }
+ 
++/* Memory the residency set may hold on to after its resources are gone,
++   until the next ExecuteCommandLists() */
++constexpr uint64_t kMaxRemovedResidency = 32 << 20;
++
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   struct PlaceholderRenderTarget {
+     WMTPixelFormat format;
+@@ -181,8 +185,18 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+ 
+   bool advertise_numa_ = false;
+ 
++  /* Every allocation is resident for every queue. Changes to the set collect
++     here and take effect with one commit before the next
++     ExecuteCommandLists(): work can only use a resource that exists by then.
++     (A commit per resource costs time that grows with the size of the set.) */
+   dxmt::mutex residency_lock_;
+   WMT::Reference<WMT::ResidencySet> residency_set_;
++  uint64_t residency_removed_bytes_ = 0; // memory the set keeps until its next commit
++  std::atomic<bool> residency_pending_ = false;
++  bool batch_residency_ = true;
++
++  /* Buffers by address, looked up while recording on any thread */
++  dxmt::shared_mutex interval_lock_;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
+ 
+   InternalCommandLibrary command_library;
+@@ -218,6 +232,9 @@ public:
+       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
+       return E_FAIL;
+     }
++    /* DXMT_D3D12_BATCH_RESIDENCY=0 commits every change at once */
++    batch_residency_ = env::getEnvVar("DXMT_D3D12_BATCH_RESIDENCY") != "0";
++    deferred_release.before_execute = [this]() { CommitResidency(); };
+     format_inspector_.Inspect(GetMTLDevice());
+     
+     WMTDepthStencilInfo info{};
+@@ -2295,13 +2312,48 @@ public:
+     return residency_set_;
+   };
+ 
++  /* These three with residency_lock_ held */
++  void
++  AddResidency(WMT::Allocation allocation) {
++    residency_set_.addAllocations(&allocation, 1);
++    residency_pending_.store(true, std::memory_order_release);
++    if (!batch_residency_)
++      CommitResidencyLocked();
++  }
++
++  void
++  RemoveResidency(WMT::Allocation allocation, uint64_t deferrable_bytes) {
++    residency_set_.removeAllocations(&allocation, 1);
++    residency_pending_.store(true, std::memory_order_release);
++    residency_removed_bytes_ += deferrable_bytes;
++    if (!batch_residency_ || !deferrable_bytes || residency_removed_bytes_ >= kMaxRemovedResidency)
++      CommitResidencyLocked();
++  }
++
++  void
++  CommitResidencyLocked() {
++    if (!residency_pending_.load(std::memory_order_relaxed))
++      return;
++    profile::count(profile::Counter::ResidencyCommits);
++    residency_set_.commit();
++    residency_removed_bytes_ = 0;
++    residency_pending_.store(false, std::memory_order_release);
++  }
++
++  void
++  CommitResidency() {
++    if (!residency_pending_.load(std::memory_order_acquire))
++      return;
++    profile::Scope profile_scope(profile::Phase::Residency);
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    CommitResidencyLocked();
++  }
++
+   HRESULT
+   RegisterResidency(WMT::Allocation allocation) {
+     profile::Scope profile_scope(profile::Phase::Residency);
+     std::unique_lock<dxmt::mutex> lock(residency_lock_);
+-    residency_set_.addAllocations(&allocation, 1);
+-    profile::count(profile::Counter::ResidencyCommits);
+-    residency_set_.commit();
++    AddResidency(allocation);
+     return S_OK;
+   }
+ 
+@@ -2352,52 +2404,53 @@ public:
+   }
+ 
+   HRESULT
+-  UnregisterResidency(WMT::Allocation allocation) {
++  UnregisterResidency(WMT::Allocation allocation, uint64_t DeferrableBytes) {
+     profile::Scope profile_scope(profile::Phase::Residency);
+     std::unique_lock<dxmt::mutex> lock(residency_lock_);
+-    residency_set_.removeAllocations(&allocation, 1);
+-    profile::count(profile::Counter::ResidencyCommits);
+-    residency_set_.commit();
++    RemoveResidency(allocation, DeferrableBytes);
+     return S_OK;
+   }
+ 
+   HRESULT
+   RegisterResidencyAndVA(BufferAllocation *allocation) {
+     profile::Scope profile_scope(profile::Phase::Residency);
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
+-    interval_map_.emplace(allocation->gpuAddress(), allocation);
++    {
++      std::unique_lock<dxmt::shared_mutex> lock(interval_lock_);
++      interval_map_.emplace(allocation->gpuAddress(), allocation);
++    }
+     if (profile::enabled()) {
+       profile::count(profile::Counter::Buffers);
+       profile::count(profile::Counter::BufferBytes, allocation->length());
+     }
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+-    auto buffer = allocation->buffer();
+-    residency_set_.addAllocations(&buffer, 1);
+-    profile::count(profile::Counter::ResidencyCommits);
+-    residency_set_.commit();
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    AddResidency(allocation->buffer());
+     return S_OK;
+   }
+ 
+   HRESULT
+   UnregisterResidencyAndVA(BufferAllocation *allocation) {
+     profile::Scope profile_scope(profile::Phase::Residency);
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
+-    interval_map_.erase(allocation->gpuAddress());
++    {
++      std::unique_lock<dxmt::shared_mutex> lock(interval_lock_);
++      interval_map_.erase(allocation->gpuAddress());
++    }
+     if (profile::enabled())
+       profile::upload_buffer(allocation->buffer().handle, false);
+     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+       return S_OK;
+-    auto buffer = allocation->buffer();
+-    residency_set_.removeAllocations(&buffer, 1);
+-    profile::count(profile::Counter::ResidencyCommits);
+-    residency_set_.commit();
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    /* the owner of memory the buffer only borrows may free it next */
++    RemoveResidency(
++        allocation->buffer(), allocation->flags().test(BufferAllocationFlag::CpuPlaced) ? 0 : allocation->length()
++    );
+     return S_OK;
+   }
+ 
+   BufferAllocation *
+   LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) {
+-    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    std::shared_lock<dxmt::shared_mutex> lock(interval_lock_);
+     auto iter = interval_map_.upper_bound(VA);
+     if (iter == interval_map_.begin()) {
+       *pOffset = 0;
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index c31ada0..08a69d5 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -380,7 +380,10 @@ public:
+   virtual TextureViewRef
+   GetPlaceholderRenderTarget(WMTPixelFormat Format, uint32_t Width, uint32_t Height, uint32_t SampleCount, uint32_t ArrayLength) = 0;
+ 
+-  virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
++  /* DeferrableBytes: the size of an allocation that owns its memory, which the
++     residency set may keep for a while. By default the set has let go of it
++     when this returns, as an allocation over borrowed memory needs. */
++  virtual HRESULT UnregisterResidency(WMT::Allocation allocation, uint64_t DeferrableBytes = 0) = 0;
+ 
+   virtual HRESULT RegisterResidencyAndVA(BufferAllocation *allocation) = 0;
+ 
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index a6eb9be..945843b 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -430,9 +430,12 @@ public:
+ 
+   ~MTLD3D12Texture() {
+     if (texture)
+-      device_->deferred_release.release([device = device_, texture = std::move(texture)]() {
++      device_->deferred_release.release([device = device_, texture = std::move(texture),
++                                         /* no less than it takes: 16 bytes a texel and all mip levels */
++                                         bytes = desc_.Width * desc_.Height * desc_.DepthOrArraySize *
++                                                 std::max(desc_.SampleDesc.Count, 1u) * 32]() {
+         if (texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+-          device->UnregisterResidency(texture->current()->texture());
++          device->UnregisterResidency(texture->current()->texture(), bytes);
+       });
+   }
+ 

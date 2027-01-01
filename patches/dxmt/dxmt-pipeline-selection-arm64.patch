@@ -1,0 +1,157 @@
+Read ordered startup recipes only as each pipeline is needed.
+
+Group the launcher's keys by archive membership without opening the
+recipe files. Validate cost and descriptor together when a key reaches
+the front. Keep full cost ranking for games without a current selection
+and retain the preparation tool's filters.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/src/winemetal/unix/pipeline_cache.c
++++ b/src/winemetal/unix/pipeline_cache.c
+@@ -700,8 +700,29 @@
+   return @[];
+ }
+
+-- (NSArray *)rankedRecipes {
+-  NSArray *order = [self orderedKeys];
++static NSNumber *recipeCost(id envelope) {
++  if (![envelope isKindOfClass:NSDictionary.class]) return nil;
++  NSNumber *time = envelope[@"cost_us"];
++  if (![time isKindOfClass:NSNumber.class]) return nil;
++  double us = time.doubleValue;
++  return us >= 0 && us <= 6e7 ? time : nil;
++}
++
++// The launcher's list already gives the order within each group. Defer
++// opening files until the game actually needs another pipeline.
++- (NSArray *)startupKeys:(NSArray *)order {
++  if (_preferExpensive || !_archivedKeys.count) return order;
++  NSMutableArray *missing = [NSMutableArray array], *saved = [NSMutableArray array];
++  for (NSString *key in order) {
++    if (CACurrentMediaTime() >= _startupDeadline || atomic_load(&_stopped) || atomic_load(&globallyStopped)) break;
++    NSMutableArray *group = [_archivedKeys containsObject:key] ? saved : missing;
++    [group addObject:key];
++  }
++  [missing addObjectsFromArray:saved];
++  return missing;
++}
++
++- (NSArray *)rankedRecipes:(NSArray *)order {
+   NSEnumerator *cursor = order ? order.objectEnumerator :
+       [NSFileManager.defaultManager enumeratorAtPath:_recipeDirectory];
+   NSMutableArray *batch = [NSMutableArray array];
+@@ -720,27 +741,23 @@
+                                     2 * DXMT_RECIPE_ENCODED_MAX_BYTES);
+       if (!payload) continue;
+       id envelope = [NSJSONSerialization JSONObjectWithData:payload options:0 error:NULL];
+-      if (![envelope isKindOfClass:[NSDictionary class]]) continue;
+-      NSNumber *time = [envelope objectForKey:@"cost_us"];
+-      if (![time isKindOfClass:[NSNumber class]]) continue;
+-      double us = time.doubleValue;
+-      if (!(us >= 0 && us <= 6e7) || (_offline && !saved && us < _minimumPrepareCost)) continue;
++      NSNumber *time = recipeCost(envelope);
++      if (!time || (_offline && !saved && time.doubleValue < _minimumPrepareCost)) continue;
+       // Bounded cost metadata is enough to rank: checking every learned descriptor used up the
+       // start of a game. prewarm validates a recipe, its key and its libraries before restoring it.
+       // Only this much of a recipe is kept: thousands of decoded ones would pile up in memory.
+       [batch addObject:@{@"key":key, @"cost_us":time, @"saved":@(saved)}];
+     }
+   }
+-  // The preparation tool follows its explicit list as given; without one it covers every prepared
+-  // key before adding new ones. A game warms what its archives lack first: a prepared pipeline is
+-  // quick to make anyway. Within that, the launcher's order, or else the slowest first.
+-  if (_offline && order) return batch;
++  // The preparation tool follows its explicit list. With no list, it covers
++  // prepared keys first. Games normally start with missing ones.
++  if (order) return batch;
+   const BOOL group = _offline || !_preferExpensive, savedFirst = _offline;
+   [batch sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+     const BOOL leftSaved = [left[@"saved"] boolValue], rightSaved = [right[@"saved"] boolValue];
+     if (group && leftSaved != rightSaved)
+       return leftSaved == savedFirst ? NSOrderedAscending : NSOrderedDescending;
+-    return order ? NSOrderedSame : [right[@"cost_us"] compare:left[@"cost_us"]];
++    return [right[@"cost_us"] compare:left[@"cost_us"]];
+   }];
+   return batch;
+ }
+@@ -781,7 +798,9 @@
+   if (_offline && !_writeOwner) return;
+   if (!_prewarmLimit || CACurrentMediaTime() >= _startupDeadline) return;
+   double rankingStarted = CACurrentMediaTime();
+-  NSArray *recipes = [self rankedRecipes];
++  NSArray *order = [self orderedKeys];
++  BOOL selected = order && !_offline;
++  NSArray *recipes = selected ? [self startupKeys:order] : [self rankedRecipes:order];
+   [self event:@"prewarm_ranked" values:@{@"candidates": @(recipes.count),
+       @"duration_ms": @((CACurrentMediaTime() - rankingStarted) * 1000),
+       @"budget_remaining_ms": @(MAX(0, (_startupDeadline - CACurrentMediaTime()) * 1000))}];
+@@ -797,24 +816,27 @@
+       ? [_device newBinaryArchiveWithDescriptor:archiveDescriptor error:&error] : nil;
+   [archiveDescriptor release];
+   unsigned attempted = 0;
+-  for (NSDictionary *entry in recipes) {
++  for (id item in recipes) {
+     if (attempted >= _prewarmLimit || (atomic_load(&_stopped) || atomic_load(&globallyStopped)) || CACurrentMediaTime() >= _startupDeadline) break;
+     @autoreleasepool {
+-      NSString *path = [_recipeDirectory stringByAppendingPathComponent:[entry[@"key"] stringByAppendingString:@".json"]];
++      NSString *key = selected ? item : item[@"key"];
++      NSString *path = [_recipeDirectory stringByAppendingPathComponent:[key stringByAppendingString:@".json"]];
+       NSData *data = readBounded(path, DXMT_RECIPE_ENCODED_MAX_BYTES * 2);
+       NSDictionary *envelope = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
++      NSNumber *cost = selected ? recipeCost(envelope) : item[@"cost_us"];
++      if (!cost) continue;
+       NSDictionary *recipe = [envelope isKindOfClass:NSDictionary.class]
+           ? dxmt_recipe_decode(dxmt_recipe_encode(envelope[@"recipe"])) : nil;
+-      if (!recipe || ![dxmt_recipe_key(recipe) isEqual:entry[@"key"]]) {
++      if (!recipe || ![dxmt_recipe_key(recipe) isEqual:key]) {
+         atomic_fetch_add(&_prewarmFailures, 1); continue;
+       }
+       NSError *restoreError = nil;
+-      MTLRenderPipelineDescriptor *descriptor = dxmt_recipe_restore(_device, recipe, ^NSData *(NSString *key) {
+-        return [self library:key];
++      MTLRenderPipelineDescriptor *descriptor = dxmt_recipe_restore(_device, recipe, ^NSData *(NSString *libraryKey) {
++        return [self library:libraryKey];
+       }, &restoreError);
+       if (!descriptor) { atomic_fetch_add(&_prewarmFailures, 1); continue; }
+       if (CACurrentMediaTime() >= _startupDeadline) { [descriptor release]; break; }
+-      if (![self beginPrewarmOf:entry[@"key"]]) { [descriptor release]; continue; } // the application made it
++      if (![self beginPrewarmOf:key]) { [descriptor release]; continue; } // the application made it
+       // Missing library files must not consume the PSO selection budget and
+       // repeatedly starve lower-ranked recipes that can actually be restored.
+       ++attempted;
+@@ -835,7 +857,7 @@
+           state = [_device newRenderPipelineStateWithDescriptor:descriptor
+               options:MTLPipelineOptionNone reflection:nil error:&restoreError];
+         }
+-        if (state) [self remember:state key:entry[@"key"] cost:[entry[@"cost_us"] doubleValue] prewarming:YES];
++        if (state) [self remember:state key:key cost:cost.doubleValue prewarming:YES];
+       } @finally {
+         [self endPrewarm];
+       }
+@@ -843,19 +865,19 @@
+         atomic_fetch_add(&_prewarmed, 1);
+         // Archive population is startup-only, and only begun while budget remains.
+         // An in-flight Metal call cannot be canceled and may finish after deadline.
+-        if (capture && ((_offline && !_offlineAppend) || !archiveHit || ![_archivedKeys containsObject:entry[@"key"]]) &&
+-            ![_capturedKeys containsObject:entry[@"key"]] &&
+-            (_archivedKeys.count < RecipeCapacity || [_archivedKeys containsObject:entry[@"key"]]) &&
++        if (capture && ((_offline && !_offlineAppend) || !archiveHit || ![_archivedKeys containsObject:key]) &&
++            ![_capturedKeys containsObject:key] &&
++            (_archivedKeys.count < RecipeCapacity || [_archivedKeys containsObject:key]) &&
+             !(atomic_load(&_stopped) || atomic_load(&globallyStopped)) && CACurrentMediaTime() < _startupDeadline) {
+           descriptor.binaryArchives = nil;
+           if ([capture addRenderPipelineFunctionsWithDescriptor:descriptor error:&restoreError]) {
+             atomic_fetch_add(&_archiveAdds, 1);
+-            [_archivedKeys addObject:entry[@"key"]];
+-            [_capturedKeys addObject:entry[@"key"]];
++            [_archivedKeys addObject:key];
++            [_capturedKeys addObject:key];
+           } else atomic_fetch_add(&_archiveFailures, 1);
+         }
+       } else atomic_fetch_add(&_prewarmFailures, 1);
+-      [self event:@"prewarm" values:@{@"key": entry[@"key"], @"success": @(state != nil),
++      [self event:@"prewarm" values:@{@"key": key, @"success": @(state != nil),
+           @"duration_us": @((CACurrentMediaTime() - started) * 1000000)}];
+       [state release]; [descriptor release];
+     }

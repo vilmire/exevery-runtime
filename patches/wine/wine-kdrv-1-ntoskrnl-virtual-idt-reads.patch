@@ -1,0 +1,168 @@
+ntoskrnl: Serve a driver's reads of the interrupt descriptor table.
+
+On Windows every gate of the IDT points to a handler in ntoskrnl, and drivers
+use the first one to find the kernel. The virtual IDT now has such gates. Where
+sidt does not fault in user mode, reads at the address it reports are served
+from the virtual IDT.
+
+diff --git a/dlls/ntoskrnl.exe/instr.c b/dlls/ntoskrnl.exe/instr.c
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -666,6 +666,14 @@
+ 
+ static BYTE vcpu_gdt[VCPU_GDT_LIMIT + 1];
+ static BYTE vcpu_idt[VCPU_IDT_ENTRIES * 16];
++
++/* What every gate of the virtual IDT points to. On Windows each gate holds a
++ * handler inside ntoskrnl, and drivers use that (sidt, then gate 0) to find
++ * ntoskrnl itself; nothing here delivers interrupts through it. */
++static void WINAPI vcpu_unexpected_interrupt(void)
++{
++    ERR( "interrupt handler called through the virtual IDT\n" );
++}
+ 
+ static struct
+ {
+@@ -681,6 +689,8 @@
+ /* Caller holds vcpu.lock exclusively. */
+ static void vcpu_init_locked(void)
+ {
++    unsigned int i;
++
+     if (vcpu.initialized) return;
+     vcpu.cr[0] = VCPU_CR0_INITIAL;
+     vcpu.cr[4] = VCPU_CR4_INITIAL;
+@@ -688,6 +698,22 @@
+     vcpu.gdtr.base = (ULONG_PTR)vcpu_gdt;
+     vcpu.idtr.limit = sizeof(vcpu_idt) - 1;
+     vcpu.idtr.base = (ULONG_PTR)vcpu_idt;
++    for (i = 0; i < VCPU_IDT_ENTRIES; i++)
++    {
++        /* 64-bit interrupt gate: present, DPL 0, kernel code selector */
++        ULONG64 handler = (ULONG_PTR)vcpu_unexpected_interrupt;
++        BYTE *gate = vcpu_idt + i * 16;
++        USHORT low = handler & 0xffff, mid = (handler >> 16) & 0xffff, sel = 0x10;
++        ULONG high = handler >> 32;
++
++        memcpy( gate, &low, sizeof(low) );
++        memcpy( gate + 2, &sel, sizeof(sel) );
++        gate[4] = 0;
++        gate[5] = 0x8e;
++        memcpy( gate + 6, &mid, sizeof(mid) );
++        memcpy( gate + 8, &high, sizeof(high) );
++        memset( gate + 12, 0, 4 );
++    }
+     vcpu.tr = VCPU_TR_INITIAL;
+     /* syscall entry point, as rdmsr reported it before any write */
+     vcpu.msrs[0].index = MSR_LSTAR;
+@@ -705,6 +731,50 @@
+ static void vcpu_unlock(void)
+ {
+     RtlReleaseSRWLockExclusive( &vcpu.lock );
++}
++
++/* Whether the processor's own sidt reports an IDT at address 0, as some
++ * translators do. There sidt does not fault, so its result cannot be replaced; the
++ * driver then reads "the IDT" at the null page and faults there instead. */
++static BOOL host_idt_at_zero(void)
++{
++    static int at_zero = -1;
++
++    if (at_zero == -1)
++    {
++        struct { USHORT limit; ULONG64 base; } __attribute__((packed)) idtr;
++        __asm__ volatile( "sidt %0" : "=m" (idtr) );
++        at_zero = !idtr.base;
++    }
++    return at_zero;
++}
++
++PVOID WINAPI RtlPcToFileHeader( PVOID pc, PVOID *address );
++
++/* Code of a driver loaded here, not Wine's own: a native kernel-mode image
++ * without Wine's builtin marker. */
++static BOOL is_driver_code( ULONG_PTR pc )
++{
++    IMAGE_NT_HEADERS *nt;
++    void *base;
++
++    if (!RtlPcToFileHeader( (void *)pc, &base ) || !base) return FALSE;
++    if (!memcmp( (char *)base + 0x40, "Wine builtin DLL", 17 )) return FALSE;
++    return (nt = RtlImageNtHeader( base )) && nt->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE;
++}
++
++/* A driver's read of the IDT that sidt reported at address 0 is served from
++ * the virtual IDT. Returns the data to read, or NULL to leave the fault be. */
++static const BYTE *idt_read_alias( CONTEXT *context, const BYTE *data, unsigned int size )
++{
++    if (!host_idt_at_zero()) return NULL;
++    if ((ULONG_PTR)data > sizeof(vcpu_idt) - size) return NULL;
++    if (!is_driver_code( context->Rip )) return NULL;
++    vcpu_lock();
++    vcpu_init_locked();
++    vcpu_unlock();
++    TRACE( "IDT read at offset %#Ix from %p\n", (ULONG_PTR)data, (void *)context->Rip );
++    return vcpu_idt + (ULONG_PTR)data;
+ }
+ 
+ /* Caller holds vcpu.lock. Returns NULL for an MSR never written. */
+@@ -1117,13 +1187,19 @@
+                                                rex, segprefix, &len );
+             unsigned int data_size = (instr[1] == 0xb7) ? 2 : 1;
+             SIZE_T offset = data - user_shared_data;
++            const BYTE *src = NULL;
+ 
+             if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
++            {
++                TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
++                src = wine_user_shared_data + offset;
++            }
++            else src = idt_read_alias( context, data, data_size );
++            if (src)
+             {
+                 ULONGLONG temp = 0;
+ 
+-                TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
+-                memcpy( &temp, wine_user_shared_data + offset, data_size );
++                memcpy( &temp, src, data_size );
+                 store_reg_word( context, instr[2], (BYTE *)&temp, long_op, rex, INSTR_OP_MOV );
+                 context->Rip += prefixlen + len + 2;
+                 return ExceptionContinueExecution;
+@@ -1142,27 +1218,29 @@
+                                            rex, segprefix, &len );
+         unsigned int data_size = (*instr == 0x8b) ? get_op_size( long_op, rex ) : 1;
+         SIZE_T offset = data - user_shared_data;
++        const BYTE *src = NULL;
+ 
+         if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+         {
+             TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
++            src = wine_user_shared_data + offset;
++        }
++        else src = idt_read_alias( context, data, data_size );
++        if (src)
++        {
+             switch (*instr)
+             {
+                 case 0x8a:
+-                    store_reg_byte( context, instr[1], wine_user_shared_data + offset,
+-                            rex, INSTR_OP_MOV );
++                    store_reg_byte( context, instr[1], (BYTE *)src, rex, INSTR_OP_MOV );
+                     break;
+                 case 0x8b:
+-                    store_reg_word( context, instr[1], wine_user_shared_data + offset,
+-                            long_op, rex, INSTR_OP_MOV );
++                    store_reg_word( context, instr[1], (BYTE *)src, long_op, rex, INSTR_OP_MOV );
+                     break;
+                 case 0x0b:
+-                    store_reg_word( context, instr[1], wine_user_shared_data + offset,
+-                            long_op, rex, INSTR_OP_OR );
++                    store_reg_word( context, instr[1], (BYTE *)src, long_op, rex, INSTR_OP_OR );
+                     break;
+                 case 0x33:
+-                    store_reg_word( context, instr[1], wine_user_shared_data + offset,
+-                            long_op, rex, INSTR_OP_XOR );
++                    store_reg_word( context, instr[1], (BYTE *)src, long_op, rex, INSTR_OP_XOR );
+                     break;
+             }
+             context->Rip += prefixlen + len + 1;

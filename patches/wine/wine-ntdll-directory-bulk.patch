@@ -1,0 +1,219 @@
+ntdll: Read regular file metadata in batches within one directory query on macOS.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1480,7 +1480,7 @@
+ 
+ 
+ /* get the stat info and file attributes for a file (by name) */
+-static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
++static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag, BOOL have_stat )
+ {
+     char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+     size_t len = strlen( path );
+@@ -1490,7 +1490,7 @@
+     int attr_len, ret;
+ 
+     *attr = 0;
+-    ret = lstat( path, st );
++    ret = have_stat ? 0 : lstat( path, st );
+     if (ret == -1) return ret;
+     if (reparse_tag) *reparse_tag = 0;
+     if (S_ISLNK( st->st_mode ))
+@@ -2168,6 +2168,134 @@
+ }
+ 
+ 
++#ifdef __APPLE__
++/* Darwin packs the requested attributes in bitmap order, on four-byte boundaries. */
++struct directory_record
++{
++    uint32_t size;
++    attribute_set_t fields;
++    attrreference_t name;
++    dev_t dev;
++    fsobj_type_t type;
++    struct timespec created, modified, changed, accessed;
++    uint32_t mode;
++    uint64_t ino;
++    off_t allocated, length;
++} __attribute__((packed, aligned(4)));
++
++static unsigned int directory_slot( const char *name, unsigned int size )
++{
++    unsigned int hash = 5381;
++    while (*name) hash = 33 * hash + (unsigned char)*name++;
++    return hash % size;
++}
++
++/* Only the names live in Wine's directory cache. Match a fresh batch by exact
++ * Unix name for one query, using a separate cursor so retries cannot skip names. */
++static struct stat *read_directory_stats( int fd, const struct dir_data *data, ULONG length,
++                                          FILE_INFORMATION_CLASS class, BOOLEAN single )
++{
++    struct attrlist attr = {
++        .bitmapcount = ATTR_BIT_MAP_COUNT,
++        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
++                      ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME |
++                      ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID,
++        .fileattr = ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH
++    };
++    struct stat before, after, *stats = NULL;
++    struct statfs fs;
++    unsigned int i, slot, slots, *index = NULL, seen = 0;
++    const unsigned int capacity = 32768;
++    char *buffer = NULL;
++    int dir, count;
++
++    /* Avoid repeated full scans for sparse masks and small output buffers. */
++    if (single || class == FileNamesInformation || data->pos || data->count < 32 || data->count > 65536 ||
++        length / dir_info_size( class, 0 ) < data->count / 2) return NULL;
++    if (fstatfs( fd, &fs ) || (strcmp( fs.f_fstypename, "apfs" ) && strcmp( fs.f_fstypename, "exfat" )))
++        return NULL;
++    if (fstat( fd, &before ) || (dir = openat( fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
++        return NULL;
++
++    slots = 2 * data->count + 1;
++    if (!(index = calloc( slots, sizeof(*index) )) || !(buffer = malloc( capacity )) ||
++        !(stats = calloc( data->count, sizeof(*stats) ))) goto failed;
++    for (i = 0; i < data->count; i++)
++    {
++        unsigned int probes = 0;
++        slot = directory_slot( data->names[i].unix_name, slots );
++        while (index[slot])
++        {
++            if (++probes == 64) goto failed;
++            slot = (slot + 1) % slots;
++        }
++        index[slot] = i + 1;
++    }
++
++    while ((count = getattrlistbulk( dir, &attr, buffer, capacity, FSOPT_PACK_INVAL_ATTRS )) > 0)
++    {
++        unsigned int offset = 0;
++        if ((unsigned int)count > 3 * data->count - seen) goto failed;
++        seen += count;
++        while (count--)
++        {
++            const struct directory_record *rec = (const struct directory_record *)(buffer + offset);
++            const char *name;
++            struct stat *st;
++            unsigned int pos, probes = 0;
++
++            if (capacity - offset < sizeof(*rec) || rec->size < sizeof(*rec) ||
++                rec->size > capacity - offset || rec->size % 4) goto failed;
++            offset += rec->size;
++            if ((rec->fields.commonattr & attr.commonattr) != attr.commonattr ||
++                (rec->fields.fileattr & attr.fileattr) != attr.fileattr || rec->type != VREG) continue;
++
++            /* Empty exFAT files can have different synthetic IDs in bulk and individual lookups. */
++            if (rec->length <= 0 || (int64_t)rec->ino <= 0 || rec->allocated < 0 || rec->allocated % 512 ||
++                rec->dev != before.st_dev) continue;
++            if (rec->name.attr_dataoffset < 0 || rec->name.attr_dataoffset > rec->size) goto failed;
++            pos = offsetof(struct directory_record, name) + rec->name.attr_dataoffset;
++            if (pos < sizeof(*rec) || pos >= rec->size || !rec->name.attr_length ||
++                rec->name.attr_length > rec->size - pos) goto failed;
++            name = (const char *)rec + pos;
++            if (name[rec->name.attr_length - 1] || strlen( name ) + 1 != rec->name.attr_length) goto failed;
++
++            slot = directory_slot( name, slots );
++            while (index[slot] && strcmp( name, data->names[index[slot] - 1].unix_name ))
++            {
++                if (++probes == 64) goto failed;
++                slot = (slot + 1) % slots;
++            }
++            if (!index[slot]) continue;
++            st = stats + index[slot] - 1;
++            if (st->st_mode) goto failed;
++            st->st_mode = S_IFREG | (rec->mode & 07777);
++            st->st_dev = rec->dev;
++            st->st_ino = rec->ino;
++            st->st_size = rec->length;
++            st->st_blocks = rec->allocated / 512;
++            st->st_birthtimespec = rec->created;
++            st->st_mtimespec = rec->modified;
++            st->st_ctimespec = rec->changed;
++            st->st_atimespec = rec->accessed;
++        }
++    }
++    if (count < 0 || fstat( fd, &after ) ||
++        memcmp( &before.st_mtimespec, &after.st_mtimespec, sizeof(struct timespec) ) ||
++        memcmp( &before.st_ctimespec, &after.st_ctimespec, sizeof(struct timespec) )) goto failed;
++    goto done;
++failed:
++    free( stats );
++    stats = NULL;
++done:
++    close( dir );
++    free( buffer );
++    free( index );
++    return stats;
++}
++#endif
++
++
+ /***********************************************************************
+  *           get_dir_data_entry
+  *
+@@ -2175,16 +2303,19 @@
+  */
+ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, IO_STATUS_BLOCK *io,
+                                     ULONG max_length, FILE_INFORMATION_CLASS class,
+-                                    union file_directory_info **last_info )
++                                    union file_directory_info **last_info, const struct stat *stats )
+ {
+     const struct dir_data_names *names = &dir_data->names[dir_data->pos];
+     union file_directory_info *info;
+     struct stat st;
+     ULONG name_len, start, dir_size, attributes, reparse_tag;
+ 
++    BOOL have_stat = stats && stats[dir_data->pos].st_mode;
++
++    if (have_stat) st = stats[dir_data->pos];
+     /* Name-only results need identity and link resolution, but no attributes. */
+     if ((class == FileNamesInformation ? stat( names->unix_name, &st ) :
+-         get_file_info( names->unix_name, &st, &attributes, &reparse_tag )) == -1)
++         get_file_info( names->unix_name, &st, &attributes, &reparse_tag, have_stat )) == -1)
+     {
+         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
+         return STATUS_SUCCESS;
+@@ -2737,13 +2868,18 @@
+         {
+             union file_directory_info *last_info = NULL;
+ 
++            struct stat *stats = NULL;
++#ifdef __APPLE__
++            stats = read_directory_stats( fd, data, length, info_class, single_entry );
++#endif
+             while (!status && data->pos < data->count)
+             {
+-                status = get_dir_data_entry( data, buffer, io, length, info_class, &last_info );
++                status = get_dir_data_entry( data, buffer, io, length, info_class, &last_info, stats );
+                 if (!status || status == STATUS_BUFFER_OVERFLOW) data->pos++;
+                 if (single_entry && last_info) break;
+             }
+ 
++            free( stats );
+             if (!last_info) status = STATUS_NO_MORE_FILES;
+             else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
+         }
+@@ -4734,7 +4870,7 @@
+         ULONG attributes;
+         struct stat st;
+ 
+-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
++        if (get_file_info( unix_name, &st, &attributes, NULL, FALSE ) == -1)
+             status = errno_to_status( errno );
+         else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+             status = STATUS_INVALID_INFO_CLASS;
+@@ -4763,7 +4899,7 @@
+         ULONG attributes;
+         struct stat st;
+ 
+-        if (get_file_info( unix_name, &st, &attributes, NULL ) == -1)
++        if (get_file_info( unix_name, &st, &attributes, NULL, FALSE ) == -1)
+             status = errno_to_status( errno );
+         else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+             status = STATUS_INVALID_INFO_CLASS;

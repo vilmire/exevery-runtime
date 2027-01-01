@@ -1,0 +1,128 @@
+nsiproxy.sys: Read the IPv6 routing table on macOS.
+
+Only the Linux way was written, so GetIpForwardTable2 had no IPv6 routes and
+GetBestRoute2 found no way even to ::1. The routing sysctl that already serves
+IPv4 gives them. Neighbours in the same table are left out, and so are gateways
+that only serve sockets bound to their interface: every tunnel has a default
+route of that kind, and with it a Mac without IPv6 looked connected.
+
+diff --git a/dlls/nsiproxy.sys/ip.c b/dlls/nsiproxy.sys/ip.c
+index 6c4d580..066967c 100644
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -1708,7 +1708,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void
+     return status;
+ }
+ 
+-#ifdef __linux__
++#if defined(__linux__) || (defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP))
+ struct ipv6_route_data
+ {
+     NET_LUID luid;
+@@ -1788,6 +1788,23 @@ struct in6_addr str_to_in6_addr(char *nptr, char **endptr)
+     return ret;
+ }
+ 
++#if !defined(__linux__) && defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP)
++/* The address of a routing message's sockaddr, which may be cut short behind
++ * its last byte that is not zero, as netmasks are. */
++static struct in6_addr route_sockaddr_to_in6( const struct sockaddr *sa )
++{
++    struct sockaddr_in6 sin6;
++
++    memset( &sin6, 0, sizeof(sin6) );
++    memcpy( &sin6, sa, min( sa->sa_len, sizeof(sin6) ) );
++    /* the kernel keeps the interface index in a link-local address */
++    if (IN6_IS_ADDR_LINKLOCAL( &sin6.sin6_addr ) || IN6_IS_ADDR_MC_LINKLOCAL( &sin6.sin6_addr ) ||
++        IN6_IS_ADDR_MC_NODELOCAL( &sin6.sin6_addr ))
++        sin6.sin6_addr.s6_addr[2] = sin6.sin6_addr.s6_addr[3] = 0;
++    return sin6.sin6_addr;
++}
++#endif
++
+ static NTSTATUS ipv6_forward_enumerate_all( void *key_data, UINT key_size, void *rw_data, UINT rw_size,
+                                             void *dynamic_data, UINT dynamic_size,
+                                             void *static_data, UINT static_size, UINT_PTR *count )
+@@ -1846,6 +1863,82 @@ static NTSTATUS ipv6_forward_enumerate_all( void *key_data, UINT key_size, void
+         }
+         fclose(fp);
+     }
++#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP)
++    {
++        int mib[6] = { CTL_NET, PF_ROUTE, 0, PF_INET6, NET_RT_DUMP, 0 };
++        size_t needed;
++        char *buf, *lim, *next, *addr_ptr;
++        struct rt_msghdr *rtm;
++
++        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) < 0) return STATUS_NOT_SUPPORTED;
++        if (!(buf = malloc( needed ))) return STATUS_NO_MEMORY;
++        if (sysctl( mib, ARRAY_SIZE(mib), buf, &needed, NULL, 0 ) < 0)
++        {
++            free( buf );
++            return STATUS_NOT_SUPPORTED;
++        }
++
++        lim = buf + needed;
++        for (next = buf; next < lim; next += rtm->rtm_msglen)
++        {
++            struct ipv6_route_data entry;
++            BOOL has_mask = FALSE;
++            int i;
++
++            rtm = (struct rt_msghdr *)next;
++            if (rtm->rtm_type != RTM_GET || !(rtm->rtm_flags & RTF_UP)) continue;
++#ifdef RTF_LOCAL
++            /* neighbours are in the same table, but are no routes */
++            if ((rtm->rtm_flags & RTF_LLINFO) && !(rtm->rtm_flags & RTF_LOCAL)) continue;
++#endif
++#ifdef RTF_IFSCOPE
++            /* A gateway only for sockets bound to its interface. Every tunnel has such a
++             * default route, also when no global address can be reached. */
++            if ((rtm->rtm_flags & RTF_IFSCOPE) && (rtm->rtm_flags & RTF_GATEWAY)) continue;
++#endif
++
++            memset( &entry, 0, sizeof(entry) );
++            entry.if_index = rtm->rtm_index;
++            if (!convert_index_to_luid( entry.if_index, &entry.luid )) continue;
++            entry.protocol = (rtm->rtm_flags & RTF_GATEWAY) ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
++            entry.metric = rtm->rtm_rmx.rmx_hopcount;
++
++            addr_ptr = (char *)(rtm + 1);
++            for (i = 1; i && i <= RTA_NETMASK; i <<= 1)
++            {
++                struct sockaddr *sa = (struct sockaddr *)addr_ptr;
++                struct in6_addr addr;
++
++                if (!(i & rtm->rtm_addrs)) continue;
++                if (addr_ptr + sizeof(int) > next + rtm->rtm_msglen || addr_ptr + sa->sa_len > next + rtm->rtm_msglen) break;
++                if (sa->sa_len) addr_ptr += (sa->sa_len + sizeof(int) - 1) & ~(sizeof(int) - 1);
++                else addr_ptr += sizeof(int);
++
++                addr = route_sockaddr_to_in6( sa );
++                if (i == RTA_DST) entry.prefix = addr;
++                /* a link address stands for a destination on the link: no next hop */
++                else if (i == RTA_GATEWAY && sa->sa_family == AF_INET6 && (rtm->rtm_flags & RTF_GATEWAY)) entry.next_hop = addr;
++                else if (i == RTA_NETMASK)
++                {
++                    entry.prefix_len = mask_v6_to_prefix( &addr );
++                    has_mask = TRUE;
++                }
++            }
++            if (!has_mask && (rtm->rtm_flags & RTF_HOST)) entry.prefix_len = 128;
++            entry.loopback = entry.prefix_len == 128 && IN6_IS_ADDR_LOOPBACK( &entry.prefix );
++
++            if (num < *count)
++            {
++                ipv6_forward_fill_entry( &entry, key_data, rw_data, dynamic_data, static_data );
++                key_data = (BYTE *)key_data + key_size;
++                rw_data = (BYTE *)rw_data + rw_size;
++                dynamic_data = (BYTE *)dynamic_data + dynamic_size;
++                static_data = (BYTE *)static_data + static_size;
++            }
++            num++;
++        }
++        free( buf );
++    }
+ #else
+     FIXME( "not implemented\n" );
+     *count = 0;

@@ -1,0 +1,1094 @@
+Intel XeSS on Direct3D 11 answered with MetalFX Temporal.
+
+A new module, src/xess (-Denable_xess=true), builds libxess_dx11.dll, an ARM64X
+Wine builtin with the XeSS D3D11 entry points of Intel's MIT-licensed headers
+(xess.h, xess_d3d11.h, kept as published). xessD3D11Execute hands the frame to
+IMTLD3D11ContextExt::TemporalUpscale on the immediate context, as DXMT's nvngx
+does. CreateContext refuses a device that is not DXMT's or has no temporal
+scaler.
+
+In the overlay a spatial pass after a program's own upscaler no longer
+overwrites a temporal one from the last second.
+
+diff --git a/meson.options b/meson.options
+index 715b176..f3ee9dc 100644
+--- a/meson.options
++++ b/meson.options
+@@ -8,4 +8,5 @@ option('wine_builtin_dll', type : 'boolean', value : true)
+ option('enable_tests', type : 'boolean', value : false)
+ option('enable_nvapi', type : 'boolean', value : false)
+ option('enable_nvngx', type : 'boolean', value : false)
+-option('enable_d3d12', type : 'boolean', value : false)
+\ No newline at end of file
++option('enable_d3d12', type : 'boolean', value : false)
++option('enable_xess', type : 'boolean', value : false)
+diff --git a/src/meson.build b/src/meson.build
+index d50bdb4..a2198cd 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -22,4 +22,7 @@ endif
+ 
+ if get_option('enable_nvngx')
+ subdir('nvngx')
+-endif
+\ No newline at end of file
++endif
++if get_option('enable_xess')
++subdir('xess')
++endif
+diff --git a/src/xess/meson.build b/src/xess/meson.build
+new file mode 100644
+index 0000000..006226d
+--- /dev/null
++++ b/src/xess/meson.build
+@@ -0,0 +1,22 @@
++# libxess_dx11.dll: Intel XeSS's D3D11 API answered with MetalFX Temporal.
++xess_src = [
++  'xess.cpp',
++]
++
++xess_dll = shared_library('libxess_dx11', xess_src,
++  name_prefix         : '',
++  dependencies        : [ util_dep ],
++  include_directories : [ dxmt_include_path ],
++  install             : true,
++  install_dir         : windows_builtin_install_dir,
++  install_tag         : 'xess',
++)
++
++# always build as a wine-builtin dll
++custom_target('postprocess_libxess_dx11',
++  input : xess_dll,
++  output: 'libxess_dx11.dll.postproc',
++  command : [ winebuild, '--builtin', '@INPUT@' ],
++  depends : xess_dll,
++  build_by_default : true
++)
+diff --git a/src/xess/xess.cpp b/src/xess/xess.cpp
+new file mode 100644
+index 0000000..9ba24a1
+--- /dev/null
++++ b/src/xess/xess.cpp
+@@ -0,0 +1,444 @@
++/*
++ * Intel XeSS (D3D11 API, libxess_dx11.dll) answered with MetalFX Temporal.
++ *
++ * The real libxess_dx11.dll drives Intel's driver and does nothing on a Mac.
++ * This one takes the same calls (declared in Intel's MIT headers xess.h and
++ * xess_d3d11.h, kept as published) and hands each frame to DXMT's own
++ * temporal upscaler, IMTLD3D11ContextExt::TemporalUpscale, the same entry
++ * point DXMT's nvngx.dll uses for DLSS.
++ */
++#include "com/com_pointer.hpp"
++#include "log/log.hpp"
++#include "../d3d11/d3d11_interfaces.hpp"
++#include <algorithm>
++#include <cmath>
++#include <mutex>
++
++#define XESS_SHARED_LIB
++#define XESS_EXPORT_API
++#include "xess_d3d11.h"
++
++namespace dxmt {
++Logger Logger::s_instance("xess.log");
++} // namespace dxmt
++
++using namespace dxmt;
++
++namespace {
++
++struct XessContext {
++  Com<ID3D11Device> device;
++  Com<ID3D11DeviceContext> immediate;
++  Com<IMTLD3D11ContextExt1> ext;
++  bool initialized = false;
++  xess_d3d11_init_params_t init = {};
++  float jitter_scale_x = 1.0f, jitter_scale_y = 1.0f;
++  float velocity_scale_x = 1.0f, velocity_scale_y = 1.0f;
++  float exposure_multiplier = 1.0f;
++  float max_responsive_mask = 1.0f;
++  bool legacy_scale_factors = false;
++  bool warned_offsets = false;
++  bool warned_mask = false;
++  bool warned_jittered_mv = false;
++  xess_app_log_callback_t log_callback = nullptr;
++  xess_logging_level_t log_level = XESS_LOGGING_LEVEL_WARNING;
++  std::mutex mutex;
++
++  void log(xess_logging_level_t level, const char *message) {
++    if (level == XESS_LOGGING_LEVEL_ERROR)
++      ERR("XeSS: ", message);
++    else
++      WARN("XeSS: ", message);
++    if (log_callback && level >= log_level)
++      log_callback(message, level);
++  }
++};
++
++XessContext *
++from_handle(xess_context_handle_t handle) {
++  return reinterpret_cast<XessContext *>(handle);
++}
++
++/* XeSS's published upscale ratios (output / input) per quality setting:
++ * XeSS 1.3+ and, with xessForceLegacyScaleFactors, the earlier ones. */
++bool
++upscale_ratio(xess_quality_settings_t quality, bool legacy, float *ratio) {
++  switch (quality) {
++  case XESS_QUALITY_SETTING_ULTRA_PERFORMANCE:
++    *ratio = 3.0f;
++    return true;
++  case XESS_QUALITY_SETTING_PERFORMANCE:
++    *ratio = legacy ? 2.0f : 2.3f;
++    return true;
++  case XESS_QUALITY_SETTING_BALANCED:
++    *ratio = legacy ? 1.7f : 2.0f;
++    return true;
++  case XESS_QUALITY_SETTING_QUALITY:
++    *ratio = legacy ? 1.5f : 1.7f;
++    return true;
++  case XESS_QUALITY_SETTING_ULTRA_QUALITY:
++    *ratio = legacy ? 1.3f : 1.5f;
++    return true;
++  case XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS:
++    *ratio = 1.3f;
++    return true;
++  case XESS_QUALITY_SETTING_AA:
++    *ratio = 1.0f;
++    return true;
++  }
++  return false;
++}
++
++uint32_t
++scaled(uint32_t output, float ratio) {
++  return std::max(1u, (uint32_t)std::lround(output / ratio));
++}
++
++} // namespace
++
++extern "C" {
++
++XESS_API xess_result_t
++xessGetVersion(xess_version_t *pVersion) {
++  if (!pVersion)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  /* The API level implemented: XeSS SDK 2.0's D3D11 interface. */
++  *pVersion = {2, 0, 0, 0};
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessD3D11CreateContext(ID3D11Device *device, xess_context_handle_t *phContext) {
++  if (!device || !phContext)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  *phContext = nullptr;
++
++  Com<ID3D11DeviceContext> immediate;
++  device->GetImmediateContext(&immediate);
++  Com<IMTLD3D11ContextExt1> ext;
++  if (!immediate || FAILED(immediate->QueryInterface(IID_PPV_ARGS(&ext)))) {
++    WARN("xessD3D11CreateContext: not a DXMT device");
++    return XESS_RESULT_ERROR_UNSUPPORTED_DEVICE;
++  }
++  BOOL supported = FALSE;
++  if (FAILED(ext->CheckFeatureSupport(MTL_FEATURE_METALFX_TEMPORAL_SCALER, &supported, sizeof(supported))) ||
++      !supported) {
++    WARN("xessD3D11CreateContext: MetalFX temporal scaling is not supported on this device");
++    return XESS_RESULT_ERROR_UNSUPPORTED_DEVICE;
++  }
++
++  auto context = new XessContext();
++  context->device = device;
++  context->immediate = std::move(immediate);
++  context->ext = std::move(ext);
++  *phContext = reinterpret_cast<xess_context_handle_t>(context);
++  Logger::info("xessD3D11CreateContext: XeSS D3D11 answered with MetalFX Temporal");
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessD3D11Init(xess_context_handle_t hContext, const xess_d3d11_init_params_t *pInitParams) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pInitParams || !pInitParams->outputResolution.x || !pInitParams->outputResolution.y)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  float ratio;
++  if (!upscale_ratio(pInitParams->qualitySetting, false, &ratio))
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  std::lock_guard lock(context->mutex);
++  context->init = *pInitParams;
++  context->initialized = true;
++  Logger::info(str::format(
++      "xessD3D11Init: output ", pInitParams->outputResolution.x, "x", pInitParams->outputResolution.y, ", quality ",
++      (int)pInitParams->qualitySetting, ", flags 0x", std::hex, pInitParams->initFlags
++  ));
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessD3D11GetInitParams(xess_context_handle_t hContext, xess_d3d11_init_params_t *pInitParams) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pInitParams)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  std::lock_guard lock(context->mutex);
++  if (!context->initialized)
++    return XESS_RESULT_ERROR_UNINITIALIZED;
++  *pInitParams = context->init;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessD3D11Execute(xess_context_handle_t hContext, const xess_d3d11_execute_params_t *p) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!p || !p->pColorTexture || !p->pVelocityTexture || !p->pOutputTexture)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  std::lock_guard lock(context->mutex);
++  if (!context->initialized)
++    return XESS_RESULT_ERROR_UNINITIALIZED;
++  /* MetalFX needs depth; XeSS lets a program leave it out,
++   * which this path cannot honour. */
++  if (!p->pDepthTexture) {
++    context->log(XESS_LOGGING_LEVEL_ERROR, "xessD3D11Execute: no depth texture; MetalFX Temporal needs one");
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++
++  const uint32_t flags = context->init.initFlags;
++  const bool high_res_mv = flags & XESS_INIT_FLAG_HIGH_RES_MV;
++
++  if (!context->warned_offsets &&
++      (p->inputColorBase.x || p->inputColorBase.y || p->inputMotionVectorBase.x || p->inputMotionVectorBase.y ||
++       p->inputDepthBase.x || p->inputDepthBase.y || p->outputColorBase.x || p->outputColorBase.y)) {
++    context->warned_offsets = true;
++    context->log(XESS_LOGGING_LEVEL_WARNING, "xessD3D11Execute: input/output base offsets are ignored");
++  }
++  if (!context->warned_mask && (flags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK) && p->pResponsivePixelMaskTexture) {
++    context->warned_mask = true;
++    context->log(XESS_LOGGING_LEVEL_WARNING, "xessD3D11Execute: the responsive pixel mask is ignored");
++  }
++  if (!context->warned_jittered_mv && (flags & XESS_INIT_FLAG_JITTERED_MV)) {
++    context->warned_jittered_mv = true;
++    context->log(XESS_LOGGING_LEVEL_WARNING, "xessD3D11Execute: jittered motion vectors are used as they are");
++  }
++
++  /* The size of the frame the game rendered; 0 means the whole texture. */
++  uint32_t input_width = p->inputWidth, input_height = p->inputHeight;
++  if (!input_width || !input_height) {
++    Com<ID3D11Texture2D> color;
++    D3D11_TEXTURE2D_DESC desc = {};
++    if (SUCCEEDED(p->pColorTexture->QueryInterface(IID_PPV_ARGS(&color)))) {
++      color->GetDesc(&desc);
++      input_width = input_width ? input_width : desc.Width;
++      input_height = input_height ? input_height : desc.Height;
++    }
++  }
++
++  /* Velocity in pixels, current to previous frame, as MetalFX takes it. NDC
++   * velocity spans [-1, 1] over the motion-vector texture, Y up. */
++  float mv_scale_x = context->velocity_scale_x, mv_scale_y = context->velocity_scale_y;
++  if (flags & XESS_INIT_FLAG_USE_NDC_VELOCITY) {
++    float mv_width = high_res_mv ? (float)context->init.outputResolution.x : (float)input_width;
++    float mv_height = high_res_mv ? (float)context->init.outputResolution.y : (float)input_height;
++    mv_scale_x *= 0.5f * mv_width;
++    mv_scale_y *= -0.5f * mv_height;
++  }
++
++  /* XeSS multiplies the input colour by its exposure scale; MetalFX divides it
++   * by the pre-exposure. A game that never sets the scale may leave it 0. */
++  float exposure = (p->exposureScale > 0.0f ? p->exposureScale : 1.0f) * context->exposure_multiplier;
++
++  MTL_TEMPORAL_UPSCALE_D3D11_DESC desc = {};
++  desc.InputContentWidth = input_width;
++  desc.InputContentHeight = input_height;
++  desc.Color = p->pColorTexture;
++  desc.Depth = p->pDepthTexture;
++  desc.MotionVector = p->pVelocityTexture;
++  desc.Output = p->pOutputTexture;
++  desc.ExposureTexture = (flags & XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE) ? p->pExposureScaleTexture : nullptr;
++  desc.AutoExposure = bool(flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE);
++  desc.DepthReversed = bool(flags & XESS_INIT_FLAG_INVERTED_DEPTH);
++  desc.MotionVectorInDisplayRes = high_res_mv;
++  desc.MotionVectorScaleX = mv_scale_x;
++  desc.MotionVectorScaleY = mv_scale_y;
++  desc.JitterOffsetX = p->jitterOffsetX * context->jitter_scale_x;
++  desc.JitterOffsetY = p->jitterOffsetY * context->jitter_scale_y;
++  desc.PreExposure = exposure > 0.0f ? 1.0f / exposure : 1.0f;
++  desc.InReset = p->resetHistory != 0;
++  context->ext->TemporalUpscale(&desc);
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetOptimalInputResolution(
++    xess_context_handle_t hContext, const xess_2d_t *pOutputResolution, xess_quality_settings_t qualitySettings,
++    xess_2d_t *pInputResolutionOptimal, xess_2d_t *pInputResolutionMin, xess_2d_t *pInputResolutionMax
++) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pOutputResolution || !pInputResolutionOptimal)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  float ratio;
++  if (!upscale_ratio(qualitySettings, context->legacy_scale_factors, &ratio))
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  *pInputResolutionOptimal = {scaled(pOutputResolution->x, ratio), scaled(pOutputResolution->y, ratio)};
++  /* DXMT's scaler takes any input content from a third of the output up to
++   * the output itself. */
++  if (pInputResolutionMin)
++    *pInputResolutionMin = {scaled(pOutputResolution->x, 3.0f), scaled(pOutputResolution->y, 3.0f)};
++  if (pInputResolutionMax)
++    *pInputResolutionMax = *pOutputResolution;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetInputResolution(
++    xess_context_handle_t hContext, const xess_2d_t *pOutputResolution, xess_quality_settings_t qualitySettings,
++    xess_2d_t *pInputResolution
++) {
++  return xessGetOptimalInputResolution(hContext, pOutputResolution, qualitySettings, pInputResolution, nullptr, nullptr);
++}
++
++XESS_API xess_result_t
++xessGetProperties(xess_context_handle_t hContext, const xess_2d_t *pOutputResolution, xess_properties_t *pBindingProperties) {
++  if (!from_handle(hContext))
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pBindingProperties)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  *pBindingProperties = {};
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetIntelXeFXVersion(xess_context_handle_t hContext, xess_version_t *pVersion) {
++  /* There is no XeFX library behind this one. */
++  return XESS_RESULT_ERROR_UNSUPPORTED;
++}
++
++XESS_API xess_result_t
++xessDestroyContext(xess_context_handle_t hContext) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  delete context;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessSetJitterScale(xess_context_handle_t hContext, float x, float y) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  std::lock_guard lock(context->mutex);
++  context->jitter_scale_x = x;
++  context->jitter_scale_y = y;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetJitterScale(xess_context_handle_t hContext, float *pX, float *pY) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pX || !pY)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  std::lock_guard lock(context->mutex);
++  *pX = context->jitter_scale_x;
++  *pY = context->jitter_scale_y;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessSetVelocityScale(xess_context_handle_t hContext, float x, float y) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  std::lock_guard lock(context->mutex);
++  context->velocity_scale_x = x;
++  context->velocity_scale_y = y;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetVelocityScale(xess_context_handle_t hContext, float *pX, float *pY) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pX || !pY)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  std::lock_guard lock(context->mutex);
++  *pX = context->velocity_scale_x;
++  *pY = context->velocity_scale_y;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessSetExposureMultiplier(xess_context_handle_t hContext, float scale) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  std::lock_guard lock(context->mutex);
++  context->exposure_multiplier = scale;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetExposureMultiplier(xess_context_handle_t hContext, float *pScale) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pScale)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  std::lock_guard lock(context->mutex);
++  *pScale = context->exposure_multiplier;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessSetMaxResponsiveMaskValue(xess_context_handle_t hContext, float value) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  std::lock_guard lock(context->mutex);
++  context->max_responsive_mask = value;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetMaxResponsiveMaskValue(xess_context_handle_t hContext, float *pValue) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  if (!pValue)
++    return XESS_RESULT_ERROR_INVALID_ARGUMENT;
++  std::lock_guard lock(context->mutex);
++  *pValue = context->max_responsive_mask;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessSetLoggingCallback(
++    xess_context_handle_t hContext, xess_logging_level_t loggingLevel, xess_app_log_callback_t loggingCallback
++) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  std::lock_guard lock(context->mutex);
++  context->log_level = loggingLevel;
++  context->log_callback = loggingCallback;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessIsOptimalDriver(xess_context_handle_t hContext) {
++  return from_handle(hContext) ? XESS_RESULT_SUCCESS : XESS_RESULT_ERROR_INVALID_CONTEXT;
++}
++
++XESS_API xess_result_t
++xessForceLegacyScaleFactors(xess_context_handle_t hContext, bool force) {
++  auto context = from_handle(hContext);
++  if (!context)
++    return XESS_RESULT_ERROR_INVALID_CONTEXT;
++  std::lock_guard lock(context->mutex);
++  context->legacy_scale_factors = force;
++  return XESS_RESULT_SUCCESS;
++}
++
++XESS_API xess_result_t
++xessGetPipelineBuildStatus(xess_context_handle_t hContext) {
++  /* Nothing is built ahead of time: MetalFX makes its scaler on first use. */
++  return from_handle(hContext) ? XESS_RESULT_SUCCESS : XESS_RESULT_ERROR_INVALID_CONTEXT;
++}
++
++} // extern "C"
++
++extern "C" BOOL WINAPI
++DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
++  if (reason == DLL_PROCESS_ATTACH)
++    DisableThreadLibraryCalls(instance);
++  return TRUE;
++}
+diff --git a/src/xess/xess.h b/src/xess/xess.h
+new file mode 100644
+index 0000000..5d16b10
+--- /dev/null
++++ b/src/xess/xess.h
+@@ -0,0 +1,426 @@
++/*******************************************************************************
++ * Copyright (c) 2026 Intel Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ ******************************************************************************/
++
++#ifndef XESS_H
++#define XESS_H
++
++#ifdef XESS_SHARED_LIB
++#ifdef _WIN32
++#ifdef XESS_EXPORT_API
++#define XESS_API __declspec(dllexport)
++#else
++#define XESS_API __declspec(dllimport)
++#endif
++#else
++#define XESS_API __attribute__((visibility("default")))
++#endif
++#else
++#define XESS_API
++#endif
++
++#if !defined _MSC_VER || (_MSC_VER >= 1929)
++#define XESS_PRAGMA(x) _Pragma(#x)
++#else
++#define XESS_PRAGMA(x) __pragma(x)
++#endif
++#define XESS_PACK_B_X(x) XESS_PRAGMA(pack(push, x))
++#define XESS_PACK_E() XESS_PRAGMA(pack(pop))
++#define XESS_PACK_B() XESS_PACK_B_X(8)
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct _xess_context_handle_t* xess_context_handle_t;
++
++XESS_PACK_B()
++/**
++ * @brief XeSS version.
++ * 
++ * XeSS uses major.minor.patch version format and Numeric 90+ scheme for development stage builds.
++ */
++typedef struct _xess_version_t
++{
++    /** A major version increment indicates a new API and potentially a
++     * break in functionality. */
++    uint16_t major;
++    /** A minor version increment indicates incremental changes such as
++     * optional inputs or flags. This does not break existing functionality. */
++    uint16_t minor;
++    /** A patch version increment may include performance or quality tweaks or fixes for known issues.
++     * There's no change in the interfaces.
++     * Versions beyond 90 used for development builds to change the interface for the next release.
++     */
++    uint16_t patch;
++    /** Reserved for future use. */
++    uint16_t reserved;
++} xess_version_t;
++XESS_PACK_E()
++
++XESS_PACK_B()
++/**
++ * @brief 2D variable.
++ */
++typedef struct _xess_2d_t
++{
++    uint32_t x;
++    uint32_t y;
++} xess_2d_t;
++XESS_PACK_E()
++
++/**
++ * @brief 2D coordinates.
++ */
++typedef xess_2d_t xess_coord_t;
++
++/**
++ * @brief XeSS quality settings.
++ */
++typedef enum _xess_quality_settings_t
++{
++    XESS_QUALITY_SETTING_ULTRA_PERFORMANCE = 100,
++    XESS_QUALITY_SETTING_PERFORMANCE = 101,
++    XESS_QUALITY_SETTING_BALANCED = 102,
++    XESS_QUALITY_SETTING_QUALITY = 103,
++    XESS_QUALITY_SETTING_ULTRA_QUALITY = 104,
++    XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS = 105,
++    XESS_QUALITY_SETTING_AA = 106,
++} xess_quality_settings_t;
++
++/**
++ * @brief XeSS initialization flags.
++ */
++typedef enum _xess_init_flags_t
++{
++    XESS_INIT_FLAG_NONE = 0,
++    /** Use motion vectors at target resolution. */
++    XESS_INIT_FLAG_HIGH_RES_MV = 1 << 0,
++    /** Use inverted (increased precision) depth encoding */
++    XESS_INIT_FLAG_INVERTED_DEPTH = 1 << 1,
++    /** Use exposure texture to scale input color. */
++    XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE = 1 << 2,
++    /** Use responsive pixel mask texture. */
++    XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK = 1 << 3,
++    /** Use velocity in NDC */
++    XESS_INIT_FLAG_USE_NDC_VELOCITY = 1 << 4,
++    /** Use external descriptor heap */
++    XESS_INIT_FLAG_EXTERNAL_DESCRIPTOR_HEAP = 1 << 5,
++    /** Disable tonemapping for input and output */
++    XESS_INIT_FLAG_LDR_INPUT_COLOR = 1 << 6,
++    /** Remove jitter from input velocity*/
++    XESS_INIT_FLAG_JITTERED_MV = 1 << 7,
++    /** Enable automatic exposure calculation. */
++    XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE = 1 << 8
++} xess_init_flags_t;
++
++XESS_PACK_B()
++/**
++ * @brief Properties for internal XeSS resources.
++ */
++typedef struct _xess_properties_t
++{
++    /** Required amount of descriptors for XeSS */
++    uint32_t requiredDescriptorCount;
++    /** The heap size required by XeSS for temporary buffer storage. */
++    uint64_t tempBufferHeapSize;
++    /** The heap size required by XeSS for temporary texture storage. */
++    uint64_t tempTextureHeapSize;
++} xess_properties_t;
++XESS_PACK_E()
++
++/**
++ * @brief  XeSS return codes.
++ */
++typedef enum _xess_result_t
++{
++    /** Warning. Folder to store dump data doesn't exist. Write operation skipped.*/
++    XESS_RESULT_WARNING_NONEXISTING_FOLDER = 1,
++    /** An old or outdated driver. */
++    XESS_RESULT_WARNING_OLD_DRIVER = 2,
++    /** XeSS operation was successful. */
++    XESS_RESULT_SUCCESS = 0,
++    /** XeSS not supported on the GPU. An SM 6.4 capable GPU is required. */
++    XESS_RESULT_ERROR_UNSUPPORTED_DEVICE = -1,
++    /** An unsupported driver. */
++    XESS_RESULT_ERROR_UNSUPPORTED_DRIVER = -2,
++    /** Execute called without initialization. */
++    XESS_RESULT_ERROR_UNINITIALIZED = -3,
++    /** Invalid argument such as descriptor handles. */
++    XESS_RESULT_ERROR_INVALID_ARGUMENT = -4,
++    /** Not enough available GPU memory. */
++    XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY = -5,
++    /** Device function failed, such as resource or descriptor creation. */
++    XESS_RESULT_ERROR_DEVICE = -6,
++    /** The function is not implemented */
++    XESS_RESULT_ERROR_NOT_IMPLEMENTED = -7,
++    /** Invalid context. */
++    XESS_RESULT_ERROR_INVALID_CONTEXT = -8,
++    /** Operation not finished yet. */
++    XESS_RESULT_ERROR_OPERATION_IN_PROGRESS = -9,
++    /** Operation not supported in current configuration. */
++    XESS_RESULT_ERROR_UNSUPPORTED = -10,
++    /** The library cannot be loaded. */
++    XESS_RESULT_ERROR_CANT_LOAD_LIBRARY = -11,
++    /** Call to function done in invalid order. */
++    XESS_RESULT_ERROR_WRONG_CALL_ORDER = -12,
++
++    /** Unknown internal failure */
++    XESS_RESULT_ERROR_UNKNOWN = -1000,
++} xess_result_t;
++
++/**
++ * @brief XeSS logging level
++ */
++typedef enum _xess_logging_level_t
++{
++    XESS_LOGGING_LEVEL_DEBUG = 0,
++    XESS_LOGGING_LEVEL_INFO = 1,
++    XESS_LOGGING_LEVEL_WARNING = 2,
++    XESS_LOGGING_LEVEL_ERROR = 3
++} xess_logging_level_t;
++
++/**
++ * A logging callback provided by the application. This callback can be called from other threads.
++ * Message pointer is only valid inside function and may be invalid right after return call.
++ * Message is a null-terminated utf-8 string
++ */
++ typedef void (*xess_app_log_callback_t)(const char *message, xess_logging_level_t loggingLevel);
++
++#ifndef XESS_TYPES_ONLY
++
++/** @addtogroup xess XeSS API exports
++ * @{
++ */
++  
++/**
++ * @brief Gets the XeSS version. This is baked into the XeSS SDK release.
++ * @param[out] pVersion Returned XeSS version.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetVersion(xess_version_t* pVersion);
++
++/**
++ * @brief Gets the version of the loaded Intel XeFX library. When running on Intel platforms 
++ * this function will return the version of the loaded Intel XeFX library, for other 
++ * platforms 0.0.0 will be returned.
++ * @param hContext The XeSS context handle.
++ * @param[out] pVersion Returned Intel XeFX library version.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetIntelXeFXVersion(xess_context_handle_t hContext, 
++    xess_version_t* pVersion);
++
++/**
++ * @brief Gets XeSS internal resources properties.
++ * @param hContext The XeSS context handle.
++ * @param pOutputResolution Output resolution to calculate properties for.
++ * @param[out] pBindingProperties Returned properties.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetProperties(xess_context_handle_t hContext,
++    const xess_2d_t* pOutputResolution, xess_properties_t* pBindingProperties);
++
++/**
++ * @brief Get the input resolution for a specified output resolution for a given quality setting.
++ * XeSS expects all the input buffers except motion vectors to be in the returned resolution.
++ * Motion vectors can be either in output resolution (XESS_INIT_FLAG_HIGH_RES_MV) or
++ * returned resolution (default).
++ *
++ * @param hContext The XeSS context handle.
++ * @param pOutputResolution Output resolution to calculate input resolution for.
++ * @param qualitySettings Desired quality setting.
++ * @param[out] pInputResolution Required input resolution.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetInputResolution(xess_context_handle_t hContext,
++    const xess_2d_t* pOutputResolution, xess_quality_settings_t qualitySettings,
++    xess_2d_t* pInputResolution);
++
++/**
++ * @brief Get the optimal input resolution and possible range for a specified output resolution for a given quality setting.
++ * XeSS expects all the input buffers except motion vectors to be in the returned resolution range 
++ * and all input buffers to be in the same resolution.
++ * Motion vectors can be either in output resolution (XESS_INIT_FLAG_HIGH_RES_MV) or
++ * in the same resolution as other input buffers (by default).
++ *
++ * @note Aspect ratio of the input resolution must be the same as for the output resolution.
++ *
++ * @param hContext The XeSS context handle.
++ * @param pOutputResolution Output resolution to calculate input resolution for.
++ * @param qualitySettings Desired quality setting.
++ * @param[out] pInputResolutionOptimal Optimal input resolution.
++ * @param[out] pInputResolutionMin Required minimal input resolution.
++ * @param[out] pInputResolutionMax Required maximal input resolution.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetOptimalInputResolution(xess_context_handle_t hContext,
++    const xess_2d_t* pOutputResolution, xess_quality_settings_t qualitySettings,
++    xess_2d_t* pInputResolutionOptimal, xess_2d_t* pInputResolutionMin, xess_2d_t* pInputResolutionMax);
++
++/**
++ * @brief Gets jitter scale value.
++ * @param hContext The XeSS context handle.
++ * @param[out] pX Jitter scale pointer for the X axis.
++ * @param[out] pY Jitter scale pointer for the Y axis.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetJitterScale(xess_context_handle_t hContext, float* pX, float* pY);
++
++/**
++ * @brief Gets velocity scale value.
++ * @param hContext The XeSS context handle.
++ * @param[out] pX Velocity scale pointer for the X axis.
++ * @param[out] pY Velocity scale pointer for the Y axis.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetVelocityScale(xess_context_handle_t hContext, float* pX, float* pY);
++
++/**
++ * @brief Destroys the XeSS context.
++ * The user must ensure that any pending command lists are completed before destroying the context.
++ * @param hContext: The XeSS context handle.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessDestroyContext(xess_context_handle_t hContext);
++
++/**
++ * @brief Sets jitter scale value
++ *
++ * @param hContext The XeSS context handle.
++ * @param x scale for the X axis
++ * @param y scale for the Y axis
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessSetJitterScale(xess_context_handle_t hContext, float x, float y);
++
++/**
++ * @brief Sets velocity scale value
++ *
++ * @param hContext The XeSS context handle.
++ * @param x scale for the X axis
++ * @param y scale for the Y axis
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessSetVelocityScale(xess_context_handle_t hContext, float x, float y);
++
++/**
++ * @brief Sets exposure scale value
++ *
++ * This value will be applied on top of any passed exposure value or automatically calculated exposure.
++ *
++ * @param hContext The XeSS context handle.
++ * @param scale scale value.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessSetExposureMultiplier(xess_context_handle_t hContext, float scale);
++
++/**
++ * @brief Gets exposure scale value
++ *
++ * @param hContext The XeSS context handle.
++ * @param[out] pScale Exposure scale pointer.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetExposureMultiplier(xess_context_handle_t hContext, float *pScale);
++
++/**
++ * @brief Sets maximum value for responsive mask
++ *
++ * This value used to clip responsive mask values. Final responsive mask value calculated as
++ * clip(responsive_mask, 0.0, max_value). Value must be within range [0.0; 1.0]
++ *
++ * @param hContext The XeSS context handle.
++ * @param value maximum clip value.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessSetMaxResponsiveMaskValue(xess_context_handle_t hContext, float value);
++
++/**
++ * @brief Gets maximum value for responsive mask
++ *
++ * @param hContext The XeSS context handle.
++ * @param[out] pValue maximum clip value pointer.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessGetMaxResponsiveMaskValue(xess_context_handle_t hContext, float *pValue);
++
++/**
++ * @brief Sets logging callback
++ *
++ * @param hContext The XeSS context handle.
++ * @param loggingLevel Minimum logging level for logging callback.
++ * @param loggingCallback Logging callback
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessSetLoggingCallback(xess_context_handle_t hContext,
++    xess_logging_level_t loggingLevel, xess_app_log_callback_t loggingCallback);
++
++/**
++ * @brief Indicates if the installed driver supports best XeSS experience.
++ *
++ * @param hContext The XeSS context handle.
++ * @return xessIsOptimalDriver returns XESS_RESULT_SUCCESS, or XESS_RESULT_WARNING_OLD_DRIVER
++ * if installed driver may result in degraded performance or visual quality.  
++ * xessD3D12CreateContext(..) will return XESS_RESULT_ERROR_UNSUPPORTED_DRIVER if driver does
++ * not support XeSS  at all.
++ */
++XESS_API xess_result_t xessIsOptimalDriver(xess_context_handle_t hContext);
++
++/**
++ * @brief Forces usage of legacy (pre 1.3.0) scale factors
++ *
++ * Following scale factors will be applied:
++ * @li XESS_QUALITY_SETTING_ULTRA_PERFORMANCE: 3.0
++ * @li XESS_QUALITY_SETTING_PERFORMANCE: 2.0
++ * @li XESS_QUALITY_SETTING_BALANCED: 1.7
++ * @li XESS_QUALITY_SETTING_QUALITY: 1.5
++ * @li XESS_QUALITY_SETTING_ULTRA_QUALITY: 1.3
++ * @li XESS_QUALITY_SETTING_AA: 1.0
++ * In order to apply new scale factors application should call xessGetOptimalInputResolution and
++ * initialization function (xess*Init)
++ *
++ * @param hContext The XeSS context handle.
++ * @param force if set to true legacy scale factors will be forced, if set to false - scale factors
++ * will be selected by XeSS
++ *
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessForceLegacyScaleFactors(xess_context_handle_t hContext, bool force);
++
++/**
++ * @brief Returns current state of pipeline build
++ * This function can only be called after xess*BuildPipelines and
++ * before corresponding xess*Init.
++ * This call returns XESS_RESULT_SUCCESS if pipelines already built, and
++ * XESS_RESULT_ERROR_OPERATION_IN_PROGRESS if pipeline build is in progress.
++ * If function called before @ref xess*BuildPipelines or after @ref xess*Init -
++ * XESS_RESULT_ERROR_WRONG_CALL_ORDER will be returned.
++ *
++ * @param hContext The XeSS context handle.
++ * @return XESS_RESULT_SUCCESS if pipelines already built.
++ *         XESS_RESULT_ERROR_OPERATION_IN_PROGRESS if pipeline build is in progress.
++ *         XESS_RESULT_ERROR_WRONG_CALL_ORDER if the function is called out of order.
++ */
++XESS_API xess_result_t xessGetPipelineBuildStatus(xess_context_handle_t hContext);
++
++/** @}*/
++  
++#endif
++
++// Enum size checks. All enums must be 4 bytes
++typedef char sizecheck__LINE__[ (sizeof(xess_quality_settings_t) == 4) ? 1 : -1];
++typedef char sizecheck__LINE__[ (sizeof(xess_init_flags_t) == 4) ? 1 : -1];
++typedef char sizecheck__LINE__[ (sizeof(xess_result_t) == 4) ? 1 : -1];
++typedef char sizecheck__LINE__[ (sizeof(xess_logging_level_t) == 4) ? 1 : -1];
++
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/xess/xess_d3d11.h b/src/xess/xess_d3d11.h
+new file mode 100644
+index 0000000..a25a0aa
+--- /dev/null
++++ b/src/xess/xess_d3d11.h
+@@ -0,0 +1,140 @@
++/*******************************************************************************
++ * Copyright (c) 2026 Intel Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ ******************************************************************************/
++
++#ifndef XESS_DX11_H
++#define XESS_DX11_H
++
++#include <d3d11.h>
++
++#include "xess.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++* @note XeSS D3D11 version only works on Intel Hardware. 
++*/
++
++XESS_PACK_B()
++/**
++ * @brief Execution parameters for XeSS D3D11.
++ */
++typedef struct _xess_d3d11_execute_params_t
++{
++    /** Input color texture. */
++    ID3D11Resource *pColorTexture;
++    /** Input motion vector texture. */
++    ID3D11Resource *pVelocityTexture;
++    /** Optional depth texture. Required if XESS_INIT_FLAG_HIGH_RES_MV has not been specified. */
++    ID3D11Resource *pDepthTexture;
++    /** Optional 1x1 exposure scale texture. Required if XESS_INIT_FLAG_EXPOSURE_TEXTURE has been
++     * specified. */
++    ID3D11Resource *pExposureScaleTexture;
++    /** Optional responsive pixel mask texture. Required if XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK
++     * has been specified. */
++    ID3D11Resource *pResponsivePixelMaskTexture;
++    /** Output texture in target resolution. */
++    ID3D11Resource *pOutputTexture;
++
++    /** Jitter X coordinate in the range [-0.5, 0.5]. */
++    float jitterOffsetX;
++    /** Jitter Y coordinate in the range [-0.5, 0.5]. */
++    float jitterOffsetY;
++    /** Optional input color scaling. Default is 1. */
++    float exposureScale;
++    /** Resets the history accumulation in this frame. */
++    uint32_t resetHistory;
++    /** Input color width. */
++    uint32_t inputWidth;
++    /** Input color height. */
++    uint32_t inputHeight;
++    /** Base coordinate for the input color in the texture. Default is (0,0). */
++    xess_coord_t inputColorBase;
++    /** Base coordinate for the input motion vector in the texture.  Default is (0,0). */
++    xess_coord_t inputMotionVectorBase;
++    /** Base coordinate for the input depth in the texture. Default is (0,0). */
++    xess_coord_t inputDepthBase;
++    /** Base coordinate for the input responsive pixel mask in the texture. Default is (0,0). */
++    xess_coord_t inputResponsiveMaskBase;
++    /** Reserved parameter. */
++    xess_coord_t reserved0;
++    /** Base coordinate for the output color.  Default is (0,0). */
++    xess_coord_t outputColorBase;
++} xess_d3d11_execute_params_t;
++XESS_PACK_E()
++
++XESS_PACK_B()
++/**
++ * @brief Initialization parameters for XeSS VK.
++ */
++typedef struct _xess_d3d11_init_params_t
++{
++    /** Output width and height. */
++    xess_2d_t outputResolution;
++    /** Quality setting */
++    xess_quality_settings_t qualitySetting;
++    /** Initialization flags. */
++    uint32_t initFlags;
++} xess_d3d11_init_params_t;
++XESS_PACK_E()
++
++/** @addtogroup xess-d3d11 XeSS D3D11 API exports
++ * @{
++ */
++/**
++ * @brief Create an XeSS D3D11 context.
++ * @param device A D3D11 device created by the user.
++ * @param[out] phContext Returned xess context handle.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessD3D11CreateContext(ID3D11Device* device, xess_context_handle_t* phContext);
++
++/**
++ * @brief Initialize XeSS D3D11.
++ * This is a blocking call that initializes XeSS and triggers internal
++ * resources allocation and JIT for the XeSS kernels. The user must ensure that
++ * any pending command lists are completed before re-initialization. When
++ * During initialization, XeSS can create staging buffers and copy queues to
++ * upload internal data. These will be destroyed at the end of initialization.
++ *
++ * @param hContext: The XeSS context handle.
++ * @param pInitParams: Initialization parameters.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessD3D11Init(
++    xess_context_handle_t hContext, const xess_d3d11_init_params_t* pInitParams);
++
++/**
++ * @brief Get XeSS D3D11 initialization parameters.
++ * 
++ * @note This function will return @ref XESS_RESULT_ERROR_UNINITIALIZED if @ref xessD3D11Init has not been called.
++ *
++ * @param hContext: The XeSS context handle.
++ * @param[out] pInitParams: Returned initialization parameters.
++ * @return XeSS return status code.
++ */
++XESS_API xess_result_t xessD3D11GetInitParams(
++    xess_context_handle_t hContext, xess_d3d11_init_params_t* pInitParams);
++
++/**
++ * @brief Record XeSS upscaling commands into the command list.
++ * @param hContext: The XeSS context handle.
++ * @param pExecParams: Execution parameters.
++ * @return XeSS return status code.
++ */
++
++XESS_API xess_result_t xessD3D11Execute(
++    xess_context_handle_t hContext, const xess_d3d11_execute_params_t* pExecParams);
++
++/** @}*/
++
++#ifdef __cplusplus
++}
++#endif
++
++
++#endif  // XESS_DX11_H

@@ -1,0 +1,166 @@
+mf: Flush of the sample grabber drops what waits
+
+Flush() did nothing. As documented, it now drops the samples that wait and
+reports the markers behind them with E_ABORT. No sample is asked for during
+the flush; the dropped ones are asked for when their time comes.
+
+--- a/dlls/mf/samplegrabber.c
++++ b/dlls/mf/samplegrabber.c
+@@ -93,6 +93,10 @@ struct sample_grabber
+      * wait for the application, which may itself wait for their caller, the media session. */
+     CRITICAL_SECTION delivery_cs;
+     unsigned int flush_count;
++    /* A flush leaves the timer alone and asks for nothing: the timer does both when it fires. */
++    unsigned int flushed_samples;
++    BOOL timer_armed;
++    BOOL timer_outdated;
+     UINT32 samples_queued;
+     UINT32 pending_sample_deliveries;
+ };
+@@ -399,6 +403,11 @@ static HRESULT stream_schedule_sample(struct sample_gr
+     {
+         grabber->cancel_key = NULL;
+     }
++    else
++    {
++        grabber->timer_armed = TRUE;
++        grabber->timer_outdated = FALSE;
++    }
+ 
+     return hr;
+ }
+@@ -419,7 +428,7 @@ static HRESULT stream_queue_sample(struct sample_grabb
+     item->u.sample = sample;
+     IMFSample_AddRef(item->u.sample);
+     list_init(&item->entry);
+-    if (!grabber->samples_queued++)
++    if (!grabber->samples_queued++ && !grabber->timer_armed)
+         hr = stream_schedule_sample(grabber, item);
+ 
+     if (SUCCEEDED(hr))
+@@ -535,8 +544,41 @@ static HRESULT WINAPI sample_grabber_stream_PlaceMarke
+     LeaveCriticalSection(&grabber->cs);
+ 
+     return hr;
++}
++
++static void sample_grabber_cancel_timer(struct sample_grabber *grabber)
++{
++    if (grabber->timer && grabber->cancel_key)
++    {
++        IMFTimer_CancelTimer(grabber->timer, grabber->cancel_key);
++        IUnknown_Release(grabber->cancel_key);
++        grabber->cancel_key = NULL;
++    }
++    grabber->timer_armed = FALSE;
++    grabber->timer_outdated = FALSE;
+ }
+ 
++/* Drops the samples that wait and aborts the markers behind them, in order. */
++static void sample_grabber_flush(struct sample_grabber *grabber)
++{
++    struct scheduled_item *item, *next_item;
++
++    if (list_empty(&grabber->items))
++        return;
++
++    grabber->flush_count++;
++    grabber->timer_outdated = grabber->timer_armed;
++
++    LIST_FOR_EACH_ENTRY_SAFE(item, next_item, &grabber->items, struct scheduled_item, entry)
++    {
++        if (item->type == ITEM_TYPE_MARKER)
++            sample_grabber_stream_report_marker(grabber, &item->u.marker.context, E_ABORT);
++        else
++            grabber->flushed_samples++;
++        stream_release_pending_item(grabber, item);
++    }
++}
++
+ static HRESULT WINAPI sample_grabber_stream_Flush(IMFStreamSink *iface)
+ {
+     struct sample_grabber *grabber = impl_from_IMFStreamSink(iface);
+@@ -548,6 +590,8 @@ static HRESULT WINAPI sample_grabber_stream_Flush(IMFS
+ 
+     if (grabber->is_shut_down)
+         hr = MF_E_STREAMSINK_REMOVED;
++    else
++        sample_grabber_flush(grabber);
+ 
+     LeaveCriticalSection(&grabber->cs);
+ 
+@@ -757,6 +801,13 @@ static HRESULT WINAPI sample_grabber_stream_timer_call
+     return S_OK;
+ }
+ 
++/* A sample asks for the next one when the program has had it. Those a flush dropped ask here. */
++static void sample_grabber_request_flushed(struct sample_grabber *grabber)
++{
++    for (; grabber->flushed_samples; grabber->flushed_samples--)
++        sample_grabber_stream_request_sample(grabber);
++}
++
+ static HRESULT WINAPI sample_grabber_stream_timer_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
+ {
+     struct sample_grabber *grabber = impl_from_IMFAsyncCallback(iface);
+@@ -766,6 +817,23 @@ static HRESULT WINAPI sample_grabber_stream_timer_call
+ 
+     EnterCriticalSection(&grabber->delivery_cs);
+     EnterCriticalSection(&grabber->cs);
++
++    grabber->timer_armed = FALSE;
++    if (grabber->timer_outdated)
++    {
++        /* The timer was set for a sample that has been dropped. */
++        grabber->timer_outdated = FALSE;
++        sample_grabber_request_flushed(grabber);
++        if (!list_empty(&grabber->items))
++        {
++            item = LIST_ENTRY(list_head(&grabber->items), struct scheduled_item, entry);
++            if (FAILED(hr = stream_schedule_sample(grabber, item)))
++                WARN("Failed to schedule a sample, hr %#lx.\n", hr);
++        }
++        LeaveCriticalSection(&grabber->cs);
++        LeaveCriticalSection(&grabber->delivery_cs);
++        return S_OK;
++    }
+ 
+     LIST_FOR_EACH_ENTRY_SAFE(item, item2, &grabber->items, struct scheduled_item, entry)
+     {
+@@ -780,7 +848,11 @@ static HRESULT WINAPI sample_grabber_stream_timer_call
+             {
+                 /* The item stays in the list meanwhile, so that what arrives is queued behind it. */
+                 if (!sample_grabber_deliver_sample(grabber, item->u.sample, &sample_delivered, &hr))
++                {
++                    /* Flushed while the program had it: its timer has fired, so nothing else asks. */
++                    sample_grabber_request_flushed(grabber);
+                     break;
++                }
+                 if (FAILED(hr))
+                     WARN("Failed to report a sample, hr %#lx.\n", hr);
+                 item2 = LIST_ENTRY(item->entry.next, struct scheduled_item, entry);
+@@ -867,6 +939,7 @@ static void sample_grabber_release_pending_items(struc
+     struct scheduled_item *item, *next_item;
+ 
+     grabber->flush_count++;
++    grabber->flushed_samples = 0;
+     LIST_FOR_EACH_ENTRY_SAFE(item, next_item, &grabber->items, struct scheduled_item, entry)
+     {
+         stream_release_pending_item(grabber, item);
+@@ -1010,16 +1083,6 @@ static HRESULT WINAPI sample_grabber_sink_GetStreamSin
+     LeaveCriticalSection(&grabber->cs);
+ 
+     return hr;
+-}
+-
+-static void sample_grabber_cancel_timer(struct sample_grabber *grabber)
+-{
+-    if (grabber->timer && grabber->cancel_key)
+-    {
+-        IMFTimer_CancelTimer(grabber->timer, grabber->cancel_key);
+-        IUnknown_Release(grabber->cancel_key);
+-        grabber->cancel_key = NULL;
+-    }
+ }
+ 
+ static HRESULT sample_grabber_set_presentation_clock(struct sample_grabber *grabber, IMFPresentationClock *clock)

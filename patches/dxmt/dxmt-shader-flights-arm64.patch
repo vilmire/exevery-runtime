@@ -1,0 +1,294 @@
+Share overlapping D3D11 shader creations and reuse state and input layout lookups.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- /dev/null
++++ b/src/util/dxmt_inflight.hpp
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#pragma once
++
++#include <condition_variable>
++#include <exception>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++
++namespace dxmt {
++
++// A nested compiler request must never wait on its own caller, even through another key.
++inline thread_local bool compiling_shader = false;
++
++template <class Key, class Result, class Hash = std::hash<Key>>
++class ShaderFlights {
++  struct Flight {
++    std::condition_variable ready;
++    bool done = false;
++    Result result{};
++    std::exception_ptr error;
++  };
++
++  std::mutex mutex_;
++  std::unordered_map<Key, std::shared_ptr<Flight>, Hash> active_;
++
++public:
++  // The caller checks the cache first. Recheck on becoming the producer in
++  // case a previous producer published between the miss and registration.
++  template <class Compile>
++  Result run(const Key &key, Compile compile) {
++    if (compiling_shader)
++      return compile();
++
++    std::shared_ptr<Flight> flight;
++    bool producer;
++    {
++      std::unique_lock lock(mutex_);
++      auto it = active_.find(key);
++      producer = it == active_.end();
++      if (producer) {
++        flight = std::make_shared<Flight>();
++        active_.emplace(key, flight);
++      } else {
++        flight = it->second;
++        flight->ready.wait(lock, [&] { return flight->done; });
++      }
++    }
++    if (producer) {
++      compiling_shader = true;
++      try {
++        flight->result = compile();
++      } catch (...) {
++        flight->error = std::current_exception();
++      }
++      compiling_shader = false;
++      {
++        std::lock_guard lock(mutex_);
++        flight->done = true;
++        active_.erase(key);
++      }
++      flight->ready.notify_all();
++    }
++    if (flight->error)
++      std::rethrow_exception(flight->error);
++    return flight->result;
++  }
++};
++
++} // namespace dxmt
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -4,6 +4,7 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+ #include "d3d11_pipeline.hpp"
++#include "dxmt_inflight.hpp"
+ #include "dxmt_shader_cache.hpp"
+ #include "dxmt_tasks.hpp"
+ #include "log/log.hpp"
+@@ -382,7 +383,7 @@
+   private:
+   public:
+     CachedInputLayout(
+-        std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &&attributes,
++        const std::vector<MTL_SHADER_INPUT_LAYOUT_ELEMENT_DESC> &attributes,
+         uint32_t input_slot_mask)
+         : attributes_(attributes), input_slot_mask_(input_slot_mask) {
+       Sha1HashState h;
+@@ -427,6 +428,7 @@
+
+   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
+   std::shared_mutex mutex_shares;
++  dxmt::ShaderFlights<Sha1Digest, CachedSM50Shader *> flights_;
+
+   std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
+   dxmt::mutex mutex_;
+@@ -509,13 +511,25 @@
+   CachedSM50Shader *CreateShader(const void *pBytecode,
+                                  uint32_t BytecodeLength) {
+     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
+-    {
++    auto find = [&]() -> CachedSM50Shader * {
+       std::shared_lock<std::shared_mutex> lock(mutex_shares);
+-      auto result = shaders_.find(sha1);
+-      if (result != shaders_.end()) {
+-        return result->second.get();
+-      }
+-    }
++      auto it = shaders_.find(sha1);
++      return it == shaders_.end() ? nullptr : it->second.get();
++    };
++    if (auto *shader = find())
++      return shader;
++
++    return flights_.run(sha1, [&]() -> CachedSM50Shader * {
++      // A previous request may have finished since the first lookup.
++      if (auto *shader = find())
++        return shader;
++      return CreateUncachedShader(pBytecode, BytecodeLength, sha1);
++    });
++  }
++
++  CachedSM50Shader *CreateUncachedShader(const void *pBytecode,
++                                        uint32_t BytecodeLength,
++                                        const Sha1Digest &sha1) {
+     sm50_error_t err;
+     sm50_shader_t sm50;
+     MTL_SHADER_REFLECTION reflection;
+@@ -538,8 +552,6 @@
+       shader->ir_release_if_idle();
+     }
+     std::unique_lock<std::shared_mutex> lock(mutex_shares);
+-    // A concurrent creator may have won. The losing object is destroyed
+-    // after the lock goes out of scope.
+     return shaders_.try_emplace(sha1, std::move(shader)).first->second.get();
+   }
+
+@@ -642,15 +654,16 @@
+       return hr;
+     }
+     buffer.resize(num_metal_ia_elements);
+-    if (!input_layouts.contains(buffer)) {
++    auto it = input_layouts.find(buffer);
++    if (it == input_layouts.end()) {
+       uint32_t input_slot_mask = 0;
+       for (auto &element : buffer) {
+-        input_slot_mask |= (1 << element.Slot);
+-      }
+-      input_layouts.emplace(buffer, std::make_unique<CachedInputLayout>(
+-                                        std::move(buffer), input_slot_mask));
+-    }
+-    ManagedInputLayout layout = input_layouts.at(buffer).get();
++        input_slot_mask |= (1u << element.Slot);
++      }
++      auto cached = std::make_unique<CachedInputLayout>(buffer, input_slot_mask);
++      it = input_layouts.emplace(std::move(buffer), std::move(cached)).first;
++    }
++    ManagedInputLayout layout = it->second.get();
+     Sha1Digest signature;
+     if (prepare_shaders_ && InputSignatureDigest(pShaderBytecodeWithInputSignature, signature)) {
+       std::vector<CachedSM50Shader *> shaders;
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -622,8 +622,9 @@
+   }
+   pDesc = &desc_normalized;
+
+-  if (cache.contains(*pDesc)) {
+-    cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
++  auto it = cache.find(*pDesc);
++  if (it != cache.end()) {
++    it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+     return S_OK;
+   }
+
+@@ -676,32 +677,30 @@
+       info.depth_compare_function = WMTCompareFunctionAlways;
+       info.depth_write_enabled = false;
+       auto depthstencil_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
+-      cache.emplace(*pDesc,
+-                    std::make_unique<MTLD3D11DepthStencilState>(
+-                        device, state_default, stencil_effective_disabled,
+-                        depthstencil_effective_disabled, *pDesc));
++      it = cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
++                                     device, state_default, stencil_effective_disabled,
++                                     depthstencil_effective_disabled, *pDesc)).first;
+     } else {
+       // stencil_effective_disabled has no depth either...
+-      cache.emplace(*pDesc,
+-                    std::make_unique<MTLD3D11DepthStencilState>(
+-                        device, state_default, stencil_effective_disabled,
+-                        stencil_effective_disabled, *pDesc));
++      it = cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
++                                     device, state_default, stencil_effective_disabled,
++                                     stencil_effective_disabled, *pDesc)).first;
+     }
+   } else {
+     if (pDesc->DepthEnable) {
+       info.depth_compare_function = WMTCompareFunctionAlways;
+       info.depth_write_enabled = false;
+       auto depth_effective_disabled = device->GetMTLDevice().newDepthStencilState(info);
+-      cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
+-                                device, state_default, state_default,
+-                                depth_effective_disabled, *pDesc));
++      it = cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
++                                     device, state_default, state_default,
++                                     depth_effective_disabled, *pDesc)).first;
+     } else {
+-      cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
+-                                device, state_default, state_default,
+-                                state_default, *pDesc));
+-    }
+-  }
+-  cache.at(*pDesc)->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
++      it = cache.emplace(*pDesc, std::make_unique<MTLD3D11DepthStencilState>(
++                                     device, state_default, state_default,
++                                     state_default, *pDesc)).first;
++    }
++  }
++  it->second->QueryInterface(IID_PPV_ARGS(ppDepthStencilState));
+   return S_OK;
+ }
+
+@@ -719,14 +718,14 @@
+   if (!ppRasterizerState)
+     return S_FALSE;
+
+-  if (cache.contains(*pRasterizerDesc)) {
+-    cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
++  if (auto it = cache.find(*pRasterizerDesc); it != cache.end()) {
++    it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
+     return S_OK;
+   }
+
+-  cache.emplace(*pRasterizerDesc, std::make_unique<MTLD3D11RasterizerState>(
+-                                      device, pRasterizerDesc));
+-  cache.at(*pRasterizerDesc)->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
++  auto state = std::make_unique<MTLD3D11RasterizerState>(device, pRasterizerDesc);
++  auto it = cache.emplace(*pRasterizerDesc, std::move(state)).first;
++  it->second->QueryInterface(IID_PPV_ARGS(ppRasterizerState));
+
+   return S_OK;
+ }
+@@ -760,8 +759,8 @@
+   if (!ppSamplerState)
+     return S_FALSE;
+
+-  if (cache.contains(desc)) {
+-    cache.at(desc)->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
++  if (auto it = cache.find(desc); it != cache.end()) {
++    it->second->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
+     return S_OK;
+   }
+
+@@ -850,8 +849,9 @@
+     return E_FAIL;
+   }
+
+-  cache.emplace(desc, std::make_unique<MTLD3D11SamplerState>(device, std::move(sampler), desc));
+-  cache.at(desc)->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
++  auto state = std::make_unique<MTLD3D11SamplerState>(device, std::move(sampler), desc);
++  auto it = cache.emplace(desc, std::move(state)).first;
++  it->second->QueryInterface(__uuidof(ID3D11SamplerState), (void **)ppSamplerState);
+
+   return S_OK;
+ };
+@@ -903,14 +903,14 @@
+       rt.LogicOp = D3D11_LOGIC_OP_NOOP;
+   }
+
+-  if (cache.contains(desc_normalized)) {
+-    cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
++  if (auto it = cache.find(desc_normalized); it != cache.end()) {
++    it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
+     return S_OK;
+   }
+
+-  cache.emplace(desc_normalized,
+-                std::make_unique<MTLD3D11BlendState>(device, desc_normalized));
+-  cache.at(desc_normalized)->QueryInterface(IID_PPV_ARGS(ppBlendState));
++  auto state = std::make_unique<MTLD3D11BlendState>(device, desc_normalized);
++  auto it = cache.emplace(desc_normalized, std::move(state)).first;
++  it->second->QueryInterface(IID_PPV_ARGS(ppBlendState));
+
+   return S_OK;
+ }

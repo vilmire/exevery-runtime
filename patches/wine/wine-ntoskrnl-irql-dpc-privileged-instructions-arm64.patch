@@ -1,0 +1,483 @@
+ntoskrnl: Keep an IRQL per thread and run DPCs at DISPATCH_LEVEL.
+
+KeRaiseIrql, KeLowerIrql, cr8 and the spin locks act on the thread's IRQL, and a
+queued DPC can be removed. A privileged instruction that a translator reports as
+illegal is emulated like any other.
+
+diff --git a/dlls/ntoskrnl.exe/instr.c b/dlls/ntoskrnl.exe/instr.c
+index 16672fa..bf410ed 100644
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -1052,8 +1052,8 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+             case 0:
+             case 2:
+             case 3:
+-            case 4:
+-            case 8: *data = vcpu_read_cr( reg ); break;
++            case 4: *data = vcpu_read_cr( reg ); break;
++            case 8: *data = (ULONG_PTR)NtCurrentTeb()->Instrumentation[2] & 0xf; break;  /* the thread's IRQL */
+             default: return ExceptionContinueSearch;
+             }
+             context->Rip += prefixlen + 3;
+@@ -1091,8 +1091,8 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+             case 0:
+             case 2:
+             case 3:
+-            case 4:
+-            case 8: vcpu_write_cr( reg, *data ); break;
++            case 4: vcpu_write_cr( reg, *data ); break;
++            case 8: NtCurrentTeb()->Instrumentation[2] = (void *)(ULONG_PTR)(*data & 0xf); break;  /* the thread's IRQL */
+             default: return ExceptionContinueSearch;
+             }
+             context->Rip += prefixlen + 3;
+@@ -1395,9 +1395,21 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+  */
+ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
+ {
+-    EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
++    EXCEPTION_RECORD *record = ptrs->ExceptionRecord, priv;
+     CONTEXT *context = ptrs->ContextRecord;
+ 
++    /* A privileged instruction faults with #GP on an x86 CPU, which arrives as
++     * EXCEPTION_PRIV_INSTRUCTION; a translator may report it as an
++     * illegal instruction instead. It is the same instruction either way:
++     * emulate it as privileged; an opcode the emulator does not know is left
++     * to fault as it would have. */
++    if (record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION)
++    {
++        priv = *record;
++        priv.ExceptionCode = EXCEPTION_PRIV_INSTRUCTION;
++        record = &priv;
++    }
++
+     if (record->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION ||
+         (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+          record->ExceptionInformation[0] == EXCEPTION_READ_FAULT))
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 74a055e..a1829fd 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -3412,12 +3412,146 @@ LONG WINAPI KeInsertQueue(PRKQUEUE Queue, PLIST_ENTRY Entry)
+ /***********************************************************************
+  *           KeInsertQueueDpc   (NTOSKRNL.EXE.@)
+  */
+-BOOLEAN WINAPI KeInsertQueueDpc(PRKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2)
++/* DPCs. On Windows a queued DPC runs soon after, at DISPATCH_LEVEL, on the
++ * processor it targets, in whatever thread was running there. Here one
++ * thread of the driver host (which is System) runs them in the order queued,
++ * high-importance DPCs first, at DISPATCH_LEVEL, and a DPC that asks which
++ * processor it runs on is told the one it targets, or the one it was queued
++ * on. DpcData says whether a DPC is queued, as on Windows. */
++
++static KDPC *dpc_head, *dpc_tail;   /* chained through DpcListEntry.Next */
++static ULONG dpc_pending;           /* queued or running */
++static HANDLE dpc_event, dpc_idle;  /* work to do; nothing queued or running */
++static ULONG_PTR dpc_queued_marker;
++static CRITICAL_SECTION dpc_cs;
++static CRITICAL_SECTION_DEBUG dpc_cs_debug =
++{
++    0, 0, &dpc_cs,
++    { &dpc_cs_debug.ProcessLocksList, &dpc_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": dpc_cs") }
++};
++static CRITICAL_SECTION dpc_cs = { &dpc_cs_debug, -1, 0, 0, 0, 0 };
++
++#define DPC_PROCESSOR(dpc) ((dpc)->Number >= MAXIMUM_PROCESSORS ? (dpc)->Number - MAXIMUM_PROCESSORS : ~0u)
++
++static DWORD WINAPI dpc_thread( void *arg )
++{
++    for (;;)
++    {
++        KDPC *dpc;
++        ULONG processor;
++
++        WaitForSingleObject( dpc_event, INFINITE );
++        for (;;)
++        {
++            EnterCriticalSection( &dpc_cs );
++            if (!(dpc = dpc_head))
++            {
++                LeaveCriticalSection( &dpc_cs );
++                break;
++            }
++            if (!(dpc_head = (KDPC *)dpc->DpcListEntry.Next)) dpc_tail = NULL;
++            dpc->DpcListEntry.Next = NULL;
++            dpc->DpcData = NULL;  /* cleared before the routine runs, so it may queue itself again */
++            processor = DPC_PROCESSOR( dpc );
++            if (processor == ~0u)  /* untargeted: the processor it was queued on */
++            {
++                processor = 0;
++                while (processor < 63 && !(dpc->ProcessorHistory & ((KAFFINITY)1 << processor))) processor++;
++            }
++            LeaveCriticalSection( &dpc_cs );
++
++            TRACE( "dpc %p routine %p on processor %lu\n", dpc, dpc->DeferredRoutine, processor );
++            set_dpc_processor( processor + 1 );
++            set_current_irql( DISPATCH_LEVEL );
++            dpc->DeferredRoutine( dpc, dpc->DeferredContext, dpc->SystemArgument1, dpc->SystemArgument2 );
++            set_current_irql( PASSIVE_LEVEL );
++            set_dpc_processor( 0 );
++
++            EnterCriticalSection( &dpc_cs );
++            if (!--dpc_pending) SetEvent( dpc_idle );
++            LeaveCriticalSection( &dpc_cs );
++        }
++    }
++    return 0;
++}
++
++static BOOL start_dpc_thread(void)
++{
++    HANDLE thread;
++
++    if (dpc_event) return TRUE;
++    if (!(dpc_event = CreateEventW( NULL, FALSE, FALSE, NULL ))) return FALSE;
++    if (!(dpc_idle = CreateEventW( NULL, TRUE, TRUE, NULL ))) return FALSE;
++    if (!(thread = CreateThread( NULL, 0, dpc_thread, NULL, 0, NULL ))) return FALSE;
++    SetThreadDescription( thread, L"wine_ntoskrnl_dpc" );
++    CloseHandle( thread );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           KeInsertQueueDpc   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI KeInsertQueueDpc( PRKDPC dpc, PVOID arg1, PVOID arg2 )
+ {
+-    FIXME( "stub: (%p %p %p)\n", Dpc, SystemArgument1, SystemArgument2 );
++    TRACE( "%p %p %p\n", dpc, arg1, arg2 );
++
++    EnterCriticalSection( &dpc_cs );
++    if (dpc->DpcData || !start_dpc_thread())
++    {
++        LeaveCriticalSection( &dpc_cs );
++        return FALSE;
++    }
++    dpc->SystemArgument1 = arg1;
++    dpc->SystemArgument2 = arg2;
++    dpc->DpcData = &dpc_queued_marker;
++    if (DPC_PROCESSOR( dpc ) == ~0u)
++        dpc->ProcessorHistory = (KAFFINITY)1 << (KeGetCurrentProcessorNumber() & 63);
++    if (dpc->Importance == HighImportance)
++    {
++        dpc->DpcListEntry.Next = (SINGLE_LIST_ENTRY *)dpc_head;
++        dpc_head = dpc;
++        if (!dpc_tail) dpc_tail = dpc;
++    }
++    else
++    {
++        dpc->DpcListEntry.Next = NULL;
++        if (dpc_tail) dpc_tail->DpcListEntry.Next = (SINGLE_LIST_ENTRY *)dpc;
++        else dpc_head = dpc;
++        dpc_tail = dpc;
++    }
++    if (!dpc_pending++) ResetEvent( dpc_idle );
++    LeaveCriticalSection( &dpc_cs );
++    SetEvent( dpc_event );
+     return TRUE;
+ }
+ 
++/***********************************************************************
++ *           KeRemoveQueueDpc   (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI KeRemoveQueueDpc( PRKDPC dpc )
++{
++    KDPC **p, *prev = NULL;
++    BOOLEAN ret = FALSE;
++
++    TRACE( "%p\n", dpc );
++
++    EnterCriticalSection( &dpc_cs );
++    for (p = &dpc_head; *p; prev = *p, p = (KDPC **)&(*p)->DpcListEntry.Next)
++    {
++        if (*p != dpc) continue;
++        *p = (KDPC *)dpc->DpcListEntry.Next;
++        if (dpc_tail == dpc) dpc_tail = prev;
++        dpc->DpcListEntry.Next = NULL;
++        dpc->DpcData = NULL;
++        if (!--dpc_pending) SetEvent( dpc_idle );
++        ret = TRUE;
++        break;
++    }
++    LeaveCriticalSection( &dpc_cs );
++    return ret;
++}
++
+ /**********************************************************************
+  *           KeQueryActiveProcessors   (NTOSKRNL.EXE.@)
+  *
+@@ -4781,7 +4915,8 @@ VOID WINAPI KeSetImportanceDpc(PRKDPC dpc, KDPC_IMPORTANCE importance)
+  */
+ VOID WINAPI KeSetTargetProcessorDpcEx(PRKDPC dpc, PPROCESSOR_NUMBER process_number)
+ {
+-    FIXME("%p, %p stub\n", dpc, process_number);
++    TRACE( "%p, %u:%u\n", dpc, process_number->Group, process_number->Number );
++    dpc->Number = MAXIMUM_PROCESSORS + process_number->Number;
+ }
+ 
+ /***********************************************************************
+@@ -4789,17 +4924,25 @@ VOID WINAPI KeSetTargetProcessorDpcEx(PRKDPC dpc, PPROCESSOR_NUMBER process_numb
+  */
+ VOID WINAPI KeSetTargetProcessorDpc(PRKDPC dpc, CCHAR number)
+ {
+-    FIXME("%p, %d stub\n", dpc, number);
++    TRACE( "%p, %d\n", dpc, number );
++    dpc->Number = MAXIMUM_PROCESSORS + number;
+ }
+ 
+ /***********************************************************************
+  *          KeGetCurrentProcessorNumberEx   (NTOSKRNL.EXE.@)
+  */
+-ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
++/***********************************************************************
++ *           KeGetCurrentProcessorNumber   (NTOSKRNL.EXE.@)
++ */
++ULONG WINAPI KeGetCurrentProcessorNumber(void)
+ {
+-    ULONG cur_number = NtGetCurrentProcessorNumber();
++    ULONG dpc = (ULONG)(ULONG_PTR)NtCurrentTeb()->Instrumentation[3];
++    return dpc ? dpc - 1 : NtGetCurrentProcessorNumber();
++}
+ 
+-    FIXME("%p semi-stub\n", process_number);
++ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
++{
++    ULONG cur_number = KeGetCurrentProcessorNumber();  /* one group */
+ 
+     if (process_number)
+     {
+@@ -5909,7 +6052,8 @@ NTSTATUS WINAPI SeLocateProcessImageName(PEPROCESS process, UNICODE_STRING **ima
+  */
+ void WINAPI KeFlushQueuedDpcs(void)
+ {
+-    FIXME("stub!\n");
++    TRACE( "\n" );
++    if (dpc_idle) WaitForSingleObject( dpc_idle, INFINITE );
+ }
+ 
+ /*********************************************************************
+@@ -6325,6 +6469,7 @@ struct generic_call_dpc_context
+     ULONG cpu_index;
+     ULONG current_barrier_flag;
+     LONG *barrier_passed_count;
++    KDPC dpc;
+ };
+ 
+ static void WINAPI generic_call_dpc_callback(TP_CALLBACK_INSTANCE *instance, void *context)
+@@ -6342,8 +6487,15 @@ static void WINAPI generic_call_dpc_callback(TP_CALLBACK_INSTANCE *instance, voi
+     new.Mask = 1 << c->cpu_index;
+     NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new));
+ 
++    /* each runs as the DPC of its processor, at DISPATCH_LEVEL, as on Windows */
++    KeInitializeDpc( &c->dpc, c->routine, c->context );
++    KeSetTargetProcessorDpc( &c->dpc, c->cpu_index );
+     TlsSetValue(dpc_call_tls_index, context);
+-    c->routine((PKDPC)0xdeadbeef, c->context, c->cpu_count_barrier, c->reverse_barrier);
++    set_dpc_processor( c->cpu_index + 1 );
++    set_current_irql( DISPATCH_LEVEL );
++    c->routine(&c->dpc, c->context, c->cpu_count_barrier, c->reverse_barrier);
++    set_current_irql( PASSIVE_LEVEL );
++    set_dpc_processor( 0 );
+     TlsSetValue(dpc_call_tls_index, NULL);
+     NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &old, sizeof(old));
+ }
+@@ -6989,14 +7141,17 @@ KPROCESSOR_MODE WINAPI ExGetPreviousMode(void)
+ 
+ #ifdef __x86_64__
+ 
+-void WINAPI KfRaiseIrql(KIRQL new, KIRQL *old)
++KIRQL WINAPI KfRaiseIrql( KIRQL new )
+ {
+-    FIXME("new %u old %p: stub.\n", new, old);
++    KIRQL old = set_current_irql( new );
++    TRACE( "%u -> %u\n", old, new );
++    return old;
+ }
+ 
+-void WINAPI KeLowerIrql(KIRQL new)
++void WINAPI KeLowerIrql( KIRQL new )
+ {
+-    FIXME("new %u: stub.\n", new);
++    TRACE( "%u -> %u\n", get_current_irql(), new );
++    set_current_irql( new );
+ }
+ 
+ KIRQL WINAPI KeGetCurrentIrql(void)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 1a5ce92..501af1b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -592,7 +592,7 @@
+ @ stub KeFlushEntireTb
+ @ stdcall KeFlushQueuedDpcs()
+ @ stdcall -arch=x86_64 KeGetCurrentIrql() __exevery_KeGetCurrentIrql
+-@ stdcall KeGetCurrentProcessorNumber() NtGetCurrentProcessorNumber
++@ stdcall KeGetCurrentProcessorNumber()
+ @ stdcall KeGetCurrentProcessorNumberEx(ptr)
+ @ stdcall KeGetCurrentThread()
+ @ stub KeGetPreviousMode
+@@ -673,7 +673,7 @@
+ @ stdcall KeRemoveDeviceQueue(ptr)
+ @ stub KeRemoveEntryDeviceQueue
+ @ stub KeRemoveQueue
+-@ stub KeRemoveQueueDpc
++@ stdcall KeRemoveQueueDpc(ptr)
+ @ stub KeRemoveSystemServiceTable
+ @ stdcall KeResetEvent(ptr)
+ @ stub KeRestoreFloatingPointState
+@@ -712,7 +712,7 @@
+ @ stdcall KeWaitForMultipleObjects(long ptr long long long long ptr ptr)
+ @ stdcall KeWaitForMutexObject(ptr long long long ptr)
+ @ stdcall KeWaitForSingleObject(ptr long long long ptr)
+-@ stdcall -arch=x86_64 KfRaiseIrql(long ptr)
++@ stdcall -arch=x86_64 KfRaiseIrql(long)
+ @ extern KiBugCheckData exevery_ntoskrnl.KiBugCheckData
+ @ stub KiCoprocessorError
+ @ stub KiDeliverApc
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index da3ad26..5d900aa 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -39,6 +39,28 @@
+ #include "wine/list.h"
+ #include "wine/rbtree.h"
+ 
++/* The IRQL of the thread running: per OS thread, as a processor's is on
++ * Windows. CR8 reads and writes, KeGetCurrentIrql, KfRaiseIrql, KeLowerIrql
++ * and the spin locks all use it. */
++static inline KIRQL get_current_irql(void)
++{
++    return (KIRQL)(ULONG_PTR)NtCurrentTeb()->Instrumentation[2];
++}
++
++static inline KIRQL set_current_irql( KIRQL irql )
++{
++    KIRQL old = get_current_irql();
++    NtCurrentTeb()->Instrumentation[2] = (void *)(ULONG_PTR)irql;
++    return old;
++}
++
++/* The processor a DPC runs on, as the DPC sees it: the one it targets, or the
++ * one KeGenericCallDpc runs it for. Stored plus one; 0 is none. */
++static inline void set_dpc_processor( ULONG number )
++{
++    NtCurrentTeb()->Instrumentation[3] = (void *)(ULONG_PTR)number;
++}
++
+ static inline LPCSTR debugstr_us( const UNICODE_STRING *us )
+ {
+     if (!us) return "<null>";
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+index a148de2..f4ddb8b 100644
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -522,8 +522,11 @@ static void CALLBACK ke_timer_complete_proc(PTP_CALLBACK_INSTANCE instance, void
+ 
+     if (dpc && dpc->DeferredRoutine)
+     {
+-        TRACE("Calling dpc->DeferredRoutine %p, dpc->DeferredContext %p.\n", dpc->DeferredRoutine, dpc->DeferredContext);
+-        dpc->DeferredRoutine(dpc, dpc->DeferredContext, dpc->SystemArgument1, dpc->SystemArgument2);
++        /* an expired timer queues its DPC, with the interrupt time as the
++         * system arguments, and the DPC runs at DISPATCH_LEVEL, as on Windows */
++        ULONGLONG time = KeQueryInterruptTime();
++        TRACE("Queuing dpc %p, routine %p, context %p.\n", dpc, dpc->DeferredRoutine, dpc->DeferredContext);
++        KeInsertQueueDpc( dpc, (void *)(ULONG_PTR)(ULONG)time, (void *)(ULONG_PTR)(ULONG)(time >> 32) );
+     }
+     EnterCriticalSection( &sync_cs );
+     timer->Header.SignalState = TRUE;
+@@ -742,6 +745,7 @@ void WINAPI KeReleaseSpinLock( KSPIN_LOCK *lock, KIRQL irql )
+ {
+     TRACE("lock %p, irql %u.\n", lock, irql);
+     KeReleaseSpinLockFromDpcLevel( lock );
++    set_current_irql( irql );
+ }
+ 
+ /***********************************************************************
+@@ -749,9 +753,11 @@ void WINAPI KeReleaseSpinLock( KSPIN_LOCK *lock, KIRQL irql )
+  */
+ KIRQL WINAPI KeAcquireSpinLockRaiseToDpc( KSPIN_LOCK *lock )
+ {
++    KIRQL old = set_current_irql( max( get_current_irql(), DISPATCH_LEVEL ) );
++
+     TRACE("lock %p.\n", lock);
+     KeAcquireSpinLockAtDpcLevel( lock );
+-    return 0;
++    return old;
+ }
+ 
+ /***********************************************************************
+@@ -760,6 +766,7 @@ KIRQL WINAPI KeAcquireSpinLockRaiseToDpc( KSPIN_LOCK *lock )
+ void WINAPI KeAcquireInStackQueuedSpinLock( KSPIN_LOCK *lock, KLOCK_QUEUE_HANDLE *queue )
+ {
+     TRACE("lock %p, queue %p.\n", lock, queue);
++    queue->OldIrql = set_current_irql( max( get_current_irql(), DISPATCH_LEVEL ) );
+     KeAcquireInStackQueuedSpinLockAtDpcLevel( lock, queue );
+ }
+ 
+@@ -768,8 +775,11 @@ void WINAPI KeAcquireInStackQueuedSpinLock( KSPIN_LOCK *lock, KLOCK_QUEUE_HANDLE
+  */
+ void WINAPI KeReleaseInStackQueuedSpinLock( KLOCK_QUEUE_HANDLE *queue )
+ {
++    KIRQL irql = queue->OldIrql;
++
+     TRACE("queue %p.\n", queue);
+     KeReleaseInStackQueuedSpinLockFromDpcLevel( queue );
++    set_current_irql( irql );
+ }
+ #endif
+ 
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 5855552..9146842 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -41,6 +41,24 @@
+ #define ADDRESS_AND_SIZE_TO_SPAN_PAGES(va, length) \
+     ((BYTE_OFFSET(va) + ((SIZE_T)(length)) + (PAGE_SIZE - 1)) >> PAGE_SHIFT)
+ 
++#define PASSIVE_LEVEL  0
++#define LOW_LEVEL      0
++#define APC_LEVEL      1
++#define DISPATCH_LEVEL 2
++#ifdef _WIN64
++#define CLOCK_LEVEL    13
++#define IPI_LEVEL      14
++#define POWER_LEVEL    14
++#define PROFILE_LEVEL  15
++#define HIGH_LEVEL     15
++#else
++#define CLOCK_LEVEL    28
++#define IPI_LEVEL      29
++#define POWER_LEVEL    30
++#define PROFILE_LEVEL  27
++#define HIGH_LEVEL     31
++#endif
++
+ #define LOW_PRIORITY             0
+ #define LOW_REALTIME_PRIORITY   16
+ #define HIGH_PRIORITY           31
+@@ -2078,6 +2096,25 @@ NTSTATUS  WINAPI KeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER*);
+ void      WINAPI KeEnterCriticalRegion(void);
+ void      WINAPI KeGenericCallDpc(PKDEFERRED_ROUTINE,PVOID);
+ ULONG     WINAPI KeGetCurrentProcessorNumber(void);
++BOOLEAN   WINAPI KeInsertQueueDpc(PRKDPC,PVOID,PVOID);
++#ifndef __i386__
++void      WINAPI KeAcquireInStackQueuedSpinLock(KSPIN_LOCK*,KLOCK_QUEUE_HANDLE*);
++void      WINAPI KeReleaseInStackQueuedSpinLock(KLOCK_QUEUE_HANDLE*);
++#endif
++ULONGLONG WINAPI KeQueryInterruptTime(void);
++KIRQL     WINAPI KeGetCurrentIrql(void);
++#if defined(__aarch64__) && !defined(__arm64ec__)
++/* ARM64: the HAL's, as on Windows */
++KIRQL     FASTCALL KfRaiseIrql(KIRQL);
++void      FASTCALL KfLowerIrql(KIRQL);
++#define KeLowerIrql(irql) KfLowerIrql(irql)
++#elif defined(_WIN64)
++KIRQL     WINAPI KfRaiseIrql(KIRQL);
++void      WINAPI KeLowerIrql(KIRQL);
++#endif
++BOOLEAN   WINAPI KeRemoveQueueDpc(PRKDPC);
++void      WINAPI KeFlushQueuedDpcs(void);
++void      WINAPI KeSetTargetProcessorDpc(PRKDPC,CCHAR);
+ PKTHREAD  WINAPI KeGetCurrentThread(void);
+ void      WINAPI KeInitializeDeviceQueue(KDEVICE_QUEUE*);
+ void      WINAPI KeInitializeDpc(KDPC*,PKDEFERRED_ROUTINE,void*);

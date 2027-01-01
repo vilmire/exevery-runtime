@@ -1,0 +1,346 @@
+ntoskrnl: Lay out process and thread objects as Windows 10 does.
+
+Drivers read some fields of EPROCESS, KTHREAD and ETHREAD directly. They are at
+the offsets of Windows 10 2004 to 22H2, and running processes are linked in
+ActiveProcessLinks.
+
+diff --git a/dlls/ntoskrnl.exe/lifecycle_notify.h b/dlls/ntoskrnl.exe/lifecycle_notify.h
+index ddb3e6c..f1aea2e 100644
+--- a/dlls/ntoskrnl.exe/lifecycle_notify.h
++++ b/dlls/ntoskrnl.exe/lifecycle_notify.h
+@@ -145,6 +145,7 @@ static NTSTATUS deliver_lifecycle_event( struct lifecycle_delivery *event )
+         {
+             if (event->flags & WINE_LIFECYCLE_FIRST)
+             {
++                activate_process( process );
+                 image.ImageBase = event->image_base;
+                 image.ImageSize = event->image_size;
+                 deliver_lifecycle_kind( 2, serial, event, process, NULL, &image, &name );
+@@ -166,7 +167,10 @@ static NTSTATUS deliver_lifecycle_event( struct lifecycle_delivery *event )
+         {
+             deliver_lifecycle_kind( 1, serial, event, process, NULL, NULL, &name );
+             if (event->flags & WINE_LIFECYCLE_LAST)
++            {
+                 deliver_lifecycle_kind( 0, serial, event, process, NULL, NULL, &name );
++                deactivate_process( process );
++            }
+             status = STATUS_SUCCESS;
+         }
+     }
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 8ebf886..bbbee0e 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1443,6 +1443,8 @@ static NTSTATUS dispatch_volume( struct dispatch_context *context )
+     return dispatch_irp( device, irp, context );
+ }
+ 
++static void free_process_layout( PEPROCESS process );
++
+ static NTSTATUS dispatch_free( struct dispatch_context *context )
+ {
+     void *obj = wine_server_get_ptr( context->params.free.obj );
+@@ -1456,6 +1458,7 @@ static NTSTATUS dispatch_free( struct dispatch_context *context )
+         fsrtl_teardown_file_contexts( obj );
+     }
+     if (header->type == &directory_type) free_directory_entries( obj );
++    if (header->type == PsProcessType) free_process_layout( obj );
+     free_kernel_object( obj );
+     if (device)
+     {
+@@ -1616,6 +1619,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+     /* Set the system process global before setting up the request thread trickery  */
+     PsInitialSystemProcess = IoGetCurrentProcess();
+     request_thread = GetCurrentThreadId();
++    activate_running_processes( NULL );
+ 
+     load_boot_drivers();
+ 
+@@ -3617,6 +3621,189 @@ static void get_process_image_file_name( HANDLE handle, PEPROCESS process )
+     free( image );
+ }
+ 
++/* Windows 10 2004-22H2 (19041-19045) offsets of the fields drivers read
++ * directly from EPROCESS and KTHREAD/ETHREAD. */
++#define EP_DIRECTORY_TABLE_BASE  0x028
++#define EP_KTHREAD_LIST_HEAD     0x030
++#define EP_UNIQUE_PROCESS_ID     0x440
++#define EP_ACTIVE_PROCESS_LINKS  0x448
++#define EP_CREATE_TIME           0x468
++#define EP_INHERITED_FROM_PID    0x540
++#define EP_PEB                   0x550
++#define EP_OBJECT_TABLE          0x570
++#define EP_WOW64_PROCESS         0x580
++#define EP_IMAGE_FILE_NAME       0x5a8
++#define EP_PRIORITY_CLASS        0x5b7
++#define EP_THREAD_LIST_HEAD      0x5e0
++#define EP_PROTECTION            0x87a
++#define KT_APC_STATE             0x098   /* KAPC_STATE: ApcListHead[2], Process at +0x20 */
++#define KT_TEB                   0x0f0
++#define KT_PROCESS               0x220
++#define KT_PREVIOUS_MODE         0x232
++#define ET_CID                   0x478
++
++#define WIN_FIELD(obj, off, type) (*(type *)((char *)(obj) + (off)))
++
++static void init_list_at( void *obj, ULONG off )
++{
++    LIST_ENTRY *list = &WIN_FIELD( obj, off, LIST_ENTRY );
++    list->Flink = list->Blink = list;
++}
++
++/* EPROCESS.ActiveProcessLinks: every process object of this kernel, as
++ * Windows links every process; drivers walk it from PsInitialSystemProcess. */
++static LIST_ENTRY active_processes = { &active_processes, &active_processes };
++DECLARE_CRITICAL_SECTION(active_processes_cs);
++
++static void link_active_process( PEPROCESS process )
++{
++    LIST_ENTRY *entry = &WIN_FIELD( process, EP_ACTIVE_PROCESS_LINKS, LIST_ENTRY );
++    EnterCriticalSection( &active_processes_cs );
++    entry->Flink = &active_processes;
++    entry->Blink = active_processes.Blink;
++    active_processes.Blink->Flink = entry;
++    active_processes.Blink = entry;
++    LeaveCriticalSection( &active_processes_cs );
++}
++
++/* EPROCESS.ObjectTable. Every live process on Windows has one; drivers read
++ * it and test it before walking it. Layout of Windows 10 2004-22H2's
++ * HANDLE_TABLE, with a level-0 table of 256 HANDLE_TABLE_ENTRYs (16 bytes
++ * each, handle values 0-0x3fc); entries are empty for now. */
++#define HT_NEXT_HANDLE_NEEDING_POOL 0x00
++#define HT_TABLE_CODE               0x08
++#define HT_QUOTA_PROCESS            0x10
++#define HT_HANDLE_TABLE_LIST        0x18
++#define HT_UNIQUE_PROCESS_ID        0x28
++#define HT_SIZE                     0x80
++
++static void *create_handle_table( PEPROCESS process )
++{
++    char *table;
++    SIZE_T size = PAGE_SIZE * 2;
++
++    if (!(table = VirtualAlloc( NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE ))) return NULL;
++    /* the table header on the first page, the level-0 entries on the second */
++    WIN_FIELD( table, HT_NEXT_HANDLE_NEEDING_POOL, ULONG ) = 0x400;
++    WIN_FIELD( table, HT_TABLE_CODE, ULONG_PTR ) = (ULONG_PTR)(table + PAGE_SIZE);   /* level 0 */
++    WIN_FIELD( table, HT_QUOTA_PROCESS, PEPROCESS ) = process;
++    init_list_at( table, HT_HANDLE_TABLE_LIST );
++    WIN_FIELD( table, HT_UNIQUE_PROCESS_ID, ULONG_PTR ) = process->info.UniqueProcessId;
++    return table;
++}
++
++/* On Windows a process is on ActiveProcessLinks from creation to exit
++ * whether or not anyone holds its object. The list holds a reference here
++ * for that span: taken when the process's creation is seen (or when the host
++ * starts, for those already running), dropped at its exit. */
++void activate_process( PEPROCESS process )
++{
++    BOOL take;
++    EnterCriticalSection( &active_processes_cs );
++    if ((take = !process->active)) process->active = TRUE;
++    LeaveCriticalSection( &active_processes_cs );
++    if (take) ObReferenceObject( process );
++}
++
++void deactivate_process( PEPROCESS process )
++{
++    LIST_ENTRY *entry = &WIN_FIELD( process, EP_ACTIVE_PROCESS_LINKS, LIST_ENTRY );
++    BOOL drop;
++
++    EnterCriticalSection( &active_processes_cs );
++    if ((drop = process->active)) process->active = FALSE;
++    if (entry->Flink && entry->Flink != entry)
++    {
++        entry->Blink->Flink = entry->Flink;
++        entry->Flink->Blink = entry->Blink;
++    }
++    entry->Flink = entry->Blink = entry;
++    LeaveCriticalSection( &active_processes_cs );
++    if (drop) ObDereferenceObject( process );
++}
++
++/* every process running when the host starts, as Windows' list has them */
++DWORD WINAPI activate_running_processes( void *arg )
++{
++    SYSTEM_PROCESS_INFORMATION *spi;
++    ULONG size = 0x20000, offset = 0;
++    char *buffer = NULL;
++    NTSTATUS status;
++
++    do
++    {
++        free( buffer );
++        if (!(buffer = malloc( size ))) return 0;
++        status = NtQuerySystemInformation( SystemProcessInformation, buffer, size, &size );
++        size *= 2;
++    } while (status == STATUS_INFO_LENGTH_MISMATCH);
++    if (!status) for (;;)
++    {
++        PEPROCESS process;
++        spi = (SYSTEM_PROCESS_INFORMATION *)(buffer + offset);
++        if (spi->UniqueProcessId && !PsLookupProcessByProcessId( spi->UniqueProcessId, &process ))
++        {
++            activate_process( process );
++            ObDereferenceObject( process );
++        }
++        if (!spi->NextEntryOffset) break;
++        offset += spi->NextEntryOffset;
++    }
++    free( buffer );
++    return 0;
++}
++
++/* called on the path that frees a process object's memory (dispatch_free):
++ * nothing of Windows' layout may point at it or from it afterwards */
++static void free_process_layout( PEPROCESS process )
++{
++    LIST_ENTRY *entry = &WIN_FIELD( process, EP_ACTIVE_PROCESS_LINKS, LIST_ENTRY );
++
++    WIN_FIELD( process, EP_OBJECT_TABLE, void * ) = NULL;
++    if (process->handle_table) VirtualFree( process->handle_table, 0, MEM_RELEASE );
++    process->handle_table = NULL;
++    EnterCriticalSection( &active_processes_cs );
++    if (entry->Flink && entry->Flink != entry)
++    {
++        entry->Blink->Flink = entry->Flink;
++        entry->Flink->Blink = entry->Blink;
++    }
++    entry->Flink = entry->Blink = entry;
++    LeaveCriticalSection( &active_processes_cs );
++}
++
++static BOOL windows_layout_known(void)
++{
++    USHORT build = NtCurrentTeb()->Peb->OSBuildNumber;
++    return build >= 19041 && build <= 19045;
++}
++
++void sync_process_layout( PEPROCESS process )
++{
++    if (!windows_layout_known()) return;
++    WIN_FIELD( process, EP_UNIQUE_PROCESS_ID, ULONG_PTR ) = process->info.UniqueProcessId;
++    WIN_FIELD( process, EP_INHERITED_FROM_PID, ULONG_PTR ) = process->info.InheritedFromUniqueProcessId;
++    WIN_FIELD( process, EP_PEB, void * ) = process->info.PebBaseAddress;
++    process->wow64_info.Peb = process->wow64_peb;
++    process->wow64_info.Machine = IMAGE_FILE_MACHINE_I386;
++    WIN_FIELD( process, EP_WOW64_PROCESS, void * ) = process->wow64 ? &process->wow64_info : NULL;
++    memcpy( &WIN_FIELD( process, EP_IMAGE_FILE_NAME, UCHAR ), process->image_name, 15 );
++    WIN_FIELD( process, EP_PRIORITY_CLASS, UCHAR ) = 2;  /* PROCESS_PRIORITY_CLASS_NORMAL */
++    if (!process->handle_table) process->handle_table = create_handle_table( process );
++    else WIN_FIELD( process->handle_table, HT_UNIQUE_PROCESS_ID, ULONG_PTR ) = process->info.UniqueProcessId;
++    WIN_FIELD( process, EP_OBJECT_TABLE, void * ) = process->handle_table;
++    /* System is a protected process (PsProtectedSignerWinSystem, protected) */
++    WIN_FIELD( process, EP_PROTECTION, UCHAR ) = process->info.UniqueProcessId == 4 ? 0x72 : 0;
++}
++
++void sync_thread_layout( struct _KTHREAD *thread )
++{
++    if (!windows_layout_known()) return;
++    WIN_FIELD( thread, KT_APC_STATE + 0x20, PEPROCESS ) = thread->process;
++    WIN_FIELD( thread, KT_PROCESS, PEPROCESS ) = thread->process;
++    WIN_FIELD( thread, ET_CID, CLIENT_ID ) = thread->id;
++}
++
+ static void query_process_info( PEPROCESS process, HANDLE handle )
+ {
+     NtQueryInformationProcess( handle, ProcessBasicInformation, &process->info, sizeof(process->info), NULL );
+@@ -3629,6 +3816,7 @@ static void query_process_info( PEPROCESS process, HANDLE handle )
+     IsWow64Process( handle, &process->wow64 );
+     if (process->wow64)
+         NtQueryInformationProcess( handle, ProcessWow64Information, &process->wow64_peb, sizeof(process->wow64_peb), NULL );
++    sync_process_layout( process );
+ }
+ 
+ static void *create_process_object( HANDLE handle )
+@@ -3639,7 +3827,10 @@ static void *create_process_object( HANDLE handle )
+ 
+     process->header.Type = 3;
+     process->header.WaitListHead.Blink = INVALID_HANDLE_VALUE; /* mark as kernel object */
++    init_list_at( process, EP_KTHREAD_LIST_HEAD );
++    init_list_at( process, EP_THREAD_LIST_HEAD );
+     query_process_info( process, handle );
++    link_active_process( process );
+     return process;
+ }
+ 
+@@ -3793,6 +3984,8 @@ static void *create_thread_object( HANDLE handle )
+     thread->header.Type = 6;
+     thread->header.WaitListHead.Blink = INVALID_HANDLE_VALUE; /* mark as kernel object */
+     thread->user_affinity = 0;
++    init_list_at( thread, KT_APC_STATE );
++    init_list_at( thread, KT_APC_STATE + sizeof(LIST_ENTRY) );
+ 
+     if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ))
+     {
+@@ -3804,8 +3997,15 @@ static void *create_thread_object( HANDLE handle )
+             kernel_object_from_handle( process, PsProcessType, (void**)&thread->process );
+             NtClose( process );
+         }
++        if (windows_layout_known())
++        {
++            WIN_FIELD( thread, KT_TEB, void * ) = info.TebBaseAddress;
++            /* a thread of System runs kernel code; any other started in user mode */
++            WIN_FIELD( thread, KT_PREVIOUS_MODE, CHAR ) =
++                HandleToUlong( thread->id.UniqueProcess ) == 4 ? KernelMode : UserMode;
++        }
+     }
+-
++    sync_thread_layout( thread );
+ 
+     return thread;
+ }
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index b10a226..df45ac0 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -74,9 +74,28 @@ struct _OBJECT_TYPE
+     void (*release)(void*);       /* called when the last reference is released */
+ };
+ 
++/* Process and thread objects have the size and, for the fields drivers read
++ * directly, the layout of Windows 10 2004-22H2 (builds 19041-19045): drivers
++ * read them at fixed offsets without calling a getter. Wine's own fields
++ * follow the Windows part. See sync_process_layout()/sync_thread_layout(). */
++#define WIN_EPROCESS_SIZE 0xa40
++#define WIN_ETHREAD_SIZE  0x898
++
++struct wow64_process_info       /* EWOW64PROCESS */
++{
++    void  *Peb;
++    USHORT Machine;
++    USHORT pad;
++    ULONG  NtdllType;
++};
++
+ struct _EPROCESS
+ {
+     DISPATCHER_HEADER header;
++    BYTE windows[WIN_EPROCESS_SIZE - sizeof(DISPATCHER_HEADER)];
++    struct wow64_process_info wow64_info;
++    void *handle_table;          /* EPROCESS.ObjectTable: a Windows HANDLE_TABLE */
++    BOOL active;                 /* on ActiveProcessLinks, holding a reference until exit */
+     PROCESS_BASIC_INFORMATION info;
+     KERNEL_USER_TIMES times;
+     BOOL wow64;
+@@ -89,6 +108,7 @@ struct _EPROCESS
+ struct _KTHREAD
+ {
+     DISPATCHER_HEADER header;
++    BYTE windows[WIN_ETHREAD_SIZE - sizeof(DISPATCHER_HEADER)];
+     PEPROCESS process;
+     CLIENT_ID id;
+     unsigned int critical_region;
+@@ -102,6 +122,11 @@ struct _ETHREAD
+ };
+ 
+ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG ref );
++void sync_process_layout( PEPROCESS process );
++void activate_process( PEPROCESS process );
++DWORD WINAPI activate_running_processes( void *arg );
++void deactivate_process( PEPROCESS process );
++void sync_thread_layout( struct _KTHREAD *thread );
+ NTSTATUS kernel_object_from_handle( HANDLE handle, POBJECT_TYPE type, void **ret );
+ 
+ extern POBJECT_TYPE ExEventObjectType;

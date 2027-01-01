@@ -1,0 +1,300 @@
+ntoskrnl: Behave as drivers of the framework rely on.
+
+ExAllocatePool2() returns zeroed memory. Pool blocks smaller than a page lie
+within one and larger ones start one, as documented; the framework tells them
+apart by it when it frees them. A new device is marked as initializing
+until its driver's entry routine returns or the driver clears it.
+
+A driver's cancel routine ran with the lock that completing a request takes, so
+it hung when it waited for a thread that completes another one. It now runs
+without it, and the request stays until the routine has returned.
+
+A driver that is not Wine's gets IRP_MJ_CLEANUP when the last handle of a file
+is closed, and IRP_MJ_CLOSE once the last request of the file has ended. It got
+only the close, at once, and never ended the requests in its queues.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 284fcaa..591ffc3 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -212,11 +212,70 @@ static void *kernel_alloc( SIZE_T size )
+     return HeapAlloc( ntoskrnl_heap, 0, size );
+ }
+ 
++/* what is in front of a pool block that starts a page */
++struct pool_page
++{
++    ULONG_PTR check;
++    void     *block;
++};
++#define POOL_PAGE_CHECK ((ULONG_PTR)0x6c6f6f7065676170)
++
++static void *pool_block( void *ptr )
++{
++    struct pool_page *page = (struct pool_page *)ptr - 1;
++
++    if (!ptr || ((ULONG_PTR)ptr & (PAGE_SIZE - 1))) return ptr;
++    if (kernel_window_start && !in_kernel_heap( ptr )) return ptr;  /* pages of its own, with nothing in front */
++    if (page->check != ((ULONG_PTR)ptr ^ POOL_PAGE_CHECK)) return ptr;
++    page->check = 0;
++    return page->block;
++}
++
++/* As drivers are promised: a block of a page or more starts a page, a smaller
++ * one lies within a page. Some tell the two apart by the address, so that a
++ * smaller one does not start a page either. */
++static void *pool_alloc( SIZE_T size )
++{
++    void *ptr, *next, *tried = NULL;
++    struct pool_page *page;
++    unsigned int i;
++
++    if (size < PAGE_SIZE)
++    {
++        SIZE_T alloc = max( size, sizeof(void *) );
++
++        for (i = 0; i < 16; i++)
++        {
++            if (!(ptr = kernel_alloc( alloc ))) break;
++            if (((ULONG_PTR)ptr & (PAGE_SIZE - 1)) && ((ULONG_PTR)ptr & (PAGE_SIZE - 1)) + size <= PAGE_SIZE) break;
++            *(void **)ptr = tried;  /* kept, or the heap would give it again */
++            tried = ptr;
++            ptr = NULL;
++        }
++        for ( ; tried; tried = next)
++        {
++            next = *(void **)tried;
++            HeapFree( ntoskrnl_heap, 0, tried );
++        }
++        if (ptr) return ptr;
++    }
++    if (size + PAGE_SIZE + sizeof(*page) < size) return NULL;
++    if (kernel_window_start && size + PAGE_SIZE + sizeof(*page) >= KERNEL_BIG_BLOCK)
++        return alloc_kernel_pages( size, MEM_RESERVE | MEM_COMMIT );
++    if (!(next = kernel_alloc( size + PAGE_SIZE + sizeof(*page) ))) return NULL;
++    ptr = (void *)(((ULONG_PTR)next + sizeof(*page) + PAGE_SIZE - 1) & ~(ULONG_PTR)(PAGE_SIZE - 1));
++    page = (struct pool_page *)ptr - 1;
++    page->check = (ULONG_PTR)ptr ^ POOL_PAGE_CHECK;
++    page->block = next;
++    return ptr;
++}
++
+ static void kernel_free( void *ptr )
+ {
+     SIZE_T size = 0;
+ 
+     if (!ptr) return;
++    ptr = pool_block( ptr );
+     if (!kernel_window_start || in_kernel_heap( ptr )) HeapFree( ntoskrnl_heap, 0, ptr );
+     else NtFreeVirtualMemory( NtCurrentProcess(), &ptr, &size, MEM_RELEASE );
+ }
+@@ -268,6 +327,8 @@ struct irp_data
+     IRP *irp;
+     BOOL async;
+     BOOL complete;
++    BOOL cancelling;    /* the cancel routine runs, dispatch_cancel() frees the IRP */
++    struct list entry;  /* in dispatched_irps once async, until it is complete */
+     struct create_security *security;  /* kept until the create IRP completes */
+ };
+ 
+@@ -867,6 +928,7 @@ struct wine_file_object
+     DEVICE_OBJECT *device;  /* device the file was opened on, referenced while the file exists */
+     BOOL local;             /* opened by the kernel in this host, with no server handle behind it */
+     BOOL cleaned_up;        /* IRP_MJ_CLEANUP already sent, or never to be (a lite stream file) */
++    BOOL close_later;       /* IRP_MJ_CLOSE follows the last request, see dispatch_close() */
+ };
+ 
+ static const WCHAR file_type_name[] = {'F','i','l','e',0};
+@@ -922,6 +984,25 @@ static void *create_file_object( HANDLE handle )
+ }
+ 
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
++static struct list dispatched_irps = LIST_INIT( dispatched_irps );
++
++static NTSTATUS send_local_file_irp( FILE_OBJECT *file, UCHAR major, ACCESS_MASK access, ULONG options );
++
++static void CALLBACK close_file_later( TP_CALLBACK_INSTANCE *instance, void *file )
++{
++    send_local_file_irp( file, IRP_MJ_CLOSE, 0, 0 );
++    ObDereferenceObject( file );
++}
++
++/* with irp_completion_cs held */
++static BOOL file_has_requests( FILE_OBJECT *file )
++{
++    struct irp_data *irp_data;
++
++    LIST_FOR_EACH_ENTRY( irp_data, &dispatched_irps, struct irp_data, entry )
++        if (irp_data->irp->Tail.Overlay.OriginalFileObject == file) return TRUE;
++    return FALSE;
++}
+ 
+ static void free_create_security( struct create_security *security )
+ {
+@@ -980,6 +1061,7 @@ static ULONG get_irp_output_size( IRP *irp )
+ static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp, void *context )
+ {
+     struct irp_data *irp_data = context;
++    struct wine_file_object *file;
+     NTSTATUS status;
+     ULONG out_size;
+ 
+@@ -993,6 +1075,13 @@ static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp,
+         return STATUS_MORE_PROCESSING_REQUIRED;
+     }
+ 
++    list_remove( &irp_data->entry );
++    file = (struct wine_file_object *)irp->Tail.Overlay.OriginalFileObject;
++    if (file && file->close_later && !file_has_requests( &file->file ))
++    {
++        file->close_later = FALSE;
++        TrySubmitThreadpoolCallback( close_file_later, file, NULL );
++    }
+     out_size = get_irp_output_size( irp );
+ 
+     SERVER_START_REQ( set_irp_result )
+@@ -1005,7 +1094,8 @@ static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp,
+     }
+     SERVER_END_REQ;
+ 
+-    free_dispatch_irp( irp_data );
++    if (irp_data->cancelling) status = STATUS_MORE_PROCESSING_REQUIRED;
++    else free_dispatch_irp( irp_data );
+ 
+     LeaveCriticalSection( &irp_completion_cs );
+     return status;
+@@ -1037,6 +1127,7 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
+         context->security = NULL;
+         return STATUS_NO_MEMORY;
+     }
++    irp_data->cancelling = FALSE;
+     irp_data->handle = context->handle;
+     irp_data->irp = irp;
+     irp_data->async = FALSE;
+@@ -1158,6 +1249,29 @@ static NTSTATUS dispatch_close( struct dispatch_context *context )
+ 
+     TRACE( "device %p file %p\n", device, file );
+ 
++    /* A driver that is not Wine's is told as on Windows: that the last handle is
++     * closed, for which it ends the requests it still has, and once the last of
++     * them has ended that the file is. */
++    if (cleanup) ((struct wine_file_object *)file)->cleaned_up = TRUE;
++    else if (GetModuleHandleW( L"exevery_ntoskrnl.dll" ))
++    {
++        BOOL later;
++
++        if (!((struct wine_file_object *)file)->cleaned_up)
++        {
++            ((struct wine_file_object *)file)->cleaned_up = TRUE;
++            send_local_file_irp( file, IRP_MJ_CLEANUP, 0, 0 );
++        }
++        EnterCriticalSection( &irp_completion_cs );
++        if ((later = file_has_requests( file )))
++        {
++            ObReferenceObject( file );
++            ((struct wine_file_object *)file)->close_later = TRUE;
++        }
++        LeaveCriticalSection( &irp_completion_cs );
++        if (later) return STATUS_SUCCESS;
++    }
++
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
+     {
+         if(!cleanup)ObDereferenceObject( file );
+@@ -1482,12 +1596,27 @@ static NTSTATUS dispatch_free( struct dispatch_context *context )
+ static NTSTATUS dispatch_cancel( struct dispatch_context *context )
+ {
+     IRP *irp = wine_server_get_ptr( context->params.cancel.irp );
++    struct irp_data *irp_data;
++    BOOL found = FALSE, complete;
+ 
+     TRACE( "%p\n", irp );
+ 
++    /* it may have completed since the server asked for this */
+     EnterCriticalSection( &irp_completion_cs );
++    LIST_FOR_EACH_ENTRY( irp_data, &dispatched_irps, struct irp_data, entry )
++        if ((found = (irp_data->irp == irp))) break;
++    if (found) irp_data->cancelling = TRUE;
++    LeaveCriticalSection( &irp_completion_cs );
++    if (!found) return STATUS_SUCCESS;
++
++    /* without the lock: the driver's routine may wait for a thread that completes another IRP */
+     IoCancelIrp( irp );
++
++    EnterCriticalSection( &irp_completion_cs );
++    irp_data->cancelling = FALSE;
++    if ((complete = irp_data->complete)) free_dispatch_irp( irp_data );
+     LeaveCriticalSection( &irp_completion_cs );
++    if (complete) IoCompleteRequest( irp, IO_NO_INCREMENT );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1725,6 +1854,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+             else
+             {
+                 context.irp_data->async = TRUE;
++                list_add_tail( &dispatched_irps, &context.irp_data->entry );
+             }
+         }
+         else
+@@ -2347,6 +2477,7 @@ POBJECT_TYPE IoDriverObjectType = &driver_type;
+ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+ {
+     struct wine_driver *driver;
++    DEVICE_OBJECT *device;
+     NTSTATUS status;
+     unsigned int i;
+ 
+@@ -2398,6 +2529,10 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+         driver->driver_obj.MajorFunction[i] = unhandled_irp;
+     }
+ 
++    /* devices made later are for the driver to clear */
++    for (device = driver->driver_obj.DeviceObject; device; device = device->NextDevice)
++        device->Flags &= ~DO_DEVICE_INITIALIZING;
++
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2481,6 +2616,7 @@ NTSTATUS WINAPI IoCreateDevice( DRIVER_OBJECT *driver, ULONG ext_size,
+     device->DeviceExtension = wine_device + 1;
+     device->DeviceType      = type;
+     device->StackSize       = 1;
++    device->Flags           = DO_DEVICE_INITIALIZING;
+     KeInitializeDeviceQueue( &device->DeviceQueue );  /* as IoCreateDevice does on Windows */
+     device->DeviceObjectExtension = &wine_device->devobj_ext;
+     device->DeviceObjectExtension->DeviceObject = device;
+@@ -3280,8 +3416,9 @@ __ASM_FASTCALL_FUNC(RtlUlonglongByteSwap, 8,
+  */
+ void * WINAPI ExAllocatePool2( POOL_FLAGS flags, SIZE_T size, ULONG tag )
+ {
+-    /* FIXME: handle page alignment constraints */
+-    void *ret = kernel_alloc( size );
++    void *ret = pool_alloc( size );
++    /* the older functions do not promise zeros, and ask for none */
++    if (ret && !(flags & POOL_FLAG_UNINITIALIZED)) memset( ret, 0, size );
+     TRACE( "(0x%I64x, %Iu, %s) -> %p\n", flags, size, debugstr_fourcc(tag), ret );
+     return ret;
+ }
+@@ -3292,16 +3429,16 @@ static POOL_FLAGS pool_type_to_flags( POOL_TYPE type )
+     {
+     case NonPagedPool:
+     case NonPagedPoolMustSucceed:
+-        return POOL_FLAG_NON_PAGED;
++        return POOL_FLAG_UNINITIALIZED|POOL_FLAG_NON_PAGED;
+     case PagedPool:
+-        return POOL_FLAG_PAGED;
++        return POOL_FLAG_UNINITIALIZED|POOL_FLAG_PAGED;
+     case NonPagedPoolCacheAligned:
+     case NonPagedPoolCacheAlignedMustS:
+-        return POOL_FLAG_NON_PAGED|POOL_FLAG_CACHE_ALIGNED;
++        return POOL_FLAG_UNINITIALIZED|POOL_FLAG_NON_PAGED|POOL_FLAG_CACHE_ALIGNED;
+     case PagedPoolCacheAligned:
+-        return POOL_FLAG_PAGED|POOL_FLAG_CACHE_ALIGNED;
++        return POOL_FLAG_UNINITIALIZED|POOL_FLAG_PAGED|POOL_FLAG_CACHE_ALIGNED;
+     default:
+-        return 0;
++        return POOL_FLAG_UNINITIALIZED;
+     }
+ }
+ 

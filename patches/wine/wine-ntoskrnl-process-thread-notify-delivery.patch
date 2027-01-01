@@ -1,0 +1,302 @@
+ntoskrnl: Deliver process and thread notifications.
+
+While a routine is registered, a thread compares the system's process and thread
+list every 100 ms and reports the differences in Windows' order. The server
+delivers them synchronously with
+wine-server-driverhost-synchronous-lifecycle-arm64.patch.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -3598,13 +3598,16 @@
+  * and removing one that is not registered fails. */
+ #define MAX_NOTIFY_ROUTINES 64
+ 
+-static struct
++struct notify_routine
+ {
+     void *routine;
+     BOOL  ex;
+-} process_notify_routines[MAX_NOTIFY_ROUTINES];
++};
++
++static struct notify_routine process_notify_routines[MAX_NOTIFY_ROUTINES];
+ static PCREATE_THREAD_NOTIFY_ROUTINE thread_notify_routines[MAX_NOTIFY_ROUTINES];
+ DECLARE_CRITICAL_SECTION(notify_routines_cs);
++static void start_notify_watcher(void);
+ 
+ static NTSTATUS set_process_notify_routine( void *routine, BOOL ex, BOOLEAN remove )
+ {
+@@ -3629,9 +3632,264 @@
+         break;
+     }
+     LeaveCriticalSection( &notify_routines_cs );
++    if (!remove && !status) start_notify_watcher();
+     return status;
+ }
++
++/* Delivering process and thread notifications.
++ *
++ * Processes here are separate Unix processes, created without the driver
++ * host taking part, so creation and exit cannot call these routines
++ * synchronously as Windows does. Instead, while any routine is registered,
++ * a thread compares the system's process and thread list every 100ms and
++ * reports what appeared and what went away, in Windows' order: a process
++ * before its threads on creation, its threads before it on exit. Two
++ * differences follow and are inherent: a notification can arrive up to a
++ * period late, and an Ex routine setting CreationStatus cannot stop a
++ * process that is already running. */
++struct watched_process
++{
++    HANDLE     pid;
++    HANDLE     parent;
++    PEPROCESS  process;      /* referenced while Ex routines need it, or NULL */
++    HANDLE    *threads;
++    ULONG      thread_count;
++};
+ 
++struct process_snapshot
++{
++    struct watched_process *procs;
++    ULONG                   count;
++};
++
++static void free_snapshot( struct process_snapshot *snap, BOOL release_objects )
++{
++    ULONG i;
++
++    for (i = 0; i < snap->count; i++)
++    {
++        if (release_objects && snap->procs[i].process) ObDereferenceObject( snap->procs[i].process );
++        free( snap->procs[i].threads );
++    }
++    free( snap->procs );
++    snap->procs = NULL;
++    snap->count = 0;
++}
++
++static BOOL take_snapshot( struct process_snapshot *snap, UNICODE_STRING **names )
++{
++    ULONG size = 0x20000, needed = 0, count = 0, i, offset = 0;
++    SYSTEM_PROCESS_INFORMATION *spi;
++    char *buffer = NULL;
++    NTSTATUS status;
++
++    for (;;)
++    {
++        if (!(buffer = malloc( size ))) return FALSE;
++        status = NtQuerySystemInformation( SystemProcessInformation, buffer, size, &needed );
++        if (status != STATUS_INFO_LENGTH_MISMATCH) break;
++        free( buffer );
++        size = max( needed, size * 2 );
++    }
++    if (status)
++    {
++        free( buffer );
++        return FALSE;
++    }
++    for (;;)
++    {
++        spi = (SYSTEM_PROCESS_INFORMATION *)(buffer + offset);
++        if (spi->UniqueProcessId) count++;
++        if (!spi->NextEntryOffset) break;
++        offset += spi->NextEntryOffset;
++    }
++    snap->procs = calloc( max( count, 1 ), sizeof(*snap->procs) );
++    *names = calloc( max( count, 1 ), sizeof(**names) );
++    snap->count = 0;
++    offset = 0;
++    for (;;)
++    {
++        spi = (SYSTEM_PROCESS_INFORMATION *)(buffer + offset);
++        if (spi->UniqueProcessId && snap->procs && *names)
++        {
++            struct watched_process *proc = &snap->procs[snap->count];
++            UNICODE_STRING *name = &(*names)[snap->count];
++
++            proc->pid = spi->UniqueProcessId;
++            proc->parent = spi->ParentProcessId;
++            proc->threads = calloc( max( spi->dwThreadCount, 1 ), sizeof(HANDLE) );
++            for (i = 0; proc->threads && i < spi->dwThreadCount; i++)
++                proc->threads[proc->thread_count++] = spi->ti[i].ClientId.UniqueThread;
++            if (spi->ProcessName.Buffer && (name->Buffer = malloc( spi->ProcessName.Length + sizeof(WCHAR) )))
++            {
++                memcpy( name->Buffer, spi->ProcessName.Buffer, spi->ProcessName.Length );
++                name->Buffer[spi->ProcessName.Length / sizeof(WCHAR)] = 0;
++                name->Length = spi->ProcessName.Length;
++                name->MaximumLength = spi->ProcessName.Length + sizeof(WCHAR);
++            }
++            snap->count++;
++        }
++        if (!spi->NextEntryOffset) break;
++        offset += spi->NextEntryOffset;
++    }
++    free( buffer );
++    return snap->procs && *names;
++}
++
++static struct watched_process *find_process( struct process_snapshot *snap, HANDLE pid )
++{
++    ULONG i;
++    for (i = 0; i < snap->count; i++) if (snap->procs[i].pid == pid) return &snap->procs[i];
++    return NULL;
++}
++
++static BOOL has_thread( const struct watched_process *proc, HANDLE tid )
++{
++    ULONG i;
++    for (i = 0; i < proc->thread_count; i++) if (proc->threads[i] == tid) return TRUE;
++    return FALSE;
++}
++
++/* the routines registered now, copied so they are called without the lock */
++static void copy_routines( struct notify_routine *procs, PCREATE_THREAD_NOTIFY_ROUTINE *threads,
++                           BOOL *any, BOOL *any_ex )
++{
++    unsigned int i;
++
++    EnterCriticalSection( &notify_routines_cs );
++    memcpy( procs, process_notify_routines, sizeof(process_notify_routines) );
++    memcpy( threads, thread_notify_routines, sizeof(thread_notify_routines) );
++    LeaveCriticalSection( &notify_routines_cs );
++    *any = *any_ex = FALSE;
++    for (i = 0; i < MAX_NOTIFY_ROUTINES; i++)
++    {
++        if (procs[i].routine) *any = TRUE;
++        if (procs[i].routine && procs[i].ex) *any_ex = TRUE;
++        if (threads[i]) *any = TRUE;
++    }
++}
++
++static void notify_process( struct notify_routine *procs, struct watched_process *proc,
++                            UNICODE_STRING *name, BOOLEAN create )
++{
++    PS_CREATE_NOTIFY_INFO info;
++    unsigned int i;
++
++    memset( &info, 0, sizeof(info) );
++    info.Size = sizeof(info);
++    info.ParentProcessId = proc->parent;
++    info.CreatingThreadId.UniqueProcess = proc->parent;
++    info.ImageFileName = name;  /* the image's file name, not the path it was opened by */
++    info.CreationStatus = STATUS_SUCCESS;
++
++    for (i = 0; i < MAX_NOTIFY_ROUTINES; i++)
++    {
++        if (!procs[i].routine) continue;
++        if (!procs[i].ex)
++            ((PCREATE_PROCESS_NOTIFY_ROUTINE)procs[i].routine)( proc->parent, proc->pid, create );
++        else if (proc->process)
++        {
++            ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)procs[i].routine)( proc->process, proc->pid, create ? &info : NULL );
++            if (create && info.CreationStatus)
++                WARN( "process %p was already running; CreationStatus %#lx cannot stop it\n",
++                      proc->pid, info.CreationStatus );
++        }
++    }
++}
++
++static void notify_thread( PCREATE_THREAD_NOTIFY_ROUTINE *threads, HANDLE pid, HANDLE tid, BOOLEAN create )
++{
++    unsigned int i;
++    for (i = 0; i < MAX_NOTIFY_ROUTINES; i++) if (threads[i]) threads[i]( pid, tid, create );
++}
++
++static DWORD CALLBACK notify_watcher_proc( void *arg )
++{
++    static struct notify_routine procs[MAX_NOTIFY_ROUTINES];
++    static PCREATE_THREAD_NOTIFY_ROUTINE threads[MAX_NOTIFY_ROUTINES];
++    struct process_snapshot old = { 0 }, cur;
++    UNICODE_STRING *names, *old_names = NULL;
++    BOOL have_baseline = FALSE, any, any_ex;
++    ULONG i, j;
++
++    for (;;)
++    {
++        Sleep( 100 );
++        copy_routines( procs, threads, &any, &any_ex );
++        if (!any)
++        {
++            /* nobody listens: forget the baseline, start afresh on registration */
++            if (have_baseline)
++            {
++                for (i = 0; old_names && i < old.count; i++) free( old_names[i].Buffer );
++                free( old_names );
++                old_names = NULL;
++                free_snapshot( &old, TRUE );
++                have_baseline = FALSE;
++            }
++            continue;
++        }
++        if (!take_snapshot( &cur, &names )) continue;
++
++        /* carry objects over, and look them up where Ex routines need them */
++        for (i = 0; i < cur.count; i++)
++        {
++            struct watched_process *prev = have_baseline ? find_process( &old, cur.procs[i].pid ) : NULL;
++
++            if (prev && prev->process)
++            {
++                cur.procs[i].process = prev->process;
++                prev->process = NULL;
++            }
++            else if (any_ex && PsLookupProcessByProcessId( cur.procs[i].pid, &cur.procs[i].process ))
++                cur.procs[i].process = NULL;
++        }
++
++        if (have_baseline)
++        {
++            /* exits: threads, then their process */
++            for (i = 0; i < old.count; i++)
++            {
++                struct watched_process *now = find_process( &cur, old.procs[i].pid );
++
++                for (j = 0; j < old.procs[i].thread_count; j++)
++                    if (!now || !has_thread( now, old.procs[i].threads[j] ))
++                        notify_thread( threads, old.procs[i].pid, old.procs[i].threads[j], FALSE );
++                if (!now) notify_process( procs, &old.procs[i], &old_names[i], FALSE );
++            }
++            /* creations: the process, then its threads */
++            for (i = 0; i < cur.count; i++)
++            {
++                struct watched_process *was = find_process( &old, cur.procs[i].pid );
++
++                if (!was) notify_process( procs, &cur.procs[i], &names[i], TRUE );
++                for (j = 0; j < cur.procs[i].thread_count; j++)
++                    if (!was || !has_thread( was, cur.procs[i].threads[j] ))
++                        notify_thread( threads, cur.procs[i].pid, cur.procs[i].threads[j], TRUE );
++            }
++        }
++        /* the previous list's names, then its entries; objects of processes
++         * still running were moved to the new list above */
++        for (i = 0; old_names && i < old.count; i++) free( old_names[i].Buffer );
++        free( old_names );
++        free_snapshot( &old, TRUE );
++        old = cur;
++        old_names = names;
++        have_baseline = TRUE;
++    }
++    return 0;
++}
++
++static void start_notify_watcher(void)
++{
++    static LONG started;
++    HANDLE thread;
++
++    if (InterlockedCompareExchange( &started, 1, 0 )) return;
++    if ((thread = CreateThread( NULL, 0, notify_watcher_proc, NULL, 0, NULL ))) CloseHandle( thread );
++    else started = 0;
++}
++
+ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE callback, BOOLEAN remove )
+ {
+     TRACE( "%p %d\n", callback, remove );
+@@ -3668,6 +3926,7 @@
+         break;
+     }
+     LeaveCriticalSection( &notify_routines_cs );
++    if (!status) start_notify_watcher();
+     return status;
+ }
+ 

@@ -1,0 +1,449 @@
+Resolve timestamps beside the frames that follow.
+
+Timestamps are resolved, and copied to readback buffers, on a Metal queue of
+their own once the command buffer that sampled them is done; the work behind
+them on the queue no longer waits. Fence signals follow them there while it has
+work. What reads a timestamp heap, or writes what a late copy writes, waits.
+Switch: timestamps (DXMT_D3D12_PASSES).
+
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 2f71c4f..866f330 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -55,6 +55,9 @@ enum PassOption : uint32_t {
+   /* start the vertex work of a pass whose buffers no earlier pass can have
+      written, beside any other work */
+   PassOptionVertex = 1u << 7,
++  /* "timestamps": what copies timestamps to the CPU does not hold back the
++     work behind it */
++  PassOptionTimestamps = 1u << 8,
+ };
+ 
+ uint32_t PassOptions();
+@@ -174,6 +177,7 @@ struct RenderEncoderData : EncoderData {
+ struct BlitEncoderData : EncoderData {
+   /* the commands whose destination is a buffer that nothing on the GPU reads */
+   uint32_t readback_writes = 0;
++  bool reads_timestamps = false;
+   wmtcmd_blit_nop cmd_head;
+   wmtcmd_base *cmd_tail;
+ 
+@@ -241,6 +245,15 @@ sample taken when everything recorded before them has finished, resolved into ea
+ */
+ struct TimestampQueryEncoderData : EncoderData {
+   small_vector<std::pair<WMT::Buffer, uint64_t>, 4> destinations;
++  /* then, from the query heaps to readback buffers */
++  struct Copy {
++    WMT::Buffer source;
++    uint64_t source_offset;
++    WMT::Buffer destination;
++    uint64_t offset;
++    uint64_t length;
++  };
++  small_vector<Copy, 1> copies;
+ 
+   TimestampQueryEncoderData() {
+     type = EncoderType::TimestampQuery;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 1f677b7..1d10ded 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -3851,7 +3851,8 @@ public:
+       auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
+       if (Index >= heap->query_count)
+         break;
+-      if (list_current_encoder_type_ != EncoderType::TimestampQuery)
++      if (list_current_encoder_type_ != EncoderType::TimestampQuery ||
++          !static_cast<TimestampQueryEncoderData *>(allocator_->encoder_current)->copies.empty())
+         StartCommandListPass<TimestampQueryEncoderData>();
+       auto encoder = static_cast<TimestampQueryEncoderData *>(allocator_->encoder_current);
+       encoder->destinations.push_back({heap->query_heap, Index * sizeof(uint64_t)});
+@@ -3925,11 +3926,22 @@ public:
+     if (!QueryCount || !Dst || !Dst->buffer || StartIndex + QueryCount > heap->query_count)
+       return;
+ 
++    if (Type == D3D12_QUERY_TYPE_TIMESTAMP && !Dst->buffer->current()->gpuReadable &&
++        (PassOptions() & PassOptionTimestamps)) {
++      if (list_current_encoder_type_ != EncoderType::TimestampQuery)
++        StartCommandListPass<TimestampQueryEncoderData>();
++      static_cast<TimestampQueryEncoderData *>(allocator_->encoder_current)
++          ->copies.push_back({heap->query_heap, sizeof(uint64_t) * StartIndex, Dst->buffer->current()->buffer(),
++                              AlignedDstBufferOffset, sizeof(uint64_t) * QueryCount});
++      return;
++    }
++
+     if (!PreBlit())
+       return;
+ 
+     switch (Type) {
+     case D3D12_QUERY_TYPE_TIMESTAMP: {
++      static_cast<BlitEncoderData *>(allocator_->encoder_current)->reads_timestamps = true;
+       auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+       cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
+       cmd_cp.src = heap->query_heap;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 591b065..c46cf5f 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -53,13 +53,14 @@ uint32_t
+ PassOptions() {
+   static const uint32_t options = [] {
+     constexpr uint32_t kDefault = PassOptionClear | PassOptionMerge | PassOptionOverlap | PassOptionResolve |
+-                                  PassOptionVertex;
++                                  PassOptionVertex | PassOptionTimestamps;
+     constexpr std::pair<const char *, uint32_t> kNames[] = {
+         {"clear", PassOptionClear},
+         {"merge", PassOptionMerge},
+         {"overlap", PassOptionOverlap},
+         {"resolve", PassOptionResolve},
+         {"vertex", PassOptionVertex},
++        {"timestamps", PassOptionTimestamps},
+     };
+     auto value = env::getEnvVar("DXMT_D3D12_PASSES");
+     if (value.empty())
+@@ -124,6 +125,10 @@ struct PendingTimestamp {
+   uint32_t sample_index;
+   WMT::Buffer destination;
+   uint64_t offset;
++  /* if there is a length, a copy from here instead of a sample */
++  WMT::Buffer source{};
++  uint64_t source_offset = 0;
++  uint64_t length = 0;
+ };
+ 
+ /* What is encoded into one command buffer */
+@@ -133,6 +138,7 @@ struct SubmissionBatch {
+   std::vector<WMT::Reference<WMT::Buffer>> visibility_buffers{};
+   std::vector<HANDLE> semaphores{};
+   std::vector<CommittedSignal> signals{};
++  bool signals_follow = false; // on the resolve queue
+   // of the ExecuteCommandLists() whose lists it holds (DeferredRelease)
+   std::vector<uint64_t> tickets{};
+   unsigned list_count = 0;
+@@ -217,6 +223,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     std::vector<uint64_t> tickets;
+     small_vector<WMT::Reference<WMT::CounterSampleBuffer>, 1> timestamp_buffers;
+     uint64_t timestamp_value = 0; // to signal timestamp_event_ with, once complete
++    uint64_t work_value = 0; // to signal work_event_ with, if it failed
+   };
+   dxmt::mutex inflight_mutex_;
+   dxmt::condition_variable inflight_cond_;
+@@ -243,16 +250,183 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+   A sample is not readable by the GPU when its pass ends, only once its command buffer has completed: resolved in the
+   same command buffer it reads back as zero more often than not. So the samples are resolved into the query heaps in
+-  a new command buffer, which waits until the completion thread has seen the one that took them complete: an event
+-  signalled by a command buffer itself is signalled before it completes. Only ResolveQueryData reads a timestamp query heap, and
+-  it does so in a blit pass, so the split is made before the next blit pass or at the end of the submission, not for
+-  every query.
++  another command buffer, which waits until the completion thread has seen the one that took them complete: an event
++  signalled by a command buffer itself is signalled before it completes.
++
++  A command buffer that waits holds back all behind it in its Metal queue, so these go to a queue of their own, the
++  resolve queue, and with them, in order, the copies ResolveQueryData makes from a query heap to a readback buffer.
++  While that queue has work, the D3D12 fence signals of this one go through it too: whoever sees one finds the
++  timestamps before it. Work of this queue waits for the resolve queue only if it reads a query heap
++  (ResolveQueryData to another kind of buffer) or writes what one of the copies does (late_writes_).
+   */
+   WMT::Reference<WMT::SharedEvent> timestamp_event_;
+   uint64_t timestamp_event_value_ = 0; // the submission thread's
++  WMT::Reference<WMT::CommandQueue> resolve_queue_; // made on first use
++  WMT::Reference<WMT::Fence> resolve_fence_;
++  WMT::Reference<WMT::SharedEvent> resolved_event_; // each command buffer of resolve_queue_ ends with a signal
++  uint64_t resolved_value_ = 0;
++  WMT::Reference<WMT::SharedEvent> work_event_; // command buffers of queue_ that signals on resolve_queue_ follow
++  uint64_t work_value_ = 0;
++  struct LateWrite {
++    obj_handle_t buffer;
++    uint64_t begin, end;
++  };
++  std::vector<LateWrite> late_writes_;
++
++  /* Whether the resolve queue has work, apart from what waits in the batch */
++  bool
++  IsResolving() {
++    return resolved_value_ && resolved_event_.signaledValue() < resolved_value_;
++  }
++
++  /* Submits what was encoded, and has the rest of the batch wait for the
++     resolve queue */
++  void
++  WaitForResolves(SubmissionBatch &batch, WMT::Reference<WMT::Buffer> visibility_buffer) {
++    if (!batch.pending_timestamps.empty()) {
++      Flush(batch);
++      Begin(batch);
++      if (batch.profile)
++        profile::begin_list(batch.profile);
++      batch.list_count++;
++      if (visibility_buffer)
++        batch.visibility_buffers.push_back(std::move(visibility_buffer));
++    }
++    if (IsResolving())
++      batch.cmdbuf.encodeWaitForEvent(resolved_event_, resolved_value_);
++    late_writes_.clear();
++  }
++
++  bool
++  NeedsResolves(SubmissionBatch &batch, const BlitEncoderData *data) {
++    if (batch.pending_timestamps.empty() && !IsResolving()) {
++      late_writes_.clear();
++      return false;
++    }
++    if (data->reads_timestamps)
++      return true;
++    if (late_writes_.empty())
++      return false;
++    auto written = [&](obj_handle_t buffer, uint64_t offset, uint64_t length) {
++      for (auto &late : late_writes_)
++        if (late.buffer == buffer && offset < late.end && (length == ~0ull || offset + length > late.begin))
++          return true;
++      return false;
++    };
++    for (auto command = (wmtcmd_base *)&data->cmd_head; command;
++         command = (wmtcmd_base *)command->next.get()) {
++      switch (command->type) {
++      case WMTBlitCommandCopyFromBufferToBuffer: {
++        auto copy = (const wmtcmd_blit_copy_from_buffer_to_buffer *)command;
++        if (written(copy->dst, copy->dst_offset, copy->copy_length))
++          return true;
++        break;
++      }
++      case WMTBlitCommandCopyFromTextureToBuffer: {
++        auto copy = (const wmtcmd_blit_copy_from_texture_to_buffer *)command;
++        if (written(copy->dst, copy->offset, ~0ull))
++          return true;
++        break;
++      }
++      case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: {
++        auto copy = (const wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *)command;
++        if (written(copy->dst, copy->offset, ~0ull))
++          return true;
++        break;
++      }
++      case WMTBlitCommandFillBuffer: {
++        auto fill = (const wmtcmd_blit_fillbuffer *)command;
++        if (written(fill->buffer, fill->offset, fill->length))
++          return true;
++        break;
++      }
++      default:
++        break;
++      }
++    }
++    return false;
++  }
++
++  /* The command buffer of the resolve queue that follows the one just
++     committed: it waits for `event`, and takes over the batch's pending
++     timestamps and signals */
++  void
++  CommitResolves(SubmissionBatch &batch, WMT::SharedEvent event, uint64_t value) {
++    auto cmdbuf = resolve_queue_.commandBuffer();
++    cmdbuf.encodeWaitForEvent(event, value);
++    auto &pending = batch.pending_timestamps;
++    for (size_t i = 0; i < pending.size();) {
++      bool copies = pending[i].length;
++      auto encoder = cmdbuf.blitCommandEncoder();
++      encoder.waitForFence(resolve_fence_);
++      for (; i < pending.size() && bool(pending[i].length) == copies; i++) {
++        auto &item = pending[i];
++        if (!copies) {
++          encoder.resolveCounters(item.sample_buffer, item.sample_index, 1, item.destination, item.offset);
++          continue;
++        }
++        wmtcmd_blit_copy_from_buffer_to_buffer copy{};
++        copy.type = WMTBlitCommandCopyFromBufferToBuffer;
++        copy.next.set(nullptr);
++        copy.src = item.source;
++        copy.src_offset = item.source_offset;
++        copy.dst = item.destination;
++        copy.dst_offset = item.offset;
++        copy.copy_length = item.length;
++        encoder.encodeCommands((const wmtcmd_blit_nop *)&copy);
++      }
++      encoder.updateFence(resolve_fence_);
++      encoder.endEncoding();
++    }
++    pending.clear();
++    for (auto &signal : batch.signals)
++      cmdbuf.encodeSignalEvent(signal.event, signal.physical);
++    cmdbuf.encodeSignalEvent(resolved_event_, ++resolved_value_);
++    cmdbuf.commit();
++    for (auto &signal : batch.signals)
++      signal.fence->signalCommitted(QueueId(), signal.physical, signal.value);
++    InflightCommandBuffer resolves;
++    resolves.cmdbuf = std::move(cmdbuf);
++    resolves.signals = std::move(batch.signals);
++    resolves.tickets = std::move(batch.tickets);
++    resolves.timestamp_buffers = std::move(batch.timestamp_buffers);
++    std::lock_guard<dxmt::mutex> lock(inflight_mutex_);
++    inflight_.push_back(std::move(resolves));
++  }
++
++  bool
++  EnsureResolveQueue() {
++    if (resolve_queue_)
++      return true;
++    auto device = device_->GetMTLDevice();
++    resolve_fence_ = device.newFence();
++    resolved_event_ = device.newSharedEvent();
++    work_event_ = device.newSharedEvent();
++    resolve_queue_ = device.newCommandQueue(kCommandQueueSize + 1);
++    if (!resolve_queue_)
++      return false;
++    resolve_queue_.addResidencySet(device_->GetGlobalResidencySet());
++    return true;
++  }
+ 
+   void
+   EncodeTimestampQuery(SubmissionBatch &inflight, TimestampQueryEncoderData *data) {
++    if (!EnsureResolveQueue()) {
++      ERR("D3D12CommandQueue: no queue to resolve timestamps");
++      return;
++    }
++    if (!data->destinations.empty())
++      EncodeTimestampSample(inflight, data);
++    for (auto &copy : data->copies) {
++      inflight.pending_timestamps.push_back(
++          {{}, 0, copy.destination, copy.offset, copy.source, copy.source_offset, copy.length}
++      );
++      late_writes_.push_back({copy.destination, copy.offset, copy.offset + copy.length});
++    }
++  }
++
++  void
++  EncodeTimestampSample(SubmissionBatch &inflight, TimestampQueryEncoderData *data) {
+     auto &cmdbuf = inflight.cmdbuf;
+     if (inflight.timestamp_samples_used == kTimestampSamplesPerBuffer) {
+       auto sample_buffer = device_->GetMTLDevice().newCounterSampleBuffer(kTimestampSamplesPerBuffer, false);
+@@ -336,37 +510,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     sparse_->Enqueue(std::move(update));
+   }
+ 
+-  void
+-  ResolvePendingTimestamps(SubmissionBatch &inflight) {
+-    if (inflight.pending_timestamps.empty())
+-      return;
+-    if (inflight.profile) {
+-      profile::split_command_buffer(inflight.profile, inflight.cmdbuf);
+-      profile::begin_other_pass(inflight.profile, "timestamp_resolve", false);
+-    }
+-    uint64_t value = ++timestamp_event_value_;
+-    inflight.cmdbuf.commit();
+-    {
+-      InflightCommandBuffer sampled;
+-      sampled.cmdbuf = std::move(inflight.cmdbuf);
+-      sampled.timestamp_value = value;
+-      std::lock_guard<dxmt::mutex> lock(inflight_mutex_);
+-      inflight_.push_back(std::move(sampled));
+-    }
+-    inflight_cond_.notify_all();
+-    inflight.cmdbuf = queue_.commandBuffer();
+-    inflight.cmdbuf.encodeWaitForEvent(timestamp_event_, value);
+-
+-    auto encoder = inflight.cmdbuf.blitCommandEncoder();
+-    encoder.waitForFence(fence_);
+-    for (auto &pending : inflight.pending_timestamps)
+-      encoder.resolveCounters(pending.sample_buffer, pending.sample_index, 1, pending.destination, pending.offset);
+-    encoder.updateFence(fence_);
+-    encoder.endEncoding();
+-    inflight.pending_timestamps.clear();
+-  }
+-
+-
+   void
+   CompletionThread() {
+     env::setThreadName("dxmt-cmdbuf-waiting-thread");
+@@ -398,6 +541,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       // also when it failed: what waits must go on
+       if (done.timestamp_value)
+         timestamp_event_.signalValue(done.timestamp_value);
++      if (failed && done.work_value)
++        work_event_.signalValue(done.work_value);
+       for (auto &signal : done.signals) {
+         // A failed command buffer still lets what waits on its signals go
+         if (failed)
+@@ -453,7 +598,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     case QueueOp::Type::Signal: {
+       Begin(batch);
+       auto target = op.fence->reserveSignal(QueueId());
+-      batch.cmdbuf.encodeSignalEvent(target.event, target.physical);
++      batch.signals_follow = !batch.pending_timestamps.empty() || IsResolving();
++      if (!batch.signals_follow)
++        batch.cmdbuf.encodeSignalEvent(target.event, target.physical);
+       batch.signals.push_back({std::move(op.fence), std::move(target.event), target.physical, op.value});
+       // The fence takes the signal when its command buffer completes: end it here
+       Flush(batch);
+@@ -524,8 +671,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   Flush(SubmissionBatch &batch) {
+     if (!batch.cmdbuf)
+       return;
+-    ResolvePendingTimestamps(batch);
+     profile::Scope profile_scope(profile::Phase::Commit);
++    uint64_t timestamp_value = 0, work_value = 0;
++    if (!batch.pending_timestamps.empty()) {
++      timestamp_value = ++timestamp_event_value_;
++    } else if (batch.signals_follow) {
++      work_value = ++work_value_;
++      batch.cmdbuf.encodeSignalEvent(work_event_, work_value);
++    }
+     batch.cmdbuf.commit();
+     if (batch.profile)
+       profile::commit_batch(batch.profile, batch.cmdbuf);
+@@ -539,6 +692,25 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       }
+       batch.dumps.clear();
+     }
++    bool follow = timestamp_value || work_value;
++    if (follow) {
++      InflightCommandBuffer work;
++      work.cmdbuf = std::move(batch.cmdbuf);
++      work.visibility_buffers = std::move(batch.visibility_buffers);
++      work.semaphores = std::move(batch.semaphores);
++      work.timestamp_value = timestamp_value;
++      work.work_value = work_value;
++      {
++        std::lock_guard<dxmt::mutex> lock(inflight_mutex_);
++        inflight_.push_back(std::move(work));
++      }
++      CommitResolves(
++          batch, timestamp_value ? timestamp_event_ : work_event_, timestamp_value ? timestamp_value : work_value
++      );
++      inflight_cond_.notify_all();
++      batch = {};
++      return;
++    }
+     for (auto &signal : batch.signals)
+       signal.fence->signalCommitted(QueueId(), signal.physical, signal.value);
+     {
+@@ -1235,10 +1407,8 @@ private:
+ 
+     for (size_t i = 0; i < recorded_.size();) {
+       auto &recorded = recorded_[i];
+-      if (recorded.list >= begun) {
+-        ResolvePendingTimestamps(batch);
++      if (recorded.list >= begun)
+         begin_lists(recorded.list + 1);
+-      }
+       profile::Scope profile_scope(profile::Phase::Encode);
+       auto data = recorded.data;
+       uint32_t dump_index = dumping ? DumpDescribe(data) : 0;
+@@ -1268,8 +1438,8 @@ private:
+         continue;
+       }
+       EncodePending(batch);
+-      if (data->type == EncoderType::Blit)
+-        ResolvePendingTimestamps(batch);
++      if (data->type == EncoderType::Blit && NeedsResolves(batch, static_cast<BlitEncoderData *>(data)))
++        WaitForResolves(batch, visibility_buffers[recorded.list]);
+       if (batch.profile)
+         profile::begin_pass(batch.profile, data);
+       EncodePass(batch, i, visibility_buffers[recorded.list]);
+@@ -1277,7 +1447,6 @@ private:
+     }
+     begin_lists(lists.size());
+     EncodePending(batch);
+-    ResolvePendingTimestamps(batch);
+   }
+ 
+   void

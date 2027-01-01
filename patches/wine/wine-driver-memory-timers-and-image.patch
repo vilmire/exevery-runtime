@@ -1,0 +1,226 @@
+ntoskrnl, hal: Report physical RAM consistently, share IRQL state and reopen
+images via DOS paths.
+
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1120,6 +1120,7 @@
+ 	wine/dcetypes.idl \
+ 	wine/debug.h \
+ 	wine/dplaysp.h \
++	wine/driver_irql.h \
+ 	wine/epm.idl \
+ 	wine/exception.h \
+ 	wine/fil_data.idl \
+--- /dev/null
++++ b/include/wine/driver_irql.h
+@@ -0,0 +1,39 @@
++/*
++ * Driver IRQL state shared by ntoskrnl and HAL
++ *
++ * Copyright (C) 2007 Alexandre Julliard
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_DRIVER_IRQL_H
++#define __WINE_DRIVER_IRQL_H
++
++/* The IRQL of the thread running: per OS thread, as a processor's is on
++ * Windows. CR8 reads and writes, KeGetCurrentIrql, KfRaiseIrql, KeLowerIrql
++ * and the spin locks all use it. */
++static inline KIRQL get_current_irql(void)
++{
++    return (KIRQL)(ULONG_PTR)NtCurrentTeb()->Instrumentation[2];
++}
++
++static inline KIRQL set_current_irql( KIRQL irql )
++{
++    KIRQL old = get_current_irql();
++    NtCurrentTeb()->Instrumentation[2] = (void *)(ULONG_PTR)irql;
++    return old;
++}
++
++#endif
+--- a/dlls/hal/hal.c
++++ b/dlls/hal/hal.c
+@@ -28,6 +28,7 @@
+ #include "ddk/ntddk.h"
+ #include "wine/asm.h"
+ #include "wine/debug.h"
++#include "wine/driver_irql.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+
+@@ -124,21 +125,18 @@
+ DEFINE_FASTCALL1_WRAPPER( KfLowerIrql )
+ VOID FASTCALL KfLowerIrql(KIRQL NewIrql)
+ {
+-    FIXME( "(%u) stub!\n", NewIrql );
++    set_current_irql( NewIrql );
+ }
+
+ DEFINE_FASTCALL1_WRAPPER( KfRaiseIrql )
+ KIRQL FASTCALL KfRaiseIrql(KIRQL NewIrql)
+ {
+-    FIXME( "(%u) stub!\n", NewIrql );
+-
+-    return 0;
++    return set_current_irql( NewIrql );
+ }
+
+ KIRQL WINAPI KeGetCurrentIrql(VOID)
+ {
+-    FIXME( " stub!\n");
+-    return 0;
++    return get_current_irql();
+ }
+
+ UCHAR WINAPI READ_PORT_UCHAR(UCHAR *port)
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -38,21 +38,7 @@
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ #include "wine/rbtree.h"
+-
+-/* The IRQL of the thread running: per OS thread, as a processor's is on
+- * Windows. CR8 reads and writes, KeGetCurrentIrql, KfRaiseIrql, KeLowerIrql
+- * and the spin locks all use it. */
+-static inline KIRQL get_current_irql(void)
+-{
+-    return (KIRQL)(ULONG_PTR)NtCurrentTeb()->Instrumentation[2];
+-}
+-
+-static inline KIRQL set_current_irql( KIRQL irql )
+-{
+-    KIRQL old = get_current_irql();
+-    NtCurrentTeb()->Instrumentation[2] = (void *)(ULONG_PTR)irql;
+-    return old;
+-}
++#include "wine/driver_irql.h"
+
+ /* The processor a DPC runs on, as the DPC sees it: the one it targets, or the
+  * one KeGenericCallDpc runs it for. Stored plus one; 0 is none. */
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4775,12 +4775,16 @@
+ PPHYSICAL_MEMORY_RANGE WINAPI MmGetPhysicalMemoryRanges(void)
+ {
+     PHYSICAL_MEMORY_RANGE *ranges;
++    SYSTEM_BASIC_INFORMATION info;
+
+     TRACE( "\n" );
+
++    /* The first allocatable frame excludes a reserved region. The RAM
++     * inventory, like SystemBasicInformation, includes reserved pages. */
++    if (NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL )) return NULL;
+     if (!(ranges = ExAllocatePool( NonPagedPool, 2 * sizeof(*ranges) ))) return NULL;
+-    ranges[0].BaseAddress.QuadPart = (ULONGLONG)PHYS_FIRST_PFN << PAGE_SHIFT;
+-    ranges[0].NumberOfBytes.QuadPart = (ULONGLONG)(phys_ram_end() - PHYS_FIRST_PFN) << PAGE_SHIFT;
++    ranges[0].BaseAddress.QuadPart = (ULONGLONG)info.MmLowestPhysicalPage * info.PageSize;
++    ranges[0].NumberOfBytes.QuadPart = (ULONGLONG)info.MmNumberOfPhysicalPages * info.PageSize;
+     ranges[1].BaseAddress.QuadPart = 0;
+     ranges[1].NumberOfBytes.QuadPart = 0;
+     return ranges;
+@@ -5814,13 +5818,42 @@
+     FILE_OBJECT    *file;
+ };
+
++/* ProcessImageFileName is a device path for consumers of the name.
++ * Reopen the executable through its DOS path, which retains the drive
++ * link used by Wine's filesystem. */
++static NTSTATUS open_process_image( HANDLE process, ULONG attributes, HANDLE *file )
++{
++    UNICODE_STRING *image, name;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    ULONG len;
++
++    status = NtQueryInformationProcess( process, ProcessImageFileNameWin32, NULL, 0, &len );
++    if (status != STATUS_INFO_LENGTH_MISMATCH) return status;
++    if (!(image = malloc( len ))) return STATUS_NO_MEMORY;
++    if (!(status = NtQueryInformationProcess( process, ProcessImageFileNameWin32, image, len, NULL )))
++    {
++        if (!image->Length) status = STATUS_OBJECT_NAME_NOT_FOUND;
++        else status = RtlDosPathNameToNtPathName_U_WithStatus( image->Buffer, &name, NULL, NULL );
++        if (!status)
++        {
++            InitializeObjectAttributes( &attr, &name, attributes | OBJ_CASE_INSENSITIVE, NULL, NULL );
++            status = NtOpenFile( file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io,
++                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_SYNCHRONOUS_IO_NONALERT );
++            RtlFreeUnicodeString( &name );
++        }
++    }
++    free( image );
++    return status;
++}
++
+ static void get_create_info( HANDLE pid, struct create_info *ci )
+ {
+     PROCESS_BASIC_INFORMATION pbi;
+     RTL_USER_PROCESS_PARAMETERS *params;
+     UNICODE_STRING cmdline;
+     OBJECT_ATTRIBUTES attr;
+-    IO_STATUS_BLOCK io;
+     CLIENT_ID cid = { pid, 0 };
+     HANDLE process, file;
+     ULONG size = 0;
+@@ -5856,17 +5889,13 @@
+             ci->cmdline.Buffer = NULL;
+         }
+     }
+-    NtClose( process );
+-
+-    if (!ci->image) return;
+-    InitializeObjectAttributes( &attr, ci->image, OBJ_CASE_INSENSITIVE, NULL, NULL );
+-    if (!NtOpenFile( &file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io,
+-                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_SYNCHRONOUS_IO_NONALERT ))
++    if (ci->image && !open_process_image( process, 0, &file ))
+     {
+         if (ObReferenceObjectByHandle( file, 0, IoFileObjectType, KernelMode, (void **)&ci->file, NULL ))
+             ci->file = NULL;
+         NtClose( file );
+     }
++    NtClose( process );
+ }
+
+ static void free_create_info( struct create_info *ci )
+@@ -5883,20 +5912,15 @@
+  */
+ NTSTATUS WINAPI PsReferenceProcessFilePointer(PEPROCESS process, FILE_OBJECT **file)
+ {
+-    UNICODE_STRING *name;
+-    OBJECT_ATTRIBUTES attr;
+-    IO_STATUS_BLOCK io;
+     NTSTATUS status;
+-    HANDLE handle;
++    HANDLE h, handle;
+
+     TRACE( "%p %p\n", process, file );
+
+-    /* the file object of the image the process runs */
+-    if ((status = SeLocateProcessImageName( process, &name ))) return status;
+-    InitializeObjectAttributes( &attr, name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL );
+-    status = NtOpenFile( &handle, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io,
+-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_SYNCHRONOUS_IO_NONALERT );
+-    ExFreePool( name );
++    if ((status = ObOpenObjectByPointer( process, OBJ_KERNEL_HANDLE, NULL, PROCESS_QUERY_LIMITED_INFORMATION,
++                                         PsProcessType, KernelMode, &h ))) return status;
++    status = open_process_image( h, OBJ_KERNEL_HANDLE, &handle );
++    NtClose( h );
+     if (status) return status;
+     status = ObReferenceObjectByHandle( handle, 0, IoFileObjectType, KernelMode, (void **)file, NULL );
+     NtClose( handle );

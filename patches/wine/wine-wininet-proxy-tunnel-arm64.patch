@@ -1,0 +1,344 @@
+wininet: Send nothing for a server to a proxy that has not opened the tunnel.
+
+Whether a request needs CONNECT and TLS is asked of the connection, not of its reuse:
+after a refused CONNECT the next request went to the proxy in clear text. The connection
+is closed then, unless the proxy asks for a password. The proxy's answer gives no cookies,
+redirect, cache entry or dates to the server's address, and nothing of it is left once the
+tunnel stands. HttpSendRequestEx opens the tunnel before the program writes its data. The
+proxy sees none of the program's headers for the server, and the server neither the
+password of the proxy nor its HTTP version. A failed handshake in a tunnel is an error; the
+second attempt went past the proxy or crashed.
+
+diff --git a/dlls/wininet/http.c b/dlls/wininet/http.c
+--- a/dlls/wininet/http.c
++++ b/dlls/wininet/http.c
+@@ -113,6 +113,7 @@ static CRITICAL_SECTION_DEBUG critsect_debug =
+ static CRITICAL_SECTION authcache_cs = { &critsect_debug, -1, 0, 0, 0, 0 };
+ 
+ static DWORD HTTP_GetResponseHeaders(http_request_t *req, INT *len);
++static void HTTP_clear_response_headers(http_request_t *req);
+ static DWORD HTTP_ProcessHeader(http_request_t *req, LPCWSTR field, LPCWSTR value, DWORD dwModifier);
+ static LPWSTR * HTTP_InterpretHttpHeader(LPCWSTR buffer);
+ static DWORD HTTP_InsertCustomHeader(http_request_t *req, LPHTTPHEADERW lpHdr);
+@@ -522,6 +523,17 @@ static void HTTP_FixURL(http_request_t *request)
+     }
+ }
+ 
++static BOOL is_connect_header( const WCHAR *name )
++{
++    static const WCHAR *names[] = { L"Host", L"User-Agent", L"Proxy-Authorization", L"Connection",
++                                    L"Proxy-Connection", L"Keep-Alive", L"Content-Length" };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++        if (!wcsicmp( name, names[i] )) return TRUE;
++    return FALSE;
++}
++
+ static WCHAR* build_request_header(http_request_t *request, const WCHAR *verb,
+         const WCHAR *path, const WCHAR *version, BOOL use_cr)
+ {
+@@ -529,6 +541,7 @@ static WCHAR* build_request_header(http_request_t *request, const WCHAR *verb,
+     DWORD len, n;
+     LPCWSTR *req;
+     UINT i;
++    BOOL tunnel = !wcscmp( verb, L"CONNECT" );
+ 
+     EnterCriticalSection( &request->headers_section );
+ 
+@@ -554,6 +567,14 @@ static WCHAR* build_request_header(http_request_t *request, const WCHAR *verb,
+     /* Append custom request headers */
+     for (i = 0; i < request->nCustHeaders; i++)
+     {
++        /* A proxy that only opens a tunnel must not see what is for the server */
++        if (tunnel && !is_connect_header( request->custHeaders[i].lpszField ))
++            continue;
++        /* nor the server those of the proxy */
++        if (!tunnel && request->proxy && (request->hdr.dwFlags & INTERNET_FLAG_SECURE) &&
++            !wcsicmp( request->custHeaders[i].lpszField, L"Proxy-Authorization" ))
++            continue;
++
+         if (request->custHeaders[i].wFlags & HDR_ISREQUEST)
+         {
+             req[n++] = request->custHeaders[i].lpszField;
+@@ -1835,6 +1856,7 @@ static void HTTPREQ_Destroy(object_header_t *hdr)
+     free(request->path);
+     free(request->verb);
+     free(request->version);
++    free(request->tunnel_version);
+     free(request->statusText);
+ 
+     for (i = 0; i < request->nCustHeaders; i++)
+@@ -2461,6 +2483,9 @@ static void create_cache_entry(http_request_t *req)
+ 
+     release_cache_file(req);
+ 
++    if(req->connecting)  /* the server has not answered */
++        return;
++
+     if(req->hdr.dwFlags & INTERNET_FLAG_NO_CACHE_WRITE) {
+         b = FALSE;
+         temporary = TRUE;
+@@ -2936,15 +2961,14 @@ static const data_stream_vtbl_t chunked_stream_vtbl = {
+ /* set the request content length based on the headers */
+ static DWORD set_content_length(http_request_t *request)
+ {
++    BOOL head = !wcscmp(request->verb, L"HEAD") && !request->connecting;
+     WCHAR contentLength[32];
+     WCHAR encoding[20];
+     DWORD size;
+ 
+-    if(request->status_code == HTTP_STATUS_NO_CONTENT || request->status_code == HTTP_STATUS_NOT_MODIFIED ||
+-       !wcscmp(request->verb, L"HEAD"))
++    if(request->status_code == HTTP_STATUS_NO_CONTENT || request->status_code == HTTP_STATUS_NOT_MODIFIED || head)
+     {
+-        if (HTTP_GetCustomHeaderIndex(request, L"Content-Length", 0, FALSE) == -1 ||
+-            !wcscmp(request->verb, L"HEAD"))
++        if (HTTP_GetCustomHeaderIndex(request, L"Content-Length", 0, FALSE) == -1 || head)
+             request->read_size = 0;
+         request->contentLength = request->netconn_stream.content_length = 0;
+         return ERROR_SUCCESS;
+@@ -3142,7 +3166,7 @@ static DWORD drain_content(http_request_t *req, BOOL blocking)
+     if(!is_valid_netconn(req->netconn))
+         return ERROR_NO_DATA;
+ 
+-    if(!wcscmp(req->verb, L"HEAD"))
++    if(!wcscmp(req->verb, L"HEAD") && !req->connecting)
+         return ERROR_SUCCESS;
+ 
+     EnterCriticalSection( &req->read_section );
+@@ -3368,6 +3392,12 @@ static DWORD HTTPREQ_WriteFile(object_header_t *hdr, const void *buffer, DWORD s
+     DWORD res;
+     http_request_t *request = (http_request_t*)hdr;
+ 
++    /* The proxy has refused the tunnel. The data is not for it, HttpEndRequest gives its answer. */
++    if(request->connecting) {
++        *written = size;
++        return ERROR_SUCCESS;
++    }
++
+     INTERNET_SendCallback(&request->hdr, request->hdr.dwContext, INTERNET_STATUS_SENDING_REQUEST, NULL, 0);
+ 
+     *written = 0;
+@@ -4994,7 +5024,9 @@ static DWORD open_http_connection(http_request_t *request, BOOL *reusing)
+ 
+     if (request->netconn)
+     {
+-        if (NETCON_is_alive(request->netconn) && drain_content(request, TRUE) == ERROR_SUCCESS)
++        /* a proxy that refused a tunnel is not asked again on the same connection */
++        if ((!request->connecting || request->netconn->keep_alive) &&
++                NETCON_is_alive(request->netconn) && drain_content(request, TRUE) == ERROR_SUCCESS)
+         {
+             reset_data_stream(request);
+             *reusing = TRUE;
+@@ -5074,10 +5106,18 @@ static void set_content_length_header( http_request_t *request, DWORD len, DWORD
+     HTTP_HttpAddRequestHeadersW( request, buf, ~0u, flags );
+ }
+ 
++static void restore_request_version( http_request_t *request )
++{
++    if (!request->tunnel_version) return;
++    free( request->version );
++    request->version = request->tunnel_version;
++    request->tunnel_version = NULL;
++}
++
+ static DWORD create_request(http_request_t *request, void *optional, DWORD optlen, DWORD content_length,
+                             BOOL end_request)
+ {
+-    BOOL redirected = FALSE, secure_proxy_connect = FALSE, loop_next;
++    BOOL redirected = FALSE, loop_next;
+     WCHAR *request_header = NULL;
+     INT responseLen, cnt;
+     DWORD res;
+@@ -5125,9 +5165,11 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+         if (res != ERROR_SUCCESS)
+             break;
+ 
+-        if (!reusing_connection && (request->hdr.dwFlags & INTERNET_FLAG_SECURE))
++        /* Nothing but the connection itself says whether there is a tunnel and TLS. */
++        request->connecting = FALSE;
++        if ((request->hdr.dwFlags & INTERNET_FLAG_SECURE) && !request->netconn->secure)
+         {
+-            if (request->proxy) secure_proxy_connect = TRUE;
++            if (request->proxy) request->connecting = TRUE;
+             else
+             {
+                 res = NETCON_secure_connect(request->netconn, request->server);
+@@ -5139,13 +5181,14 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+                 }
+             }
+         }
+-        if (secure_proxy_connect)
++        if (request->connecting)
+         {
+             const WCHAR *target = request->server->host_port;
+ 
+             if (HTTP_GetCustomHeaderIndex(request, L"Content-Length", 0, TRUE) >= 0)
+                 set_content_length_header(request, 0, HTTP_ADDREQ_FLAG_REPLACE);
+ 
++            if (!request->tunnel_version) request->tunnel_version = wcsdup(request->version);
+             request_header = build_request_header(request, L"CONNECT", target, L"HTTP/1.1", TRUE);
+         }
+         else if (request->proxy && !(request->hdr.dwFlags & INTERNET_FLAG_SECURE))
+@@ -5165,7 +5208,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+         TRACE("Request header -> %s\n", debugstr_w(request_header) );
+ 
+         /* send the request as ASCII, tack on the optional data */
+-        if (!optional || redirected || secure_proxy_connect)
++        if (!optional || redirected || request->connecting)
+             data_len = 0;
+ 
+         ascii_req = build_ascii_request(request_header, optional, data_len, &len);
+@@ -5193,7 +5236,8 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+                               INTERNET_STATUS_REQUEST_SENT,
+                               &len, sizeof(DWORD));
+ 
+-        if (end_request)
++        /* The tunnel has to be there before the program writes its data. */
++        if (end_request || request->connecting)
+         {
+             DWORD dwBufferSize;
+ 
+@@ -5220,17 +5264,23 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+                                 sizeof(DWORD));
+ 
+             http_process_keep_alive(request);
+-            HTTP_ProcessCookies(request);
+-            HTTP_ProcessExpires(request);
+-            HTTP_ProcessLastModified(request);
++            /* An answer to CONNECT is one of the proxy. It sets no cookies of the server. */
++            if (!request->connecting)
++            {
++                HTTP_ProcessCookies(request);
++                HTTP_ProcessExpires(request);
++                HTTP_ProcessLastModified(request);
++            }
+ 
+             res = set_content_length(request);
+             if(res != ERROR_SUCCESS)
+                 goto lend;
+-            if(!request->contentLength && !secure_proxy_connect)
++            if(!request->contentLength && !request->connecting)
+                 http_release_netconn(request, TRUE);
+ 
+-            if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen)
++            /* Nor has the proxy a say in where the server's address leads or may it ask
++             * for the server's credentials. */
++            if (!(request->hdr.dwFlags & INTERNET_FLAG_NO_AUTO_REDIRECT) && responseLen && !request->connecting)
+             {
+                 WCHAR *new_url;
+ 
+@@ -5263,7 +5313,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+             {
+                 WCHAR szAuthValue[2048];
+                 dwBufferSize=2048;
+-                if (request->status_code == HTTP_STATUS_DENIED)
++                if (request->status_code == HTTP_STATUS_DENIED && !request->connecting)
+                 {
+                     WCHAR *host = wcsdup(request->server->scheme_host_port);
+                     DWORD dwIndex = 0;
+@@ -5293,7 +5343,9 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+                         request->authInfo = NULL;
+                     }
+                 }
+-                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ)
++                /* only a proxy gets its password, not a server that asks for it */
++                if (request->status_code == HTTP_STATUS_PROXY_AUTH_REQ && request->proxy &&
++                    (request->connecting || !(request->hdr.dwFlags & INTERNET_FLAG_SECURE)))
+                 {
+                     DWORD dwIndex = 0;
+                     while (HTTP_HttpQueryInfoW(request,HTTP_QUERY_PROXY_AUTHENTICATE,szAuthValue,&dwBufferSize,&dwIndex) == ERROR_SUCCESS)
+@@ -5323,8 +5375,25 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+                     }
+                 }
+             }
+-            if (secure_proxy_connect && request->status_code == HTTP_STATUS_OK)
++            if (request->connecting && !responseLen)
+             {
++                http_release_netconn(request, FALSE);
++                res = ERROR_INTERNET_CONNECTION_ABORTED;
++                goto lend;
++            }
++            if (request->connecting && !loop_next && request->status_code != HTTP_STATUS_OK)
++            {
++                /* No tunnel. The program gets the answer, and nothing more is sent here. */
++                if (is_valid_netconn(request->netconn)) request->netconn->keep_alive = FALSE;
++                if (!request->contentLength) http_release_netconn(request, FALSE);
++            }
++            else if (request->connecting && !loop_next)
++            {
++                /* nothing of the proxy's answer is left for that of the server */
++                reset_data_stream(request);
++                HTTP_clear_response_headers(request);
++                restore_request_version(request);
++                request->status_code = 0;
+                 res = NETCON_secure_connect(request->netconn, request->server);
+                 if (res != ERROR_SUCCESS)
+                 {
+@@ -5338,7 +5407,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+                 request->contentLength = 0;
+                 request->netconn_stream.content_length = 0;
+ 
+-                secure_proxy_connect = FALSE;
++                request->connecting = FALSE;
+                 loop_next = TRUE;
+             }
+         }
+@@ -5348,6 +5417,7 @@ static DWORD create_request(http_request_t *request, void *optional, DWORD optle
+     while (loop_next);
+ 
+ lend:
++    if (res != ERROR_SUCCESS) request->connecting = FALSE;
+     return res;
+ }
+ 
+@@ -5477,6 +5547,15 @@ static DWORD HTTP_HttpEndRequestW(http_request_t *request, DWORD dwFlags, DWORD_
+     INT responseLen;
+     DWORD res = ERROR_SUCCESS;
+ 
++    if(request->connecting) {
++        /* the answer of the proxy that refused the tunnel */
++        if(request->contentLength)
++            HTTP_ReceiveRequestData(request);
++        else
++            send_request_complete(request, TRUE, ERROR_SUCCESS);
++        return ERROR_SUCCESS;
++    }
++
+     if(!is_valid_netconn(request->netconn)) {
+         WARN("Not connected\n");
+         send_request_complete(request, 0, ERROR_INTERNET_OPERATION_CANCELLED);
+diff --git a/dlls/wininet/internet.h b/dlls/wininet/internet.h
+--- a/dlls/wininet/internet.h
++++ b/dlls/wininet/internet.h
+@@ -331,6 +331,8 @@ typedef struct
+     LPWSTR statusText;
+     DWORD bytesToWrite;
+     DWORD bytesWritten;
++    WCHAR *tunnel_version;  /* of the request that waits for a tunnel, while version is that of the proxy's answer */
++    BOOL connecting; /* the last request was a CONNECT, its answer is one of the proxy */
+     BOOL clear_auth; /* Flag to clear the password field on the authorization dialog */
+ 
+     CRITICAL_SECTION headers_section;  /* section to protect the headers array */
+diff --git a/dlls/wininet/netconnection.c b/dlls/wininet/netconnection.c
+--- a/dlls/wininet/netconnection.c
++++ b/dlls/wininet/netconnection.c
+@@ -563,6 +563,7 @@ static DWORD netcon_secure_connect_setup(netconn_t *connection, BOOL compat_mode
+  */
+ DWORD NETCON_secure_connect(netconn_t *connection, server_t *server)
+ {
++    BOOL is_tunnel = server != connection->server;
+     DWORD res;
+ 
+     /* can't connect if we are already connected */
+@@ -584,7 +585,8 @@ DWORD NETCON_secure_connect(netconn_t *connection, server_t *server)
+ 
+     /* FIXME: when got version alert and FIN from server */
+     /* fallback to connect without TLSv1.1/TLSv1.2        */
+-    if (res == ERROR_INTERNET_SECURITY_CHANNEL_ERROR && have_compat_cred_handle)
++    /* A tunnel would be lost with its connection, and the server is not reached without it. */
++    if (res == ERROR_INTERNET_SECURITY_CHANNEL_ERROR && have_compat_cred_handle && !is_tunnel)
+     {
+         closesocket(connection->socket);
+         res = create_netconn_socket(connection->server, NULL, 0, connection, 500);

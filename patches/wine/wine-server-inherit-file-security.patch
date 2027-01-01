@@ -1,0 +1,193 @@
+server: Give a new file the inheritable access entries of its directory.
+
+Windows adds them after the entries passed at creation, unless that DACL is
+protected. Wine rebuilt a descriptor from the file's Unix mode instead, so a
+program that sets a DACL on its folder did not find it on the files it created
+there. Without explicit entries and without a stored descriptor on the parent,
+nothing changes.
+
+diff --git a/server/file.c b/server/file.c
+index 9b67f74..4514fed 100644
+--- a/server/file.c
++++ b/server/file.c
+@@ -208,6 +208,151 @@ int is_file_executable( const char *name )
+     return len >= 4 && (!strcasecmp( name + len - 4, ".exe") || !strcasecmp( name + len - 4, ".com" ));
+ }
+ 
++/* Windows gives a new file or directory the inheritable ACEs of the
++ * directory it is created in, after any explicit ACEs passed at creation
++ * (none when that DACL is protected). Without this, everything Wine creates
++ * inside a directory whose DACL an application set gets a descriptor rebuilt
++ * from its Unix mode instead, and an application that checks its install tree
++ * (an updater rewriting its files, then verifying the tree) never sees the
++ * access it granted on the parent. With neither explicit ACEs nor a parent
++ * with a stored descriptor, nothing changes. */
++static int ace_inherited_by( const struct ace *ace, int is_dir )
++{
++    if (is_dir) return (ace->flags & CONTAINER_INHERIT_ACE) ||
++                       ((ace->flags & OBJECT_INHERIT_ACE) && !(ace->flags & NO_PROPAGATE_INHERIT_ACE));
++    return (ace->flags & OBJECT_INHERIT_ACE) != 0;
++}
++
++static struct security_descriptor *build_new_object_sd( int parent_fd, int is_dir, const struct sid *owner,
++                                                        const struct security_descriptor *explicit_sd )
++{
++    struct security_descriptor *parent_sd = NULL, *sd = NULL;
++    const struct sid *group = token_get_primary_group( current->process->token );
++    const struct acl *parent_dacl = NULL, *explicit_dacl = NULL;
++    const struct ace *ace;
++    struct acl *dacl;
++    struct ace *new_ace;
++    struct stat st;
++    data_size_t dacl_size = sizeof(struct acl);
++    unsigned int i, explicit_count = 0, inherited_count = 0;
++    int present, is_protected = 0;
++    char *ptr;
++
++    if (explicit_sd)
++    {
++        if (explicit_sd->owner_len) owner = sd_get_owner( explicit_sd );
++        if (explicit_sd->group_len) group = sd_get_group( explicit_sd );
++        explicit_dacl = sd_get_dacl( explicit_sd, &present );
++        if (!present) explicit_dacl = NULL;
++        is_protected = (explicit_sd->control & SE_DACL_PROTECTED) != 0;
++    }
++    if (!is_protected && parent_fd != -1 && fstat( parent_fd, &st ) != -1 &&
++        (parent_sd = get_xattr_sd( parent_fd, st.st_mode, st.st_uid )))
++    {
++        parent_dacl = sd_get_dacl( parent_sd, &present );
++        if (!present) parent_dacl = NULL;
++    }
++
++    if (explicit_dacl)
++        for (i = 0, ace = ace_first( explicit_dacl ); i < explicit_dacl->count; i++, ace = ace_next( ace ))
++        {
++            if (ace->flags & INHERITED_ACE) continue;
++            dacl_size += ace->size;
++            explicit_count++;
++        }
++    if (parent_dacl)
++        for (i = 0, ace = ace_first( parent_dacl ); i < parent_dacl->count; i++, ace = ace_next( ace ))
++        {
++            if (!ace_inherited_by( ace, is_dir )) continue;
++            dacl_size += ace->size;
++            inherited_count++;
++        }
++    if (!inherited_count && !explicit_dacl) goto done;
++
++    if (!(sd = mem_alloc( sizeof(*sd) + sid_len( owner ) + sid_len( group ) + dacl_size ))) goto done;
++    sd->control   = SE_DACL_PRESENT;
++    if (is_protected) sd->control |= SE_DACL_PROTECTED;
++    if (inherited_count) sd->control |= SE_DACL_AUTO_INHERITED;
++    sd->owner_len = sid_len( owner );
++    sd->group_len = sid_len( group );
++    sd->sacl_len  = 0;
++    sd->dacl_len  = dacl_size;
++    ptr = mem_append( sd + 1, owner, sd->owner_len );
++    ptr = mem_append( ptr, group, sd->group_len );
++
++    dacl = (struct acl *)ptr;
++    dacl->revision = ACL_REVISION;
++    dacl->pad1     = 0;
++    dacl->size     = dacl_size;
++    dacl->count    = explicit_count + inherited_count;
++    dacl->pad2     = 0;
++    new_ace = ace_first( dacl );
++
++    if (explicit_dacl)
++        for (i = 0, ace = ace_first( explicit_dacl ); i < explicit_dacl->count; i++, ace = ace_next( ace ))
++        {
++            if (ace->flags & INHERITED_ACE) continue;
++            memcpy( new_ace, ace, ace->size );
++            new_ace = ace_next( new_ace );
++        }
++    if (parent_dacl)
++        for (i = 0, ace = ace_first( parent_dacl ); i < parent_dacl->count; i++, ace = ace_next( ace ))
++        {
++            unsigned char flags = ace->flags;
++
++            if (!ace_inherited_by( ace, is_dir )) continue;
++            memcpy( new_ace, ace, ace->size );
++            if (!is_dir || (flags & NO_PROPAGATE_INHERIT_ACE))
++                flags = 0;                       /* applies to this object only */
++            else if (!(flags & CONTAINER_INHERIT_ACE))
++                flags |= INHERIT_ONLY_ACE;       /* only passed on to files below */
++            else
++                flags &= ~INHERIT_ONLY_ACE;
++            new_ace->flags = flags | INHERITED_ACE;
++            new_ace = ace_next( new_ace );
++        }
++
++done:
++    free( parent_sd );
++    return sd;
++}
++
++static void set_new_object_sd( struct fd *root, const char *name, struct fd *fd, int is_dir,
++                               const struct security_descriptor *explicit_sd )
++{
++    struct security_descriptor *sd;
++    const char *slash = strrchr( name, '/' );
++    int dirfd = root ? get_unix_fd( root ) : AT_FDCWD;
++    int parent_fd = -1, unix_fd;
++    struct stat st;
++    char *parent;
++
++    if (root && dirfd == -1) { clear_error(); dirfd = AT_FDCWD; root = NULL; }
++    if ((unix_fd = get_unix_fd( fd )) == -1 || fstat( unix_fd, &st ) == -1)
++    {
++        clear_error();
++        return;
++    }
++    if (slash)
++    {
++        if ((parent = mem_alloc( slash - name + 2 )))
++        {
++            memcpy( parent, name, slash - name + 1 );
++            parent[slash == name ? 1 : slash - name] = 0;
++            parent_fd = openat( dirfd, parent, O_RDONLY | O_DIRECTORY );
++            free( parent );
++        }
++    }
++    else if (root) parent_fd = dup( dirfd );
++
++    /* same owner the mode-derived descriptor would report */
++    sd = build_new_object_sd( parent_fd, is_dir, security_unix_uid_to_sid( st.st_uid ), explicit_sd );
++    if (parent_fd != -1) close( parent_fd );
++    if (!sd) return;
++    set_xattr_sd( unix_fd, sd, st.st_mode, st.st_uid );
++    free( sd );
++}
++
+ static struct object *create_file( struct fd *root, const char *nameptr, data_size_t len,
+                                    struct unicode_str nt_name,
+                                    unsigned int access, unsigned int sharing, int create,
+@@ -219,6 +364,7 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
+     int flags;
+     char *name;
+     mode_t mode;
++    int created = 0;
+ 
+     if (!len || ((nameptr[0] == '/') ^ !root) || (nt_name.len && ((nt_name.str[0] == '\\') ^ !root)))
+     {
+@@ -266,10 +412,20 @@ static struct object *create_file( struct fd *root, const char *nameptr, data_si
+ 
+     access = map_access( access, &file_type.mapping );
+ 
++    if (flags & O_CREAT)
++    {
++        struct stat st;
++        int dirfd = root ? get_unix_fd( root ) : AT_FDCWD;
++        if (dirfd == -1) clear_error();
++        else if (fstatat( dirfd, name, &st, 0 ) == -1 && errno == ENOENT) created = 1;
++    }
++
+     /* FIXME: should set error to STATUS_OBJECT_NAME_COLLISION if file existed before */
+     fd = open_fd( root, name, nt_name, flags | O_NONBLOCK, &mode, access, sharing, options );
+     if (!fd) goto done;
+ 
++    if (created) set_new_object_sd( root, name, fd, S_ISDIR(mode), sd );
++
+     if (S_ISDIR(mode))
+         obj = create_dir_obj( fd, access, mode );
+     else if (S_ISCHR(mode) && is_serial_fd( fd ))

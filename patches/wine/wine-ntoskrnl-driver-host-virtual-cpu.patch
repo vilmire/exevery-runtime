@@ -1,0 +1,417 @@
+ntoskrnl: Keep the state of one virtual CPU for the drivers of a host.
+
+Drivers run in user mode here, so a privileged instruction faults. The emulator
+now keeps the control registers, MSRs, descriptor tables and task register such
+instructions act on: a write is kept, and a later read returns it. Nothing
+reaches the host's CPU. State that Wine itself depends on is not modelled.
+
+diff --git a/dlls/ntoskrnl.exe/instr.c b/dlls/ntoskrnl.exe/instr.c
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -629,8 +629,183 @@
+ {
+     TRACE("() stub\n");
+ }
++
+ 
++/* One virtual CPU for the drivers hosted in this process.
++ *
++ * Drivers run in user mode here, so a privileged instruction faults instead
++ * of reaching the real processor. The state below is what those instructions
++ * act on instead: a write is kept and a later read returns it, so a driver
++ * sees one consistent machine rather than a fixed answer per instruction.
++ * Nothing here reaches the host CPU; state that Wine itself depends on (the
++ * GS base that holds the TEB, the real page tables) is not modelled, and the
++ * instructions that would change it are left unemulated. */
++#define MSR_IA32_TSC_AUX      0xc0000103
++#define VCPU_MAX_MSRS         64
++#define VCPU_CR0_TS           0x00000008
++/* PE|MP|ET|NE|WP|AM|PG: protected mode with paging, as long mode requires. */
++#define VCPU_CR0_INITIAL      0x80050033
++/* PAE (required by long mode), PGE, OSFXSR and OSXMMEXCPT (SSE is usable). */
++#define VCPU_CR4_INITIAL      0x000006a0
++#define VCPU_GDT_LIMIT        0x57
++#define VCPU_IDT_ENTRIES      256
++/* The selector of the task register's descriptor in a Windows x64 GDT. */
++#define VCPU_TR_INITIAL       0x40
+ 
++struct vcpu_msr
++{
++    ULONG   index;
++    ULONG64 value;
++};
++
++struct vcpu_dtr
++{
++    USHORT  limit;
++    ULONG64 base;
++};
++
++static BYTE vcpu_gdt[VCPU_GDT_LIMIT + 1];
++static BYTE vcpu_idt[VCPU_IDT_ENTRIES * 16];
++
++static struct
++{
++    RTL_SRWLOCK     lock;
++    BOOL            initialized;
++    ULONG64         cr[9];   /* cr1, cr5, cr6 and cr7 do not exist */
++    struct vcpu_dtr gdtr, idtr;
++    USHORT          ldtr, tr;
++    unsigned int    msr_count;
++    struct vcpu_msr msrs[VCPU_MAX_MSRS];
++} vcpu = { RTL_SRWLOCK_INIT };
++
++/* Caller holds vcpu.lock exclusively. */
++static void vcpu_init_locked(void)
++{
++    if (vcpu.initialized) return;
++    vcpu.cr[0] = VCPU_CR0_INITIAL;
++    vcpu.cr[4] = VCPU_CR4_INITIAL;
++    vcpu.gdtr.limit = VCPU_GDT_LIMIT;
++    vcpu.gdtr.base = (ULONG_PTR)vcpu_gdt;
++    vcpu.idtr.limit = sizeof(vcpu_idt) - 1;
++    vcpu.idtr.base = (ULONG_PTR)vcpu_idt;
++    vcpu.tr = VCPU_TR_INITIAL;
++    /* syscall entry point, as rdmsr reported it before any write */
++    vcpu.msrs[0].index = MSR_LSTAR;
++    vcpu.msrs[0].value = (ULONG_PTR)fake_syscall_function;
++    vcpu.msr_count = 1;
++    vcpu.initialized = TRUE;
++}
++
++static void vcpu_lock(void)
++{
++    RtlAcquireSRWLockExclusive( &vcpu.lock );
++    vcpu_init_locked();
++}
++
++static void vcpu_unlock(void)
++{
++    RtlReleaseSRWLockExclusive( &vcpu.lock );
++}
++
++/* Caller holds vcpu.lock. Returns NULL for an MSR never written. */
++static struct vcpu_msr *vcpu_find_msr( ULONG index )
++{
++    unsigned int i;
++    for (i = 0; i < vcpu.msr_count; i++)
++        if (vcpu.msrs[i].index == index) return &vcpu.msrs[i];
++    return NULL;
++}
++
++static ULONG64 vcpu_read_cr( int reg )
++{
++    ULONG64 value;
++    vcpu_lock();
++    value = vcpu.cr[reg];
++    vcpu_unlock();
++    return value;
++}
++
++static void vcpu_write_cr( int reg, ULONG64 value )
++{
++    vcpu_lock();
++    vcpu.cr[reg] = value;
++    vcpu_unlock();
++}
++
++static ULONG64 vcpu_read_msr( ULONG index )
++{
++    struct vcpu_msr *msr;
++    ULONG64 value = 0;
++
++    vcpu_lock();
++    if ((msr = vcpu_find_msr( index ))) value = msr->value;
++    vcpu_unlock();
++    if (!msr) FIXME( "rdmsr %#lx never written, returning 0\n", index );
++    return value;
++}
++
++static BOOL vcpu_write_msr( ULONG index, ULONG64 value )
++{
++    struct vcpu_msr *msr;
++
++    vcpu_lock();
++    if (!(msr = vcpu_find_msr( index )) && vcpu.msr_count < VCPU_MAX_MSRS)
++    {
++        msr = &vcpu.msrs[vcpu.msr_count++];
++        msr->index = index;
++    }
++    if (msr) msr->value = value;
++    vcpu_unlock();
++    if (!msr) ERR( "no room for msr %#lx\n", index );
++    return msr != NULL;
++}
++
++static void vcpu_store_dtr( BYTE *dest, const struct vcpu_dtr *dtr )
++{
++    struct vcpu_dtr value;
++    vcpu_lock();
++    value = *dtr;
++    vcpu_unlock();
++    memcpy( dest, &value.limit, sizeof(value.limit) );
++    memcpy( dest + sizeof(value.limit), &value.base, sizeof(value.base) );
++}
++
++static void vcpu_load_dtr( struct vcpu_dtr *dtr, const BYTE *src )
++{
++    struct vcpu_dtr value;
++    memcpy( &value.limit, src, sizeof(value.limit) );
++    memcpy( &value.base, src + sizeof(value.limit), sizeof(value.base) );
++    vcpu_lock();
++    *dtr = value;
++    vcpu_unlock();
++}
++
++/* Store to a general register with the operand size, as a CPU does in
++ * 64-bit mode: a 32-bit store zero-extends, a 16-bit one leaves the rest. */
++static void vcpu_store_reg( BYTE *reg, ULONG64 value, unsigned int size )
++{
++    if (size == sizeof(WORD)) memcpy( reg, &value, sizeof(WORD) );
++    else
++    {
++        if (size == sizeof(DWORD)) value = (DWORD)value;
++        memcpy( reg, &value, sizeof(value) );
++    }
++}
++
++/* Port I/O. No device sits behind any port of the virtual CPU, so a read
++ * returns the all-ones value of a floating bus and a write goes nowhere,
++ * as on hardware with nothing decoding that port. */
++static void vcpu_port_in( CONTEXT *context, unsigned int size )
++{
++    switch (size)
++    {
++    case 1: context->Rax = (context->Rax & ~(DWORD64)0xff) | 0xff; break;
++    case 2: context->Rax = (context->Rax & ~(DWORD64)0xffff) | 0xffff; break;
++    default: context->Rax = 0xffffffff; break;  /* a 32-bit write zero-extends */
++    }
++}
++
++
+ /***********************************************************************
+  *           emulate_instruction
+  *
+@@ -732,11 +907,11 @@
+             TRACE( "mov cr%u,%s at %Ix\n", reg, reg_names[rm], context->Rip );
+             switch (reg)
+             {
+-            case 0: *data = 0x10; break; /* FIXME: set more bits ? */
+-            case 2: *data = 0; break;
+-            case 3: *data = 0; break;
+-            case 4: *data = 0; break;
+-            case 8: *data = 0; break;
++            case 0:
++            case 2:
++            case 3:
++            case 4:
++            case 8: *data = vcpu_read_cr( reg ); break;
+             default: return ExceptionContinueSearch;
+             }
+             context->Rip += prefixlen + 3;
+@@ -771,11 +946,11 @@
+             TRACE( "mov %s,cr%u at %Ix, %s=%Ix\n", reg_names[rm], reg, context->Rip, reg_names[rm], *data );
+             switch (reg)
+             {
+-            case 0: break;
+-            case 2: break;
+-            case 3: break;
+-            case 4: break;
+-            case 8: break;
++            case 0:
++            case 2:
++            case 3:
++            case 4:
++            case 8: vcpu_write_cr( reg, *data ); break;
+             default: return ExceptionContinueSearch;
+             }
+             context->Rip += prefixlen + 3;
+@@ -805,23 +980,134 @@
+         case 0x32: /* rdmsr */
+         {
+             ULONG reg = context->Rcx;
++            ULONG64 value;
+             TRACE("rdmsr CR 0x%08lx\n", reg);
+-            switch (reg)
++            value = vcpu_read_msr( reg );
++            context->Rdx = (ULONG)(value >> 32);
++            context->Rax = (ULONG)value;
++            context->Rip += prefixlen + 2;
++            return ExceptionContinueExecution;
++        }
++        case 0x30: /* wrmsr */
++        {
++            ULONG reg = context->Rcx;
++            ULONG64 value = ((ULONG64)(ULONG)context->Rdx << 32) | (ULONG)context->Rax;
++            if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++            TRACE( "wrmsr %#lx = %I64x\n", reg, value );
++            /* vcpu_write_msr already said why; no second, vaguer report */
++            if (!vcpu_write_msr( reg, value )) return ExceptionContinueSearch;
++            context->Rip += prefixlen + 2;
++            return ExceptionContinueExecution;
++        }
++        case 0x33: /* rdpmc */
++            /* The virtual CPU has no performance counters running. */
++            if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++            TRACE( "rdpmc %#lx\n", (ULONG)context->Rcx );
++            context->Rdx = 0;
++            context->Rax = 0;
++            context->Rip += prefixlen + 2;
++            return ExceptionContinueExecution;
++        case 0x06: /* clts */
++            if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++            vcpu_lock();
++            vcpu.cr[0] &= ~(ULONG64)VCPU_CR0_TS;
++            vcpu_unlock();
++            context->Rip += prefixlen + 2;
++            return ExceptionContinueExecution;
++        case 0x08: /* invd */
++        case 0x09: /* wbinvd */
++            /* The virtual CPU keeps no cache apart from memory. */
++            if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++            context->Rip += prefixlen + 2;
++            return ExceptionContinueExecution;
++        case 0x00: /* sldt, str, lldt, ltr */
++        {
++            int op = (instr[2] >> 3) & 7;
++            BYTE *data;
++            USHORT selector;
++            if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION || op > 3) break;
++            data = INSTR_GetOperandAddr( context, instr + 2, prefixlen + 2, long_addr,
++                                         rex, segprefix, &len );
++            switch (op)
+             {
+-            case MSR_LSTAR:
++            case 0: /* sldt */
++            case 1: /* str */
++                vcpu_lock();
++                selector = op ? vcpu.tr : vcpu.ldtr;
++                vcpu_unlock();
++                TRACE( "%s -> %#x\n", op ? "str" : "sldt", selector );
++                /* to a register the selector is zero-extended to the operand size */
++                if (REGMODRM_MOD( instr[2], rex ) == 3)
++                    vcpu_store_reg( data, selector, get_op_size( long_op, rex ) );
++                else
++                    memcpy( data, &selector, sizeof(selector) );
++                break;
++            case 2: /* lldt */
++            case 3: /* ltr */
++                memcpy( &selector, data, sizeof(selector) );
++                TRACE( "%s %#x\n", op == 3 ? "ltr" : "lldt", selector );
++                vcpu_lock();
++                if (op == 3) vcpu.tr = selector;
++                else vcpu.ldtr = selector;
++                vcpu_unlock();
++                break;
++            }
++            context->Rip += prefixlen + len + 2;
++            return ExceptionContinueExecution;
++        }
++        case 0x01: /* sgdt, sidt, lgdt, lidt, smsw, lmsw, invlpg */
++        {
++            int op = (instr[2] >> 3) & 7;
++            BOOL to_reg = REGMODRM_MOD( instr[2], rex ) == 3;
++            BYTE *data;
++            if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++            /* With a register operand the group encodes other instructions
++             * (swapgs, rdtscp, monitor, xgetbv...); only smsw and lmsw take one. */
++            if (to_reg && op != 4 && op != 6) break;
++            if (op == 5) break;
++            data = INSTR_GetOperandAddr( context, instr + 2, prefixlen + 2, long_addr,
++                                         rex, segprefix, &len );
++            switch (op)
+             {
+-                ULONG_PTR syscall_address = (ULONG_PTR)fake_syscall_function;
+-                context->Rdx = (ULONG)(syscall_address >> 32);
+-                context->Rax = (ULONG)syscall_address;
++            case 0: /* sgdt */
++                TRACE( "sgdt\n" );
++                vcpu_store_dtr( data, &vcpu.gdtr );
+                 break;
++            case 1: /* sidt */
++                TRACE( "sidt\n" );
++                vcpu_store_dtr( data, &vcpu.idtr );
++                break;
++            case 2: /* lgdt */
++                TRACE( "lgdt\n" );
++                vcpu_load_dtr( &vcpu.gdtr, data );
++                break;
++            case 3: /* lidt */
++                TRACE( "lidt\n" );
++                vcpu_load_dtr( &vcpu.idtr, data );
++                break;
++            case 4: /* smsw */
++            {
++                ULONG64 cr0 = vcpu_read_cr( 0 );
++                TRACE( "smsw -> %I64x\n", cr0 );
++                if (to_reg) vcpu_store_reg( data, cr0, get_op_size( long_op, rex ) );
++                else memcpy( data, &cr0, sizeof(WORD) );
++                break;
+             }
+-            default:
+-                FIXME("reg %#lx, returning 0.\n", reg);
+-                context->Rdx = 0;
+-                context->Rax = 0;
++            case 6: /* lmsw: loads PE, MP, EM and TS; it can set PE but not clear it */
++            {
++                WORD msw;
++                memcpy( &msw, data, sizeof(msw) );
++                TRACE( "lmsw %#x\n", msw );
++                vcpu_lock();
++                vcpu.cr[0] = (vcpu.cr[0] & ~(ULONG64)0xe) | (msw & 0xf);
++                vcpu_unlock();
+                 break;
+             }
+-            context->Rip += prefixlen + 2;
++            case 7: /* invlpg: no TLB is modelled */
++                TRACE( "invlpg %p\n", data );
++                break;
++            }
++            context->Rip += prefixlen + len + 2;
+             return ExceptionContinueExecution;
+         }
+         case 0xb6: /* movzx Eb, Gv */
+@@ -907,7 +1193,43 @@
+     case 0xfb: /* sti */
+         context->Rip += prefixlen + 1;
+         return ExceptionContinueExecution;
++
++    case 0xf4: /* hlt: wait for the next interrupt, here the next time slice */
++        if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++        NtYieldExecution();
++        context->Rip += prefixlen + 1;
++        return ExceptionContinueExecution;
++
++    case 0xe4: /* in al, imm8 */
++    case 0xe5: /* in eax, imm8 */
++    case 0xec: /* in al, dx */
++    case 0xed: /* in eax, dx */
++    {
++        BOOL imm = *instr < 0xec;
++        unsigned int size = (*instr & 1) ? (long_op ? 4 : 2) : 1;
++        if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++        TRACE( "in port %#x, size %u\n", imm ? instr[1] : (WORD)context->Rdx, size );
++        vcpu_port_in( context, size );
++        context->Rip += prefixlen + (imm ? 2 : 1);
++        return ExceptionContinueExecution;
+     }
++
++    case 0xe6: /* out imm8, al */
++    case 0xe7: /* out imm8, eax */
++    case 0xee: /* out dx, al */
++    case 0xef: /* out dx, eax */
++    {
++        BOOL imm = *instr < 0xee;
++        if (rec->ExceptionCode != EXCEPTION_PRIV_INSTRUCTION) break;
++        TRACE( "out port %#x\n", imm ? instr[1] : (WORD)context->Rdx );
++        context->Rip += prefixlen + (imm ? 2 : 1);
++        return ExceptionContinueExecution;
++    }
++    }
++
++    if (rec->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION)
++        ERR( "unemulated privileged instruction %02x %02x %02x %02x at %Ix\n",
++             instr[0], instr[1], instr[2], instr[3], context->Rip );
+     return ExceptionContinueSearch;  /* Unable to emulate it */
+ }
+ 

@@ -1,0 +1,149 @@
+Join Direct3D 11 compute and blit passes across passes they do not depend on.
+
+A program that dispatches and copies in turn paid for a change of encoders each
+time. Compute and blit passes now move past each other to the next one of their
+kind when nothing between depends on them. Dispatches that depend on each other
+get a barrier; dependent copies stay apart.
+
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 9ce4181d..9ececd09 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1767,6 +1767,7 @@ ArgumentEncodingContext::endPass() {
+       encoder_current->fence_wait =
+           fence_locality_.collectAndSimplifyWaits(encoder_current->fence_wait, encoder_last->id, true);
+     } else {
++      encoder_current->fence_wait_strong = encoder_current->fence_wait;
+       encoder_current->fence_wait =
+           fence_locality_.collectAndSimplifyWaits(encoder_current->fence_wait, encoder_last->id);
+     }
+@@ -1924,7 +1925,27 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+   if (encoder_count > 1) {
+     unsigned j, i;
+     for (j = encoder_count - 2; j != ~0u; j--) {
+-      // TODO(fences): we don't actively move encoders other than clear and render
++      if (encoders[j]->type == EncoderType::Compute || encoders[j]->type == EncoderType::Blit) {
++        // These move past each other only, to join the next one of their kind: a program that
++        // dispatches and copies in turn otherwise pays for a change of encoders each time.
++        for (i = j + 1; i < encoder_count; i++) {
++          auto type = encoders[i]->type;
++          if (type == EncoderType::Null)
++            continue;
++          if (type != EncoderType::Compute && type != EncoderType::Blit)
++            break;
++          bool depends = hasDataDependency(encoders[i], encoders[j]);
++          // Copies of one encoder have no barrier between them, dispatches do
++          if (type == encoders[j]->type && (!depends || type == EncoderType::Compute)) {
++            mergeCommandPass(encoders[j], encoders[i]);
++            break;
++          }
++          if (depends)
++            break;
++        }
++        continue;
++      }
++      // TODO(fences): we don't actively move the other kinds
+       if (encoders[j]->type != EncoderType::Clear && encoders[j]->type != EncoderType::Render)
+         continue;
+       for (i = j + 1; i < encoder_count; i++) {
+@@ -2539,6 +2560,71 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+   return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+ }
+ 
++/* Puts the commands of a compute or blit encoder in front of those of a later one of the same type */
++void
++ArgumentEncodingContext::mergeCommandPass(EncoderData *former, EncoderData *latter) {
++  // The simplified waits may leave a fence to another one that implies it
++  bool waits = latter->fence_wait_strong.unionOf(latter->fence_wait).intersectedWith(former->fence_update);
++
++  auto prepend = [](auto *r0, auto *r1) {
++    if ((void *)r0->cmd_tail == &r0->cmd_head)
++      return;
++    if ((void *)r1->cmd_tail == &r1->cmd_head)
++      r1->cmd_tail = r0->cmd_tail;
++    r0->cmd_tail->next.set(r1->cmd_head.next.get());
++    r1->cmd_head.next.set(r0->cmd_head.next.get());
++    r0->cmd_head.next.set(nullptr);
++    r0->cmd_tail = (wmtcmd_base *)&r0->cmd_head;
++  };
++
++  if (former->type == EncoderType::Compute) {
++    auto r0 = static_cast<ComputeEncoderData *>(former);
++    auto r1 = static_cast<ComputeEncoderData *>(latter);
++    auto append = [&]<typename cmd_struct>(cmd_struct value) {
++      auto cmd = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
++      *cmd = value;
++      cmd->next.set(nullptr);
++      r0->cmd_tail->next.set(cmd);
++      r0->cmd_tail = (wmtcmd_base *)cmd;
++    };
++    if ((void *)r0->cmd_tail != &r0->cmd_head) {
++      if (waits) {
++        wmtcmd_compute_memory_barrier barrier{};
++        barrier.type = WMTComputeCommandMemoryBarrier;
++        barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
++        append(barrier);
++      }
++      // What a new encoder starts with: the former's commands may have bound something else
++      wmtcmd_compute_setbuffer setcmd{};
++      setcmd.type = WMTComputeCommandSetBuffer;
++      setcmd.buffer = r1->allocated_argbuf;
++      setcmd.offset = 0;
++      setcmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
++      append(setcmd);
++      setcmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
++      append(setcmd);
++      // flushCommands() binds the former's first. Not when it is empty: nothing would bind the latter's again.
++      r1->allocated_argbuf = r0->allocated_argbuf;
++    }
++    prepend(r0, r1);
++  } else {
++    prepend(static_cast<BlitEncoderData *>(former), static_cast<BlitEncoderData *>(latter));
++  }
++
++  latter->fence_update.merge(former->fence_update);
++  latter->fence_wait.merge(former->fence_wait);
++  latter->fence_wait.subtract(former->fence_update);
++  latter->fence_wait_strong.merge(former->fence_wait_strong);
++  latter->fence_wait_strong.subtract(former->fence_update);
++
++  if (former->type == EncoderType::Compute)
++    static_cast<ComputeEncoderData *>(former)->~ComputeEncoderData();
++  else
++    static_cast<BlitEncoderData *>(former)->~BlitEncoderData();
++  former->next = nullptr;
++  former->type = EncoderType::Null;
++}
++
+ bool
+ ArgumentEncodingContext::hasDataDependency(EncoderData *latter, EncoderData *former) {
+   if (former->type == EncoderType::Render) {
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 3cdacba2..81fb7c3f 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -496,6 +496,8 @@ struct EncoderData {
+   EncoderId id;
+   FenceSet fence_wait;
+   FenceSet fence_update;
++  /* fence_wait as the accesses asked for it, before endPass() simplifies it */
++  FenceSet fence_wait_strong;
+   EncoderBarrierState barrier_state;
+ };
+ 
+@@ -574,7 +576,6 @@ struct RenderEncoderData : EncoderData {
+   FenceSet fence_update_vertex;
+   /* The waits of the fragment and the vertex stage as the accesses asked
+      for them, before endPass() simplifies them */
+-  FenceSet fence_wait_strong;
+   FenceSet fence_wait_vertex_strong;
+   void *allocated_argbuf_mapping;
+   uint8_t dsv_planar_flags;
+@@ -1355,6 +1356,7 @@ public:
+ private:
+   DXMT_ENCODER_LIST_OP checkEncoderRelation(EncoderData* former, EncoderData* latter);
+   bool hasDataDependency(EncoderData* from, EncoderData* to);
++  void mergeCommandPass(EncoderData* former, EncoderData* latter);
+   bool isEncoderSignatureMatched(RenderEncoderData* former, RenderEncoderData* latter);
+   RenderEncoderColorAttachmentData *isClearColorSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);
+   RenderEncoderDepthAttachmentData *isClearDepthSignatureMatched(ClearEncoderData* former, RenderEncoderData* latter);

@@ -1,0 +1,128 @@
+ntdll: Take no lock for a wake that finds nobody waiting.
+
+Every release of an SRW lock wakes its address, also when nobody waits, which is
+nearly always. The wake took the spinlock of one of 256 queues that all
+addresses of the process share, and threads that released locks at a high rate
+spun there.
+
+A queue now counts its waiters. A waiter counts itself before it compares the
+value, and a wake looks at the count after the value was changed, both with a
+full barrier in between: either the waiter sees the new value or the wake sees
+the waiter. Without waiters the wake returns.
+
+The spinlock waits with plain reads and is given up with a plain store: the
+exchanges of waiting threads kept the cache line from the owner. 32-bit code
+keeps the exchange, because there the order of a plain store depends on a
+setting of the emulator.
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -830,6 +830,7 @@
+ {
+     struct list queue;
+     LONG lock;
++    LONG waiters;  /* entries in the queue, and those about to be: see nobody_waits() */
+ };
+ 
+ static struct futex_queue futex_queues[256];
+@@ -843,13 +844,37 @@
+ 
+ static void spin_lock( LONG *lock )
+ {
++    /* Wait with plain reads: every exchange takes the cache line away from the owner, who needs it to unlock. */
+     while (InterlockedCompareExchange( lock, -1, 0 ))
+-        YieldProcessor();
++        do YieldProcessor(); while (ReadNoFence( lock ));
+ }
+ 
+ static void spin_unlock( LONG *lock )
+ {
++#ifdef __i386__
++    /* An x86 store is a release only as long as the emulator keeps the order of plain stores, which is a setting. */
+     InterlockedExchange( lock, 0 );
++#else
++    WriteRelease( lock, 0 );
++#endif
++}
++
++/* Most wakes find nobody: every release of an SRW lock is one. They must not take the spinlock, which all
++ * addresses of the queue share, or threads that use the same lock spin here instead of waiting there.
++ *
++ * The caller has changed the value at the address, a waiter has counted itself. Both have a full barrier
++ * before they look at what the other wrote, so either the waiter sees the new value or we see the waiter. */
++static BOOL nobody_waits( struct futex_queue *queue )
++{
++    MemoryBarrier();
++    return !ReadNoFence( &queue->waiters );
++}
++
++/* with the queue locked */
++static void remove_waiter( struct futex_queue *queue, struct futex_entry *entry )
++{
++    list_remove( &entry->entry );
++    InterlockedDecrement( &queue->waiters );
+ }
+ 
+ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
+@@ -889,10 +914,15 @@
+ 
+     spin_lock( &queue->lock );
+ 
++    /* Counted before the comparison, for nobody_waits(). */
++    InterlockedIncrement( &queue->waiters );
++    MemoryBarrier();
++
+     /* Do the comparison inside of the spinlock, to reduce spurious wakeups. */
+ 
+     if (!compare_addr( addr, cmp, size ))
+     {
++        InterlockedDecrement( &queue->waiters );
+         spin_unlock( &queue->lock );
+         return STATUS_SUCCESS;
+     }
+@@ -910,7 +940,7 @@
+     {
+         spin_lock( &queue->lock );
+         if (entry.addr)
+-            list_remove( &entry.entry );
++            remove_waiter( queue, &entry );
+         spin_unlock( &queue->lock );
+     }
+ 
+@@ -933,7 +963,7 @@
+ 
+     TRACE("%p\n", addr);
+ 
+-    if (!addr) return;
++    if (!addr || nobody_waits( queue )) return;
+ 
+     spin_lock( &queue->lock );
+ 
+@@ -945,7 +975,7 @@
+         if (entry->addr == addr)
+         {
+             tid = entry->tid;
+-            list_remove( &entry->entry );
++            remove_waiter( queue, entry );
+             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
+             if (count == ARRAY_SIZE(tids))
+             {
+@@ -974,7 +1004,7 @@
+ 
+     TRACE("%p\n", addr);
+ 
+-    if (!addr) return;
++    if (!addr || nobody_waits( queue )) return;
+ 
+     spin_lock( &queue->lock );
+ 
+@@ -992,7 +1022,7 @@
+             /* Remove this entry from the queue, so that a simultaneous call to
+              * RtlWakeAddressSingle() will not also wake it—two simultaneous
+              * calls must wake at least two waiters if they exist. */
+-            list_remove( &entry->entry );
++            remove_waiter( queue, entry );
+             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
+             break;
+         }

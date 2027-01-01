@@ -1,0 +1,1156 @@
+--- a/dlls/ntoskrnl.exe/irp_forward.h
++++ b/dlls/ntoskrnl.exe/irp_forward.h
+@@ -43,9 +43,7 @@
+     struct list files;
+     ULONG64 id;
+     ULONG host;
+-    struct wine_driver *driver;  /* objects of their own: a driver may take references on both */
+     struct wine_device *device;
+-    WCHAR name[64];
+ };
+ 
+ struct remote_file
+@@ -75,12 +73,28 @@
+ static struct list remote_devices = LIST_INIT( remote_devices );
+ 
+ static NTSTATUS WINAPI forward_dispatch( DEVICE_OBJECT *device, IRP *irp );
++static struct wine_driver *get_stand_in_driver( ULONG pid, const WCHAR *name );
+ 
+ static BOOL is_remote_device( const DEVICE_OBJECT *device )
+ {
+     return device && device->DriverObject && device->DriverObject->MajorFunction[IRP_MJ_READ] == forward_dispatch;
+ }
+ 
++static void fill_forward_facts( struct forward_facts *facts, const DEVICE_OBJECT *device )
++{
++    const UNICODE_STRING *name = &device->DriverObject->DriverName;
++
++    facts->device = (ULONG_PTR)device;
++    facts->host = GetCurrentProcessId();
++    facts->type = device->DeviceType;
++    facts->characteristics = device->Characteristics;
++    facts->flags = device->Flags & ~DO_DEVICE_INITIALIZING;
++    facts->alignment = device->AlignmentRequirement;
++    facts->sector_size = device->SectorSize;
++    facts->stack_size = device->StackSize;
++    memcpy( facts->driver, name->Buffer, min( name->Length, sizeof(facts->driver) - sizeof(WCHAR) ) );
++}
++
+ /* ---- the host of the device ---- */
+ 
+ static NTSTATUS dispatch_forwarded( struct dispatch_context *context )
+@@ -96,21 +110,11 @@
+ 
+     if (header.major == FORWARD_FACTS)
+     {
+-        DEVICE_OBJECT *device = IoGetAttachedDevice( file->DeviceObject );
+-        UNICODE_STRING *name = &device->DriverObject->DriverName;
+         struct forward_facts *facts;
+ 
+         if (out_size < sizeof(*facts)) return STATUS_BUFFER_TOO_SMALL;
+         if (!(facts = calloc( 1, sizeof(*facts) ))) return STATUS_NO_MEMORY;
+-        facts->device = (ULONG_PTR)device;
+-        facts->host = GetCurrentProcessId();
+-        facts->type = device->DeviceType;
+-        facts->characteristics = device->Characteristics;
+-        facts->flags = device->Flags & ~DO_DEVICE_INITIALIZING;
+-        facts->alignment = device->AlignmentRequirement;
+-        facts->sector_size = device->SectorSize;
+-        facts->stack_size = device->StackSize;
+-        memcpy( facts->driver, name->Buffer, min( name->Length, sizeof(facts->driver) - sizeof(WCHAR) ) );
++        fill_forward_facts( facts, IoGetAttachedDevice( file->DeviceObject ) );
+         context->out_buff = facts;  /* freed with free() by the caller */
+         context->out_size = sizeof(*facts);
+         return STATUS_SUCCESS;
+@@ -426,20 +430,19 @@
+ {
+     struct remote_device *remote;
+     struct wine_device *wine_device;
++    struct wine_driver *driver;
+     DEVICE_OBJECT *device;
+-    unsigned int i;
++    WCHAR name[64];
+ 
++    lstrcpynW( name, facts->driver, ARRAY_SIZE(name) );
+     LIST_FOR_EACH_ENTRY( remote, &remote_devices, struct remote_device, entry )
+         if (remote->id == facts->device && remote->host == facts->host) break;
++    if (!(driver = get_stand_in_driver( facts->host, name ))) return NULL;
+     if (&remote->entry == &remote_devices)
+     {
+         if (!(remote = calloc( 1, sizeof(*remote) ))) return NULL;
+-        remote->driver = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*remote->driver), 1 );
+-        wine_device = alloc_kernel_object( IoDeviceObjectType, NULL, sizeof(*wine_device), 1 );
+-        if (!remote->driver || !wine_device)
++        if (!(wine_device = alloc_kernel_object( IoDeviceObjectType, NULL, sizeof(*wine_device), 1 )))
+         {
+-            if (remote->driver) free_kernel_object( remote->driver );
+-            if (wine_device) free_kernel_object( wine_device );
+             free( remote );
+             return NULL;
+         }
+@@ -447,21 +450,14 @@
+         remote->host = facts->host;
+         remote->device = wine_device;
+         list_init( &remote->files );
+-        remote->driver->driver_obj.Type = 4;  /* IO_TYPE_DRIVER */
+-        remote->driver->driver_obj.Size = sizeof(DRIVER_OBJECT);
+-        remote->driver->driver_obj.DriverExtension = &remote->driver->driver_extension;
+-        remote->driver->driver_extension.DriverObject = &remote->driver->driver_obj;
+-        for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) remote->driver->driver_obj.MajorFunction[i] = forward_dispatch;
+         wine_device->device_obj.Type = 3;  /* IO_TYPE_DEVICE */
+         wine_device->device_obj.Size = sizeof(DEVICE_OBJECT);
+-        wine_device->device_obj.DriverObject = &remote->driver->driver_obj;
+         wine_device->device_obj.DeviceObjectExtension = &wine_device->devobj_ext;
+         wine_device->devobj_ext.DeviceObject = &wine_device->device_obj;
+         list_add_tail( &remote_devices, &remote->entry );
+     }
+     /* a new host may have the number and the address of an old one */
+-    memcpy( remote->name, facts->driver, sizeof(remote->name) );
+-    RtlInitUnicodeString( &remote->driver->driver_obj.DriverName, remote->name );
++    remote->device->device_obj.DriverObject = &driver->driver_obj;
+     device = &remote->device->device_obj;
+     device->DeviceType = facts->type;
+     device->Characteristics = facts->characteristics;
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1095,6 +1095,10 @@
+ };
+ 
+ static void release_remote_file( struct wine_file_object *file );
++static void publish_host(void);
++static void sync_hosts(void);
++static DRIVER_OBJECT *other_host_driver( const UNICODE_STRING *name );
++static BOOL is_mirrored_module( const void *module );
+ static BOOL is_remote_device( const DEVICE_OBJECT *device );
+ 
+ static const WCHAR file_type_name[] = {'F','i','l','e',0};
+@@ -3298,6 +3302,7 @@
+     else
+         directory_insert_driver( &driver->driver_obj );
+     LeaveCriticalSection( &drivers_cs );
++    publish_host();
+ 
+     status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->driver_extension.ServiceKeyName );
+     if (status)
+@@ -3317,6 +3322,7 @@
+         device->Flags &= ~DO_DEVICE_INITIALIZING;
+ 
+     driver->driver_obj.Flags |= DRVO_INITIALIZED;
++    publish_host();
+     call_reinitializations( driver );
+     return STATUS_SUCCESS;
+ }
+@@ -3361,6 +3367,7 @@
+ 
+     kldr_remove_driver( driver_object->DriverSection );
+     driver_object->DriverSection = NULL;
++    publish_host();
+     ObDereferenceObject( driver_object );
+ }
+ 
+@@ -3517,8 +3524,11 @@
+         return status;
+     }
+ 
++    EnterCriticalSection( &drivers_cs );  /* the list is read for publishing */
+     device->NextDevice   = driver->DeviceObject;
+     driver->DeviceObject = device;
++    LeaveCriticalSection( &drivers_cs );
++    publish_host();
+ 
+     *ret_device = device;
+     return STATUS_SUCCESS;
+@@ -3549,8 +3559,11 @@
+         DEVICE_RELATIONS *children;
+         unsigned int i;
+ 
++        EnterCriticalSection( &drivers_cs );
+         while (*prev && *prev != device) prev = &(*prev)->NextDevice;
+         if (*prev) *prev = (*prev)->NextDevice;
++        LeaveCriticalSection( &drivers_cs );
++        publish_host();
+         if ((children = wine_device->children))
+         {
+             wine_device->children = NULL;  /* whoever removes the device still looks at it */
+@@ -6405,6 +6418,20 @@
+         }
+     }
+ 
++    /* a driver of another host */
++    if ((!ObjectType || ObjectType == IoDriverObjectType) &&
++        (!wcsnicmp( ObjectName->Buffer, driver_prefixes[0], min( ObjectName->Length / sizeof(WCHAR), wcslen( driver_prefixes[0] ) ) ) ||
++         !wcsnicmp( ObjectName->Buffer, driver_prefixes[1], min( ObjectName->Length / sizeof(WCHAR), wcslen( driver_prefixes[1] ) ) )))
++    {
++        DRIVER_OBJECT *other = other_host_driver( ObjectName );
++
++        if (other)
++        {
++            *Object = other;
++            return STATUS_SUCCESS;
++        }
++    }
++
+     /* named objects the system keeps: directories, events, semaphores */
+     InitializeObjectAttributes( &attr, ObjectName, (Attributes & OBJ_CASE_INSENSITIVE) | OBJ_KERNEL_HANDLE, 0, NULL );
+     status = STATUS_OBJECT_NAME_NOT_FOUND;
+@@ -8042,6 +8069,7 @@
+         next = link->Flink;
+         for (i = 0; i < images.count; i++) if (images.bases[i] == entry->DllBase) break;
+         if (i < images.count || GetModuleHandleW( entry->BaseDllName.Buffer ) == entry->DllBase) continue;
++        if (is_mirrored_module( entry )) continue;
+         RemoveEntryList( link );
+         kldr_free( entry );
+     }
+@@ -8067,6 +8095,8 @@
+     entry = kldr_add( module );
+     ExReleaseResourceForThreadLite( &PsLoadedModuleResource, (ERESOURCE_THREAD)KeGetCurrentThread() );
+     KeLeaveCriticalRegion();
++    publish_host();
++    sync_hosts();  /* the list is whole before the driver runs */
+     return entry;
+ }
+ 
+@@ -8093,6 +8123,8 @@
+     KeLeaveCriticalRegion();
+ }
+ 
++#include "other_hosts.h"
++
+ static LONG WINAPI missing_export_filter( EXCEPTION_POINTERS *ptrs )
+ {
+     DWORD code = ptrs->ExceptionRecord->ExceptionCode;
+@@ -10641,4 +10673,121 @@
+ {
+     NTSTATUS (WINAPI *func)( void * ) = secur32_proc( "LsaFreeReturnBuffer" );
+     return func ? func( buffer ) : STATUS_DLL_NOT_FOUND;
++}
++
++/***********************************************************************
++ *           RtlPcToFileHeader   (NTOSKRNL.EXE.@)
++ */
++void * WINAPI kernel_RtlPcToFileHeader( void *pc, void **address )
++{
++    struct mirror *mirror;
++    void *base = NULL;
++
++    /* The loader does not know the copies of other hosts' images. No lock, as this is asked
++     * at any IRQL and from exception handlers: a copy is added whole and never removed. */
++    LIST_FOR_EACH_ENTRY( mirror, &mirrors, struct mirror, entry )
++        if ((char *)pc >= (char *)mirror->copy && (char *)pc < (char *)mirror->copy + mirror->size) base = mirror->copy;
++    if (!base) return RtlPcToFileHeader( pc, address );
++    return *address = base;
++}
++
++/***********************************************************************
++ *           NtOpenFile   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtOpenFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++                                   IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
++{
++    if (open_arm64_build( attr, access, handle, io, sharing, options )) return STATUS_SUCCESS;
++    return NtOpenFile( handle, access, attr, io, sharing, options );
++}
++
++/***********************************************************************
++ *           NtCreateFile   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++                                     IO_STATUS_BLOCK *io, LARGE_INTEGER *size, ULONG attributes, ULONG sharing,
++                                     ULONG disposition, ULONG options, void *ea, ULONG ea_length )
++{
++    if (disposition == FILE_OPEN && open_arm64_build( attr, access, handle, io, sharing, options )) return STATUS_SUCCESS;
++    return NtCreateFile( handle, access, attr, io, size, attributes, sharing, disposition, options, ea, ea_length );
++}
++
++NTSTATUS WINAPI __exevery_NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS, void *, ULONG, ULONG * );
++
++static BOOL has_mirrored_modules(void)
++{
++    struct mirror *mirror;
++    BOOL ret = FALSE;
++
++    lock_modules( FALSE );
++    LIST_FOR_EACH_ENTRY( mirror, &mirrors, struct mirror, entry ) if (mirror->listed) ret = TRUE;
++    unlock_modules();
++    return ret;
++}
++
++static void module_information( RTL_PROCESS_MODULE_INFORMATION *info, const KLDR_DATA_TABLE_ENTRY *module, ULONG index )
++{
++    const char *slash;
++
++    memset( info, 0, sizeof(*info) );
++    info->ImageBaseAddress = module->DllBase;
++    info->ImageSize = module->SizeOfImage;
++    info->LoadOrderIndex = index;
++    info->LoadCount = 1;
++    WideCharToMultiByte( CP_UNIXCP, 0, module->FullDllName.Buffer, -1, (char *)info->Name, sizeof(info->Name) - 1,
++                         NULL, NULL );
++    if ((slash = strrchr( (const char *)info->Name, '\\' ))) info->NameOffset = slash + 1 - (const char *)info->Name;
++}
++
++/* the modules of the whole system as this host has them: PsLoadedModuleList, where a driver can read them */
++static NTSTATUS query_listed_modules( SYSTEM_INFORMATION_CLASS class, void *buffer, ULONG size, ULONG *ret_size )
++{
++    const KLDR_DATA_TABLE_ENTRY *module;
++    ULONG count = 0, i = 0, len;
++    NTSTATUS status = STATUS_SUCCESS;
++    LIST_ENTRY *link;
++
++    lock_modules( FALSE );
++    for (link = PsLoadedModuleList.Flink; link != &PsLoadedModuleList; link = link->Flink) count++;
++    if (class == SystemModuleInformation) len = offsetof( RTL_PROCESS_MODULES, Modules[count] );
++    else len = count * sizeof(RTL_PROCESS_MODULE_INFORMATION_EX) + sizeof(USHORT);
++    if (len > size) status = STATUS_INFO_LENGTH_MISMATCH;
++    else
++    {
++        memset( buffer, 0, len );
++        for (link = PsLoadedModuleList.Flink; link != &PsLoadedModuleList; link = link->Flink, i++)
++        {
++            module = CONTAINING_RECORD( link, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++            if (class == SystemModuleInformation)
++                module_information( &((RTL_PROCESS_MODULES *)buffer)->Modules[i], module, i );
++            else
++            {
++                RTL_PROCESS_MODULE_INFORMATION_EX *info = (RTL_PROCESS_MODULE_INFORMATION_EX *)buffer + i;
++
++                info->NextOffset = sizeof(*info);
++                module_information( &info->BaseInfo, module, i );
++                info->ImageCheckSum = module->CheckSum;
++                info->TimeDateStamp = module->TimeDateStamp;
++                info->DefaultBase = module->DllBase;
++            }
++        }
++        if (class == SystemModuleInformation) ((RTL_PROCESS_MODULES *)buffer)->ModulesCount = count;
++    }
++    unlock_modules();
++    if (ret_size) *ret_size = len;
++    return status;
++}
++
++/***********************************************************************
++ *           NtQuerySystemInformation   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, void *buffer, ULONG size, ULONG *ret_size )
++{
++    if (class == SystemModuleInformation || class == SystemModuleInformationEx)
++    {
++        sync_hosts();
++        /* with nothing of another host's, the answer is the one there always was */
++        if (has_mirrored_modules()) return query_listed_modules( class, buffer, size, ret_size );
++    }
++    return __exevery_NtQuerySystemInformation( class, buffer, size, ret_size );
+ }
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1224,7 +1224,7 @@
+ @ stdcall NtClose(long)
+ @ stdcall NtConnectPort(ptr ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall NtCreateEvent(ptr long ptr long long)
+-@ stdcall NtCreateFile(ptr long ptr ptr ptr long long long long ptr long)
++@ stdcall NtCreateFile(ptr long ptr ptr ptr long long long long ptr long) kernel_NtCreateFile
+ @ stdcall NtCreateSection(ptr long ptr ptr long long long)
+ @ stdcall NtDeleteAtom(long)
+ @ stdcall NtDeleteFile(ptr)
+@@ -1238,7 +1238,7 @@
+ @ stdcall NtLockFile(long long ptr ptr ptr ptr ptr ptr long long)
+ @ stdcall NtMapViewOfSection(long long ptr long long ptr ptr long long long) kernel_NtMapViewOfSection
+ @ stdcall NtNotifyChangeDirectoryFile(long long ptr ptr ptr ptr long long long)
+-@ stdcall NtOpenFile(ptr long ptr ptr long long)
++@ stdcall NtOpenFile(ptr long ptr ptr long long) kernel_NtOpenFile
+ @ stdcall NtOpenProcess(ptr long ptr ptr)
+ @ stdcall NtOpenProcessToken(long long ptr)
+ @ stdcall NtOpenProcessTokenEx(long long long ptr)
+@@ -1254,7 +1254,7 @@
+ @ stdcall NtQueryInformationToken(long long ptr long ptr)
+ @ stdcall NtQueryQuotaInformationFile(long ptr ptr long long ptr long ptr long) __exevery_NtQueryQuotaInformationFile
+ @ stdcall NtQuerySecurityObject(long long ptr long ptr)
+-@ stdcall NtQuerySystemInformation(long ptr long ptr) __exevery_NtQuerySystemInformation
++@ stdcall NtQuerySystemInformation(long ptr long ptr) kernel_NtQuerySystemInformation
+ @ stdcall NtQuerySystemInformationEx(long ptr long ptr long ptr)
+ @ stdcall NtQueryVolumeInformationFile(long ptr ptr long long)
+ @ stdcall NtReadFile(long long ptr ptr ptr ptr long ptr ptr)
+@@ -1735,7 +1735,7 @@
+ @ stdcall RtlOemStringToUnicodeString(ptr ptr long)
+ @ stdcall RtlOemToUnicodeN(ptr long ptr ptr long)
+ @ stdcall RtlOpenCurrentUser(long ptr)
+-@ stdcall RtlPcToFileHeader(ptr ptr)
++@ stdcall RtlPcToFileHeader(ptr ptr) kernel_RtlPcToFileHeader
+ @ stdcall RtlPinAtomInAtomTable(ptr long)
+ @ stdcall RtlPrefixString(ptr ptr long)
+ @ stdcall RtlPrefixUnicodeString(ptr ptr long)
+@@ -1929,7 +1929,7 @@
+ @ stdcall -private ZwConnectPort(ptr ptr ptr ptr ptr ptr ptr ptr) NtConnectPort
+ @ stdcall ZwCreateDirectoryObject(ptr long ptr) NtCreateDirectoryObject
+ @ stdcall ZwCreateEvent(ptr long ptr long long) NtCreateEvent
+-@ stdcall ZwCreateFile(ptr long ptr ptr ptr long long long long ptr long) NtCreateFile
++@ stdcall ZwCreateFile(ptr long ptr ptr ptr long long long long ptr long) kernel_NtCreateFile
+ @ stdcall -private ZwCreateIoCompletion(ptr long ptr long) NtCreateIoCompletion
+ @ stdcall -private ZwCreateJobObject(ptr long ptr) NtCreateJobObject
+ @ stdcall -private ZwCreateKey(ptr long ptr long ptr long ptr) NtCreateKey
+@@ -1969,7 +1969,7 @@
+ @ stdcall -private ZwNotifyChangeKey(long long ptr ptr ptr long long ptr long long) NtNotifyChangeKey
+ @ stdcall ZwOpenDirectoryObject(ptr long ptr) NtOpenDirectoryObject
+ @ stdcall -private ZwOpenEvent(ptr long ptr) NtOpenEvent
+-@ stdcall ZwOpenFile(ptr long ptr ptr long long) NtOpenFile
++@ stdcall ZwOpenFile(ptr long ptr ptr long long) kernel_NtOpenFile
+ @ stdcall -private ZwOpenJobObject(ptr long ptr) NtOpenJobObject
+ @ stdcall ZwOpenKey(ptr long ptr) NtOpenKey
+ @ stdcall -private ZwOpenKeyEx(ptr long ptr long) NtOpenKeyEx
+@@ -2008,7 +2008,7 @@
+ @ stdcall -private ZwQuerySecurityObject(long long ptr long ptr) NtQuerySecurityObject
+ @ stdcall -private ZwQuerySymbolicLinkObject(long ptr ptr) NtQuerySymbolicLinkObject
+ @ stdcall -private ZwQuerySystemEnvironmentValueEx(ptr ptr ptr ptr ptr) NtQuerySystemEnvironmentValueEx
+-@ stdcall -private ZwQuerySystemInformation(long ptr long ptr) __exevery_NtQuerySystemInformation
++@ stdcall -private ZwQuerySystemInformation(long ptr long ptr) kernel_NtQuerySystemInformation
+ @ stdcall -private ZwQuerySystemInformationEx(long ptr long ptr long ptr) NtQuerySystemInformationEx
+ @ stdcall -private ZwQueryTimerResolution(ptr ptr ptr) NtQueryTimerResolution
+ @ stdcall ZwQueryValueKey(long ptr long ptr long ptr) NtQueryValueKey
+--- a/dlls/ntoskrnl.exe/other_hosts.h
++++ b/dlls/ntoskrnl.exe/other_hosts.h
+@@ -0,0 +1,745 @@
++/*
++ * What one driver host sees of the others
++ *
++ * Windows has one kernel: every driver finds every driver object and loaded
++ * image. Here each architecture has a host process. Each host publishes a table
++ * of what it has in a section; the others map a read-only copy of the images at
++ * the same addresses, list them in PsLoadedModuleList and make stand-ins for the
++ * driver objects, whose routines lead to forward_dispatch. Nothing of another
++ * architecture is ever executed.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#define MAX_HOSTS         4
++#define MAX_HOST_DRIVERS  128
++#define MAX_HOST_DEVICES  256
++#define MAX_HOST_MODULES  256
++
++struct host_driver
++{
++    WCHAR name[64];     /* \Driver\x or \FileSystem\x */
++    ULONG64 start;
++    ULONG size, pad;
++};
++
++struct host_device
++{
++    ULONG driver;       /* index in the drivers */
++    ULONG pad;
++    struct forward_facts facts;
++};
++
++struct host_module
++{
++    ULONG64 base;
++    ULONG size, pad;
++    WCHAR path[MAX_PATH];
++};
++
++struct host_table
++{
++    LONG seq;           /* odd while it is being written */
++    ULONG pid;
++    ULONG nb_drivers, nb_devices, nb_modules, pad;
++    struct host_driver drivers[MAX_HOST_DRIVERS];
++    struct host_device devices[MAX_HOST_DEVICES];
++    struct host_module modules[MAX_HOST_MODULES];
++};
++
++/* a copy of another host's image, kept for good: drivers hold pointers into it */
++struct mirror
++{
++    struct list entry;
++    ULONG pid;
++    void *base, *copy;
++    ULONG size;
++    KLDR_DATA_TABLE_ENTRY *module;
++    BOOL listed;
++    BOOL bound;          /* its imports point to what this host has */
++};
++
++struct stand_in_driver
++{
++    struct list entry;
++    ULONG pid;
++    struct wine_driver *driver;
++    WCHAR name[64];
++};
++
++DECLARE_CRITICAL_SECTION( publish_cs );
++DECLARE_CRITICAL_SECTION( mirror_cs );
++
++static struct list mirrors = LIST_INIT( mirrors );        /* changed with PsLoadedModuleResource held too */
++static struct list stand_in_drivers = LIST_INIT( stand_in_drivers );  /* obref_cs */
++static struct host_table *own_table, *others[MAX_HOSTS];  /* others under mirror_cs */
++static ULONG nb_others;
++static HANDLE hosts_directory;
++
++static void lock_modules( BOOL exclusive )
++{
++    KeEnterCriticalRegion();
++    if (exclusive) ExAcquireResourceExclusiveLite( &PsLoadedModuleResource, TRUE );
++    else ExAcquireResourceSharedLite( &PsLoadedModuleResource, TRUE );
++}
++
++static void unlock_modules(void)
++{
++    ExReleaseResourceForThreadLite( &PsLoadedModuleResource, (ERESOURCE_THREAD)KeGetCurrentThread() );
++    KeLeaveCriticalRegion();
++}
++
++static BOOL is_mirrored_module( const void *module )
++{
++    struct mirror *mirror;
++
++    LIST_FOR_EACH_ENTRY( mirror, &mirrors, struct mirror, entry )
++        if (mirror->module == module) return TRUE;
++    return FALSE;
++}
++
++static const WCHAR *base_name( const WCHAR *path )
++{
++    const WCHAR *slash = wcsrchr( path, '\\' );
++    return slash ? slash + 1 : path;
++}
++
++/* the listed module of a name; the module list is locked */
++static KLDR_DATA_TABLE_ENTRY *module_by_name( const WCHAR *name, BOOL own_only )
++{
++    LIST_ENTRY *link;
++
++    for (link = PsLoadedModuleList.Flink; link != &PsLoadedModuleList; link = link->Flink)
++    {
++        KLDR_DATA_TABLE_ENTRY *module = CONTAINING_RECORD( link, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++
++        if (!wcsicmp( module->BaseDllName.Buffer, name ) && !(own_only && is_mirrored_module( module ))) return module;
++    }
++    return NULL;
++}
++
++static void init_hosts_object( const WCHAR *prefix, ULONG pid, OBJECT_ATTRIBUTES *attr, UNICODE_STRING *name, WCHAR *buffer )
++{
++    swprintf( buffer, 16, L"%s%08x", prefix, pid );
++    RtlInitUnicodeString( name, buffer );
++    InitializeObjectAttributes( attr, name, OBJ_OPENIF, hosts_directory, NULL );
++}
++
++/* the hosts that are there, by their tables: a host that dies takes its table with it */
++static ULONG list_hosts( ULONG pids[MAX_HOSTS] )
++{
++    union
++    {
++        struct { UNICODE_STRING name, type; } info;
++        char bytes[256];
++    } buffer;
++    ULONG context = 0, size, count = 0;
++    BOOLEAN restart = TRUE;
++
++    if (!hosts_directory) return 0;
++    while (count < MAX_HOSTS &&
++           !NtQueryDirectoryObject( hosts_directory, (DIRECTORY_BASIC_INFORMATION *)&buffer, sizeof(buffer), TRUE, restart, &context, &size ))
++    {
++        const UNICODE_STRING *name = &buffer.info.name;
++        ULONG pid = 0, i;
++
++        restart = FALSE;
++        if (name->Length != 12 * sizeof(WCHAR) || wcsncmp( name->Buffer, L"host", 4 )) continue;
++        for (i = 4; i < 12; i++)
++            pid = pid * 16 + (name->Buffer[i] <= '9' ? name->Buffer[i] - '0' : name->Buffer[i] - 'a' + 10);
++        if (pid != GetCurrentProcessId()) pids[count++] = pid;
++    }
++    return count;
++}
++
++static void *map_table( ULONG pid, HANDLE *section, BOOL create )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    LARGE_INTEGER size = { .QuadPart = sizeof(struct host_table) };
++    SIZE_T view = 0;
++    WCHAR buffer[16];
++    void *ptr = NULL;
++    NTSTATUS status;
++
++    init_hosts_object( L"host", pid, &attr, &name, buffer );
++    if (create) status = NtCreateSection( section, SECTION_ALL_ACCESS, &attr, &size, PAGE_READWRITE, SEC_COMMIT, 0 );
++    else status = NtOpenSection( section, SECTION_MAP_READ, &attr );
++    if (status < 0) return NULL;
++    if (NtMapViewOfSection( *section, NtCurrentProcess(), &ptr, 0, 0, NULL, &view, ViewUnmap, 0,
++                            create ? PAGE_READWRITE : PAGE_READONLY ))
++    {
++        NtClose( *section );
++        return NULL;
++    }
++    return ptr;
++}
++
++/* Anything can make an object of that name. A driver host is what the server
++ * presents as System, which nothing else can claim. */
++static HANDLE open_driver_host( ULONG pid, ACCESS_MASK access )
++{
++    CLIENT_ID id = { .UniqueProcess = ULongToHandle( pid ) };
++    PROCESS_BASIC_INFORMATION info;
++    OBJECT_ATTRIBUTES attr;
++    HANDLE process;
++
++    InitializeObjectAttributes( &attr, NULL, 0, NULL, NULL );
++    if (NtOpenProcess( &process, access | PROCESS_QUERY_INFORMATION, &attr, &id )) return 0;
++    if (!NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL ) &&
++        info.UniqueProcessId == 4)
++        return process;
++    NtClose( process );
++    return 0;
++}
++
++/* ---- the images ---- */
++
++/* a copy placed elsewhere: what points into the image itself points into the copy */
++static void rebase_copy( void *copy, const void *base, ULONG size )
++{
++    IMAGE_NT_HEADERS *nt = RtlImageNtHeader( copy );
++    const IMAGE_BASE_RELOCATION *block, *end;
++    ULONG dir_size = 0, i, count;
++
++    if (!nt) return;
++    nt->OptionalHeader.ImageBase = (ULONG_PTR)copy;
++    if (!(block = RtlImageDirectoryEntryToData( copy, TRUE, IMAGE_DIRECTORY_ENTRY_BASERELOC, &dir_size ))) return;
++    end = (const IMAGE_BASE_RELOCATION *)((const char *)block + dir_size);
++    while (block + 1 <= end && block->SizeOfBlock >= sizeof(*block) &&
++           (const char *)block + block->SizeOfBlock <= (const char *)end)
++    {
++        const USHORT *reloc = (const USHORT *)(block + 1);
++
++        count = (block->SizeOfBlock - sizeof(*block)) / sizeof(USHORT);
++        for (i = 0; i < count; i++)
++        {
++            ULONG rva = block->VirtualAddress + (reloc[i] & 0xfff);
++            ULONG_PTR *value;
++
++            if (reloc[i] >> 12 != IMAGE_REL_BASED_DIR64 || rva > size - sizeof(*value)) continue;
++            value = (ULONG_PTR *)((char *)copy + rva);
++            if (*value >= (ULONG_PTR)base && *value - (ULONG_PTR)base <= size)
++                *value += (ULONG_PTR)copy - (ULONG_PTR)base;
++        }
++        block = (const IMAGE_BASE_RELOCATION *)((const char *)block + block->SizeOfBlock);
++    }
++}
++
++static void *copy_image( ULONG pid, void *base, ULONG size )
++{
++    HANDLE process;
++    void *copy = base;
++    SIZE_T len = size, done;
++    ULONG offset, protect;
++
++    if (!size || size > 0x10000000 || !(process = open_driver_host( pid, PROCESS_VM_READ ))) return NULL;
++    /* where the list of the whole system says it is, unless something of ours is there */
++    if (NtAllocateVirtualMemory( NtCurrentProcess(), &copy, 0, &len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
++    {
++        copy = NULL;
++        len = size;
++        if (NtAllocateVirtualMemory( NtCurrentProcess(), &copy, 0, &len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
++        {
++            NtClose( process );
++            return NULL;
++        }
++        WARN( "no room for the image of %p, its copy is at %p\n", base, copy );
++    }
++    if (NtReadVirtualMemory( process, base, copy, size, &done ) || done != size)
++    {
++        for (offset = 0; offset < size; offset += 0x1000)
++            NtReadVirtualMemory( process, (char *)base + offset, (char *)copy + offset, min( 0x1000, size - offset ), &done );
++    }
++    NtClose( process );
++    if (copy != base) rebase_copy( copy, base, size );
++    NtProtectVirtualMemory( NtCurrentProcess(), &(void *){ copy }, &(SIZE_T){ size }, PAGE_READONLY, &protect );
++    return copy;
++}
++
++static KLDR_DATA_TABLE_ENTRY *create_mirrored_module( void *copy, ULONG size, const WCHAR *path )
++{
++    const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( copy );
++    KLDR_DATA_TABLE_ENTRY *entry;
++    ULONG dir_size = 0;
++    WCHAR *name;
++
++    if (!nt || !(entry = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*entry) ))) return NULL;
++    if (!(name = HeapAlloc( GetProcessHeap(), 0, (wcslen( path ) + 1) * sizeof(WCHAR) )))
++    {
++        HeapFree( GetProcessHeap(), 0, entry );
++        return NULL;
++    }
++    wcscpy( name, path );
++    RtlInitUnicodeString( &entry->FullDllName, name );
++    RtlInitUnicodeString( &entry->BaseDllName, base_name( name ) );
++    entry->ExceptionTable = RtlImageDirectoryEntryToData( copy, TRUE, IMAGE_DIRECTORY_ENTRY_EXCEPTION, &dir_size );
++    entry->ExceptionTableSize = entry->ExceptionTable ? dir_size : 0;
++    entry->DllBase = copy;
++    if (nt->OptionalHeader.AddressOfEntryPoint) entry->EntryPoint = (char *)copy + nt->OptionalHeader.AddressOfEntryPoint;
++    entry->SizeOfImage = entry->SizeOfImageNotRounded = size;
++    entry->LoadCount = 1;
++    entry->CheckSum = nt->OptionalHeader.CheckSum;
++    entry->TimeDateStamp = nt->FileHeader.TimeDateStamp;
++    return entry;
++}
++
++/* a routine of a listed image or of a library of this process, without asking the loader about copies */
++static void *local_routine( const char *dll, const char *name )
++{
++    const IMAGE_EXPORT_DIRECTORY *exports;
++    const KLDR_DATA_TABLE_ENTRY *module;
++    HMODULE loaded = GetModuleHandleA( dll );
++    const DWORD *names, *functions;
++    const WORD *ordinals;
++    ULONG size, i;
++    WCHAR wide[64];
++    char *base;
++
++    if (loaded) return GetProcAddress( loaded, name );
++    if (!MultiByteToWideChar( CP_UNIXCP, 0, dll, -1, wide, ARRAY_SIZE(wide) )) return NULL;
++    lock_modules( FALSE );
++    module = module_by_name( wide, FALSE );
++    base = module ? module->DllBase : NULL;
++    unlock_modules();
++    /* a library that no kernel module is: what the other build imports, this host loads */
++    if (!base) return (loaded = LoadLibraryA( dll )) ? GetProcAddress( loaded, name ) : NULL;
++    if (IS_INTRESOURCE( name ) || !(exports = RtlImageDirectoryEntryToData( (HMODULE)base, TRUE,
++                                                  IMAGE_DIRECTORY_ENTRY_EXPORT, &size ))) return NULL;
++    names = (const DWORD *)(base + exports->AddressOfNames);
++    ordinals = (const WORD *)(base + exports->AddressOfNameOrdinals);
++    functions = (const DWORD *)(base + exports->AddressOfFunctions);
++    for (i = 0; i < exports->NumberOfNames; i++)
++        if (!strcmp( base + names[i], name )) return base + functions[ordinals[i]];
++    return NULL;
++}
++
++/* The import table of a copy still has the other host's addresses, which mean nothing
++ * here: the routine of that name in this host's kernel takes their place. */
++static void bind_copy( struct mirror *mirror )
++{
++    const IMAGE_IMPORT_DESCRIPTOR *imports;
++    char *base = mirror->copy;
++    void *protect_base = base;
++    SIZE_T protect_size = mirror->size;
++    ULONG size, protect;
++
++    if (!(imports = RtlImageDirectoryEntryToData( (HMODULE)base, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &size ))) return;
++    if (NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size, PAGE_READWRITE, &protect )) return;
++    for (; imports->Name && imports->OriginalFirstThunk; imports++)
++    {
++        const IMAGE_THUNK_DATA *lookup = (const IMAGE_THUNK_DATA *)(base + imports->OriginalFirstThunk);
++        IMAGE_THUNK_DATA *thunk = (IMAGE_THUNK_DATA *)(base + imports->FirstThunk);
++
++        for (; lookup->u1.AddressOfData; lookup++, thunk++)
++        {
++            const char *name = IMAGE_SNAP_BY_ORDINAL( lookup->u1.Ordinal )
++                             ? (const char *)IMAGE_ORDINAL( lookup->u1.Ordinal )
++                             : (const char *)((const IMAGE_IMPORT_BY_NAME *)(base + lookup->u1.AddressOfData))->Name;
++            void *routine = local_routine( base + imports->Name, name );
++
++            if (routine) thunk->u1.Function = (ULONG_PTR)routine;
++        }
++    }
++    NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size, PAGE_READONLY, &protect );
++}
++
++static const struct host_module *published_module( ULONG pid, const void *base )
++{
++    ULONG i, j;
++
++    for (i = 0; i < nb_others; i++)
++        if (others[i]->pid == pid)
++            for (j = 0; j < others[i]->nb_modules; j++)
++                if (others[i]->modules[j].base == (ULONG_PTR)base) return &others[i]->modules[j];
++    return NULL;
++}
++
++/* brings PsLoadedModuleList up to what the other hosts have; mirror_cs is held */
++static void update_mirrors(void)
++{
++    struct mirror *mirror;
++    ULONG i, j;
++
++    lock_modules( TRUE );
++    LIST_FOR_EACH_ENTRY( mirror, &mirrors, struct mirror, entry )
++    {
++        /* gone over there, or this host has since loaded one of that name itself */
++        if (mirror->listed && (!published_module( mirror->pid, mirror->base ) ||
++                               module_by_name( mirror->module->BaseDllName.Buffer, TRUE )))
++        {
++            RemoveEntryList( &mirror->module->InLoadOrderLinks );
++            mirror->listed = FALSE;
++        }
++    }
++    unlock_modules();
++
++    for (i = 0; i < nb_others; i++)
++    {
++        for (j = 0; j < others[i]->nb_modules; j++)
++        {
++            const struct host_module *module = &others[i]->modules[j];
++            BOOL there;
++
++            lock_modules( FALSE );
++            there = module_by_name( base_name( module->path ), FALSE ) != NULL;
++            unlock_modules();
++            if (there) continue;
++
++            LIST_FOR_EACH_ENTRY( mirror, &mirrors, struct mirror, entry )
++                if (mirror->pid == others[i]->pid && (ULONG_PTR)mirror->base == module->base) break;
++            if (&mirror->entry == &mirrors)
++            {
++                if (!(mirror = calloc( 1, sizeof(*mirror) ))) continue;
++                mirror->pid = others[i]->pid;
++                mirror->base = (void *)(ULONG_PTR)module->base;
++                mirror->size = module->size;
++                if (!(mirror->copy = copy_image( mirror->pid, mirror->base, mirror->size )) ||
++                    !(mirror->module = create_mirrored_module( mirror->copy, mirror->size, module->path )))
++                {
++                    free( mirror );  /* a copy without an entry stays allocated, which harms nobody */
++                    continue;
++                }
++                lock_modules( TRUE );
++                list_add_tail( &mirrors, &mirror->entry );
++                unlock_modules();
++            }
++            lock_modules( TRUE );
++            InsertTailList( &PsLoadedModuleList, &mirror->module->InLoadOrderLinks );
++            mirror->listed = TRUE;
++            unlock_modules();
++        }
++    }
++
++    /* once they are all there, as they import from each other. No lock of the module list
++     * is held, as a library may be loaded; mirrors are added under mirror_cs only. */
++    LIST_FOR_EACH_ENTRY( mirror, &mirrors, struct mirror, entry )
++    {
++        if (!mirror->listed || mirror->bound) continue;
++        bind_copy( mirror );
++        mirror->bound = TRUE;
++    }
++}
++
++/* takes the other hosts' tables and brings the module list up to them */
++static void sync_hosts(void)
++{
++    ULONG pids[MAX_HOSTS], count, i, tries, nb = 0;
++    const struct host_table *table;
++    HANDLE section, process;
++
++    /* a driver that holds the module list reads it as it is: waiting here would never end */
++    if (ExIsResourceAcquiredSharedLite( &PsLoadedModuleResource )) return;
++    EnterCriticalSection( &mirror_cs );
++    count = list_hosts( pids );
++    for (i = 0; i < count; i++)
++    {
++        if (!others[nb] && !(others[nb] = malloc( sizeof(*others[nb]) ))) break;
++        if (!(process = open_driver_host( pids[i], 0 ))) continue;
++        NtClose( process );
++        if (!(table = map_table( pids[i], &section, FALSE ))) continue;
++        for (tries = 0; tries < 1000; tries++)
++        {
++            LONG seq = ReadAcquire( &table->seq );
++
++            if (!(seq & 1))
++            {
++                memcpy( others[nb], table, sizeof(*table) );
++                MemoryBarrier();
++                if (ReadNoFence( &table->seq ) == seq) break;
++            }
++            Sleep( 1 );
++        }
++        NtUnmapViewOfSection( NtCurrentProcess(), (void *)table );
++        NtClose( section );
++        /* the table is another process's: nothing of it is taken on trust for a size */
++        if (tries == 1000 || others[nb]->pid != pids[i] || others[nb]->nb_drivers > MAX_HOST_DRIVERS ||
++            others[nb]->nb_devices > MAX_HOST_DEVICES || others[nb]->nb_modules > MAX_HOST_MODULES) continue;
++        /* nor that a string ends */
++        for (tries = 0; tries < others[nb]->nb_drivers; tries++)
++            others[nb]->drivers[tries].name[ARRAY_SIZE(others[nb]->drivers[0].name) - 1] = 0;
++        for (tries = 0; tries < others[nb]->nb_modules; tries++)
++            others[nb]->modules[tries].path[ARRAY_SIZE(others[nb]->modules[0].path) - 1] = 0;
++        nb++;
++    }
++    nb_others = nb;
++    update_mirrors();
++    LeaveCriticalSection( &mirror_cs );
++}
++
++/* ---- publishing ---- */
++
++static void fill_table( struct host_table *table )
++{
++    struct wine_driver *driver;
++    LIST_ENTRY *link;
++    ULONG drivers = 0, devices = 0, modules = 0;
++
++    EnterCriticalSection( &drivers_cs );
++    WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++    {
++        const UNICODE_STRING *name = &driver->driver_obj.DriverName;
++        struct host_driver *out = &table->drivers[drivers];
++        DEVICE_OBJECT *device;
++
++        if (drivers == MAX_HOST_DRIVERS) break;
++        memset( out, 0, sizeof(*out) );
++        memcpy( out->name, name->Buffer, min( name->Length, sizeof(out->name) - sizeof(WCHAR) ) );
++        out->start = (ULONG_PTR)driver->driver_obj.DriverStart;
++        out->size = driver->driver_obj.DriverSize;
++        for (device = driver->driver_obj.DeviceObject; device && devices < MAX_HOST_DEVICES; device = device->NextDevice)
++        {
++            struct host_device *dev = &table->devices[devices++];
++
++            memset( dev, 0, sizeof(*dev) );
++            dev->driver = drivers;
++            fill_forward_facts( &dev->facts, device );
++        }
++        drivers++;
++    }
++    LeaveCriticalSection( &drivers_cs );
++
++    lock_modules( FALSE );
++    for (link = PsLoadedModuleList.Flink; link != &PsLoadedModuleList && modules < MAX_HOST_MODULES; link = link->Flink)
++    {
++        KLDR_DATA_TABLE_ENTRY *module = CONTAINING_RECORD( link, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++        struct host_module *out = &table->modules[modules];
++
++        if (is_mirrored_module( module )) continue;
++        memset( out, 0, sizeof(*out) );
++        out->base = (ULONG_PTR)module->DllBase;
++        out->size = module->SizeOfImage;
++        lstrcpynW( out->path, module->FullDllName.Buffer, ARRAY_SIZE(out->path) );
++        modules++;
++    }
++    unlock_modules();
++
++    table->pid = GetCurrentProcessId();
++    table->nb_drivers = drivers;
++    table->nb_devices = devices;
++    table->nb_modules = modules;
++}
++
++static HANDLE open_wake_event( ULONG pid, BOOL create )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    WCHAR buffer[16];
++    HANDLE event;
++    NTSTATUS status;
++
++    init_hosts_object( L"wake", pid, &attr, &name, buffer );
++    if (create) status = NtCreateEvent( &event, EVENT_ALL_ACCESS, &attr, SynchronizationEvent, FALSE );
++    else status = NtOpenEvent( &event, EVENT_MODIFY_STATE, &attr );
++    return status < 0 ? 0 : event;
++}
++
++/* a walk of PsLoadedModuleList calls nothing, so changes are taken as they are told */
++static DWORD WINAPI follow_other_hosts( void *event )
++{
++    for (;;)
++    {
++        sync_hosts();
++        if (WaitForSingleObject( event, INFINITE )) return 0;
++    }
++}
++
++/* tells the other hosts what this one has; no lock of drivers or modules is held */
++static void publish_host(void)
++{
++    ULONG pids[MAX_HOSTS], count, i;
++    HANDLE section, event;
++
++    EnterCriticalSection( &publish_cs );
++    if (!hosts_directory)
++    {
++        OBJECT_ATTRIBUTES attr;
++        UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\KernelObjects\\WineDriverHosts" );
++
++        InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, NULL, NULL );
++        if (NtCreateDirectoryObject( &hosts_directory, DIRECTORY_ALL_ACCESS, &attr ) < 0)
++        {
++            hosts_directory = 0;
++            LeaveCriticalSection( &publish_cs );
++            return;
++        }
++    }
++    if (!own_table && (own_table = map_table( GetCurrentProcessId(), &section, TRUE )))
++    {
++        if ((event = open_wake_event( GetCurrentProcessId(), TRUE )))
++            CloseHandle( CreateThread( NULL, 0, follow_other_hosts, event, 0, NULL ) );
++    }
++    if (own_table)
++    {
++        InterlockedIncrement( &own_table->seq );
++        fill_table( own_table );
++        InterlockedIncrement( &own_table->seq );
++    }
++    LeaveCriticalSection( &publish_cs );
++
++    count = list_hosts( pids );
++    for (i = 0; i < count; i++)
++    {
++        if (!(event = open_wake_event( pids[i], FALSE ))) continue;
++        NtSetEvent( event, NULL );
++        NtClose( event );
++    }
++}
++
++/* ---- the driver objects ---- */
++
++static UNICODE_STRING host_hardware_database = RTL_CONSTANT_STRING( L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\SYSTEM" );
++
++/* the stand-in of a driver of another host, one per host and name, kept; obref_cs is held */
++static struct wine_driver *get_stand_in_driver( ULONG pid, const WCHAR *name )
++{
++    struct stand_in_driver *stand_in;
++    struct wine_driver *driver;
++    unsigned int i;
++
++    LIST_FOR_EACH_ENTRY( stand_in, &stand_in_drivers, struct stand_in_driver, entry )
++        if (stand_in->pid == pid && !wcsicmp( stand_in->name, name )) return stand_in->driver;
++
++    if (!(stand_in = calloc( 1, sizeof(*stand_in) ))) return NULL;
++    if (!(driver = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*driver), 1 )))
++    {
++        free( stand_in );
++        return NULL;
++    }
++    stand_in->pid = pid;
++    stand_in->driver = driver;
++    lstrcpynW( stand_in->name, name, ARRAY_SIZE(stand_in->name) );
++    driver->driver_obj.Type = IO_TYPE_DRIVER;
++    driver->driver_obj.Size = sizeof(driver->driver_obj);
++    driver->driver_obj.Flags = DRVO_INITIALIZED;
++    RtlInitUnicodeString( &driver->driver_obj.DriverName, stand_in->name );
++    driver->driver_obj.HardwareDatabase = &host_hardware_database;
++    driver->driver_obj.DriverExtension = &driver->driver_extension;
++    driver->driver_extension.DriverObject = &driver->driver_obj;
++    build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->driver_extension.ServiceKeyName );
++    for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) driver->driver_obj.MajorFunction[i] = forward_dispatch;
++    list_init( &driver->root_pnp_devices );
++    list_init( &driver->client_extensions );
++    list_init( &driver->reinitializations );
++    list_add_tail( &stand_in_drivers, &stand_in->entry );
++    return driver;
++}
++
++/* the stand-in of a published driver with its image and devices as they are now; mirror_cs is held */
++static struct wine_driver *update_stand_in( const struct host_table *table, ULONG index )
++{
++    const struct host_driver *published = &table->drivers[index];
++    const struct host_module *image;
++    KLDR_DATA_TABLE_ENTRY *module = NULL;
++    struct wine_driver *driver;
++    DEVICE_OBJECT **next;
++    WCHAR name[64];
++    ULONG i;
++
++    lstrcpynW( name, published->name, ARRAY_SIZE(name) );
++    /* the module of that name in this list; one this host loaded itself stands for both builds */
++    if (published->start && (image = published_module( table->pid, (void *)(ULONG_PTR)published->start )))
++    {
++        lock_modules( FALSE );
++        module = module_by_name( base_name( image->path ), FALSE );
++        unlock_modules();
++    }
++
++    EnterCriticalSection( &obref_cs );
++    if (!(driver = get_stand_in_driver( table->pid, name )))
++    {
++        LeaveCriticalSection( &obref_cs );
++        return NULL;
++    }
++    driver->driver_obj.DriverSection = module;
++    driver->driver_obj.DriverStart = module ? module->DllBase : NULL;
++    driver->driver_obj.DriverSize = module ? module->SizeOfImage : 0;
++    next = &driver->driver_obj.DeviceObject;
++    for (i = 0; i < table->nb_devices; i++)
++    {
++        struct forward_facts facts = table->devices[i].facts;
++        struct remote_device *remote;
++
++        if (table->devices[i].driver != index) continue;
++        if (!(remote = get_remote_device( &facts ))) continue;
++        *next = &remote->device->device_obj;
++        next = &remote->device->device_obj.NextDevice;
++    }
++    *next = NULL;
++    LeaveCriticalSection( &obref_cs );
++    return driver;
++}
++
++/* \Driver\x of another host, referenced, or NULL */
++static DRIVER_OBJECT *other_host_driver( const UNICODE_STRING *name )
++{
++    struct wine_driver *driver = NULL;
++    ULONG i, j;
++
++    sync_hosts();
++    EnterCriticalSection( &mirror_cs );
++    for (i = 0; i < nb_others && !driver; i++)
++    {
++        for (j = 0; j < others[i]->nb_drivers && !driver; j++)
++        {
++            UNICODE_STRING published;
++
++            RtlInitUnicodeString( &published, others[i]->drivers[j].name );
++            if (RtlEqualUnicodeString( name, &published, TRUE )) driver = update_stand_in( others[i], j );
++        }
++    }
++    if (driver) ObReferenceObject( &driver->driver_obj );
++    LeaveCriticalSection( &mirror_cs );
++    return driver ? &driver->driver_obj : NULL;
++}
++
++/* ---- the files of ARM64 images ---- */
++
++/* The Windows folder has the x64 builds. A driver that opens the file of a listed
++ * ARM64 module for reading gets the ARM64 build, as it would on Windows. */
++static BOOL open_arm64_build( const OBJECT_ATTRIBUTES *attr, ACCESS_MASK access, HANDLE *handle,
++                              IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
++{
++    KLDR_DATA_TABLE_ENTRY *module;
++    const IMAGE_NT_HEADERS *nt;
++    OBJECT_ATTRIBUTES other;
++    UNICODE_STRING name;
++    WCHAR var[16], path[MAX_PATH], file[64];
++    LIST_ENTRY *link;
++    unsigned int i;
++    BOOL arm64 = FALSE;
++
++    if (!attr || attr->RootDirectory || !attr->ObjectName || attr->ObjectName->Length < 21 * sizeof(WCHAR) ||
++        wcsnicmp( attr->ObjectName->Buffer, L"\\SystemRoot\\system32\\", 21 ) ||
++        (access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | GENERIC_WRITE | GENERIC_ALL))) return FALSE;
++
++    lock_modules( FALSE );
++    for (link = PsLoadedModuleList.Flink; link != &PsLoadedModuleList; link = link->Flink)
++    {
++        module = CONTAINING_RECORD( link, KLDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++        if (!RtlEqualUnicodeString( &module->FullDllName, attr->ObjectName, TRUE )) continue;
++        if ((nt = RtlImageNtHeader( module->DllBase )) && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_ARM64)
++        {
++            lstrcpynW( file, module->BaseDllName.Buffer, ARRAY_SIZE(file) );
++            arm64 = TRUE;
++        }
++        break;
++    }
++    unlock_modules();
++    if (!arm64) return FALSE;
++
++    for (i = 0; ; i++)
++    {
++        swprintf( var, ARRAY_SIZE(var), L"WINEDLLDIR%u", i );
++        if (!GetEnvironmentVariableW( var, path, MAX_PATH - 80 )) return FALSE;
++        wcscat( path, L"\\aarch64-windows\\" );
++        wcscat( path, file );
++        RtlInitUnicodeString( &name, path );
++        other = *attr;
++        other.ObjectName = &name;
++        if (!NtOpenFile( handle, access, &other, io, sharing, options )) return TRUE;
++    }
++}

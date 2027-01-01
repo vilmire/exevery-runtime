@@ -1,0 +1,170 @@
+Direct3D 11 full screen on the window driver's canvas.
+
+dxgi.fullscreenCanvasWidth/Height register the swap chain's window with the Mac
+driver's fixed full-screen canvas, and dxgi.nativeFullscreen makes exclusive
+full screen a native macOS full screen on that canvas instead of a display mode
+change. A resolution other than the panel's is fitted and letterboxed, and
+mouse input is mapped back through the same transform
+(wine-v1-canvas-arm64.patch). ResizeBuffers, ResizeTarget and the window's own
+full-screen controls follow it.
+
+The request goes to the driver as a private ExtEscape on the window's DC. When
+the driver does not answer, or refuses a size, the swap chain changes the
+display mode.
+
+After Recall's canvas patch (https://github.com/AsherJN/recall).
+
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -35,6 +35,36 @@
+ 
+ namespace dxmt {
+ 
++/* The Mac driver's fixed fullscreen canvas (Exevery's wine-v1-canvas-arm64):
++   native macOS fullscreen with the backbuffer aspect-fitted at display pixels
++   and mouse input mapped through the same transform, so a resolution other
++   than the panel's is letterboxed rather than stretched and clicks land where
++   they are drawn. The unix side of winemetal.so has no part in it: the canvas
++   belongs to the window driver, so the request goes to the Mac
++   driver as a private ExtEscape on the window's DC (MACDRV_ESCAPE_CANVAS in
++   winemac.drv/macdrv_cocoa.h). A driver without it answers 0 and the swap
++   chain keeps its display-mode path. */
++static constexpr int kMacdrvEscapeCanvas = 0x45584301;
++static constexpr uint32_t kCanvasConfigure = 1, kCanvasFullscreen = 2;
++enum : uint32_t { kCanvasLeave = 0, kCanvasEnter = 1, kCanvasQuery = 2 };
++
++static uint32_t MacdrvCanvasEscape(HWND hwnd, uint32_t op, uint32_t width, uint32_t height, uint32_t arg) {
++  using PFN_ExtEscape = int(WINAPI *)(HDC, int, int, LPCSTR, int, LPSTR);
++  static PFN_ExtEscape ext_escape = [] {
++    HMODULE gdi32 = LoadLibraryA("gdi32.dll");
++    return gdi32 ? reinterpret_cast<PFN_ExtEscape>(reinterpret_cast<void *>(GetProcAddress(gdi32, "ExtEscape"))) : nullptr;
++  }();
++  struct { uint32_t op, width, height, arg; } in = {op, width, height, arg};
++  uint32_t out = 0;
++  HDC dc;
++  if (!ext_escape || !(dc = GetDC(hwnd)))
++    return 0;
++  int handled = ext_escape(dc, kMacdrvEscapeCanvas, sizeof(in), reinterpret_cast<LPCSTR>(&in), sizeof(out),
++                           reinterpret_cast<LPSTR>(&out));
++  ReleaseDC(hwnd, dc);
++  return handled > 0 ? out : 0;
++}
++
+ WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format) {
+   switch (format) {
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+@@ -217,6 +247,14 @@
+       ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
+       abort();
+     }
++    unsigned canvas_width = Config::getInstance().getOption<int>("dxgi.fullscreenCanvasWidth", 0);
++    unsigned canvas_height = Config::getInstance().getOption<int>("dxgi.fullscreenCanvasHeight", 0);
++    if (canvas_width || canvas_height) {
++      if (!MacdrvCanvasEscape(hWnd, kCanvasConfigure, canvas_width, canvas_height, GetCurrentProcessId()))
++        WARN("Fixed fullscreen canvas unavailable; check the matching native window driver.");
++      else
++        native_fullscreen_enabled_ = Config::getInstance().getOption<bool>("dxgi.nativeFullscreen", false);
++    }
+ 
+     if constexpr (EnableMetalFX) {
+       scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
+@@ -294,9 +332,11 @@
+     if (SUCCEEDED(factory_->QueryInterface(IID_PPV_ARGS(&factory_private))))
+       factory_private->UnregisterSwapChain(this);
+ 
++    if (native_fullscreen_)
++      MacdrvCanvasEscape(hWnd, kCanvasFullscreen, desc_.Width, desc_.Height, kCanvasLeave);
+     // A swap chain released in fullscreen mode restores the display mode and
+     // the window, as wined3d does
+-    if (!fullscreen_desc_.Windowed) {
++    else if (!fullscreen_desc_.Windowed) {
+       RestoreDisplayMode(monitor_);
+       if (wsi::isWindow(hWnd))
+         RestoreWindow(hWnd, window_state_);
+@@ -516,6 +556,21 @@
+       }
+     }
+ 
++    // Native fullscreen on the canvas: no display mode change; the game's
++    // resolution is the canvas size. If the driver refuses (a size out of its
++    // range), the display-mode path below still runs.
++    if (native_fullscreen_enabled_ &&
++        MacdrvCanvasEscape(hWnd, kCanvasFullscreen, desc_.Width, desc_.Height, kCanvasEnter)) {
++      DXGI_OUTPUT_DESC output_desc;
++      output->GetDesc(&output_desc);
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      fullscreen_desc_.Windowed = FALSE;
++      monitor_ = output_desc.Monitor;
++      target_ = std::move(output);
++      native_fullscreen_ = true;
++      return S_OK;
++    }
++
+     DXGI_RATIONAL refresh_rate;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+@@ -573,6 +628,20 @@
+     if (modeset_inprogress)
+       return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
+ 
++    if (native_fullscreen_) {
++      if (!MacdrvCanvasEscape(hWnd, kCanvasFullscreen, desc_.Width, desc_.Height, kCanvasLeave))
++        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
++      native_fullscreen_ = false;
++      {
++        std::lock_guard<dxmt::mutex> lock(mutex_);
++        fullscreen_desc_.Windowed = TRUE;
++        target_ = nullptr;
++        monitor_ = wsi::getWindowMonitor(hWnd);
++      }
++      presenter->changeGammaRamp(nullptr);
++      return S_OK;
++    }
++
+     HMONITOR monitor;
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+@@ -676,6 +745,15 @@
+   GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) final {
+     HRESULT hr = S_OK;
+ 
++    // The player can leave native fullscreen with the window's own controls.
++    if (native_fullscreen_ &&
++        !MacdrvCanvasEscape(hWnd, kCanvasFullscreen, desc_.Width, desc_.Height, kCanvasQuery)) {
++      native_fullscreen_ = false;
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      fullscreen_desc_.Windowed = TRUE;
++      target_ = nullptr;
++    }
++
+     if (handle_alt_tab_ && !IsWindowed() && !wsi::isForeground(hWnd))
+       SetFullscreenState(FALSE, nullptr);
+ 
+@@ -727,6 +805,8 @@
+     ResolveBufferSize(hWnd, Width, Height, width_fallback_, height_fallback_);
+     desc_.Width = Width;
+     desc_.Height = Height;
++    if (native_fullscreen_ && !MacdrvCanvasEscape(hWnd, kCanvasFullscreen, desc_.Width, desc_.Height, kCanvasEnter))
++      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+     if (Format != DXGI_FORMAT_UNKNOWN) {
+       if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
+         desc_.Format = Format;
+@@ -841,6 +921,9 @@
+     if (windowed) {
+       wsi::resizeWindow(hWnd, nullptr, newDisplayMode.Width,
+                         newDisplayMode.Height);
++    } else if (native_fullscreen_) {
++      if (!MacdrvCanvasEscape(hWnd, kCanvasFullscreen, newDisplayMode.Width, newDisplayMode.Height, kCanvasEnter))
++        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+     } else {
+       ChangeDisplayMode(target.ptr(), &newDisplayMode);
+       wsi::updateFullscreenWindow(monitor, hWnd, false);
+@@ -1375,6 +1458,8 @@
+   dxmt::mutex mutex_;
+ 
+   bool handle_alt_tab_;
++  bool native_fullscreen_enabled_ = false;
++  bool native_fullscreen_ = false;
+ 
+   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
+   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;

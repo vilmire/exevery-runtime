@@ -1,0 +1,165 @@
+ntdll: Run Linux code a program brings into its process, through a module host.
+
+Under Proton a Windows program can load a Linux x86_64 shared library into its
+own process and run it, and that code makes Linux system calls with the syscall
+instruction. The emulator reports every syscall instruction to
+dispatch_syscall, which took the Linux call number for a Windows one.
+
+- __wine_register_linux_syscalls (arm64ec): a module host registers the address
+  range of the Linux code with the x86_64 function that answers its calls. A
+  syscall in that range continues in the function with rcx holding the next
+  instruction, every other register as the code left it, and the stack with its
+  red zone untouched, as on a Linux kernel.
+- The loader loads the module host into every x64 process before the program
+  starts when EXEVERY_LINUX_MODULE_HOST names it (a DOS path). The variable is
+  unset unless the user turns the option on for an app. 32-bit processes never
+  load the host.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4447,6 +4447,50 @@
+  * Attach to all the loaded dlls.
+  * If this is the first time, perform the full process initialization.
+  */
++#ifndef __arm64ec__
++/* The native (non-emulating) side of the dll exports __wine_register_linux_syscalls too, so the symbol is in
++ * the plain export table and an x86_64 module host can reach it through GetProcAddress (an arm64ec-only export
++ * is absent from that table). Only emulated x64 code runs Linux code and routes its system calls, so the
++ * native entry has nothing to do; the hybrid export sends an emulated caller to the arm64ec implementation. */
++NTSTATUS CDECL __wine_register_linux_syscalls( void *start, SIZE_T size, void *handler )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++#endif
++
++#ifdef __arm64ec__
++/* Under Proton a program may run Linux code in its own process (see signal_arm64ec.c). When the user turns
++ * that on for an app, EXEVERY_LINUX_MODULE_HOST names the module host (a DOS path to an x86_64 DLL) and it is
++ * loaded into every x64 process before the program starts, so it can register the Linux code's address range
++ * and provide the environment that code runs in. A 32-bit program never runs Linux code this way. */
++static void load_linux_module_host( CONTEXT *context )
++{
++    static const WCHAR nameW[] = {'P','R','E','F','E','X','_','L','I','N','U','X','_','M','O','D','U','L','E','_','H','O','S','T',0};
++    WCHAR path[MAX_PATH];
++    UNICODE_STRING name, value;
++    WINE_MODREF *host;
++    NTSTATUS status;
++
++    if (NtCurrentTeb()->WowTebOffset) return;
++    RtlInitUnicodeString( &name, nameW );
++    value.Buffer = path;
++    value.Length = 0;
++    value.MaximumLength = sizeof(path) - sizeof(WCHAR);
++    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) || !value.Length) return;
++    path[value.Length / sizeof(WCHAR)] = 0;
++
++    if ((status = load_dll( NULL, path, 0, &host, FALSE )))
++    {
++        ERR( "the Linux module host %s did not load, status %lx\n", debugstr_w(path), status );
++        return;
++    }
++    if ((status = process_attach( host->ldr.DdagNode, context )))
++        ERR( "the Linux module host %s failed to start, status %lx\n", debugstr_w(path), status );
++    else
++        TRACE( "Linux module host %s loaded\n", debugstr_w(path) );
++}
++#endif
++
+ void loader_init( CONTEXT *context, void **entry )
+ {
+     static int attach_done;
+@@ -4595,6 +4639,9 @@
+                  debugstr_w(NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer), status );
+             NtTerminateProcess( GetCurrentProcess(), status );
+         }
++#ifdef __arm64ec__
++        load_linux_module_host( context );
++#endif
+         release_address_space();
+         if (wm->ldr.TlsIndex == -1) call_tls_callbacks( wm->ldr.DllBase, DLL_PROCESS_ATTACH );
+         if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1773,6 +1773,7 @@
+ # Unix interface
+ @ stdcall __wine_unix_spawnvp(long ptr)
+ @ stdcall __wine_ctrl_routine(ptr)
++@ cdecl __wine_register_linux_syscalls(ptr int64 ptr)
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1423,10 +1423,71 @@
+ /*******************************************************************
+  *		dispatch_syscall
+  */
++/* Linux code in a Windows process.
++ *
++ * Under Proton a program can bring a Linux x86_64 shared library into its own process and run it; such code
++ * makes Linux system calls with the syscall instruction itself. The emulator reports every syscall instruction
++ * as STATUS_EMULATION_SYSCALL, and dispatch_syscall would take a Linux call number for a Windows one. A module
++ * host that runs such code (it is loaded into the process when EXEVERY_LINUX_MODULE_HOST is set, see loader.c)
++ * registers the address range the code occupies together with the x86_64 function that answers its calls.
++ *
++ * A syscall instruction inside a registered range continues in that function, as the instruction leaves the
++ * processor: rcx holds the address of the next instruction, every other register keeps the code's values (the
++ * call number in rax, the arguments in rdi, rsi, rdx, r10, r8 and r9), and nothing is written to the stack,
++ * whose 128 bytes below rsp still belong to the code. */
++#define LINUX_CODE_RANGES 16
++static struct
++{
++    ULONG_PTR start;   /* zero until the slot is complete */
++    ULONG_PTR end;
++    ULONG_PTR handler;
++} linux_code[LINUX_CODE_RANGES];
++static LONG linux_code_count;
++
++/***********************************************************************
++ *              __wine_register_linux_syscalls  (NTDLL.@)
++ */
++NTSTATUS CDECL __wine_register_linux_syscalls( void *start, SIZE_T size, void *handler )
++{
++    LONG slot;
++
++    if (!start || !size || !handler) return STATUS_INVALID_PARAMETER;
++    slot = InterlockedIncrement( &linux_code_count ) - 1;
++    if (slot >= LINUX_CODE_RANGES)
++    {
++        InterlockedDecrement( &linux_code_count );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    linux_code[slot].end = (ULONG_PTR)start + size;
++    linux_code[slot].handler = (ULONG_PTR)handler;
++    InterlockedExchangePointer( (void **)&linux_code[slot].start, start );
++    TRACE( "Linux system calls from %p-%p go to %p\n", start, (char *)start + size, handler );
++    return STATUS_SUCCESS;
++}
++
++static ULONG_PTR linux_syscall_handler( ULONG_PTR pc )
++{
++    LONG i, count = min( ReadNoFence( &linux_code_count ), LINUX_CODE_RANGES );
++
++    for (i = 0; i < count; i++)
++    {
++        ULONG_PTR start = (ULONG_PTR)ReadPointerAcquire( (void **)&linux_code[i].start );
++        if (start && pc >= start && pc < linux_code[i].end) return linux_code[i].handler;
++    }
++    return 0;
++}
++
+ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ {
+-    if (context->X8 < __nb_syscalls)  /* syscall number in rax */
++    ULONG_PTR handler;
++
++    if (ReadNoFence( &linux_code_count ) && (handler = linux_syscall_handler( context->Pc )))
+     {
++        context->X0 = context->Pc;  /* rcx: where the code continues */
++        context->Pc = handler;
++    }
++    else if (context->X8 < __nb_syscalls)  /* syscall number in rax */
++    {
+         context->X0 = context->X4;  /* get first param from r10 */
+         context->X4 = context->Pc;  /* and save return address to syscall thunk */
+         context->Pc = (ULONG_PTR)invoke_arm64ec_syscall;

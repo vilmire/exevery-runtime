@@ -1,0 +1,1579 @@
+Timestamp queries, feature queries, and newer device and list interfaces.
+
+- TIMESTAMP queries work on direct and compute queues.
+- CheckFeatureSupport answers every D3D12_FEATURE of the Agility SDK and claims
+  only what DXMT implements. FORMAT_SUPPORT comes from the Metal pixel format's
+  capabilities. Structures newer than the headers are declared in
+  d3d12_feature_ext.hpp.
+- The device exposes ID3D12Device10 and command lists
+  ID3D12GraphicsCommandList7. CreateCommandList1 makes a closed list.
+
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index 69c319b..e22a56e 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -137,6 +137,9 @@ MTLD3D12CommandAllocatorImpl::Reset() {
+       case EncoderType::OcclusionQueryResolve:
+         reinterpret_cast<OcclusionQueryResolveEncoderData *>(next)->~OcclusionQueryResolveEncoderData();
+         break;
++      case EncoderType::TimestampQuery:
++        reinterpret_cast<TimestampQueryEncoderData *>(next)->~TimestampQueryEncoderData();
++        break;
+       }
+       next = next->next;
+     }
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index f735897..9c0b0b0 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -32,6 +32,7 @@ enum class EncoderType {
+   Compute,
+   Resolve,
+   OcclusionQueryResolve,
++  TimestampQuery,
+ };
+ 
+ struct EncoderData {
+@@ -165,4 +166,16 @@ struct OcclusionQueryResolveEncoderData : EncoderData {
+   }
+ };
+ 
++/**
++Timestamps written by consecutive `EndQuery(D3D12_QUERY_TYPE_TIMESTAMP)` calls with no work between them: one GPU
++sample taken when everything recorded before them has finished, resolved into each query heap slot listed here.
++*/
++struct TimestampQueryEncoderData : EncoderData {
++  small_vector<std::pair<WMT::Buffer, uint64_t>, 4> destinations;
++
++  TimestampQueryEncoderData() {
++    type = EncoderType::TimestampQuery;
++  }
++};
++
+ }; // namespace dxmt
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index b294892..c87b213 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -355,7 +355,10 @@ public:
+ 
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+         riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) ||
+-        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2)) {
++        riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2) ||
++        riid == __uuidof(ID3D12GraphicsCommandList3) || riid == __uuidof(ID3D12GraphicsCommandList4) ||
++        riid == __uuidof(ID3D12GraphicsCommandList5) || riid == __uuidof(ID3D12GraphicsCommandList6) ||
++        riid == __uuidof(ID3D12GraphicsCommandList7)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -372,6 +375,14 @@ public:
+     return type_;
+   }
+ 
++  /* a list created by ID3D12Device4::CreateCommandList1: closed, with no allocator until Reset() gives it one */
++  void
++  InitializeClosed() {
++    entry = nullptr;
++    encoder_count = 0;
++    visibility_result_count = 0;
++  }
++
+   HRESULT STDMETHODCALLTYPE
+   Close() {
+     if (encoder_count < std::numeric_limits<size_t>::max())
+@@ -2742,6 +2753,16 @@ public:
+       }
+       break;
+     }
++    case D3D12_QUERY_TYPE_TIMESTAMP: {
++      auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
++      if (Index >= heap->query_count)
++        break;
++      if (list_current_encoder_type_ != EncoderType::TimestampQuery)
++        StartCommandListPass<TimestampQueryEncoderData>();
++      auto encoder = static_cast<TimestampQueryEncoderData *>(allocator_->encoder_current);
++      encoder->destinations.push_back({heap->query_heap, Index * sizeof(uint64_t)});
++      break;
++    }
+     default: {
+       DEBUG("EndQuery ", Type);
+       break;
+@@ -2783,7 +2804,46 @@ public:
+ 
+       return;
+     }
+-    DEBUG("ResolveQueryData ", Type);
++
++    auto heap = static_cast<MTLD3D12QueryHeap *>(pHeap);
++    auto Dst = static_cast<MTLD3D12Resource *>(pDstBuffer);
++    if (!QueryCount || !Dst || !Dst->buffer || StartIndex + QueryCount > heap->query_count)
++      return;
++
++    if (!PreBlit())
++      return;
++
++    switch (Type) {
++    case D3D12_QUERY_TYPE_TIMESTAMP: {
++      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++      cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
++      cmd_cp.src = heap->query_heap;
++      cmd_cp.dst = Dst->buffer->current()->buffer();
++      cmd_cp.src_offset = sizeof(uint64_t) * StartIndex;
++      cmd_cp.dst_offset = AlignedDstBufferOffset;
++      cmd_cp.copy_length = sizeof(uint64_t) * QueryCount;
++      break;
++    }
++    case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: {
++      /**
++      Metal has no pipeline statistics counters on Apple GPUs, so no invocation is ever counted: the queries resolve
++      to zero rather than leaving whatever the destination held.
++      */
++      static bool warned = false;
++      if (!std::exchange(warned, true))
++        WARN("D3D12CommandList: pipeline statistics are not available, queries resolve to zero");
++      auto &cmd_fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
++      cmd_fill.type = WMTBlitCommandFillBuffer;
++      cmd_fill.buffer = Dst->buffer->current()->buffer();
++      cmd_fill.offset = AlignedDstBufferOffset;
++      cmd_fill.length = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) * QueryCount;
++      cmd_fill.value = 0;
++      break;
++    }
++    default:
++      DEBUG("ResolveQueryData ", Type);
++      break;
++    }
+   };
+ 
+   void
+@@ -3154,6 +3214,186 @@ public:
+       cmd_cp.copy_length = sizeof(uint32_t);
+     }
+   }
++
++  /* ID3D12GraphicsCommandList3 */
++
++  void STDMETHODCALLTYPE
++  SetProtectedResourceSession(ID3D12ProtectedResourceSession *pProtectedResourceSession) {
++    // no protected session can be created; unsetting one is all there is to do
++    if (pProtectedResourceSession)
++      ERR("D3D12CommandList: protected resource sessions are not supported");
++  }
++
++  /* ID3D12GraphicsCommandList4 */
++
++  struct RenderPassResolve {
++    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_PARAMETERS params;
++    std::vector<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS> subresources;
++  };
++  std::vector<RenderPassResolve> render_pass_resolves_;
++
++  void
++  AddRenderPassResolve(const D3D12_RENDER_PASS_ENDING_ACCESS &Access) {
++    if (Access.Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE || !Access.Resolve.pSrcResource ||
++        !Access.Resolve.pDstResource)
++      return;
++    auto &resolve = render_pass_resolves_.emplace_back();
++    resolve.params = Access.Resolve;
++    resolve.subresources.assign(
++        Access.Resolve.pSubresourceParameters, Access.Resolve.pSubresourceParameters + Access.Resolve.SubresourceCount
++    );
++    resolve.params.pSubresourceParameters = nullptr;
++  }
++
++  /**
++  Render passes are emulated, as the runtime does for D3D12_RENDER_PASS_TIER_0 (OPTIONS5): the pass binds its
++  targets, clears what it begins by clearing and resolves what it ends by resolving. Discards and suspend/resume
++  flags are hints that need no action.
++  */
++  void STDMETHODCALLTYPE
++  BeginRenderPass(
++      UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
++      const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags
++  ) {
++    D3D12_CPU_DESCRIPTOR_HANDLE rtv_handles[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
++    NumRenderTargets = std::min(NumRenderTargets, (UINT)D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
++    for (UINT i = 0; i < NumRenderTargets; i++)
++      rtv_handles[i] = pRenderTargets[i].cpuDescriptor;
++
++    bool bind_dsv = pDepthStencil &&
++                    (pDepthStencil->DepthBeginningAccess.Type != D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS ||
++                     pDepthStencil->StencilBeginningAccess.Type != D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS);
++    OMSetRenderTargets(NumRenderTargets, rtv_handles, FALSE, bind_dsv ? &pDepthStencil->cpuDescriptor : nullptr);
++
++    render_pass_resolves_.clear();
++    for (UINT i = 0; i < NumRenderTargets; i++) {
++      auto &rt = pRenderTargets[i];
++      if (rt.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
++        ClearRenderTargetView(rt.cpuDescriptor, rt.BeginningAccess.Clear.ClearValue.Color, 0, nullptr);
++      AddRenderPassResolve(rt.EndingAccess);
++    }
++
++    if (bind_dsv) {
++      UINT clear_flags = 0;
++      FLOAT depth = 0.0f;
++      UINT8 stencil = 0;
++      if (pDepthStencil->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
++        clear_flags |= D3D12_CLEAR_FLAG_DEPTH;
++        depth = pDepthStencil->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth;
++      }
++      if (pDepthStencil->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
++        clear_flags |= D3D12_CLEAR_FLAG_STENCIL;
++        stencil = pDepthStencil->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil;
++      }
++      if (clear_flags)
++        ClearDepthStencilView(pDepthStencil->cpuDescriptor, (D3D12_CLEAR_FLAGS)clear_flags, depth, stencil, 0, nullptr);
++      AddRenderPassResolve(pDepthStencil->DepthEndingAccess);
++      AddRenderPassResolve(pDepthStencil->StencilEndingAccess);
++    }
++  }
++
++  void STDMETHODCALLTYPE
++  EndRenderPass() {
++    for (auto &resolve : render_pass_resolves_) {
++      auto src_desc = resolve.params.pSrcResource->GetDesc();
++      for (auto &sub : resolve.subresources) {
++        UINT level = sub.SrcSubresource % std::max(1u, (UINT)src_desc.MipLevels);
++        UINT64 width = std::max(UINT64(1), src_desc.Width >> level);
++        UINT height = std::max(1u, src_desc.Height >> level);
++        bool whole = !sub.DstX && !sub.DstY && !sub.SrcRect.left && !sub.SrcRect.top &&
++                     (UINT64)sub.SrcRect.right == width && (UINT)sub.SrcRect.bottom == height;
++        if (whole && resolve.params.ResolveMode == D3D12_RESOLVE_MODE_AVERAGE) {
++          ResolveSubresource(
++              resolve.params.pDstResource, sub.DstSubresource, resolve.params.pSrcResource, sub.SrcSubresource,
++              resolve.params.Format
++          );
++        } else {
++          D3D12_RECT rect = sub.SrcRect;
++          ResolveSubresourceRegion(
++              resolve.params.pDstResource, sub.DstSubresource, sub.DstX, sub.DstY, resolve.params.pSrcResource,
++              sub.SrcSubresource, &rect, resolve.params.Format, resolve.params.ResolveMode
++          );
++        }
++      }
++    }
++    render_pass_resolves_.clear();
++  }
++
++  /* meta commands: none can be created (EnumerateMetaCommands reports none) */
++
++  void STDMETHODCALLTYPE
++  InitializeMetaCommand(ID3D12MetaCommand *pMetaCommand, const void *pData, SIZE_T DataSize) {
++    ERR("D3D12CommandList: meta commands are not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  ExecuteMetaCommand(ID3D12MetaCommand *pMetaCommand, const void *pData, SIZE_T DataSize) {
++    ERR("D3D12CommandList: meta commands are not supported");
++  }
++
++  /* ray tracing: D3D12_RAYTRACING_TIER_NOT_SUPPORTED (OPTIONS5), so these are never valid to call */
++
++  void STDMETHODCALLTYPE
++  BuildRaytracingAccelerationStructure(
++      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs,
++      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs
++  ) {
++    ERR("D3D12CommandList: ray tracing is not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  EmitRaytracingAccelerationStructurePostbuildInfo(
++      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures,
++      const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData
++  ) {
++    ERR("D3D12CommandList: ray tracing is not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  CopyRaytracingAccelerationStructure(
++      D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData,
++      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode
++  ) {
++    ERR("D3D12CommandList: ray tracing is not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  SetPipelineState1(ID3D12StateObject *pStateObject) {
++    ERR("D3D12CommandList: state objects are not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) {
++    ERR("D3D12CommandList: ray tracing is not supported");
++  }
++
++  /* ID3D12GraphicsCommandList5: D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED (OPTIONS6) */
++
++  void STDMETHODCALLTYPE
++  RSSetShadingRate(D3D12_SHADING_RATE BaseShadingRate, const D3D12_SHADING_RATE_COMBINER *pCombiners) {
++    if (BaseShadingRate != D3D12_SHADING_RATE_1X1)
++      ERR("D3D12CommandList: variable rate shading is not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  RSSetShadingRateImage(ID3D12Resource *pShadingRateImage) {
++    if (pShadingRateImage)
++      ERR("D3D12CommandList: variable rate shading is not supported");
++  }
++
++  /* ID3D12GraphicsCommandList6: D3D12_MESH_SHADER_TIER_NOT_SUPPORTED (OPTIONS7) */
++
++  void STDMETHODCALLTYPE
++  DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
++    ERR("D3D12CommandList: mesh shaders are not supported");
++  }
++
++  /* ID3D12GraphicsCommandList7 */
++
++  void STDMETHODCALLTYPE
++  Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) {
++    // as ResourceBarrier(): work is ordered and made visible between passes without help from barriers
++  }
+ };
+ 
+ HRESULT STDMETHODCALLTYPE
+@@ -3171,4 +3411,25 @@ MTLD3D12CommandAllocatorImpl::CreateCommandList(
+   return cmd_list->QueryInterface(riid, ppCommandList);
+ }
+ 
++HRESULT
++CreateClosedCommandList(
++    MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, D3D12_COMMAND_LIST_FLAGS Flags, REFIID riid,
++    void **ppCommandList
++) {
++  InitReturnPtr(ppCommandList);
++  if (Flags != D3D12_COMMAND_LIST_FLAG_NONE)
++    return E_INVALIDARG;
++  switch (Type) {
++  case D3D12_COMMAND_LIST_TYPE_DIRECT:
++  case D3D12_COMMAND_LIST_TYPE_COMPUTE:
++  case D3D12_COMMAND_LIST_TYPE_COPY:
++    break;
++  default:
++    return E_INVALIDARG;
++  }
++  auto cmd_list = Com(new MTLD3D12GraphicsCommandListImpl(pDevice, Type));
++  cmd_list->InitializeClosed();
++  return cmd_list->QueryInterface(riid, ppCommandList);
++}
++
+ }; // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 35c0538..f209f2d 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -33,6 +33,9 @@ constexpr uint64_t kGPUTimestampFrequency = 1'000'000'000;
+ 
+ constexpr auto kCommandQueueSize = 32u;
+ 
++/* GPU samples per counter sample buffer allocated for the timestamp queries of one submission */
++constexpr uint32_t kTimestampSamplesPerBuffer = 256u;
++
+ const GUID kD3D12CommandQueueDownlevelUUID = {
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+@@ -45,6 +48,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   WMT::Reference<WMT::Fence> fence_;
+ 
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
++  /* the blit that carries a timestamp sample writes here; nothing reads it */
++  WMT::Reference<WMT::Buffer> timestamp_dummy_buffer_;
+ 
+   std::atomic_uint64_t inflight_cmdbuf_seq_ = 1;
+   std::atomic_uint64_t inflight_cmdbuf_count_ = 0;
+@@ -53,9 +58,94 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   struct InflightCommandBuffer {
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
++    small_vector<WMT::Reference<WMT::CounterSampleBuffer>, 1> timestamp_buffers;
++    uint32_t timestamp_samples_used = kTimestampSamplesPerBuffer;
+     HANDLE semaphore{};
+   };
+ 
++  /**
++  Timestamp queries.
++
++  Apple GPUs sample counters only at stage boundaries, so a timestamp is the end of an otherwise empty blit pass that
++  waits on the queue fence: the moment all previously encoded work has finished. The values are the GPU clock in
++  nanoseconds, which is the host's mach_absolute_time: the domain of GetTimestampFrequency and GetClockCalibration
++  (which differ from it only by time the Mac spent asleep).
++
++  A sample is not readable by the GPU when its pass ends, only once its command buffer has completed: resolved in the
++  same command buffer it reads back as zero more often than not. So the samples are resolved into the query heaps in
++  a new command buffer that waits for the one that took them. Only ResolveQueryData reads a timestamp query heap, and
++  it does so in a blit pass, so the split is made before the next blit pass or at the end of the submission, not for
++  every query.
++  */
++  struct PendingTimestamp {
++    WMT::CounterSampleBuffer sample_buffer; /* kept alive by the InflightCommandBuffer */
++    uint32_t sample_index;
++    WMT::Buffer destination;
++    uint64_t offset;
++  };
++  std::vector<PendingTimestamp> pending_timestamps_;
++  WMT::Reference<WMT::Event> timestamp_event_;
++  uint64_t timestamp_event_value_ = 0;
++
++  void
++  EncodeTimestampQuery(InflightCommandBuffer &inflight, TimestampQueryEncoderData *data) {
++    auto &cmdbuf = inflight.cmdbuf;
++    if (inflight.timestamp_samples_used == kTimestampSamplesPerBuffer) {
++      auto sample_buffer = device_->GetMTLDevice().newCounterSampleBuffer(kTimestampSamplesPerBuffer, false);
++      if (!sample_buffer) {
++        ERR("D3D12CommandQueue: failed to allocate a timestamp sample buffer");
++        return;
++      }
++      inflight.timestamp_buffers.push_back(std::move(sample_buffer));
++      inflight.timestamp_samples_used = 0;
++    }
++    WMT::CounterSampleBuffer sample_buffer = inflight.timestamp_buffers.back();
++    uint32_t sample_index = inflight.timestamp_samples_used++;
++
++    WMTSampleBufferAttachmentInfo attachment{};
++    attachment.sample_buffer = sample_buffer;
++    attachment.start_of_encoder_sample_index = ~0ull; /* MTLCounterDontSample */
++    attachment.end_of_encoder_sample_index = sample_index;
++    auto sample_encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&attachment, 1);
++    sample_encoder.waitForFence(fence_);
++    {
++      /* sample buffer attachments are ignored on an empty blit pass */
++      struct wmtcmd_blit_fillbuffer fill;
++      fill.next.set(nullptr);
++      fill.type = WMTBlitCommandFillBuffer;
++      fill.buffer = timestamp_dummy_buffer_;
++      fill.offset = 0;
++      fill.length = 4;
++      fill.value = 0;
++      sample_encoder.encodeCommands((const wmtcmd_blit_nop *)&fill);
++    }
++    sample_encoder.updateFence(fence_);
++    sample_encoder.endEncoding();
++
++    for (auto &[buffer, offset] : data->destinations)
++      pending_timestamps_.push_back({sample_buffer, sample_index, buffer, offset});
++  }
++
++  void
++  ResolvePendingTimestamps(InflightCommandBuffer &inflight) {
++    if (pending_timestamps_.empty())
++      return;
++    /* the command buffer that is tracked for completion is always the last one, which completes after this one */
++    uint64_t value = ++timestamp_event_value_;
++    inflight.cmdbuf.encodeSignalEvent(timestamp_event_, value);
++    inflight.cmdbuf.commit();
++    inflight.cmdbuf = queue_.commandBuffer();
++    inflight.cmdbuf.encodeWaitForEvent(timestamp_event_, value);
++
++    auto encoder = inflight.cmdbuf.blitCommandEncoder();
++    encoder.waitForFence(fence_);
++    for (auto &pending : pending_timestamps_)
++      encoder.resolveCounters(pending.sample_buffer, pending.sample_index, 1, pending.destination, pending.offset);
++    encoder.updateFence(fence_);
++    encoder.endEncoding();
++    pending_timestamps_.clear();
++  }
++
+   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+   dxmt::thread inflight_cmdbuf_wait_thread_;
+ 
+@@ -153,6 +243,17 @@ public:
+     if (err || !pso_occlusion_query_resolve_)
+       return E_FAIL;
+ 
++    WMTBufferInfo dummy_info;
++    dummy_info.memory.set(nullptr);
++    dummy_info.length = 16;
++    dummy_info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++    timestamp_dummy_buffer_ = metal_device.newBuffer(dummy_info);
++    if (!timestamp_dummy_buffer_)
++      return E_OUTOFMEMORY;
++    timestamp_event_ = metal_device.newEvent();
++    if (!timestamp_event_)
++      return E_OUTOFMEMORY;
++
+     return S_OK;
+   }
+ 
+@@ -332,6 +433,7 @@ public:
+           break;
+         }
+         case EncoderType::Blit: {
++          ResolvePendingTimestamps(scope.inflight);
+           auto data = static_cast<BlitEncoderData *>(current);
+           auto encoder = cmdbuf.blitCommandEncoder();
+           encoder.waitForFence(fence_);
+@@ -405,12 +507,17 @@ public:
+           encoder.endEncoding();
+           break;
+         }
++        case EncoderType::TimestampQuery: {
++          EncodeTimestampQuery(scope.inflight, static_cast<TimestampQueryEncoderData *>(current));
++          break;
++        }
+         }
+         current = current->next;
+       }
+       if (visibility_buffer)
+         scope.inflight.visibility_buffers.push_back(std::move(visibility_buffer));
+     }
++    ResolvePendingTimestamps(scope.inflight);
+   };
+ 
+   void STDMETHODCALLTYPE SetMarker(UINT metadata, const void *data, UINT size) {};
+@@ -454,7 +561,7 @@ public:
+     the same instant on either clock. Apple GPUs keep time on the host's mach
+     clock, which Wine's counter follows (mach_continuous_time; it differs from
+     the GPU's mach_absolute_time only by time spent asleep). Timestamp queries
+-    are not written yet; when they are, they have to use this base.
++    are the GPU's own nanoseconds (EncodeTimestampQuery).
+     */
+     LARGE_INTEGER counter, frequency;
+     QueryPerformanceFrequency(&frequency);
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index db46eff..880280a 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -23,6 +23,7 @@
+ #include "com/com_object.hpp"
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
++#include "d3d12_feature_ext.hpp"
+ #include "log/log.hpp"
+ #include "util_luid.hpp"
+ #include <map>
+@@ -50,6 +51,102 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
+ 
+ HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
+ 
++/* the newest shader model the D3D12 runtime knows; a query naming a newer one is invalid */
++constexpr auto kHighestKnownShaderModel = (D3D_SHADER_MODEL)0x69;
++
++/* DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE .. DXGI_FORMAT_A4B4G4R4_UNORM, newer than dxgiformat.h */
++constexpr auto kDXGIFormatSamplerFeedbackMinMipOpaque = (DXGI_FORMAT)0xbd;
++constexpr auto kDXGIFormatA4B4G4R4Unorm = (DXGI_FORMAT)0xbf;
++
++/**
++Planes of a DXGI format, a property of the format whatever the device supports; 0 for values that are not formats.
++*/
++static UINT
++GetDXGIFormatPlaneCount(DXGI_FORMAT Format) {
++  switch (Format) {
++  case DXGI_FORMAT_R1_UNORM:
++    return 0;
++  case DXGI_FORMAT_R32G8X24_TYPELESS:
++  case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
++  case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
++  case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
++  case DXGI_FORMAT_R24G8_TYPELESS:
++  case DXGI_FORMAT_D24_UNORM_S8_UINT:
++  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
++  case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
++  case DXGI_FORMAT_NV12:
++  case DXGI_FORMAT_P010:
++  case DXGI_FORMAT_P016:
++  case DXGI_FORMAT_420_OPAQUE:
++  case DXGI_FORMAT_NV11:
++  case DXGI_FORMAT_P208:
++    return 2;
++  case DXGI_FORMAT_V208:
++  case DXGI_FORMAT_V408:
++    return 3;
++  default:
++    break;
++  }
++  if (Format <= DXGI_FORMAT_B4G4R4A4_UNORM)
++    return 1;
++  if (Format >= kDXGIFormatSamplerFeedbackMinMipOpaque && Format <= kDXGIFormatA4B4G4R4Unorm)
++    return 1;
++  return 0;
++}
++
++/**
++Whether an enhanced-barrier layout may be used on a command list type, as the runtime's rules have it. This is a
++statement about the layout, not about whether enhanced barriers are implemented (OPTIONS12 says they are not).
++*/
++static bool
++IsBarrierLayoutValidForListType(D3D12_COMMAND_LIST_TYPE Type, D3D12_BARRIER_LAYOUT Layout) {
++  switch (Layout) {
++  case D3D12_BARRIER_LAYOUT_UNDEFINED:
++  case D3D12_BARRIER_LAYOUT_COMMON:
++    return true;
++  case D3D12_BARRIER_LAYOUT_GENERIC_READ:
++  case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
++  case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE:
++  case D3D12_BARRIER_LAYOUT_COPY_SOURCE:
++  case D3D12_BARRIER_LAYOUT_COPY_DEST:
++    return Type == D3D12_COMMAND_LIST_TYPE_DIRECT || Type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
++  case D3D12_BARRIER_LAYOUT_RENDER_TARGET:
++  case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
++  case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ:
++  case D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE:
++  case D3D12_BARRIER_LAYOUT_RESOLVE_DEST:
++  case D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE:
++  case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON:
++  case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ:
++  case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
++  case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE:
++  case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE:
++  case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST:
++    return Type == D3D12_COMMAND_LIST_TYPE_DIRECT;
++  case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON:
++  case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ:
++  case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
++  case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE:
++  case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE:
++  case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:
++    return Type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
++  case D3D12_BARRIER_LAYOUT_VIDEO_DECODE_READ:
++  case D3D12_BARRIER_LAYOUT_VIDEO_DECODE_WRITE:
++    return Type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE;
++  case D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_READ:
++  case D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_WRITE:
++    return Type == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS;
++  case D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_READ:
++  case D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_WRITE:
++    return Type == D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE;
++  case D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON:
++    return Type == D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE || Type == D3D12_COMMAND_LIST_TYPE_VIDEO_PROCESS ||
++           Type == D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE;
++  default:
++    return false;
++  }
++}
++
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+ 
+   Com<IMTLDXGIAdapter> adapter_;
+@@ -130,7 +227,9 @@ public:
+ 
+     if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12Device) ||
+         riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
+-        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5)) {
++        riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
++        riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8) || riid == __uuidof(ID3D12Device9) ||
++        riid == __uuidof(ID3D12Device10)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -189,10 +288,116 @@ public:
+     return allocator->CreateCommandList(NodeMask, Type, pInitialPipelineState, riid, ppCommandList);
+   };
+ 
++  /**
++  What a format can be used for, from the Metal pixel and attribute formats it maps to and what this GPU can do with
++  them. E_FAIL with no support for a format the device cannot use at all, E_INVALIDARG for a value that is no format.
++  */
++  HRESULT
++  GetFormatSupport(DXGI_FORMAT Format, D3D12_FORMAT_SUPPORT1 &Support1Out, D3D12_FORMAT_SUPPORT2 &Support2Out) {
++    Support1Out = D3D12_FORMAT_SUPPORT1_NONE;
++    Support2Out = D3D12_FORMAT_SUPPORT2_NONE;
++
++    if (Format == DXGI_FORMAT_UNKNOWN) {
++      Support1Out = D3D12_FORMAT_SUPPORT1_BUFFER;
++      return S_OK;
++    }
++    if (!GetDXGIFormatPlaneCount(Format) && Format != DXGI_FORMAT_R1_UNORM)
++      return (Format > DXGI_FORMAT_V408 && Format < kDXGIFormatSamplerFeedbackMinMipOpaque) ? E_FAIL
++                                                                                                 : E_INVALIDARG;
++
++    MTL_DXGI_FORMAT_DESC desc;
++    if (FAILED(MTLQueryDXGIFormat(GetMTLDevice(), Format, desc)))
++      return E_FAIL;
++
++    UINT support1 = 0, support2 = 0;
++    bool typeless = desc.Flag & MTL_DXGI_FORMAT_TYPELESS;
++    bool block_compressed = desc.Flag & MTL_DXGI_FORMAT_BC;
++    bool depth_stencil = desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER);
++    // three-channel 32-bit formats have no Metal pixel format: they exist only as vertex data
++    bool vertex_only = desc.BytesPerTexel == 12;
++    auto capability = desc.PixelFormat ? GetMTLPixelFormatCapability(desc.PixelFormat) : FormatCapability(0);
++
++    if (desc.PixelFormat && !vertex_only) {
++      support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP |
++                  D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT;
++      if (!block_compressed && !depth_stencil)
++        support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D;
++      if (!depth_stencil)
++        support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE3D;
++    }
++
++    // a typeless color format names the layout of typed buffer views cast from it
++    if (typeless && !block_compressed && !depth_stencil)
++      support1 |= D3D12_FORMAT_SUPPORT1_BUFFER;
++
++    if (!typeless) {
++      if (desc.PixelFormat && !vertex_only) {
++        support1 |= D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
++        if (any_bit_set(capability & FormatCapability::Filter))
++          support1 |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_GATHER;
++        if (any_bit_set(capability & FormatCapability::Color))
++          support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
++        if (any_bit_set(capability & FormatCapability::Blend))
++          support1 |= D3D12_FORMAT_SUPPORT1_BLENDABLE;
++        if (any_bit_set(capability & FormatCapability::DepthStencil))
++          support1 |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON |
++                      D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON;
++        if (any_bit_set(capability & FormatCapability::MSAA))
++          support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
++        if (any_bit_set(capability & FormatCapability::Resolve))
++          support1 |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
++        if (any_bit_set(capability & FormatCapability::Write))
++          support1 |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
++        if (desc.Flag & MTL_DXGI_FORMAT_BACKBUFFER)
++          support1 |= D3D12_FORMAT_SUPPORT1_DISPLAY;
++        if (!block_compressed && !depth_stencil)
++          support1 |= D3D12_FORMAT_SUPPORT1_BUFFER;
++      }
++      if (desc.AttributeFormat)
++        support1 |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
++      if (Format == DXGI_FORMAT_R16_UINT || Format == DXGI_FORMAT_R32_UINT)
++        support1 |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
++      switch (Format) {
++      case DXGI_FORMAT_R32_FLOAT:
++      case DXGI_FORMAT_R32_UINT:
++      case DXGI_FORMAT_R32_SINT:
++      case DXGI_FORMAT_R32G32_FLOAT:
++      case DXGI_FORMAT_R32G32_UINT:
++      case DXGI_FORMAT_R32G32_SINT:
++      case DXGI_FORMAT_R32G32B32_FLOAT:
++      case DXGI_FORMAT_R32G32B32_UINT:
++      case DXGI_FORMAT_R32G32B32_SINT:
++      case DXGI_FORMAT_R32G32B32A32_FLOAT:
++      case DXGI_FORMAT_R32G32B32A32_UINT:
++      case DXGI_FORMAT_R32G32B32A32_SINT:
++        support1 |= D3D12_FORMAT_SUPPORT1_SO_BUFFER;
++        break;
++      default:
++        break;
++      }
++
++      if (desc.PixelFormat && !vertex_only) {
++        if (any_bit_set(capability & (FormatCapability::TextureBufferRead | FormatCapability::TextureBufferReadWrite)))
++          support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
++        if (any_bit_set(capability & (FormatCapability::TextureBufferWrite | FormatCapability::TextureBufferReadWrite)))
++          support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
++        if (any_bit_set(capability & FormatCapability::Atomic))
++          support2 |= D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
++                      D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE |
++                      D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX |
++                      D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX;
++      }
++    }
++
++    Support1Out = (D3D12_FORMAT_SUPPORT1)support1;
++    Support2Out = (D3D12_FORMAT_SUPPORT2)support2;
++    return support1 ? S_OK : E_FAIL;
++  }
++
+   HRESULT STDMETHODCALLTYPE
+   CheckFeatureSupport(D3D12_FEATURE Feature, void *pFeatureData, UINT DataSize) {
+     auto metal = GetMTLDevice();
+-    switch (Feature) {
++    switch ((UINT)Feature) {
+     case D3D12_FEATURE_ARCHITECTURE: {
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_ARCHITECTURE))
+         return E_INVALIDARG;
+@@ -220,28 +425,30 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS *>(pFeatureData);
++      out->NumQualityLevels = 0;
+ 
+       if (out->SampleCount == 0) {
+         out->Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+-        out->NumQualityLevels = 0;
+         return E_FAIL;
+       }
+-
+-      if (out->Format == DXGI_FORMAT_UNKNOWN) {
+-        out->NumQualityLevels = out->SampleCount == 1 ? 1 : 0;
++      // tiled resources are not supported
++      if (out->Flags & D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_TILED_RESOURCE)
++        return S_OK;
++      // every format can be single-sampled
++      if (out->SampleCount == 1) {
++        out->NumQualityLevels = 1;
+         return S_OK;
+       }
++      if (out->Format == DXGI_FORMAT_UNKNOWN || out->SampleCount > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT ||
++          (out->SampleCount & (out->SampleCount - 1)))
++        return S_OK;
+ 
+       MTL_DXGI_FORMAT_DESC format_desc;
+-      HRESULT hr = MTLQueryDXGIFormat(metal, out->Format, format_desc);
+-      if (SUCCEEDED(hr) && out->SampleCount) {
+-        out->Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+-        out->NumQualityLevels = metal.supportsTextureSampleCount(out->SampleCount) ? 1 : 0;
+-      } else {
+-        out->Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+-        out->NumQualityLevels = 0;
+-        return E_FAIL;
+-      }
++      if (FAILED(MTLQueryDXGIFormat(metal, out->Format, format_desc)) || !format_desc.PixelFormat)
++        return S_OK;
++      if (any_bit_set(GetMTLPixelFormatCapability(format_desc.PixelFormat) & FormatCapability::MSAA) &&
++          metal.supportsTextureSampleCount(out->SampleCount))
++        out->NumQualityLevels = 1;
+       return S_OK;
+     }
+     case D3D12_FEATURE_ROOT_SIGNATURE: {
+@@ -272,20 +479,15 @@ public:
+       out->MaxSupportedFeatureLevel = std::min(max_level, D3D_FEATURE_LEVEL_11_1);
+       return S_OK;
+     }
+-    case D3D12_FEATURE_FORMAT_INFO:  {
+-       if (DataSize != sizeof(D3D12_FEATURE_DATA_FORMAT_INFO))
++    case D3D12_FEATURE_FORMAT_INFO: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_FORMAT_INFO))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_FORMAT_INFO *>(pFeatureData);
+-      if (out->Format == DXGI_FORMAT_UNKNOWN) {
+-        out->PlaneCount = 1;
+-        return S_OK;
+-      }
+-      MTL_DXGI_FORMAT_DESC format_desc;
+-      HRESULT hr = MTLQueryDXGIFormat(metal, out->Format, format_desc);
+-      if (FAILED(hr))
+-        return E_FAIL;
+-
+-      out->PlaneCount = format_desc.PlanarCount;
++      /* a property of the DXGI format itself, answered whether or not the device can use the format */
++      auto planes = GetDXGIFormatPlaneCount(out->Format);
++      if (!planes)
++        return E_INVALIDARG;
++      out->PlaneCount = planes;
+       return S_OK;
+     }
+     case D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: {
+@@ -300,7 +502,8 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
+-      if (out->HighestShaderModel > D3D_SHADER_MODEL_6_0)
++      /* the caller names the highest model it knows; models the runtime does not know are an error */
++      if (out->HighestShaderModel < D3D_SHADER_MODEL_5_1 || out->HighestShaderModel > kHighestKnownShaderModel)
+         return E_INVALIDARG;
+       out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_0, out->HighestShaderModel);
+       return S_OK;
+@@ -319,7 +522,7 @@ public:
+       out->ROVsSupported = TRUE;
+       out->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+       out->MaxGPUVirtualAddressBitsPerResource = 48;
+-      out->StandardSwizzle64KBSupported = TRUE;
++      out->StandardSwizzle64KBSupported = FALSE;
+       out->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+       out->CrossAdapterRowMajorTextureSupported = FALSE;
+       out->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
+@@ -366,7 +569,7 @@ public:
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3 *>(pFeatureData);
+       out->CastingFullyTypedFormatSupported = TRUE;
+       out->BarycentricsSupported = FALSE;
+-      out->CopyQueueTimestampQueriesSupported = FALSE;
++      out->CopyQueueTimestampQueriesSupported = TRUE;
+       out->ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
+       // DIRECT + BUNDLE + COPY + COMPUTE
+       out->WriteBufferImmediateSupportFlags = (D3D12_COMMAND_LIST_SUPPORT_FLAGS)0xF;
+@@ -376,9 +579,10 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS1))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1 *>(pFeatureData);
+-      out->WaveOps = 0;
+-      out->WaveLaneCountMin = 0;
+-      out->WaveLaneCountMax = 0;
++      out->WaveOps = FALSE;
++      // Apple GPUs execute 32-wide SIMD groups
++      out->WaveLaneCountMin = 32;
++      out->WaveLaneCountMax = 32;
+       out->TotalLaneCount = 0;
+       // If CheckFeatureSupport succeeds this value will always be true.
+       out->ExpandedComputeResourceStates = TRUE;
+@@ -462,16 +666,216 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_FORMAT_SUPPORT *>(pFeatureData);
+-
+-      if (out->Format == DXGI_FORMAT_UNKNOWN) {
+-        out->Support1 = D3D12_FORMAT_SUPPORT1_BUFFER;
+-        out->Support2 = {};
+-        return S_OK;
+-      }
+-
+-      // TODO(d3d12): report correct support
+-      out->Support1 = (D3D12_FORMAT_SUPPORT1)0xffffffff;
+-      out->Support2 = (D3D12_FORMAT_SUPPORT2)0xffffffff;
++      return GetFormatSupport(out->Format, out->Support1, out->Support2);
++    }
++    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT *>(pFeatureData);
++      if (out->NodeIndex > 0)
++        return E_INVALIDARG;
++      out->Support = D3D12_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_NONE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPE_COUNT *>(pFeatureData);
++      if (out->NodeIndex > 0)
++        return E_INVALIDARG;
++      out->Count = 0;
++      return S_OK;
++    }
++    case D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPES: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_TYPES *>(pFeatureData);
++      // there are no session types, so the only valid count is zero
++      if (out->NodeIndex > 0 || out->Count)
++        return E_INVALIDARG;
++      return S_OK;
++    }
++    case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY *>(pFeatureData);
++      // queues of these priorities can be created (Metal has one priority for all of them)
++      out->PriorityForTypeIsSupported =
++          out->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL || out->Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
++      return S_OK;
++    }
++    case D3D12_FEATURE_CROSS_NODE: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_CROSS_NODE))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_CROSS_NODE *>(pFeatureData);
++      out->SharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
++      out->AtomicShaderInstructions = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_DISPLAYABLE: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_DISPLAYABLE))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_DISPLAYABLE *>(pFeatureData);
++      out->DisplayableTexture = FALSE;
++      out->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_0;
++      return S_OK;
++    }
++    case D3D12_FEATURE_QUERY_META_COMMAND: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_QUERY_META_COMMAND))
++        return E_INVALIDARG;
++      // no meta commands are enumerated, so none can be queried
++      return E_INVALIDARG;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS8: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS8))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS8 *>(pFeatureData);
++      out->UnalignedBlockTexturesSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS9: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
++      out->MeshShaderPipelineStatsSupported = FALSE;
++      out->MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
++      out->AtomicInt64OnTypedResourceSupported = FALSE;
++      out->AtomicInt64OnGroupSharedSupported = FALSE;
++      out->DerivativesInMeshAndAmplificationShadersSupported = FALSE;
++      out->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS10: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS10))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS10 *>(pFeatureData);
++      out->VariableRateShadingSumCombinerSupported = FALSE;
++      out->MeshShaderPerPrimitiveShadingRateSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS11: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS11))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11 *>(pFeatureData);
++      out->AtomicInt64OnDescriptorHeapResourceSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS13: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS13))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS13 *>(pFeatureData);
++      out->UnrestrictedBufferTextureCopyPitchSupported = FALSE;
++      out->UnrestrictedVertexElementAlignmentSupported = FALSE;
++      out->InvertedViewportHeightFlipsYSupported = FALSE;
++      out->InvertedViewportDepthFlipsZSupported = FALSE;
++      out->TextureCopyBetweenDimensionsSupported = FALSE;
++      out->AlphaBlendFactorSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS14: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS14))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
++      out->AdvancedTextureOpsSupported = FALSE;
++      out->WriteableMSAATexturesSupported = FALSE;
++      out->IndependentFrontAndBackStencilRefMaskSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS15: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS15))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS15 *>(pFeatureData);
++      // Metal has no triangle fans
++      out->TriangleFanSupported = FALSE;
++      out->DynamicIndexBufferStripCutSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS17: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS17))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS17 *>(pFeatureData);
++      out->NonNormalizedCoordinateSamplersSupported = FALSE;
++      out->ManualWriteTrackingResourceSupported = FALSE;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS18: {
++      if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS18))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS18 *>(pFeatureData);
++      out->RenderPassesValid = FALSE;
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_D3D12_OPTIONS20: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_D3D12_OPTIONS20))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_D3D12_OPTIONS20 *>(pFeatureData);
++      out->ComputeOnlyWriteWatchSupported = FALSE;
++      out->RecreateAtTier = d3d12ext::D3D12_RECREATE_AT_TIER_NOT_SUPPORTED;
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_D3D12_OPTIONS21: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_D3D12_OPTIONS21))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_D3D12_OPTIONS21 *>(pFeatureData);
++      out->WorkGraphsTier = d3d12ext::D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED;
++      out->ExecuteIndirectTier = d3d12ext::D3D12_EXECUTE_INDIRECT_TIER_1_0;
++      out->SampleCmpGradientAndBiasSupported = FALSE;
++      out->ExtendedCommandInfoSupported = FALSE;
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_D3D12_OPTIONS22: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_D3D12_OPTIONS22))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_D3D12_OPTIONS22 *>(pFeatureData);
++      out->ShaderExecutionReorderingActuallyReorders = FALSE;
++      out->CreateByteOffsetViewsSupported = FALSE;
++      out->Max1DDispatchSize = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
++      out->Max1DDispatchMeshSize = 0; // no mesh shaders
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_TIGHT_ALIGNMENT))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_TIGHT_ALIGNMENT *>(pFeatureData);
++      out->SupportTier = d3d12ext::D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED;
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_APPLICATION_SPECIFIC_DRIVER_STATE: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_APPLICATION_SPECIFIC_DRIVER_STATE))
++        return E_INVALIDARG;
++      reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_APPLICATION_SPECIFIC_DRIVER_STATE *>(pFeatureData)->Supported =
++          FALSE;
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_BYTECODE_BYPASS_HASH_SUPPORTED))
++        return E_INVALIDARG;
++      reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_BYTECODE_BYPASS_HASH_SUPPORTED *>(pFeatureData)->Supported = FALSE;
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_SHADER_CACHE_ABI_SUPPORT: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_SHADERCACHE_ABI_SUPPORT))
++        return E_INVALIDARG;
++      // unsupported is reported by failing, not in the structure
++      return E_FAIL;
++    }
++    case d3d12ext::D3D12_FEATURE_PLACED_RESOURCE_SUPPORT_INFO: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_PLACED_RESOURCE_SUPPORT_INFO))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_PLACED_RESOURCE_SUPPORT_INFO *>(pFeatureData);
++      D3D12_FORMAT_SUPPORT1 support1;
++      D3D12_FORMAT_SUPPORT2 support2;
++      out->Supported = out->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
++                           ? out->Format == DXGI_FORMAT_UNKNOWN
++                           : out->Format != DXGI_FORMAT_UNKNOWN &&
++                                 SUCCEEDED(GetFormatSupport(out->Format, support1, support2));
++      return S_OK;
++    }
++    case d3d12ext::D3D12_FEATURE_BARRIER_LAYOUT: {
++      if (DataSize != sizeof(d3d12ext::D3D12_FEATURE_DATA_BARRIER_LAYOUT))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_BARRIER_LAYOUT *>(pFeatureData);
++      out->Supported = IsBarrierLayoutValidForListType(out->CommandListType, out->Layout);
+       return S_OK;
+     }
+     default:
+@@ -1205,7 +1609,7 @@ public:
+   CreateCommandList1(
+       UINT NodeMask, D3D12_COMMAND_LIST_TYPE Type, D3D12_COMMAND_LIST_FLAGS Flags, REFIID riid, void **ppCommandList
+   ) {
+-    return E_NOTIMPL;
++    return CreateClosedCommandList(this, Type, Flags, riid, ppCommandList);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1213,18 +1617,28 @@ public:
+     return E_NOTIMPL;
+   }
+ 
++  /* protected resource sessions cannot be created, so a resource can only be created without one */
++
+   HRESULT STDMETHODCALLTYPE
+   CreateCommittedResource1(
+       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+       D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
+       ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppResource
+   ) {
+-    return E_NOTIMPL;
++    if (pSession) {
++      InitReturnPtr(ppResource);
++      return E_INVALIDARG;
++    }
++    return CreateCommittedResource(pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+   CreateHeap1(const D3D12_HEAP_DESC *pDesc, ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppHeap) {
+-    return E_NOTIMPL;
++    if (pSession) {
++      InitReturnPtr(ppHeap);
++      return E_INVALIDARG;
++    }
++    return CreateHeap(pDesc, riid, ppHeap);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1233,7 +1647,11 @@ public:
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, ID3D12ProtectedResourceSession *pSession, REFIID riid,
+       void **ppResource
+   ) {
+-    return E_NOTIMPL;
++    if (pSession) {
++      InitReturnPtr(ppResource);
++      return E_INVALIDARG;
++    }
++    return CreateReservedResource(pDesc, InitialState, OptimizedClearValue, riid, ppResource);
+   }
+ 
+   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
+@@ -1344,6 +1762,250 @@ public:
+     return D3D12_DRIVER_MATCHING_IDENTIFIER_UNRECOGNIZED;
+   }
+ 
++  /* ID3D12Device6 */
++
++  HRESULT STDMETHODCALLTYPE
++  SetBackgroundProcessingMode(
++      D3D12_BACKGROUND_PROCESSING_MODE Mode, D3D12_MEASUREMENTS_ACTION MeasurementsAction, HANDLE hEventToSignal,
++      WINBOOL *pbFurtherMeasurementsDesired
++  ) {
++    // OPTIONS6 reports no background processing
++    return E_NOTIMPL;
++  }
++
++  /* ID3D12Device7 */
++
++  HRESULT STDMETHODCALLTYPE
++  AddToStateObject(
++      const D3D12_STATE_OBJECT_DESC *pAddition, ID3D12StateObject *pStateObjectToGrowFrom, REFIID riid,
++      void **ppNewStateObject
++  ) {
++    // no state objects exist (OPTIONS5: ray tracing not supported)
++    InitReturnPtr(ppNewStateObject);
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateProtectedResourceSession1(
++      const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *pDesc, REFIID riid, void **ppSession
++  ) {
++    InitReturnPtr(ppSession);
++    return E_NOTIMPL;
++  }
++
++  /* ID3D12Device8 */
++
++  /**
++  D3D12_RESOURCE_DESC1 adds only the sampler feedback mip region, which is meaningful only for sampler feedback
++  resources: those are not supported (OPTIONS7), so a description that sets it cannot be created.
++  */
++  static bool
++  ToResourceDesc(const D3D12_RESOURCE_DESC1 *pDesc1, D3D12_RESOURCE_DESC &Desc) {
++    if (!pDesc1)
++      return false;
++    Desc.Dimension = pDesc1->Dimension;
++    Desc.Alignment = pDesc1->Alignment;
++    Desc.Width = pDesc1->Width;
++    Desc.Height = pDesc1->Height;
++    Desc.DepthOrArraySize = pDesc1->DepthOrArraySize;
++    Desc.MipLevels = pDesc1->MipLevels;
++    Desc.Format = pDesc1->Format;
++    Desc.SampleDesc = pDesc1->SampleDesc;
++    Desc.Layout = pDesc1->Layout;
++    Desc.Flags = pDesc1->Flags;
++    return !pDesc1->SamplerFeedbackMipRegion.Width && !pDesc1->SamplerFeedbackMipRegion.Height &&
++           !pDesc1->SamplerFeedbackMipRegion.Depth;
++  }
++
++  D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
++  GetResourceAllocationInfo2(
++      D3D12_RESOURCE_ALLOCATION_INFO *__ret, UINT VisibleMask, UINT ResourceDescCount,
++      const D3D12_RESOURCE_DESC1 *pDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pAllocationInfos
++  ) {
++    std::vector<D3D12_RESOURCE_DESC> descs(ResourceDescCount);
++    bool valid = true;
++    for (unsigned i = 0; i < ResourceDescCount; i++)
++      valid = ToResourceDesc(&pDescs[i], descs[i]) && valid;
++    GetResourceAllocationInfo1(__ret, VisibleMask, ResourceDescCount, descs.data(), pAllocationInfos);
++    if (!valid)
++      __ret->SizeInBytes = ~(uint64_t)0;
++    return __ret;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateCommittedResource2(
++      const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc,
++      D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue,
++      ID3D12ProtectedResourceSession *pSession, REFIID riid, void **ppResource
++  ) {
++    D3D12_RESOURCE_DESC desc;
++    if (!ToResourceDesc(pDesc, desc)) {
++      InitReturnPtr(ppResource);
++      return E_INVALIDARG;
++    }
++    return CreateCommittedResource1(
++        pHeapProps, HeapFlags, &desc, InitialState, OptimizedClearValue, pSession, riid, ppResource
++    );
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreatePlacedResource1(
++      ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialState,
++      const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
++  ) {
++    D3D12_RESOURCE_DESC desc;
++    if (!ToResourceDesc(pDesc, desc)) {
++      InitReturnPtr(ppResource);
++      return E_INVALIDARG;
++    }
++    return CreatePlacedResource(pHeap, HeapOffset, &desc, InitialState, OptimizedClearValue, riid, ppResource);
++  }
++
++  void STDMETHODCALLTYPE
++  CreateSamplerFeedbackUnorderedAccessView(
++      ID3D12Resource *pTargetedResource, ID3D12Resource *pFeedbackResource, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor
++  ) {
++    // no feedback resource can exist (OPTIONS7: sampler feedback not supported)
++    WARN("CreateSamplerFeedbackUnorderedAccessView: sampler feedback is not supported");
++  }
++
++  void STDMETHODCALLTYPE
++  GetCopyableFootprints1(
++      const D3D12_RESOURCE_DESC1 *pDesc, UINT FirstSubresource, UINT SubresourceCount, UINT64 BaseOffset,
++      D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, UINT *pNumRows, UINT64 *pRowSizeInBytes, UINT64 *pTotalBytes
++  ) {
++    D3D12_RESOURCE_DESC desc;
++    ToResourceDesc(pDesc, desc);
++    GetCopyableFootprints(
++        &desc, FirstSubresource, SubresourceCount, BaseOffset, pLayouts, pNumRows, pRowSizeInBytes, pTotalBytes
++    );
++  }
++
++  /* ID3D12Device9 */
++
++  HRESULT STDMETHODCALLTYPE
++  CreateShaderCacheSession(const D3D12_SHADER_CACHE_SESSION_DESC *pDesc, REFIID riid, void **ppSession) {
++    InitReturnPtr(ppSession);
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAGS Kinds, D3D12_SHADER_CACHE_CONTROL_FLAGS Control) {
++    return E_NOTIMPL;
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateCommandQueue1(const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID CreatorID, REFIID riid, void **ppCommandQueue) {
++    // the creator ID only groups queues for scheduling, which Metal does on its own
++    return CreateCommandQueue(pDesc, riid, ppCommandQueue);
++  }
++
++  /* ID3D12Device10 */
++
++  /**
++  Resources created with an initial barrier layout. Enhanced barriers are not supported (OPTIONS12), but a layout
++  names the same initial access as a resource state does, and resource states are not tracked here; castable format
++  lists need relaxed format casting, which is not supported either.
++  */
++  static bool
++  ToInitialState(D3D12_BARRIER_LAYOUT Layout, D3D12_RESOURCE_STATES &State) {
++    switch (Layout) {
++    case D3D12_BARRIER_LAYOUT_UNDEFINED:
++    case D3D12_BARRIER_LAYOUT_COMMON:
++    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON:
++    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON:
++      State = D3D12_RESOURCE_STATE_COMMON;
++      return true;
++    case D3D12_BARRIER_LAYOUT_GENERIC_READ:
++    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ:
++    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ:
++      State = D3D12_RESOURCE_STATE_GENERIC_READ;
++      return true;
++    case D3D12_BARRIER_LAYOUT_RENDER_TARGET:
++      State = D3D12_RESOURCE_STATE_RENDER_TARGET;
++      return true;
++    case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:
++    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS:
++    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS:
++      State = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++      return true;
++    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE:
++      State = D3D12_RESOURCE_STATE_DEPTH_WRITE;
++      return true;
++    case D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ:
++      State = D3D12_RESOURCE_STATE_DEPTH_READ;
++      return true;
++    case D3D12_BARRIER_LAYOUT_SHADER_RESOURCE:
++    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE:
++    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE:
++      State = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
++      return true;
++    case D3D12_BARRIER_LAYOUT_COPY_SOURCE:
++    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE:
++    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE:
++      State = D3D12_RESOURCE_STATE_COPY_SOURCE;
++      return true;
++    case D3D12_BARRIER_LAYOUT_COPY_DEST:
++    case D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST:
++    case D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST:
++      State = D3D12_RESOURCE_STATE_COPY_DEST;
++      return true;
++    case D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE:
++      State = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
++      return true;
++    case D3D12_BARRIER_LAYOUT_RESOLVE_DEST:
++      State = D3D12_RESOURCE_STATE_RESOLVE_DEST;
++      return true;
++    default:
++      return false;
++    }
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateCommittedResource3(
++      const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC1 *pDesc,
++      D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *OptimizedClearValue,
++      ID3D12ProtectedResourceSession *pSession, UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats, REFIID riid,
++      void **ppResource
++  ) {
++    D3D12_RESOURCE_STATES state;
++    if (NumCastableFormats || !ToInitialState(InitialLayout, state)) {
++      InitReturnPtr(ppResource);
++      return E_INVALIDARG;
++    }
++    return CreateCommittedResource2(
++        pHeapProps, HeapFlags, pDesc, state, OptimizedClearValue, pSession, riid, ppResource
++    );
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreatePlacedResource2(
++      ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT InitialLayout,
++      const D3D12_CLEAR_VALUE *OptimizedClearValue, UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats,
++      REFIID riid, void **ppResource
++  ) {
++    D3D12_RESOURCE_STATES state;
++    if (NumCastableFormats || !ToInitialState(InitialLayout, state)) {
++      InitReturnPtr(ppResource);
++      return E_INVALIDARG;
++    }
++    return CreatePlacedResource1(pHeap, HeapOffset, pDesc, state, OptimizedClearValue, riid, ppResource);
++  }
++
++  HRESULT STDMETHODCALLTYPE
++  CreateReservedResource2(
++      const D3D12_RESOURCE_DESC *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *OptimizedClearValue,
++      ID3D12ProtectedResourceSession *pSession, UINT32 NumCastableFormats, DXGI_FORMAT *pCastableFormats, REFIID riid,
++      void **ppResource
++  ) {
++    D3D12_RESOURCE_STATES state;
++    if (NumCastableFormats || !ToInitialState(InitialLayout, state)) {
++      InitReturnPtr(ppResource);
++      return E_INVALIDARG;
++    }
++    return CreateReservedResource1(pDesc, state, OptimizedClearValue, pSession, riid, ppResource);
++  }
++
+   WMT::ResidencySet
+   GetGlobalResidencySet() {
+     return residency_set_;
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 9935f05..8ef81be 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -44,7 +44,7 @@
+ 
+ namespace dxmt {
+ 
+-class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList2 {
++class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList7 {
+ public:
+   EncoderData *entry;
+   size_t encoder_count;
+@@ -193,7 +193,7 @@ public:
+   virtual void ReleasePrivate() = 0;
+ };
+ 
+-class MTLD3D12Device : public ID3D12Device5 {
++class MTLD3D12Device : public ID3D12Device10 {
+ public:
+   virtual WMT::Device GetMTLDevice() = 0;
+ 
+@@ -246,6 +246,11 @@ CreateDescriptorHeap(
+ HRESULT
+ CreateQueryHeap(MTLD3D12Device *pDevice, const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppQueryHeap);
+ 
++HRESULT CreateClosedCommandList(
++    MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type, D3D12_COMMAND_LIST_FLAGS Flags, REFIID riid,
++    void **ppCommandList
++);
++
+ HRESULT
+ CreatePipelineLibrary(MTLD3D12Device *pDevice, const void *pBlob, SIZE_T BlobLength, REFIID riid, void **ppLibrary);
+ 
+diff --git a/src/d3d12/d3d12_feature_ext.hpp b/src/d3d12/d3d12_feature_ext.hpp
+new file mode 100644
+index 0000000..80500d9
+--- /dev/null
++++ b/src/d3d12/d3d12_feature_ext.hpp
+@@ -0,0 +1,116 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma once
++
++#include "d3d12.h"
++
++/**
++Feature queries of newer Agility SDK releases than the mingw-w64 d3d12.h describes. The layouts are those of the
++public D3D12 headers; they live in their own namespace so a newer d3d12.h that declares them does not collide.
++*/
++namespace dxmt::d3d12ext {
++
++constexpr UINT D3D12_FEATURE_D3D12_OPTIONS20 = 49;
++constexpr UINT D3D12_FEATURE_PREDICATION = 50;
++constexpr UINT D3D12_FEATURE_PLACED_RESOURCE_SUPPORT_INFO = 51;
++constexpr UINT D3D12_FEATURE_HARDWARE_COPY = 52;
++constexpr UINT D3D12_FEATURE_D3D12_OPTIONS21 = 53;
++constexpr UINT D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT = 54;
++constexpr UINT D3D12_FEATURE_APPLICATION_SPECIFIC_DRIVER_STATE = 56;
++constexpr UINT D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED = 57;
++constexpr UINT D3D12_FEATURE_SHADER_CACHE_ABI_SUPPORT = 61;
++constexpr UINT D3D12_FEATURE_BARRIER_LAYOUT = 64;
++constexpr UINT D3D12_FEATURE_D3D12_OPTIONS22 = 65;
++
++enum D3D12_RECREATE_AT_TIER {
++  D3D12_RECREATE_AT_TIER_NOT_SUPPORTED = 0,
++  D3D12_RECREATE_AT_TIER_1 = 1,
++};
++
++struct D3D12_FEATURE_DATA_D3D12_OPTIONS20 {
++  BOOL ComputeOnlyWriteWatchSupported;
++  D3D12_RECREATE_AT_TIER RecreateAtTier;
++};
++
++enum D3D12_WORK_GRAPHS_TIER {
++  D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED = 0,
++  D3D12_WORK_GRAPHS_TIER_1_0 = 10,
++};
++
++enum D3D12_EXECUTE_INDIRECT_TIER {
++  D3D12_EXECUTE_INDIRECT_TIER_1_0 = 10,
++  D3D12_EXECUTE_INDIRECT_TIER_1_1 = 11,
++};
++
++struct D3D12_FEATURE_DATA_D3D12_OPTIONS21 {
++  D3D12_WORK_GRAPHS_TIER WorkGraphsTier;
++  D3D12_EXECUTE_INDIRECT_TIER ExecuteIndirectTier;
++  BOOL SampleCmpGradientAndBiasSupported;
++  BOOL ExtendedCommandInfoSupported;
++};
++
++struct D3D12_FEATURE_DATA_D3D12_OPTIONS22 {
++  BOOL ShaderExecutionReorderingActuallyReorders;
++  BOOL CreateByteOffsetViewsSupported;
++  UINT Max1DDispatchSize;
++  UINT Max1DDispatchMeshSize;
++};
++
++struct D3D12_FEATURE_DATA_PLACED_RESOURCE_SUPPORT_INFO {
++  DXGI_FORMAT Format;
++  D3D12_RESOURCE_DIMENSION Dimension;
++  D3D12_HEAP_PROPERTIES DestHeapProperties;
++  BOOL Supported;
++};
++
++enum D3D12_TIGHT_ALIGNMENT_TIER {
++  D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED = 0,
++  D3D12_TIGHT_ALIGNMENT_TIER_1 = 1,
++};
++
++struct D3D12_FEATURE_DATA_TIGHT_ALIGNMENT {
++  D3D12_TIGHT_ALIGNMENT_TIER SupportTier;
++};
++
++struct D3D12_FEATURE_DATA_APPLICATION_SPECIFIC_DRIVER_STATE {
++  BOOL Supported;
++};
++
++struct D3D12_FEATURE_DATA_BYTECODE_BYPASS_HASH_SUPPORTED {
++  BOOL Supported;
++};
++
++union D3D12_VERSION_NUMBER {
++  UINT64 Version;
++  UINT16 VersionParts[4];
++};
++
++struct D3D12_FEATURE_DATA_SHADERCACHE_ABI_SUPPORT {
++  WCHAR szAdapterFamily[128];
++  UINT64 MinimumABISupportVersion;
++  UINT64 MaximumABISupportVersion;
++  D3D12_VERSION_NUMBER CompilerVersion;
++  D3D12_VERSION_NUMBER ApplicationProfileVersion;
++};
++
++struct D3D12_FEATURE_DATA_BARRIER_LAYOUT {
++  D3D12_COMMAND_LIST_TYPE CommandListType;
++  D3D12_BARRIER_LAYOUT Layout;
++  BOOL Supported;
++};
++
++} // namespace dxmt::d3d12ext

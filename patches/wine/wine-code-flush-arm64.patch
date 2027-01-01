@@ -1,0 +1,427 @@
+ntdll: flush translated code of another process
+
+A flush of another process's code reached only the host's cache, so an emulated
+target went on running the old translation. Its threads now drop the
+translation, and the caller gets the real status.
+
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -621,11 +621,12 @@
+                                                   SIZE_T size, SIZE_T *bytes_written )
+ {
+     CROSS_PROCESS_WORK_LIST *list = open_cross_process_connection( process );
+-    DWORD old_prot, prot = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE;
++    DWORD old_prot, restore = 0, prot = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE;
+     MEMORY_BASIC_INFORMATION info;
+     void *base_addr;
+     SIZE_T region_size;
+     NTSTATUS status, status2;
++    unsigned int retry;
+ 
+     if (!VirtualQueryEx( process, addr, &info, sizeof(info) ))
+     {
+@@ -640,10 +641,16 @@
+     case PAGE_EXECUTE_READWRITE:
+     case PAGE_EXECUTE_WRITECOPY:
+         /* already writable */
+-        if ((status = NtWriteVirtualMemory( process, addr, buffer, size, bytes_written ))) break;
+-        send_cross_process_notification( list, CrossProcessFlushCache, addr, size, 0 );
+-        NtFlushInstructionCache( process, addr, size );
+-        break;
++        if (!(status = NtWriteVirtualMemory( process, addr, buffer, size, bytes_written )))
++        {
++            send_cross_process_notification( list, CrossProcessFlushCache, addr, size, 0 );
++            NtFlushInstructionCache( process, addr, size );
++            break;
++        }
++        if (status != STATUS_PARTIAL_COPY || !(info.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
++            break;
++        /* the emulator has write protected the code since */
++        /* fall through */
+ 
+     case PAGE_EXECUTE:
+     case PAGE_EXECUTE_READ:
+@@ -653,21 +660,29 @@
+         region_size = min( region_size,  (char *)info.BaseAddress + info.RegionSize - (char *)base_addr );
+         prot |= (info.Type == MEM_PRIVATE) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_WRITECOPY;
+ 
+-        send_cross_process_notification( list, CrossProcessPreVirtualProtect,
+-                                         base_addr, region_size, 1, prot );
+-        status = NtProtectVirtualMemory( process, &base_addr, &region_size, prot, &old_prot );
+-        send_cross_process_notification( list, CrossProcessPostVirtualProtect,
+-                                         base_addr, region_size, 2, prot, status );
+-        if (status) break;
++        /* the emulator write protects writable code that it has translated, and may do so before the write */
++        for (retry = 0; retry < 16; retry++)
++        {
++            send_cross_process_notification( list, CrossProcessPreVirtualProtect,
++                                             base_addr, region_size, 1, prot );
++            status = NtProtectVirtualMemory( process, &base_addr, &region_size, prot, &old_prot );
++            send_cross_process_notification( list, CrossProcessPostVirtualProtect,
++                                             base_addr, region_size, 2, prot, status );
++            if (status) break;
++            if (!retry)
++                restore = info.Protect & (PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) ? info.Protect : old_prot;
+ 
+-        status = NtWriteVirtualMemory( process, addr, buffer, size, bytes_written );
++            status = NtWriteVirtualMemory( process, addr, buffer, size, bytes_written );
++            if (status != STATUS_PARTIAL_COPY) break;
++        }
++        if (!restore) break;
+         if (!status)
+         {
+             send_cross_process_notification( list, CrossProcessFlushCache, addr, size, 0 );
+             NtFlushInstructionCache( process, addr, size );
+         }
+ 
+-        prot = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE | old_prot;
++        prot = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE | restore;
+         send_cross_process_notification( list, CrossProcessPreVirtualProtect,
+                                          base_addr, region_size, 1, prot );
+         status2 = NtProtectVirtualMemory( process, &base_addr, &region_size, prot, &old_prot );
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -91,10 +91,13 @@
+ 
+     cpu_area->InSyscallCallback = 0;
+ 
+-    if (!cpu_area->InSimulation && cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell)
++    /* emulator work can wait until the thread enters translated code */
++    if (!cpu_area->InSimulation && cpu_area->SuspendDoorbell &&
++        *cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell != DOORBELL_EMULATOR_WORK)
+     {
+         RtlCaptureContext( &ctx );
+-        if (*cpu_area->SuspendDoorbell) NtContinue( &ctx, FALSE );
++        if (*cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell != DOORBELL_EMULATOR_WORK)
++            NtContinue( &ctx, FALSE );
+     }
+ }
+ 
+@@ -760,14 +763,21 @@
+ 
+ NTSTATUS SYSCALL_API NtFlushInstructionCache( HANDLE process, const void *addr, SIZE_T size )
+ {
+-    NTSTATUS status = syscall_NtFlushInstructionCache( process, addr, size );
++    BOOL is_current = RtlIsCurrentProcess( process );
++    NTSTATUS status;
+ 
+-    if (!status && enter_syscall_callback())
++    /* the syscall tells the other process to look at its work, so that has to be there already */
++    if (!is_current && enter_syscall_callback())
++    {
++        send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
++        leave_syscall_callback();
++    }
++
++    status = syscall_NtFlushInstructionCache( process, addr, size );
++
++    if (!status && is_current && enter_syscall_callback())
+     {
+-        if (!RtlIsCurrentProcess( process ))
+-            send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
+-        else if (pBTCpu64FlushInstructionCache)
+-            pBTCpu64FlushInstructionCache( addr, size );
++        if (pBTCpu64FlushInstructionCache) pBTCpu64FlushInstructionCache( addr, size );
+         leave_syscall_callback();
+     }
+     return status;
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -756,6 +756,17 @@
+         if (!self) NtClose( wine_server_ptr_handle(call->dup_handle.dst_process) );
+         break;
+     }
++    case APC_FLUSH_CODE:
++        result->type = call->type;
++        virtual_flush_code( call->flush_code.addr, call->flush_code.size );
++        result->flush_code.status = STATUS_SUCCESS;
++        break;
++    case APC_EMULATOR_WORK:
++        result->type = call->type;
++#ifdef __aarch64__
++        signal_emulator_work();
++#endif
++        break;
+     default:
+         server_protocol_error( "get_apc_request: bad type %d\n", call->type );
+         break;
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -69,6 +69,7 @@
+ struct arm64_thread_data
+ {
+     BOOL suspend_pending;
++    BOOL work_pending;      /* emulator work announced while the doorbell was rung for a suspend */
+ };
+ 
+ C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
+@@ -366,6 +367,25 @@
+     PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | (context->Cpsr & ~cpsr_host_mask);
+     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = context->X[i];
+     restore_fpu( context, sigcontext );
++}
++
++
++/***********************************************************************
++ *           signal_emulator_work
++ *
++ * Have the current thread take the work that other processes queued for the
++ * emulator before it runs more translated code. The emulator looks at the
++ * doorbell at the start of every block; a value other than the one of a suspend
++ * leaves native code alone.
++ */
++void signal_emulator_work(void)
++{
++    struct thread_data *data = get_thread_data();
++    CHPE_V2_CPU_AREA_INFO *cpu_area;
++
++    if (!data->teb || !(cpu_area = data->teb->ChpeV2CpuAreaInfo) || !cpu_area->SuspendDoorbell) return;
++    if (arm64_thread_data( data )->suspend_pending) arm64_thread_data( data )->work_pending = TRUE;
++    else *cpu_area->SuspendDoorbell = DOORBELL_EMULATOR_WORK;
+ }
+ 
+ 
+@@ -384,11 +404,20 @@
+     {
+         sigset_t old_set;
+         pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+-        *cpu_area->SuspendDoorbell = 0;
++        *cpu_area->SuspendDoorbell = arm64_data->work_pending ? DOORBELL_EMULATOR_WORK : 0;
+         arm64_data->suspend_pending = FALSE;
++        arm64_data->work_pending = FALSE;
+         wait_suspend( context );
+         status = NtSetContextThread( GetCurrentThread(), context );
+         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    }
++    else if (cpu_area && cpu_area->SuspendDoorbell && *cpu_area->SuspendDoorbell == DOORBELL_EMULATOR_WORK &&
++             !cpu_area->InSyscallCallback && !cpu_area->InSimulation &&
++             (is_wow64() || is_emulated_code( context->Pc )))
++    {
++        /* the emulator left its code for the doorbell, and takes the work on its way back */
++        *cpu_area->SuspendDoorbell = 0;
++        status = NtSetContextThread( GetCurrentThread(), context );
+     }
+     else status = NtSetContextThread( GetCurrentThread(), context );
+ 
+@@ -1549,8 +1578,11 @@
+                                          0, NULL, NULL );
+         if (status == STATUS_THREAD_WAS_SUSPENDED)
+         {
++            struct arm64_thread_data *arm64_data = arm64_thread_data( data );
++
++            if (*chpe->SuspendDoorbell == DOORBELL_EMULATOR_WORK) arm64_data->work_pending = TRUE;
+             *chpe->SuspendDoorbell = -1;
+-            arm64_thread_data( data )->suspend_pending = TRUE;
++            arm64_data->suspend_pending = TRUE;
+         }
+     }
+     else if (is_inside_syscall( data, SP_sig(sigcontext) ))
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -339,6 +339,7 @@
+                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );
+ extern void virtual_map_user_shared_data(void);
+ extern void virtual_init_user_shared_data(void);
++extern void virtual_flush_code( client_ptr_t start, mem_size_t size );
+ extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
+ extern unsigned int virtual_locked_server_call( void *req_ptr );
+ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
+@@ -380,6 +381,7 @@
+ extern void __wine_syscall_dispatcher_return(void);
+ extern void __wine_unix_call_dispatcher(void);
+ extern NTSTATUS signal_set_full_context( CONTEXT *context );
++extern void signal_emulator_work(void);
+ extern NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size );
+ extern NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size );
+ extern void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid );
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7350,6 +7350,43 @@
+ }
+ 
+ 
++/***********************************************************************
++ *           virtual_flush_code
++ *
++ * Make the processors see code that another process wrote into this one. Only
++ * readable pages are touched, the range comes from the other process.
++ */
++void virtual_flush_code( client_ptr_t start, mem_size_t size )
++{
++#if !defined(__x86_64__) && !defined(__i386__) && defined(HAVE___CLEAR_CACHE)
++    const mem_size_t end = start && size <= ~start ? start + size : ~(mem_size_t)0;
++    struct file_view *view;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
++    {
++        char *base = view->base, *view_end = base + view->size, *page;
++
++        if ((ULONG_PTR)base >= end) break;
++        if ((ULONG_PTR)view_end <= start) continue;
++        if ((ULONG_PTR)base < start) base = ROUND_ADDR( (void *)(ULONG_PTR)start, page_mask );
++        if ((ULONG_PTR)view_end > end) view_end = (char *)(ULONG_PTR)end;
++        for (page = base; page < view_end; page += page_size)
++        {
++            BYTE vprot = get_page_vprot( page );
++
++            /* without a range everything that can be run is meant */
++            if (!start && !(vprot & VPROT_EXEC)) continue;
++            if (!(get_unix_prot( vprot ) & PROT_READ)) continue;
++            __clear_cache( page, min( page + page_size, view_end ));
++        }
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++#endif
++}
++
++
+ /**********************************************************************
+  *           NtFlushInstructionCache  (NTDLL.@)
+  */
+@@ -7362,15 +7399,23 @@
+     {
+         __clear_cache( (char *)addr, (char *)addr + size );
+     }
+-    else
+-    {
+-        static int once;
+-        if (!once++) FIXME( "%p %p %ld other process not supported\n", handle, addr, size );
+-    }
+ #else
+     static int once;
+     if (!once++) FIXME( "%p %p %ld\n", handle, addr, size );
+ #endif
++    if (handle != GetCurrentProcess())
++    {
++        union apc_call call;
++        union apc_result result;
++        unsigned int status;
++
++        memset( &call, 0, sizeof(call) );
++        call.flush_code.type = APC_FLUSH_CODE;
++        call.flush_code.addr = wine_server_client_ptr( addr );
++        call.flush_code.size = size;
++        status = server_queue_process_apc( handle, &call, &result );
++        return status ? status : result.flush_code.status;
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -362,6 +362,11 @@
+     ULONG64             EmulatorDataInline;   /* 050 */
+ } CHPE_V2_CPU_AREA_INFO, *PCHPE_V2_CPU_AREA_INFO;
+ 
++#ifdef __WINESRC__
++/* value of SuspendDoorbell when other processes queued work for the emulator, a suspend sets it to -1 */
++#define DOORBELL_EMULATOR_WORK 1
++#endif
++
+ /* equivalent of WOW64INFO, stored after the 64-bit PEB */
+ typedef struct _CHPEV2_PROCESS_INFO
+ {
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -514,7 +514,9 @@
+     APC_MAP_VIEW_EX,
+     APC_UNMAP_VIEW,
+     APC_CREATE_THREAD,
+-    APC_DUP_HANDLE
++    APC_DUP_HANDLE,
++    APC_FLUSH_CODE,
++    APC_EMULATOR_WORK
+ };
+ 
+ struct user_apc
+@@ -652,6 +654,13 @@
+         unsigned int     attributes;   /* object attributes */
+         unsigned int     options;      /* duplicate options */
+     } dup_handle;
++    struct
++    {
++        enum apc_type    type;      /* APC_FLUSH_CODE */
++        int              __pad;
++        client_ptr_t     addr;      /* start of the code, 0 for all of it */
++        mem_size_t       size;      /* size of the code */
++    } flush_code;
+ };
+ 
+ union apc_result
+@@ -761,6 +770,11 @@
+     } dup_handle;
+     struct
+     {
++        enum apc_type    type;      /* APC_FLUSH_CODE */
++        unsigned int     status;    /* status returned by call */
++    } flush_code;
++    struct
++    {
+         enum apc_type    type;      /* APC_BREAK_PROCESS */
+         unsigned int     status;    /* status returned by call */
+     } break_process;
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -1509,6 +1509,19 @@
+         release_object( apc );
+     }
+     return ret;
++}
++
++/* tell all threads of a process that its emulator has work queued by other processes */
++static void queue_emulator_work( struct process *process )
++{
++    struct thread *thread;
++    union apc_call call;
++
++    if (process->machine == native_machine) return;  /* no translated code */
++    memset( &call, 0, sizeof(call) );
++    call.type = APC_EMULATOR_WORK;
++    LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
++        thread_queue_apc( NULL, thread, NULL, &call );
+ }
+ 
+ /* cancel the async procedure call owned by a specific object */
+@@ -2212,6 +2225,11 @@
+         break;
+     case APC_CREATE_THREAD:
+         process = get_process_from_handle( req->handle, PROCESS_CREATE_THREAD );
++        break;
++    case APC_FLUSH_CODE:
++        /* any thread may be about to run old translated code, so all of them have to know before the caller goes on */
++        if ((process = get_process_from_handle( req->handle, PROCESS_VM_WRITE )) && process != current->process)
++            queue_emulator_work( process );
+         break;
+     case APC_DUP_HANDLE:
+         process = get_process_from_handle( req->handle, PROCESS_DUP_HANDLE );
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -296,6 +296,13 @@
+     case APC_UNMAP_VIEW:
+         dump_uint64( "APC_UNMAP_VIEW,addr=", &call->unmap_view.addr );
+         break;
++    case APC_FLUSH_CODE:
++        dump_uint64( "APC_FLUSH_CODE,addr=", &call->flush_code.addr );
++        dump_uint64( ",size=", &call->flush_code.size );
++        break;
++    case APC_EMULATOR_WORK:
++        fprintf( stderr, "APC_EMULATOR_WORK" );
++        break;
+     case APC_CREATE_THREAD:
+         dump_uint64( "APC_CREATE_THREAD,func=", &call->create_thread.func );
+         dump_uint64( ",arg=", &call->create_thread.arg );
+@@ -380,6 +387,12 @@
+         dump_uint64( ",addr=", &result->map_view.addr );
+         dump_uint64( ",size=", &result->map_view.size );
+         break;
++    case APC_FLUSH_CODE:
++        fprintf( stderr, "APC_FLUSH_CODE,status=%s", get_status_name( result->flush_code.status ));
++        break;
++    case APC_EMULATOR_WORK:
++        fprintf( stderr, "APC_EMULATOR_WORK" );
++        break;
+     case APC_UNMAP_VIEW:
+         fprintf( stderr, "APC_UNMAP_VIEW,status=%s",
+                  get_status_name( result->unmap_view.status ) );

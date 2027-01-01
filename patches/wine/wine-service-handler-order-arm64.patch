@@ -1,0 +1,477 @@
+sechost, user32: Give a service handler one control or event at a time.
+
+A device or power event could run in the handler beside a STOP control, and after its
+registration had ended: the program may have freed by then what the handler uses. Each
+service has a lock for its handler now, and the registration is looked at again under it.
+Unregister waits for a handler that runs, but not longer than two seconds, as the handler may
+wait for the thread that unregisters. The dispatcher calls handlers without the lock of the
+service list, so that they can wait for a thread that registers something. A stopped service gets
+no events.
+
+diff --git a/dlls/sechost/sechost.spec b/dlls/sechost/sechost.spec
+--- a/dlls/sechost/sechost.spec
++++ b/dlls/sechost/sechost.spec
+@@ -114,7 +114,7 @@
+ @ stub I_ScReparseServiceDatabase
+ @ stub I_ScRpcBindA
+ @ stub I_ScRpcBindW
+-@ stdcall I_ScSendPnPMessage(long long long ptr)
++@ stdcall I_ScSendPnPMessage(long long long ptr ptr ptr)
+ @ stub I_ScSendTSMessage
+ @ stdcall I_ScUnregisterDeviceNotification(ptr)
+ @ stub I_ScValidatePnPService
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -63,6 +63,7 @@ static CRITICAL_SECTION service_cs = { &service_cs_debug, -1, 0, 0, 0, 0 };
+ 
+ struct service_data
+ {
++    CRITICAL_SECTION handler_cs;  /* one control or event at a time, taken before service_cs */
+     LPHANDLER_FUNCTION_EX handler;
+     void *context;
+     HANDLE thread;
+@@ -1837,42 +1838,65 @@ static struct service_data *find_service_by_name( const WCHAR *name )
+     return NULL;
+ }
+ 
++/* The handler is called without service_cs, it may wait for a thread that needs it.
++ * The caller holds handler_cs. */
++static DWORD call_service_handler( struct service_data *service, DWORD control, DWORD type, void *data )
++{
++    LPHANDLER_FUNCTION_EX handler;
++    void *context;
++
++    EnterCriticalSection( &service_cs );
++    handler = service->handler;
++    context = service->context;
++    LeaveCriticalSection( &service_cs );
++
++    if (!handler) return ERROR_INVALID_SERVICE_CONTROL;
++    return handler( control, type, data, context );
++}
++
++static BOOL begin_device_event(void);
++
+ /******************************************************************************
+  *     I_ScSendPnPMessage   (sechost.@)
+  *
+  * Gives a device or power event to a service of this process. Events are not
+  * controls that the service manager sends, so they do not pass through it.
+- * The handler may wait for a thread that needs service_cs.
++ * They wait for a control that is handled, and the registration may be gone by
++ * then. The function "begin" of the caller tells, right before the handler runs.
+  */
+-DWORD WINAPI I_ScSendPnPMessage( SERVICE_STATUS_HANDLE handle, DWORD control, DWORD type, void *data )
++DWORD WINAPI I_ScSendPnPMessage( SERVICE_STATUS_HANDLE handle, DWORD control, DWORD type, void *data,
++                                 BOOL (CALLBACK *begin)(void *), void *registration )
+ {
+-    LPHANDLER_FUNCTION_EX handler = NULL;
+-    SC_HANDLE service = NULL;
+-    void *context = NULL;
++    struct service_data *service = NULL;
++    SC_HANDLE query = NULL;
+     SERVICE_STATUS status;
+     unsigned int i;
++    DWORD ret;
+ 
+     TRACE( "%p control %lu type %#lx data %p\n", handle, control, type, data );
+ 
+     EnterCriticalSection( &service_cs );
+-    for (i = 0; i < nb_services && !service; i++)
++    for (i = 0; i < nb_services; i++)
+     {
+         if (services[i]->handle != (SC_HANDLE)handle) continue;
+-        service = services[i]->full_access_handle;
+-        handler = services[i]->handler;
+-        context = services[i]->context;
++        service = services[i];
++        query = service->full_access_handle;
++        break;
+     }
+     LeaveCriticalSection( &service_cs );
+-
+-    if (!service) return ERROR_INVALID_HANDLE;
+-    if (!handler) return ERROR_INVALID_SERVICE_CONTROL;
+-    if (control != SERVICE_CONTROL_DEVICEEVENT)  /* for a device event the registration is enough */
+-    {
+-        if (!QueryServiceStatus( service, &status )) return GetLastError();
+-        if (control != SERVICE_CONTROL_POWEREVENT || !(status.dwControlsAccepted & SERVICE_ACCEPT_POWEREVENT))
+-            return ERROR_INVALID_SERVICE_CONTROL;
+-    }
+-    return handler( control, type, data, context );
++    if (!service || !query) return ERROR_INVALID_HANDLE;
++
++    EnterCriticalSection( &service->handler_cs );
++    if (!QueryServiceStatus( query, &status )) ret = GetLastError();
++    else if (status.dwCurrentState == SERVICE_STOPPED) ret = ERROR_SERVICE_NOT_ACTIVE;
++    /* for a device event the registration is enough */
++    else if (control != SERVICE_CONTROL_DEVICEEVENT &&
++             (control != SERVICE_CONTROL_POWEREVENT || !(status.dwControlsAccepted & SERVICE_ACCEPT_POWEREVENT)))
++        ret = ERROR_INVALID_SERVICE_CONTROL;
++    else if (begin ? !begin( registration ) : !begin_device_event()) ret = ERROR_NOT_FOUND;
++    else ret = call_service_handler( service, control, type, data );
++    LeaveCriticalSection( &service->handler_cs );
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -2090,19 +2114,6 @@ static DWORD service_handle_start( struct service_data *service, const void *dat
+     return 0;
+ }
+ 
+-static DWORD service_handle_control( struct service_data *service, DWORD control, const void *data, DWORD data_size )
+-{
+-    DWORD ret = ERROR_INVALID_SERVICE_CONTROL;
+-
+-    TRACE( "%s control %lu data %p data_size %lu\n", debugstr_w(service->name), control, data, data_size );
+-
+-    if (control == SERVICE_CONTROL_START)
+-        ret = service_handle_start( service, data, data_size );
+-    else if (service->handler)
+-        ret = service->handler( control, 0, (void *)data, service->context );
+-    return ret;
+-}
+-
+ static DWORD WINAPI service_control_dispatcher( void *arg )
+ {
+     struct dispatcher_data *disp = arg;
+@@ -2113,6 +2124,7 @@ static DWORD WINAPI service_control_dispatcher( void *arg )
+         struct service_data *service;
+         service_start_info info;
+         BYTE *data = NULL;
++        void *params;
+         WCHAR *name;
+         BOOL r;
+         DWORD data_size = 0, count, result;
+@@ -2184,8 +2196,19 @@ static DWORD WINAPI service_control_dispatcher( void *arg )
+         }
+ 
+         data_size -= info.name_size * sizeof(WCHAR);
+-        result = service_handle_control(service, info.control, data_size ?
+-                                        &data[info.name_size * sizeof(WCHAR)] : NULL, data_size);
++        params = data_size ? &data[info.name_size * sizeof(WCHAR)] : NULL;
++        TRACE( "%s control %lu data %p data_size %lu\n", debugstr_w(name), info.control, params, data_size );
++
++        if (info.control == SERVICE_CONTROL_START)
++            result = service_handle_start( service, params, data_size );
++        else
++        {
++            LeaveCriticalSection( &service_cs );
++            EnterCriticalSection( &service->handler_cs );
++            result = call_service_handler( service, info.control, 0, params );
++            LeaveCriticalSection( &service->handler_cs );
++            EnterCriticalSection( &service_cs );
++        }
+ 
+     done:
+         LeaveCriticalSection( &service_cs );
+@@ -2204,12 +2227,12 @@ static void handle_shutdown_msg(DWORD msg, DWORD accept)
+ {
+     SERVICE_STATUS st;
+     SERVICE_PRESHUTDOWN_INFO spi;
+-    DWORD i, n = 0, sz, timeout = 2000;
++    DWORD i, n = 0, sz, retries, timeout = 2000;
+     ULONGLONG stop_time;
+     BOOL res, done = TRUE;
+     SC_HANDLE *wait_handles = calloc( nb_services, sizeof(SC_HANDLE) );
+ 
+-    EnterCriticalSection( &service_cs );
++    /* the list does not change any more */
+     for (i = 0; i < nb_services; i++)
+     {
+         res = QueryServiceStatus( services[i]->full_access_handle, &st );
+@@ -2229,10 +2252,17 @@ static void handle_shutdown_msg(DWORD msg, DWORD accept)
+             }
+         }
+ 
+-        service_handle_control( services[i], msg, NULL, 0 );
++        /* a handler that does not return must not hold up the others */
++        for (retries = 20; !(res = TryEnterCriticalSection( &services[i]->handler_cs )) && retries; retries--)
++            Sleep( 100 );
++        if (res)
++        {
++            call_service_handler( services[i], msg, 0, NULL );
++            LeaveCriticalSection( &services[i]->handler_cs );
++        }
++        else WARN( "%s is still busy with another control\n", debugstr_w(services[i]->name) );
+         wait_handles[n++] = services[i]->full_access_handle;
+     }
+-    LeaveCriticalSection( &service_cs );
+ 
+     /* FIXME: these timeouts should be more generous, but we can't currently delay prefix shutdown */
+     timeout = min( timeout, 3000 );
+@@ -2366,6 +2396,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH StartServiceCtrlDispatcherA( const SERVICE_TABLE_E
+         DWORD len = MultiByteToWideChar( CP_ACP, 0, servent[i].lpServiceName, -1, NULL, 0 );
+         DWORD sz = FIELD_OFFSET( struct service_data, name[len] );
+         info = calloc( 1, sz );
++        InitializeCriticalSection( &info->handler_cs );
+         MultiByteToWideChar( CP_ACP, 0, servent[i].lpServiceName, -1, info->name, len );
+         info->proc.a = servent[i].lpServiceProc;
+         info->unicode = FALSE;
+@@ -2405,6 +2436,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH StartServiceCtrlDispatcherW( const SERVICE_TABLE_E
+         DWORD len = wcslen( servent[i].lpServiceName ) + 1;
+         DWORD sz = FIELD_OFFSET( struct service_data, name[len] );
+         info = calloc( 1, sz );
++        InitializeCriticalSection( &info->handler_cs );
+         wcscpy( info->name, servent[i].lpServiceName );
+         info->proc.w = servent[i].lpServiceProc;
+         info->unicode = TRUE;
+@@ -2414,7 +2446,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH StartServiceCtrlDispatcherW( const SERVICE_TABLE_E
+     return service_run_main_thread();
+ }
+ 
++/* How long to wait for a handler that runs. It may itself wait for the thread that
++ * unregisters, which Windows does not forbid. */
++#define HANDLER_TIMEOUT 2000
++
+ static HANDLE device_notify_thread;
++static DWORD device_notify_tid;
++static DWORD device_event;              /* registration whose event is being delivered */
++static BOOL device_event_running;       /* its service handler runs */
++static CONDITION_VARIABLE device_event_done = CONDITION_VARIABLE_INIT;
+ static struct list device_notify_list = LIST_INIT(device_notify_list);
+ 
+ #define DEVICE_NOTIFY_MAGIC 0xdecafbad
+@@ -2422,6 +2462,7 @@ static struct list device_notify_list = LIST_INIT(device_notify_list);
+ struct device_notify
+ {
+     DWORD magic;
++    DWORD id;       /* an address may be used again */
+     struct list entry;
+     WCHAR *path;
+     HANDLE handle;
+@@ -2437,6 +2478,7 @@ static struct device_notify *device_notify_copy( struct device_notify *notify, D
+ 
+     if (!(event = calloc( 1, sizeof(*event) + header->dbch_size ))) return NULL;
+     event->magic = DEVICE_NOTIFY_MAGIC;
++    event->id = notify->id;
+     event->handle = notify->handle;
+     event->callback = notify->callback;
+     memcpy( event->header, header, header->dbch_size );
+@@ -2471,6 +2513,41 @@ static BOOL notification_filter_matches( DEV_BROADCAST_HDR *filter, const WCHAR
+     return TRUE;
+ }
+ 
++static BOOL is_registered( DWORD id )
++{
++    struct device_notify *notify;
++
++    LIST_FOR_EACH_ENTRY( notify, &device_notify_list, struct device_notify, entry )
++        if (notify->id == id) return TRUE;
++    return FALSE;
++}
++
++static BOOL begin_device_event(void)
++{
++    EnterCriticalSection( &service_cs );
++    device_event_running = is_registered( device_event );
++    LeaveCriticalSection( &service_cs );
++    return device_event_running;
++}
++
++static void deliver_device_event( struct device_notify *event, DWORD code )
++{
++    BOOL registered;
++
++    EnterCriticalSection( &service_cs );
++    device_event = event->id;
++    registered = is_registered( event->id );
++    LeaveCriticalSection( &service_cs );
++
++    if (registered) event->callback( event->handle, code, event->header );
++
++    EnterCriticalSection( &service_cs );
++    device_event = 0;
++    device_event_running = FALSE;
++    LeaveCriticalSection( &service_cs );
++    WakeAllConditionVariable( &device_event_done );
++}
++
+ static DWORD WINAPI device_notify_proc( void *arg )
+ {
+     WCHAR endpoint[] = L"\\pipe\\wine_plugplay";
+@@ -2549,7 +2626,7 @@ static DWORD WINAPI device_notify_proc( void *arg )
+ 
+         LIST_FOR_EACH_ENTRY_SAFE( event, next, &events, struct device_notify, entry )
+         {
+-            event->callback( event->handle, code, event->header );
++            deliver_device_event( event, code );
+             list_remove( &event->entry );
+             free( event );
+         }
+@@ -2576,6 +2653,7 @@ static DWORD WINAPI device_notify_proc( void *arg )
+  */
+ HDEVNOTIFY WINAPI I_ScRegisterDeviceNotification( HANDLE handle, DEV_BROADCAST_HDR *filter, device_notify_callback callback )
+ {
++    static DWORD last_id;
+     struct device_notify *notify;
+ 
+     TRACE( "handle %p, filter %p, callback %p\n", handle, filter, callback );
+@@ -2610,10 +2688,11 @@ HDEVNOTIFY WINAPI I_ScRegisterDeviceNotification( HANDLE handle, DEV_BROADCAST_H
+     }
+ 
+     EnterCriticalSection( &service_cs );
++    notify->id = ++last_id;
+     list_add_tail( &device_notify_list, &notify->entry );
+ 
+     if (!device_notify_thread)
+-        device_notify_thread = CreateThread( NULL, 0, device_notify_proc, NULL, 0, NULL );
++        device_notify_thread = CreateThread( NULL, 0, device_notify_proc, NULL, 0, &device_notify_tid );
+ 
+     LeaveCriticalSection( &service_cs );
+ 
+@@ -2626,6 +2705,7 @@ HDEVNOTIFY WINAPI I_ScRegisterDeviceNotification( HANDLE handle, DEV_BROADCAST_H
+ BOOL WINAPI I_ScUnregisterDeviceNotification( HDEVNOTIFY handle )
+ {
+     struct device_notify *notify = handle;
++    DWORD id = 0;
+     BOOL ret = TRUE;
+ 
+     TRACE("%p\n", handle);
+@@ -2647,6 +2727,8 @@ BOOL WINAPI I_ScUnregisterDeviceNotification( HDEVNOTIFY handle )
+         }
+         else
+         {
++            id = notify->id;
++            notify->magic = 0;
+             list_remove( &notify->entry );
+             free( notify->path );
+             free( notify );
+@@ -2659,6 +2741,14 @@ BOOL WINAPI I_ScUnregisterDeviceNotification( HDEVNOTIFY handle )
+     }
+     __ENDTRY
+ 
++    /* What the handler uses may be freed after this. */
++    if (ret && GetCurrentThreadId() != device_notify_tid)
++    {
++        ULONGLONG now, end = GetTickCount64() + HANDLER_TIMEOUT;
++        while (device_event == id && device_event_running && (now = GetTickCount64()) < end)
++            SleepConditionVariableCS( &device_event_done, &service_cs, end - now );
++    }
++
+     LeaveCriticalSection(&service_cs);
+     return ret;
+ }
+diff --git a/dlls/user32/input.c b/dlls/user32/input.c
+--- a/dlls/user32/input.c
++++ b/dlls/user32/input.c
+@@ -516,12 +516,12 @@ static DWORD CALLBACK devnotify_window_callbackA(HANDLE handle, DWORD flags, DEV
+     return 0;
+ }
+ 
+-extern DWORD WINAPI I_ScSendPnPMessage( SERVICE_STATUS_HANDLE, DWORD, DWORD, void * );
++extern DWORD WINAPI I_ScSendPnPMessage( SERVICE_STATUS_HANDLE, DWORD, DWORD, void *, BOOL (CALLBACK *)(void *), void * );
+ 
+ static DWORD CALLBACK devnotify_service_callback(HANDLE handle, DWORD flags, DEV_BROADCAST_HDR *header)
+ {
+     TRACE( "handle %p, flags %#lx, header %p\n", handle, flags, header );
+-    return I_ScSendPnPMessage( handle, SERVICE_CONTROL_DEVICEEVENT, flags, header );
++    return I_ScSendPnPMessage( handle, SERVICE_CONTROL_DEVICEEVENT, flags, header, NULL, NULL );
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/user32/misc.c b/dlls/user32/misc.c
+--- a/dlls/user32/misc.c
++++ b/dlls/user32/misc.c
+@@ -447,10 +447,11 @@ BOOL WINAPI UserHandleGrantAccess(HANDLE handle, HANDLE job, BOOL grant)
+  * somebody to tell. Notifications reach windows, callbacks and services of this
+  * process.
+  */
+-extern DWORD WINAPI I_ScSendPnPMessage( SERVICE_STATUS_HANDLE, DWORD, DWORD, void * );
++extern DWORD WINAPI I_ScSendPnPMessage( SERVICE_STATUS_HANDLE, DWORD, DWORD, void *, BOOL (CALLBACK *)(void *), void * );
+ 
+ #define POWER_POLL_INTERVAL  5000
+ #define POWER_RESUME_GAP    30000  /* the thread was away for that long: the machine slept */
++#define POWER_HANDLER_TIMEOUT 2000 /* a handler may wait for the thread that unregisters */
+ 
+ struct power_notify
+ {
+@@ -462,6 +463,8 @@ struct power_notify
+     DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS callback;
+     BOOL        is_setting;        /* or suspend and resume */
+     BOOL        sent;              /* the first value */
++    BOOL        removed;
++    DWORD       running;           /* thread that is in the callback or service handler */
+     ULONG       round;             /* the last one that looked at it */
+     struct
+     {
+@@ -490,6 +493,7 @@ static CRITICAL_SECTION_DEBUG power_cs_debug =
+ static CRITICAL_SECTION power_cs = { &power_cs_debug, -1, 0, 0, 0, 0 };
+ static struct list power_notifies = LIST_INIT( power_notifies );
+ static HANDLE power_wake;          /* a new notification */
++static CONDITION_VARIABLE power_handler_done = CONDITION_VARIABLE_INIT;
+ static BOOL power_thread_running;
+ 
+ /* The present value of a setting. A setting that is not known has none, and
+@@ -535,19 +539,46 @@ static void release_power_notify( struct power_notify *notify )
+     if (!InterlockedDecrement( &notify->refs )) free( notify );
+ }
+ 
++/* the last look at the registration before the program's function is called */
++static BOOL CALLBACK begin_power_handler( void *arg )
++{
++    struct power_notify *notify = arg;
++    BOOL ret;
++
++    EnterCriticalSection( &power_cs );
++    if ((ret = !notify->removed)) notify->running = GetCurrentThreadId();
++    LeaveCriticalSection( &power_cs );
++    return ret;
++}
++
++static void end_power_handler( struct power_notify *notify )
++{
++    EnterCriticalSection( &power_cs );
++    notify->running = 0;
++    LeaveCriticalSection( &power_cs );
++    WakeAllConditionVariable( &power_handler_done );
++}
++
+ /* returns whether the recipient got it */
+ static BOOL send_power_notify( struct power_notify *notify, UINT type )
+ {
+     void *setting = type == PBT_POWERSETTINGCHANGE ? &notify->setting : NULL;
+-    DWORD pid;
++    DWORD pid, err;
+ 
+     TRACE( "%p type %#x value %lu\n", notify, type, notify->setting.value );
+ 
+     if (notify->flags == DEVICE_NOTIFY_CALLBACK)
+-        notify->callback.Callback( notify->callback.Context, type, setting );
++    {
++        if (begin_power_handler( notify )) notify->callback.Callback( notify->callback.Context, type, setting );
++        end_power_handler( notify );
++    }
+     else if (notify->flags == DEVICE_NOTIFY_SERVICE_HANDLE)
++    {
++        err = I_ScSendPnPMessage( notify->service, SERVICE_CONTROL_POWEREVENT, type, setting, begin_power_handler, notify );
++        end_power_handler( notify );
+         /* a service registers while it starts, and accepts events later */
+-        return I_ScSendPnPMessage( notify->service, SERVICE_CONTROL_POWEREVENT, type, setting ) != ERROR_INVALID_SERVICE_CONTROL;
++        return err != ERROR_INVALID_SERVICE_CONTROL;
++    }
+     else if (notify->flags == DEVICE_NOTIFY_WINDOW_HANDLE && GetWindowThreadProcessId( notify->hwnd, &pid ) &&
+              pid == GetCurrentProcessId())
+         SendMessageTimeoutW( notify->hwnd, WM_POWERBROADCAST, type, (LPARAM)setting, SMTO_ABORTIFHUNG, 5000, NULL );
+@@ -689,6 +720,7 @@ static HPOWERNOTIFY add_power_notify( HANDLE recipient, const GUID *guid, DWORD
+ 
+ static BOOL remove_power_notify( HPOWERNOTIFY handle )
+ {
++    ULONGLONG now, end = GetTickCount64() + POWER_HANDLER_TIMEOUT;
+     struct power_notify *notify = NULL, *iter;
+ 
+     EnterCriticalSection( &power_cs );
+@@ -697,8 +729,12 @@ static BOOL remove_power_notify( HPOWERNOTIFY handle )
+         if (iter != handle) continue;
+         notify = iter;
+         list_remove( &notify->entry );
++        notify->removed = TRUE;
+         break;
+     }
++    /* What the handler uses may be freed after this. */
++    while (notify && notify->running && notify->running != GetCurrentThreadId() && (now = GetTickCount64()) < end)
++        SleepConditionVariableCS( &power_handler_done, &power_cs, end - now );
+     LeaveCriticalSection( &power_cs );
+     if (!notify)
+     {

@@ -1,0 +1,545 @@
+Locked instructions across 16 bytes lose no change and fault as on x86.
+
+ARM64 has no atomic instruction for memory that crosses 16 bytes, so FEX
+changes the halves in its exception handler. It changed the upper half first
+and gave up when the lower one had changed meanwhile, which lost changes of
+other threads. A page that could not be written raised a second exception in
+the handler, with half the operand written, and the program got that one in
+place of its own. StrictInProcessSplitLocks does not help: it still loses
+changes to instructions that don't take its lock, and a fault leaves it taken.
+
+Windows/Common/SplitAtomic.cpp does it without a loss, and says how. The
+instruction's fault now is the one x86 reports: the first byte that can't be
+written, with nothing changed. Other locked instructions report a write too.
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -37,6 +37,7 @@
+ #include "Common/JITGuardPage.h"
+ #include "Common/Config.h"
+ #include "Common/Exception.h"
++#include "Common/SplitAtomic.h"
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
+ #include "Common/Threads.h"
+@@ -1269,7 +1270,18 @@
+   {
+     // The tracker can allocate with IntervalsLock held, see ResetToConsistentStateImpl
+     ScopedCallbackDisable guard;
+-    Cont = FEX::Windows::HandleFaultSafeCopyFault(InvalidationTracker ? &*InvalidationTracker : nullptr, *Exception, NativeContext->Pc);
++    Cont = FEX::Windows::SplitAtomic::HandleOwnFault(*Exception, NativeContext->X, NativeContext->Pc) ||
++           FEX::Windows::HandleFaultSafeCopyFault(InvalidationTracker ? &*InvalidationTracker : nullptr, *Exception, NativeContext->Pc);
++
++    // A fault of the access goes on below as the instruction's own
++    if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT) {
++      if (const auto CPUArea = GetCPUArea(); CPUArea.ThreadState() && FEX::Windows::SplitAtomic::Handle(*Exception, NativeContext->X, NativeContext->Pc) ==
++                                                                         FEX::Windows::SplitAtomic::Result::Done) {
++        FEXCORE_PROFILE_INSTANT_INCREMENT(CPUArea.ThreadState(), AccumulatedSIGBUSCount, 1);
++        EnsureHardwareTSOForContinue(CPUArea, NativeContext->Pc);
++        Cont = true;
++      }
++    }
+   }
+   if (Cont) {
+     NtContinueNative(NativeContext, false);
+--- a/Source/Windows/Common/CMakeLists.txt
++++ b/Source/Windows/Common/CMakeLists.txt
+@@ -16,6 +16,7 @@
+   InvalidationTracker.cpp
+   ImageTracker.cpp
+   Logging.cpp
++  SplitAtomic.cpp
+   Threads.cpp)
+ 
+ target_link_libraries(CommonWindows FEXCore_Base)
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -92,6 +92,26 @@
+   }
+ }
+ 
++// Whether the guest instruction at Rip is a locked one, or XCHG with memory, which is one without the prefix. X86 checks its
++// access as a write from the start, while ARM64 calls a fault of an atomic instruction, or of the load of a compare and
++// exchange loop, a read unless the memory can be read.
++template<typename TReg, typename TMutex>
++static inline bool IsLockedInstruction(TMutex& ThreadCreationMutex, TReg Rip) {
++  uint8_t Instruction[16] {};
++  ReadGuestInstruction(ThreadCreationMutex, Rip, Instruction);
++  const uint8_t* Code = Instruction;
++  while (const auto* Next = SkipPrefixes<TReg>(Code)) {
++    if (*Next != 0xf0) {
++      return Code != Instruction || (*Next & 0xfe) == 0x86;
++    }
++    Code = Next + 1;
++    if (Code >= Instruction + 15) {
++      break;
++    }
++  }
++  return false;
++}
++
+ // A compile reads guest code with FaultSafeCopy, and another process can take the page away meanwhile: it doesn't wait
+ // for the code invalidation mutex the compile holds shared. An access violation there ends the copy, and the compile
+ // stops at the byte as at one it can't fetch, see Decoder::FetchInstBytes. A read that used up a guard reads again, as
+@@ -151,8 +171,13 @@
+       if (IsDataAccessViolation(Dst) && (Address << 16 >> 16) != Address) {
+         Dst.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
+         Dst.ExceptionInformation[1] = ~TReg {0};
++        return Dst;
+       }
+     }
++    if ((Dst.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || Dst.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) && Dst.NumberParameters == 2 &&
++        Dst.ExceptionInformation[0] == EXCEPTION_READ_FAULT && IsLockedInstruction(ThreadCreationMutex, Rip)) {
++      Dst.ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
++    }
+     return Dst;
+   }
+   Fault.FaultToTopAndGeneratedException = false;
+--- a/Source/Windows/Common/SplitAtomic.cpp
++++ b/Source/Windows/Common/SplitAtomic.cpp
+@@ -0,0 +1,377 @@
++// SPDX-License-Identifier: MIT
++#include "SplitAtomic.h"
++
++#include <FEXCore/Utils/TypeDefines.h>
++
++#include <array>
++#include <atomic>
++#include <optional>
++
++#include <ntstatus.h>
++#include <winternl.h>
++#include <windows.h>
++
++// How it works:
++// - The operand is at most 8 bytes, so each of its halves lies in one aligned 8-byte word. A half changes with one atomic
++//   instruction on its word, which keeps what other threads write beside it, or to the half itself.
++// - The lower half comes first. Its instruction decides the carry, so that additions and bit operations of others on
++//   either half, from another process too, are never lost.
++// - A lock keeps instructions on the same operand apart, so that each sees both halves of the one before it. It is found
++//   by the offset in the page, which is the same in all mappings of the memory. Two operands that overlap cross the same
++//   16-byte boundary and so have the same lock. No thread holds two.
++// - Before the first change both words are tested for writing. An access that faults anyway, since the protection changed in
++//   between, returns with the fault, and the lower half is put back. No exception leaves with the lock held.
++// - Wine stops an emulated thread only between blocks, so a suspended one holds no lock. A thread that another process ends
++//   can: a waiting thread takes over the lock of one that is gone.
++// An aligned load of one half can see it a moment before the other changes, and an aligned atomic on both halves at once
++// between the two steps of a compare and exchange can make it fail with a half written.
++namespace FEX::Windows::SplitAtomic {
++namespace {
++  struct AccessFault {
++    uint32_t Code;
++    uint64_t Info[2];
++  };
++
++  // Both return false for a fault, with the exception in *Fault. HandleOwnFault continues at the second half of each.
++
++  // Atomic load that needs write access.
++  __attribute__((naked)) bool TestedLoad(const uint64_t* Word, uint64_t* Value, AccessFault* Fault) {
++    __asm volatile(R"(
++      .arch_extension lse
++    .globl FEX_SplitAtomic_Load
++    FEX_SplitAtomic_Load:
++      ldaddal xzr, x4, [x0]
++      str x4, [x1]
++      mov w0, #1
++      ret
++    .globl FEX_SplitAtomic_LoadFault
++    FEX_SplitAtomic_LoadFault:
++      str w5, [x2]
++      stp x6, x7, [x2, #8]
++      mov w0, #0
++      ret
++    )" ::
++                     : "memory");
++  }
++
++  // Expected gets the value that was there.
++  __attribute__((naked)) bool CompareExchange(uint64_t* Word, uint64_t* Expected, uint64_t Desired, AccessFault* Fault) {
++    __asm volatile(R"(
++      .arch_extension lse
++      ldr x4, [x1]
++    .globl FEX_SplitAtomic_CAS
++    FEX_SplitAtomic_CAS:
++      casal x4, x2, [x0]
++      str x4, [x1]
++      mov w0, #1
++      ret
++    .globl FEX_SplitAtomic_CASFault
++    FEX_SplitAtomic_CASFault:
++      str w5, [x3]
++      stp x6, x7, [x3, #8]
++      mov w0, #0
++      ret
++    )" ::
++                     : "memory");
++  }
++
++  extern "C" const uint32_t FEX_SplitAtomic_Load[];
++  extern "C" const uint32_t FEX_SplitAtomic_LoadFault[];
++  extern "C" const uint32_t FEX_SplitAtomic_CAS[];
++  extern "C" const uint32_t FEX_SplitAtomic_CASFault[];
++
++  enum class Operation { Add, Clear, Xor, Set, Swap, CompareExchange };
++
++  struct Instruction {
++    Operation Op;
++    uint32_t Size;      ///< In bytes
++    uint64_t Address;
++    uint64_t Operand;
++    uint64_t Expected;  ///< Of a compare and exchange
++    uint32_t ResultReg; ///< Gets the old value, 31 for none
++    bool Pair;          ///< The old value goes to ResultReg and the one behind it
++  };
++
++  std::optional<Instruction> Decode(uint32_t Instr, const uint64_t* X) {
++    const auto Reg = [X](uint32_t Index) { return Index == 31 ? 0 : X[Index]; };
++    const uint32_t Rt = Instr & 31, Rn = (Instr >> 5) & 31, Rs = (Instr >> 16) & 31;
++    const uint32_t Size = 1u << (Instr >> 30);
++    if (Rn == 31) {
++      return std::nullopt;
++    }
++
++    if ((Instr & 0xFFE0'FC00) == 0x0860'FC00) { // CASPAL of two 32-bit registers
++      const auto Both = [&](uint32_t Index) { return (Reg(Index) & ~0U) | (Reg(Index + 1) << 32); };
++      return Instruction {Operation::CompareExchange, 8, X[Rn], Both(Rt), Both(Rs), Rs, true};
++    }
++    if ((Instr & 0x3FE0'FC00) == 0x08E0'FC00) { // CASAL
++      return Instruction {Operation::CompareExchange, Size, X[Rn], Reg(Rt), Reg(Rs), Rs, false};
++    }
++    if ((Instr & 0x3F20'0C00) == 0x3820'0000) { // LD<op>, SWP
++      Operation Op;
++      switch ((Instr >> 12) & 15) {
++      case 0: Op = Operation::Add; break;
++      case 1: Op = Operation::Clear; break;
++      case 2: Op = Operation::Xor; break;
++      case 3: Op = Operation::Set; break;
++      case 8: Op = Operation::Swap; break;
++      default: return std::nullopt;
++      }
++      return Instruction {Op, Size, X[Rn], Reg(Rs), 0, Rt, false};
++    }
++    return std::nullopt;
++  }
++
++  std::array<std::atomic<uint32_t>, FEXCore::Utils::FEX_PAGE_SIZE / 16> Locks {};
++
++  bool ThreadIsGone(uint32_t ThreadId) {
++    HANDLE Thread;
++    CLIENT_ID Id {.UniqueProcess = nullptr, .UniqueThread = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(ThreadId))};
++    OBJECT_ATTRIBUTES Attr {};
++    Attr.Length = sizeof(Attr);
++    if (NtOpenThread(&Thread, THREAD_QUERY_LIMITED_INFORMATION, &Attr, &Id)) {
++      return true;
++    }
++    THREAD_BASIC_INFORMATION Info;
++    const bool Gone = !NtQueryInformationThread(Thread, ThreadBasicInformation, &Info, sizeof(Info), nullptr) && Info.ExitStatus != STATUS_PENDING;
++    NtClose(Thread);
++    return Gone;
++  }
++
++  class ScopedLock {
++  public:
++    explicit ScopedLock(uint64_t Boundary)
++      : Lock {Locks[(Boundary / 16) % Locks.size()]} {
++      const uint32_t Self = GetCurrentThreadId();
++      for (uint32_t Tries = 1;; Tries++) {
++        uint32_t Owner = 0;
++        if (Lock.compare_exchange_weak(Owner, Self, std::memory_order_acquire, std::memory_order_relaxed)) {
++          return;
++        }
++        // No thread waits for a lock it holds, so with this thread's own id it is one that a former thread left
++        if (Owner == Self) {
++          return;
++        }
++        if (Tries < SpinTries) {
++          __asm volatile("isb");
++          continue;
++        }
++        NtYieldExecution();
++        if (Owner && Tries % OwnerCheckTries == 0 && ThreadIsGone(Owner) &&
++            Lock.compare_exchange_strong(Owner, Self, std::memory_order_acquire, std::memory_order_relaxed)) {
++          return;
++        }
++      }
++    }
++
++    ~ScopedLock() {
++      Lock.store(0, std::memory_order_release);
++    }
++
++  private:
++    // The owner needs less than a microsecond unless it doesn't run
++    static constexpr uint32_t SpinTries = 200;
++    static constexpr uint32_t OwnerCheckTries = 256;
++    std::atomic<uint32_t>& Lock;
++  };
++
++  // One half of the operand in the aligned word that holds it
++  struct Half {
++    uint64_t* Word;
++    uint32_t Shift;
++    uint32_t Bits;
++    uint64_t Current {}; ///< The word as last seen
++
++    uint64_t Mask() const {
++      return (1ULL << Bits) - 1; // At most 7 bytes
++    }
++    uint64_t Value() const {
++      return (Current >> Shift) & Mask();
++    }
++    uint64_t With(uint64_t Value) const {
++      return (Current & ~(Mask() << Shift)) | ((Value & Mask()) << Shift);
++    }
++
++    bool Load(AccessFault* Fault) {
++      return TestedLoad(Word, &Current, Fault);
++    }
++
++    // Changes the half from the value in Current to Desired. Changed is false if the half has another value by now, which
++    // is in Current then. Writes beside it don't matter.
++    bool Exchange(uint64_t Desired, bool* Changed, AccessFault* Fault) {
++      const uint64_t Before = Value();
++      while (true) {
++        const uint64_t Seen = Current;
++        if (!CompareExchange(Word, &Current, With(Desired), Fault)) {
++          return false;
++        }
++        if (Current == Seen) {
++          *Changed = true;
++          return true;
++        }
++        if (Value() != Before) {
++          *Changed = false;
++          return true;
++        }
++      }
++    }
++  };
++
++  // Which half of the result of Op the operand's part Src makes from Old
++  uint64_t Calculate(Operation Op, uint64_t Old, uint64_t Src, uint64_t Carry) {
++    switch (Op) {
++    case Operation::Add: return Old + Src + Carry;
++    case Operation::Clear: return Old & ~Src;
++    case Operation::Xor: return Old ^ Src;
++    case Operation::Set: return Old | Src;
++    default: return Src;
++    }
++  }
++
++  // Applies the operation to one half as it is at that moment. Old gets the value it had.
++  bool Apply(Operation Op, Half& Part, uint64_t Src, uint64_t Carry, uint64_t* Old, AccessFault* Fault) {
++    bool Changed = false;
++    while (!Changed) {
++      *Old = Part.Value();
++      if (!Part.Exchange(Calculate(Op, *Old, Src, Carry), &Changed, Fault)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  // Takes back a change of the lower half from Old by the operation, as far as nobody changed it since
++  void Undo(Operation Op, Half& Low, uint64_t Src, uint64_t Old) {
++    AccessFault Ignored;
++    bool Changed;
++    if (!Low.Load(&Ignored)) {
++      return;
++    }
++    if (Op == Operation::Add) {
++      uint64_t Unused;
++      Apply(Op, Low, 0 - Src, 0, &Unused, &Ignored);
++    } else if (Low.Value() == (Calculate(Op, Old, Src, 0) & Low.Mask())) {
++      Low.Exchange(Old, &Changed, &Ignored);
++    }
++  }
++
++  // Returns the old value, or nothing for a fault
++  std::optional<uint64_t> Run(const Instruction& Inst, uint32_t LowBytes, AccessFault* Fault) {
++    const uint64_t Boundary = Inst.Address + LowBytes;
++    const uint32_t LowBits = LowBytes * 8;
++    Half Low {reinterpret_cast<uint64_t*>(Inst.Address & ~7ULL), static_cast<uint32_t>(Inst.Address & 7) * 8, LowBits};
++    Half High {reinterpret_cast<uint64_t*>(Boundary), 0, Inst.Size * 8 - LowBits};
++    const uint64_t LowSrc = Inst.Operand & Low.Mask();
++    const uint64_t HighSrc = (Inst.Operand >> LowBits) & High.Mask();
++    uint64_t LowOld, HighOld;
++
++    ScopedLock Lock {Boundary};
++    if (!Low.Load(Fault) || !High.Load(Fault)) {
++      return std::nullopt;
++    }
++
++    if (Inst.Op != Operation::CompareExchange) {
++      if (!Apply(Inst.Op, Low, LowSrc, 0, &LowOld, Fault)) {
++        return std::nullopt;
++      }
++      const uint64_t Carry = Inst.Op == Operation::Add ? (LowOld + LowSrc) >> LowBits : 0;
++      if (!Apply(Inst.Op, High, HighSrc, Carry, &HighOld, Fault)) {
++        Undo(Inst.Op, Low, LowSrc, LowOld);
++        return std::nullopt;
++      }
++      return LowOld | (HighOld << LowBits);
++    }
++
++    const uint64_t LowExpected = Inst.Expected & Low.Mask();
++    const uint64_t HighExpected = (Inst.Expected >> LowBits) & High.Mask();
++    while (true) {
++      // Both halves as they were at one moment
++      while (true) {
++        LowOld = Low.Value();
++        if (!High.Load(Fault) || !Low.Load(Fault)) {
++          return std::nullopt;
++        }
++        if (Low.Value() == LowOld) {
++          break;
++        }
++      }
++      HighOld = High.Value();
++      if (LowOld != LowExpected || HighOld != HighExpected) {
++        return LowOld | (HighOld << LowBits);
++      }
++
++      bool Changed;
++      if (!Low.Exchange(LowSrc, &Changed, Fault)) {
++        return std::nullopt;
++      }
++      if (!Changed) {
++        continue;
++      }
++      if (!High.Exchange(HighSrc, &Changed, Fault)) {
++        Undo(Operation::Swap, Low, LowSrc, LowOld);
++        return std::nullopt;
++      }
++      if (Changed) {
++        return LowOld | (HighOld << LowBits);
++      }
++      // An aligned atomic changed the upper half meanwhile
++      Undo(Operation::Swap, Low, LowSrc, LowOld);
++      if (!Low.Load(Fault)) {
++        return std::nullopt;
++      }
++    }
++  }
++} // namespace
++
++Result Handle(EXCEPTION_RECORD& Rec, uint64_t* X, uint64_t& Pc) {
++  const auto Inst = Decode(*reinterpret_cast<const uint32_t*>(Pc), X);
++  if (!Inst) {
++    return Result::NotSplit;
++  }
++  const uint32_t LowBytes = 16 - (Inst->Address & 15);
++  if (LowBytes >= Inst->Size) {
++    return Result::NotSplit;
++  }
++
++  AccessFault Fault {};
++  __asm volatile("dmb ish" ::: "memory");
++  const auto Old = Run(*Inst, LowBytes, &Fault);
++  __asm volatile("dmb ish" ::: "memory");
++
++  if (!Old) {
++    // The first byte of the operand that can't be accessed
++    const uint64_t Boundary = Inst->Address + LowBytes;
++    Rec.ExceptionCode = Fault.Code;
++    Rec.ExceptionFlags = 0;
++    Rec.NumberParameters = 2;
++    Rec.ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
++    Rec.ExceptionInformation[1] = Fault.Info[1] >= Boundary ? Boundary : Inst->Address;
++    return Result::Fault;
++  }
++
++  if (Inst->Pair) {
++    X[Inst->ResultReg] = *Old & ~0U;
++    if (Inst->ResultReg + 1 != 31) {
++      X[Inst->ResultReg + 1] = *Old >> 32;
++    }
++  } else if (Inst->ResultReg != 31) {
++    X[Inst->ResultReg] = *Old;
++  }
++  Pc += 4;
++  return Result::Done;
++}
++
++bool HandleOwnFault(const EXCEPTION_RECORD& Rec, uint64_t* X, uint64_t& Pc) {
++  if (Pc == reinterpret_cast<uint64_t>(FEX_SplitAtomic_Load)) {
++    Pc = reinterpret_cast<uint64_t>(FEX_SplitAtomic_LoadFault);
++  } else if (Pc == reinterpret_cast<uint64_t>(FEX_SplitAtomic_CAS)) {
++    Pc = reinterpret_cast<uint64_t>(FEX_SplitAtomic_CASFault);
++  } else {
++    return false;
++  }
++  X[5] = Rec.ExceptionCode;
++  X[6] = Rec.NumberParameters > 0 ? Rec.ExceptionInformation[0] : 0;
++  X[7] = Rec.NumberParameters > 1 ? Rec.ExceptionInformation[1] : 0;
++  return true;
++}
++} // namespace FEX::Windows::SplitAtomic
+--- a/Source/Windows/Common/SplitAtomic.h
++++ b/Source/Windows/Common/SplitAtomic.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++
++#include <windef.h>
++#include <winternl.h>
++
++// Locked x86 instructions on memory that crosses 16 bytes, for which ARM64 has no atomic instruction and raises an alignment
++// fault instead.
++namespace FEX::Windows::SplitAtomic {
++enum class Result {
++  NotSplit, ///< Another instruction, or one that doesn't cross 16 bytes
++  Done,     ///< The instruction was carried out, Pc is behind it
++  Fault,    ///< Nothing was changed, and Rec is the fault of the access on x86
++};
++
++/// Carries out the instruction at Pc, for which Rec was raised, with the registers in X.
++Result Handle(EXCEPTION_RECORD& Rec, uint64_t* X, uint64_t& Pc);
++
++/// Returns true for an exception of the accesses that Handle makes. The thread goes on there, with the registers in X.
++/// It has to run before anything that takes a lock or passes the exception to the guest.
++bool HandleOwnFault(const EXCEPTION_RECORD& Rec, uint64_t* X, uint64_t& Pc);
++} // namespace FEX::Windows::SplitAtomic
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -38,6 +38,7 @@
+ #include "Common/JITGuardPage.h"
+ #include "Common/Config.h"
+ #include "Common/Exception.h"
++#include "Common/SplitAtomic.h"
+ #include "Common/TSOHandlerConfig.h"
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
+@@ -1335,10 +1336,18 @@
+   }
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+ 
+-  if (FEX::Windows::HandleFaultSafeCopyFault(InvalidationTracker ? &*InvalidationTracker : nullptr, *Exception, Context->Pc)) {
++  if (FEX::Windows::SplitAtomic::HandleOwnFault(*Exception, Context->X, Context->Pc) ||
++      FEX::Windows::HandleFaultSafeCopyFault(InvalidationTracker ? &*InvalidationTracker : nullptr, *Exception, Context->Pc)) {
+     return true;
+   }
+ 
++  // A fault of the access goes on below as the instruction's own
++  if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && IsAddressInJit(Context->Pc) &&
++      FEX::Windows::SplitAtomic::Handle(*Exception, Context->X, Context->Pc) == FEX::Windows::SplitAtomic::Result::Done) {
++    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
++    return true;
++  }
++
+   if (FEX::Windows::IsDataAccessViolation(*Exception)) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+     // A fault outside of the JIT, in a syscall that writes guest memory for one, takes FEX locks below
+--- a/Source/Windows/include/winternl.h
++++ b/Source/Windows/include/winternl.h
+@@ -561,6 +561,8 @@
+ NTSTATUS WINAPI NtResumeThread(HANDLE, PULONG);
+ NTSTATUS WINAPI NtSetContextThread(HANDLE, const CONTEXT*);
+ NTSTATUS WINAPI NtSuspendThread(HANDLE, PULONG);
++NTSTATUS WINAPI NtOpenThread(HANDLE*, ACCESS_MASK, const OBJECT_ATTRIBUTES*, const CLIENT_ID*);
++NTSTATUS WINAPI NtYieldExecution(void);
+ NTSTATUS WINAPI NtTerminateProcess(HANDLE, LONG);
+ NTSTATUS WINAPI NtTerminateThread(HANDLE, LONG);
+ NTSTATUS WINAPI NtUnlockFile(HANDLE, PIO_STATUS_BLOCK, PLARGE_INTEGER, PLARGE_INTEGER, ULONG);

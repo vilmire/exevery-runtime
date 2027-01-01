@@ -1,0 +1,671 @@
+winemac.drv: Show a full-screen canvas in a window of its own, when asked to.
+
+The picture of the canvas goes into a plain borderless window over the
+program's, which the window server can flip directly. That window covers dialogs
+and other windows, so it is there only while nothing else has to be seen:
+
+- no window of any program lies above the program's, which has the focus, and
+  the host app does not ask for the normal path (notify state
+  com.exevery.canvas.normal-path, the pid that asks);
+- pictures are reported as shown. When none is reported for 0.15 s the window is
+  ordered in once more, and after 0.6 s the picture goes back and is tried
+  again, three times at most;
+- the program presents often enough to gain: above 55 pictures a second over two
+  seconds, until it stays below 45 for five. After three changes within five
+  minutes the normal path stays;
+- the display is the Mac's own, the only one, at a fixed rate of 60 Hz or less,
+  and the picture is not HDR.
+
+Going back happens at once, returning at most once a second. The reason of every
+change goes to stderr and to DXMT_CANVAS_LOG.
+
+WINE_CANVAS_LOW_LATENCY names the file with the user's choice, "*=on|off" and
+one "game.exe=on|off" per program with its own. It is read when a program goes
+full screen and on the notification com.exevery.canvas.settings. A file that is
+missing or damaged means on. Without the variable, or with the option off,
+nothing of this runs.
+
+diff --git a/dlls/winemac.drv/cocoa_v1.h b/dlls/winemac.drv/cocoa_v1.h
+--- a/dlls/winemac.drv/cocoa_v1.h
++++ b/dlls/winemac.drv/cocoa_v1.h
+@@ -1,5 +1,6 @@
+ /* Private, opt-in fixed-canvas presentation. No effect until DXMT registers a view. */
+ #import <AppKit/AppKit.h>
++#import <QuartzCore/CAMetalLayer.h>
+ #include "macdrv_cocoa.h"
+ @class WineWindow;
+ BOOL macdrv_v1_canvas_active(WineWindow *window);
+@@ -19,6 +20,7 @@
+ double macdrv_v1_canvas_scale(WineWindow *window);
+ CGRect macdrv_v1_canvas_clip(CGRect rect);
+ void macdrv_v1_canvas_event(macdrv_event *event);
++id<CAMetalDrawable> macdrv_v1_canvas_drawable(id<CAMetalDrawable> drawable);
+ void macdrv_v1_canvas_focus(WineWindow *window, BOOL focused);
+ /* Maps the canvas overlay presentation window to the Wine window that owns it. */
+ NSWindow *macdrv_v1_canvas_owner(NSWindow *window);
+diff --git a/dlls/winemac.drv/cocoa_v1.m b/dlls/winemac.drv/cocoa_v1.m
+--- a/dlls/winemac.drv/cocoa_v1.m
++++ b/dlls/winemac.drv/cocoa_v1.m
+@@ -10,7 +10,11 @@
+ #import <QuartzCore/QuartzCore.h>
+ #import <objc/runtime.h>
+ #include <math.h>
++#include <errno.h>
++#include <notify.h>
+ #include <os/lock.h>
++#include <signal.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <unistd.h>
+ 
+@@ -36,7 +40,7 @@
+ }
+ @end
+ @implementation OWCanvas
+-- (void)dealloc { [client release]; [savedBackground release]; [overlay release]; [metalView release]; [super dealloc]; }
++- (void)dealloc { [overlay orderOut:nil]; [client release]; [savedBackground release]; [overlay release]; [metalView release]; [super dealloc]; }
+ @end
+ 
+ /* Overlay presentation window. Wine's own window is always composited by the
+@@ -55,7 +59,7 @@
+  * times while every later one does, so a
+  * throwaway window is created first and each attach uses a fresh overlay. The view returns to the Wine
+  * client view when the canvas leaves fullscreen.
+- * Opt-in with DXMT_CANVAS_OVERLAY=1 (the launcher sets it). */
++ * Only with WINE_CANVAS_LOW_LATENCY (directWanted below). */
+ @interface OWOverlayWindow : NSWindow
+ @end
+ @implementation OWOverlayWindow
+@@ -63,13 +67,36 @@
+ - (BOOL)canBecomeMainWindow { return NO; }
+ @end
+ 
+-static BOOL overlayEnabled(void) {
+-    static int enabled = -1;
+-    if (enabled < 0) {
+-        const char *value = getenv("DXMT_CANVAS_OVERLAY");
+-        enabled = (value && *value && strcmp(value, "0") != 0) ? 1 : 0;
++static BOOL directEnabled;
++
++/* The user's choice for this program. WINE_CANVAS_LOW_LATENCY names a file with
++ * a line "*=on" for every game and one "game.exe=off" per game with its own
++ * (names in ASCII and lower case, as macdrv_program_name in lower case), read
++ * when a canvas goes fullscreen and whenever DIRECT_SETTINGS is posted. A file
++ * that is missing or says nothing usable means on, the launcher's default. "1"
++ * and "0" instead of a path are for tests; without the variable it is off. */
++static BOOL directWanted(void) {
++    const char *value = getenv("WINE_CANVAS_LOW_LATENCY");
++    char line[256];
++    BOOL general = YES, own = NO, found = NO;
++    FILE *file;
++    if (!value || !*value) return NO;
++    if (value[0] != '/') return strcmp(value, "0") != 0;
++    if (!(file = fopen(value, "r"))) return YES;
++    for (int lines = 0; lines < 4096 && fgets(line, sizeof(line), file); lines++) {
++        char *choice = strrchr(line, '=');
++        BOOL on;
++        if (!choice) continue;
++        *choice++ = 0;
++        choice[strcspn(choice, "\r\n")] = 0;
++        if (!strcmp(choice, "on")) on = YES;
++        else if (!strcmp(choice, "off")) on = NO;
++        else continue;
++        if (!strcmp(line, "*")) general = on;
++        else if (!strcasecmp(line, macdrv_program_name)) { own = on; found = YES; }
+     }
+-    return enabled > 0;
++    fclose(file);
++    return found ? own : general;
+ }
+ 
+ static NSWindow *makeOverlayWindow(NSRect content) {
+@@ -178,8 +205,228 @@
+ 
+ static void overlayObserve(void);
+ 
++/* When the picture may go out directly.
++ *
++ * The overlay lies over everything below the menu bar's status items, so it is
++ * there only while nothing else has to be seen: the canvas is fullscreen, its
++ * window has the focus, no window of any program lies above it and the
++ * launcher has not asked for the normal path (Studio records the game's own
++ * window). In every other state the picture is in the game's window. Taking the
++ * overlay down is always allowed and happens at once; it comes back when every
++ * condition has held for two checks, at most once a second.
++ *
++ * All of this runs only while the option is on and a canvas is active. The
++ * window server is asked on a queue of its own; what follows from the answer is
++ * done on the main thread. */
++#define DIRECT_CHECK_MS 200
++#define DIRECT_TOP_LEVEL 25    /* the overlay's own; what is higher shows above it */
++#define NOTIFICATION_LEVEL 21
++#define DIRECT_PROOF 0.6       /* so long may pass without a picture on the display */
++#define DIRECT_NUDGE 0.15 /* without one: the overlay is ordered in once more */
++#define DIRECT_HELD 5.0        /* this long with pictures, and earlier failures are forgotten */
++#define DIRECT_FAILURES 3      /* then the normal path stays until the game enters fullscreen again */
++#define DIRECT_PAUSE 1.0
++#define DIRECT_ASK "com.exevery.canvas.normal-path" /* notify state: the pid that wants it, or 0 */
++#define DIRECT_SETTINGS "com.exevery.canvas.settings" /* posted when the user changed the option */
++
++static struct {
++    os_unfair_lock lock;
++    CGWindowID game, overlay;
++    CGRect area;                /* the canvas on the screen, from the top left */
++} directWatched = {OS_UNFAIR_LOCK_INIT};
++static dispatch_source_t directTimer;
++static NSTimeInterval directNotBefore;
++static char directReason[96];
++/* What the display said about the pictures since the overlay went up. */
++static _Atomic BOOL directProving;
++static _Atomic unsigned directTurn, directShown, directUnseen;
++static NSTimeInterval directSince, directSeen, directNudged;
++static int directFailures;
++
++/* How fast the game presents, counted while the option is on. Below 55 pictures
++ * a second the direct path gains nothing, so it is for faster games
++ * only. Every change costs some pictures, hence slow to change its mind: above
++ * 55 over two seconds, until it stays below 45 for five, and after three times
++ * within five minutes the normal path stays. A game in step with a 60 Hz
++ * display is well inside, a loading screen's short dips do not count. */
++#define DIRECT_FAST 55.0
++#define DIRECT_SLOW 45.0
++#define DIRECT_SLOW_FOR 5.0
++#define DIRECT_SLOW_LIMIT 3
++#define DIRECT_SLOW_WITHIN 300.0
++#define DIRECT_TICKS 10
++static _Atomic BOOL directCounting;
++static _Atomic unsigned directPresents;
++static _Atomic int directPace;          /* 0 not known yet, 1 fast enough, -1 too slow */
++static NSTimeInterval directSlowEnds[DIRECT_SLOW_LIMIT - 1]; /* the earlier ones */
++static BOOL directUnsteady;
++
++/* On the check's queue, five times a second. */
++static void directMeasure(BOOL restart) {
++    static unsigned count[DIRECT_TICKS];
++    static NSTimeInterval at[DIRECT_TICKS], slowSince;
++    static unsigned ticks;
++    unsigned total = atomic_load(&directPresents), slot = ticks % DIRECT_TICKS;
++    NSTimeInterval now = CACurrentMediaTime();
++    double rate;
++    if (restart) {
++        ticks = 0;
++        slowSince = 0;
++        atomic_store(&directPace, 0);
++        return;
++    }
++    if (ticks >= DIRECT_TICKS) {
++        rate = (total - count[slot]) / (now - at[slot]);
++        if (rate >= DIRECT_SLOW) slowSince = 0;
++        else if (!slowSince) slowSince = now;
++        if (rate > DIRECT_FAST) atomic_store(&directPace, 1);
++        else if (!atomic_load(&directPace) || (slowSince && now - slowSince >= DIRECT_SLOW_FOR)) atomic_store(&directPace, -1);
++    }
++    count[slot] = total;
++    at[slot] = now;
++    ticks++;
++}
++
++/* Once per change: a user whose picture stays on the normal path finds out why. */
++static void directSay(WineWindow *window, const char *reason) {
++    if (!strcmp(directReason, reason)) return;
++    snprintf(directReason, sizeof(directReason), "%s", reason);
++    fprintf(stderr, "winemac: low-latency full screen: %s\n", reason);
++    record(window, reason);
++}
++
++static int directAskToken(void) {
++    static int token = NOTIFY_TOKEN_INVALID;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ if (notify_register_check(DIRECT_ASK, &token)) token = NOTIFY_TOKEN_INVALID; });
++    return token;
++}
++
++/* The launcher asked for the normal path. A launcher that ended meanwhile does not count. */
++static BOOL directAsked(void) {
++    uint64_t pid = 0;
++    if (directAskToken() == NOTIFY_TOKEN_INVALID || notify_get_state(directAskToken(), &pid)) return NO;
++    return pid > 0 && pid < INT_MAX && (!kill((pid_t)pid, 0) || errno != ESRCH);
++}
++
++/* Core Animation tells of each picture when it was shown, or that it never was.
++ * A window in the fullscreen Space can be ordered in and still not be displayed
++ * from the start or after a few pictures, so the direct
++ * path has to prove itself for as long as it is used. */
++id<CAMetalDrawable> macdrv_v1_canvas_drawable(id<CAMetalDrawable> drawable) {
++    unsigned turn;
++    if (!drawable || !atomic_load_explicit(&directCounting, memory_order_relaxed)) return drawable;
++    atomic_fetch_add_explicit(&directPresents, 1, memory_order_relaxed);
++    if (!atomic_load_explicit(&directProving, memory_order_relaxed)) return drawable;
++    turn = atomic_load(&directTurn);
++    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++        if (turn != atomic_load(&directTurn)) return;
++        if (shown.presentedTime > 0) atomic_fetch_add(&directShown, 1);
++        else atomic_fetch_add(&directUnseen, 1);
++    }];
++    return drawable;
++}
++
++/* A window above the game's that somebody has to see: a dialog, a launcher, an
++ * input method, one of our panels, the Dock (level 20, there only while it
++ * shows) or the menu bar where it covers the picture. A titlebar AppKit keeps
++ * ready is there with no opacity. Notification Centre's window covers the whole
++ * screen also when it shows nothing, so it does not count. */
++static BOOL directCovered(CGWindowID game, CGWindowID overlay, CGRect area, int *level, int *pid) {
++    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenAboveWindow, game);
++    BOOL covered = NO;
++    for (NSDictionary *info in (NSArray *)list) {
++        int layer = [info[(id)kCGWindowLayer] intValue];
++        CGRect bounds, seen;
++        if (layer < 0 || layer > DIRECT_TOP_LEVEL || layer == NOTIFICATION_LEVEL ||
++            [info[(id)kCGWindowNumber] unsignedIntValue] == overlay || [info[(id)kCGWindowAlpha] doubleValue] < 0.05) continue;
++        if (!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)info[(id)kCGWindowBounds], &bounds)) continue;
++        seen = CGRectIntersection(bounds, area);
++        if (CGRectIsNull(seen) || seen.size.width < 8 || seen.size.height < 8) continue;
++        *level = layer;
++        *pid = [info[(id)kCGWindowOwnerPID] intValue];
++        covered = YES;
++        break;
++    }
++    if (list) CFRelease(list);
++    return covered;
++}
++
++static void directCheck(BOOL covered, int level, int pid);
++
++/* The user changed the option, in the launcher or in Studio over the game. */
++static void directSettings(void);
++
++static void directFollowSettings(void) {
++    static BOOL following;
++    int token;
++    if (following || !getenv("WINE_CANVAS_LOW_LATENCY")) return;
++    following = YES;
++    notify_register_dispatch(DIRECT_SETTINGS, &token, dispatch_get_main_queue(), ^(int t) { directSettings(); });
++}
++
++static void directWatch(WineWindow *window, OWCanvas *state) {
++    CGRect area = NSRectToCGRect([window contentRectForFrameRect:window.frame]);
++    directFollowSettings();
++    if (!directTimer) directEnabled = directWanted();
++    if (!directEnabled) return;
++    area.origin.y = NSScreen.screens.firstObject.frame.size.height - CGRectGetMaxY(area);
++    os_unfair_lock_lock(&directWatched.lock);
++    directWatched.game = (CGWindowID)window.windowNumber;
++    directWatched.area = area;
++    os_unfair_lock_unlock(&directWatched.lock);
++    overlayObserve();
++    if (directTimer) return;
++    directReason[0] = 0;
++    directFailures = 0;
++    directTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++                                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++    dispatch_source_set_timer(directTimer, DISPATCH_TIME_NOW, DIRECT_CHECK_MS * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
++    {
++        __block int clear = 0;
++        __block BOOL first = YES;
++        dispatch_source_set_event_handler(directTimer, ^{
++            @autoreleasepool {
++                CGWindowID game, overlay;
++                CGRect where;
++                int level = 0, pid = 0;
++                BOOL covered;
++                os_unfair_lock_lock(&directWatched.lock);
++                game = directWatched.game;
++                overlay = directWatched.overlay;
++                where = directWatched.area;
++                os_unfair_lock_unlock(&directWatched.lock);
++                covered = directCovered(game, overlay, where, &level, &pid);
++                clear = covered ? 0 : clear + 1;
++                directMeasure(first);
++                first = NO;
++                if (covered || clear > 1) dispatch_async(dispatch_get_main_queue(), ^{ directCheck(covered, level, pid); });
++            }
++        });
++    }
++    atomic_store(&directCounting, YES);
++    dispatch_resume(directTimer);
++}
++
++static void directStop(void) {
++    if (!directTimer) return;
++    dispatch_source_cancel(directTimer);
++    dispatch_release(directTimer);
++    directTimer = nil;
++    atomic_store(&directCounting, NO);
++}
++
++static double canvasScale(OWCanvas *state) {
++    return state->active ? fmin(state->physical.size.width/state->pixels.width,
++                                state->physical.size.height/state->pixels.height) : 1.0;
++}
++static void layoutLayer(CAMetalLayer *layer, OWCanvas *state, double scale);
++
+ static void overlayDetach(WineWindow *window, OWCanvas *state) {
+     if (!state->overlayActive) return;
++    directNotBefore = CACurrentMediaTime() + DIRECT_PAUSE;
++    atomic_store(&directProving, NO);
++    atomic_fetch_add(&directTurn, 1);
+     NSView *view = state->metalView;
+     [state->overlay orderOut:nil];
+     if (view.window == state->overlay) {
+@@ -188,6 +435,9 @@
+         [view setFrame:state->savedMetalFrame];
+         [view setAutoresizingMask:state->savedMetalAutoresizing];
+         [state->client addSubview:view positioned:NSWindowBelow relativeTo:nil];
++        /* It had the display's size over there. */
++        if ([view.layer isKindOfClass:CAMetalLayer.class])
++            layoutLayer((CAMetalLayer *)view.layer, state, canvasScale(state));
+     }
+     state->overlayActive = NO;
+     [view release];
+@@ -196,7 +446,7 @@
+ }
+ 
+ static void overlayAttach(WineWindow *window, OWCanvas *state) {
+-    if (!overlayEnabled() || !state->active || state->transitioning) return;
++    if (!directEnabled || !state->active || state->transitioning) return;
+     NSView *view = clientMetalView(state);
+     if (state->overlayActive) {
+         if (!view) return;
+@@ -204,11 +454,11 @@
+         overlayDetach(window, state);
+     }
+     if (!view || view.superview != state->client) return;
++    if (!window.isKeyWindow || !NSApp.isActive) return;
+     NSRect content = [window contentRectForFrameRect:window.frame];
+     overlayWarmUp(content);
+     [state->overlay release];
+     state->overlay = makeOverlayWindow(content);
+-    overlayObserve();
+     state->metalView = [view retain];
+     state->savedMetalFrame = view.frame;
+     state->savedMetalAutoresizing = view.autoresizingMask;
+@@ -217,56 +467,185 @@
+     [state->overlay.contentView addSubview:view];
+     state->overlayActive = YES;
+     overlayLayout(window, state);
+-    if (window.isKeyWindow) [state->overlay orderFrontRegardless];
++    atomic_store(&directShown, 0);
++    atomic_store(&directUnseen, 0);
++    atomic_fetch_add(&directTurn, 1);
++    atomic_store(&directProving, YES);
++    directSince = directSeen = CACurrentMediaTime();
++    os_unfair_lock_lock(&directWatched.lock);
++    directWatched.overlay = (CGWindowID)state->overlay.windowNumber;
++    os_unfair_lock_unlock(&directWatched.lock);
++    [state->overlay orderFrontRegardless];
+     record(window, "overlay_attached");
+ }
+ 
+-static void overlayFocus(WineWindow *window, OWCanvas *state, BOOL focused) {
+-    if (!state->overlayActive) return;
+-    if (focused) { overlayLayout(window, state); [state->overlay orderFrontRegardless]; }
+-    else [state->overlay orderOut:nil];
+-}
+-
+-/* Cmd-Tab and hide/unhide: the overlay is removed when the application
+- * deactivates. AppKit restores the key window some time after activation
+- * (about a second), and with the overlay present the Wine window
+- * does not get it back at all, so after activation the canvas
+- * window is made key again if nothing is, and the overlay returns only once
+- * the Wine window is key. */
+-static void overlayReactivate(void) {
++/* The canvas that is fullscreen, if any. */
++static WineWindow *directWindow(void) {
+     for (NSWindow *candidate in NSApp.windows) {
+         OWCanvas *state = [candidate isKindOfClass:WineWindow.class] ? canvas((WineWindow *)candidate) : nil;
+-        if (!state || !state->overlayActive) continue;
+-        if (NSApp.isActive && NSApp.keyWindow == nil && candidate.isVisible) [candidate makeKeyAndOrderFront:nil];
+-        overlayFocus((WineWindow *)candidate, state, NSApp.isActive && candidate.isKeyWindow);
++        if (state && state->active) return (WineWindow *)candidate;
+     }
++    return nil;
+ }
+ 
+-static void overlayDeactivate(void) {
+-    for (NSWindow *candidate in NSApp.windows) {
+-        OWCanvas *state = [candidate isKindOfClass:WineWindow.class] ? canvas((WineWindow *)candidate) : nil;
+-        if (state && state->overlayActive) overlayFocus((WineWindow *)candidate, state, NO);
++/* Takes the picture back into the game's window, for a reason. */
++static void directEnd(const char *reason) {
++    WineWindow *window = directWindow();
++    if (!window) return;
++    directSay(window, reason);
++    overlayDetach(window, canvas(window));
++}
++
++static void directSettings(void) {
++    WineWindow *window = directWindow();
++    BOOL on = directWanted();
++    if (on == directEnabled || !window) return; /* read again when a canvas goes fullscreen */
++    if (on) {
++        directUnsteady = NO;
++        memset(directSlowEnds, 0, sizeof(directSlowEnds));
++        directWatch(window, canvas(window));
+     }
++    else {
++        directEnd("off, by the user");
++        directStop();
++        directEnabled = NO;
++    }
+ }
+ 
++/* Displays this is not known to work on keep the normal path: more than one, one
++ * that is not the Mac's own, one that refreshes faster than DIRECT_MAX_HZ or at
++ * a variable rate, and a picture in a wide colour range. What has to be seen on
++ * a ProMotion display before the limit goes: that pictures are reported as
++ * shown there, that a picture given early is not held for a slower step of the
++ * display (a game at 70 a second), and that going back and forth does not leave
++ * the display at a lower rate. WINE_CANVAS_LOW_LATENCY_ANY_DISPLAY=1 lifts all
++ * of it for such a test. The launcher says "not on this display" by the same
++ * rule (CanvasDisplay in its CanvasNormalPath.swift): change both. */
++#define DIRECT_MAX_HZ 60
++
++static const char *directUntested(WineWindow *window, OWCanvas *state) {
++    static int any = -1;
++    NSScreen *screen = window.screen;
++    CAMetalLayer *layer = (CAMetalLayer *)(state->overlayActive ? state->metalView : clientMetalView(state)).layer;
++    CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
++    if (any < 0) {
++        const char *value = getenv("WINE_CANVAS_LOW_LATENCY_ANY_DISPLAY");
++        any = value && !strcmp(value, "1");
++    }
++    if (any) return NULL;
++    if (NSScreen.screens.count != 1 || CGDisplayIsInMirrorSet(display)) return "off, more than one display";
++    if (!CGDisplayIsBuiltin(display)) return "off, not the Mac's own display";
++    if (screen.maximumFramesPerSecond > DIRECT_MAX_HZ || screen.maximumRefreshInterval > screen.minimumRefreshInterval + 0.0001)
++        return "off, a display with a variable or higher refresh rate";
++    if (layer.wantsExtendedDynamicRangeContent) return "off, an HDR picture";
++    return NULL;
++}
++
++/* The game became too slow for the direct path to gain anything. */
++static void directSlow(WineWindow *window, OWCanvas *state) {
++    NSTimeInterval now = CACurrentMediaTime();
++    if (!state->overlayActive) {
++        directSay(window, "off, fewer than 55 pictures a second");
++        return;
++    }
++    directUnsteady = directSlowEnds[0] && now - directSlowEnds[0] < DIRECT_SLOW_WITHIN;
++    memmove(directSlowEnds, directSlowEnds + 1, sizeof(directSlowEnds) - sizeof(directSlowEnds[0]));
++    directSlowEnds[DIRECT_SLOW_LIMIT - 2] = now;
++    directEnd(directUnsteady ? "off, below 45 pictures a second too often; staying on the normal path"
++                             : "off, below 45 pictures a second");
++}
++
++/* What the check on the other queue found; on the main thread. */
++static void directCheck(BOOL covered, int level, int pid) {
++    WineWindow *window = directWindow();
++    OWCanvas *state = canvas(window);
++    const char *untested;
++    char reason[96];
++    if (!directTimer) return;
++    if (!state) { directStop(); return; } /* the game's window is gone */
++    if (state->transitioning) return;
++    if (covered) {
++        if (pid == getpid()) snprintf(reason, sizeof(reason), "off, the title bar or another window of the game is above it");
++        else snprintf(reason, sizeof(reason), "off, a window above the game (level %d, process %d)", level, pid);
++        directEnd(reason);
++    }
++    else if (directAsked()) directEnd("off, Studio is capturing");
++    else if ((untested = directUntested(window, state))) directEnd(untested);
++    else if (!window.isKeyWindow || !NSApp.isActive) directEnd("off, the game is not in front");
++    else if (directUnsteady) return;
++    else if (atomic_load(&directPace) < 0) directSlow(window, state);
++    else if (state->overlayActive) {
++        NSTimeInterval now = CACurrentMediaTime();
++        unsigned shown = atomic_exchange(&directShown, 0), unseen = atomic_exchange(&directUnseen, 0);
++        if (shown) {
++            if (now - directSince > DIRECT_HELD) directFailures = 0;
++            directSay(window, "on");
++        }
++        /* A game that presents nothing at the moment says nothing either way. */
++        /* About one start in fourteen is displayed and not flipped directly, for
++           as long as the window stays as it is. Ordered out and in again it is,
++           which is one step back less than the normal path. */
++        if (!shown && unseen && now - directSince > DIRECT_NUDGE && directNudged != directSince)
++        {
++            directNudged = directSince;
++            [state->overlay orderOut:nil];
++            [CATransaction flush];
++            [state->overlay orderFrontRegardless];
++            record(window, "overlay_ordered_again");
++        }
++        if (shown || !unseen) directSeen = now;
++        else if (now - directSeen > DIRECT_PROOF) {
++            directFailures++;
++            directEnd(directFailures < DIRECT_FAILURES ? "off, the display showed no picture; trying again"
++                                                       : "off, the display showed no picture");
++        }
++    }
++    else if (atomic_load(&directPace) > 0 && directFailures < DIRECT_FAILURES && CACurrentMediaTime() >= directNotBefore) overlayAttach(window, state);
++}
++
++static void overlayFocus(WineWindow *window, OWCanvas *state, BOOL focused) {
++    if (!state->overlayActive) return;
++    if (focused) overlayLayout(window, state);
++    else directEnd("off, the game is not in front");
++}
++
++/* Cmd-Tab and hide/unhide: the picture is back in the game's window while the
++ * application is not active. AppKit restores the key window some time after
++ * activation (about a second), so the canvas window is made
++ * key again if nothing is; the check then puts the overlay up. */
+ static void overlayReactivateLater(void) {
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ overlayReactivate(); });
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ overlayReactivate(); });
++    dispatch_block_t again = ^{
++        WineWindow *window = directWindow();
++        if (window && directTimer && NSApp.isActive && NSApp.keyWindow == nil && window.isVisible)
++            [window makeKeyAndOrderFront:nil];
++    };
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), again);
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), again);
+ }
+ 
+ static void overlayObserve(void) {
+     static BOOL observing;
++    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++    void (^away)(NSNotification *) = ^(NSNotification *note) { directEnd("off, the game is not in front"); };
++    int token;
+     if (observing) return;
+     observing = YES;
+-    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+     [center addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
+                     usingBlock:^(NSNotification *note) { overlayReactivateLater(); }];
+     [center addObserverForName:NSApplicationDidUnhideNotification object:nil queue:NSOperationQueue.mainQueue
+                     usingBlock:^(NSNotification *note) { overlayReactivateLater(); }];
+     [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
+-                    usingBlock:^(NSNotification *note) { overlayDeactivate(); }];
++                    usingBlock:away];
+     [center addObserverForName:NSApplicationDidHideNotification object:nil queue:NSOperationQueue.mainQueue
+-                    usingBlock:^(NSNotification *note) { overlayDeactivate(); }];
++                    usingBlock:away];
++    [center addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue
++                    usingBlock:^(NSNotification *note) { directEnd("off, the display changed"); }];
++    [NSWorkspace.sharedWorkspace.notificationCenter
++        addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:NSOperationQueue.mainQueue
++                usingBlock:^(NSNotification *note) { directEnd("off, the Mac goes to sleep"); }];
++    /* At once when the launcher asks; the check notices a launcher that ended. */
++    notify_register_dispatch(DIRECT_ASK, &token, dispatch_get_main_queue(),
++                             ^(int t) { if (directAsked()) directEnd("off, Studio is capturing"); });
+ }
+ 
+ NSWindow *macdrv_v1_canvas_owner(NSWindow *window) {
+@@ -294,25 +673,33 @@
+     return size;
+ }
+ 
++static void layoutLayer(CAMetalLayer *layer, OWCanvas *state, double scale) {
++    if (!isfinite(scale) || scale <= 0) return;
++    // DXMT presents the back buffer 1:1 into the
++    // drawable: its presenter has no scaling pass
++    // that would render the enlargement at display
++    // pixels. So
++    // the drawable stays the game's size and Core Animation magnifies it
++    // to the aspect-fitted view, smoothly while the canvas is active.
++    layer.drawableSize = canvasDrawableSize(layer, state->pixels);
++    layer.contentsScale = (retina_on ? 2.0 : 1.0)*scale;
++    layer.magnificationFilter = state->active ? kCAFilterLinear : kCAFilterNearest;
++    layer.maximumDrawableCount = canvasDrawableCount();
++}
++
+ static void updateLayers(WineWindow *window, OWCanvas *state) {
+-    double scale = state->active ? fmin(state->physical.size.width/state->pixels.width,
+-                                      state->physical.size.height/state->pixels.height) : 1.0;
++    double scale = canvasScale(state);
+     if (!isfinite(scale) || scale <= 0) return;
+     for (NSView *view in state->client.subviews) {
+         if (![view.layer isKindOfClass:CAMetalLayer.class]) continue;
+         CAMetalLayer *layer = (CAMetalLayer *)view.layer;
+-        // DXMT presents the back buffer 1:1 into the
+-        // drawable: its presenter has no scaling pass
+-        // that would render the enlargement at display
+-        // pixels. So
+-        // the drawable stays the game's size and Core Animation magnifies it
+-        // to the aspect-fitted view, smoothly while the canvas is active.
+-        layer.drawableSize = canvasDrawableSize(layer, state->pixels);
+-        layer.contentsScale = (retina_on ? 2.0 : 1.0)*scale;
+-        layer.magnificationFilter = state->active ? kCAFilterLinear : kCAFilterNearest;
+-        layer.maximumDrawableCount = canvasDrawableCount();
++        layoutLayer(layer, state, scale);
+     }
+-    if (state->active) overlayAttach(window, state);
++    if (state->active) {
++        /* The translator made a new view while the overlay had the old one. */
++        if (state->overlayActive && clientMetalView(state)) overlayDetach(window, state);
++        directWatch(window, state);
++    }
+     overlayLayout(window, state);
+ }
+ 
+@@ -412,6 +799,7 @@
+     if (entering) macdrv_v1_canvas_layout(window);
+     else {
+         overlayDetach(window, state);
++        directStop();
+         [window.contentView setBounds:state->savedBounds];
+         [state->client setFrame:state->savedClientFrame];
+         [state->client setAutoresizingMask:state->savedAutoresizing];
+@@ -657,8 +1045,7 @@
+     if (!state) return;
+     state->transitioning = NO;
+     state->retries = 0;
+-    if (state->active) overlayAttach(window, state);
+-    else overlayDetach(window, state);
++    if (!state->active) overlayDetach(window, state);
+     // A green-button transition remains supported. Reconciliation is needed
+     // only when a subsequent explicit game request arrived during animation.
+     if (state->requested != state->active) requestTransition(window, state);
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1192,7 +1192,7 @@
+             }
+         }
+ 
+-        return [super nextDrawable];
++        return macdrv_v1_canvas_drawable([super nextDrawable]);
+     }
+ 
+ @end

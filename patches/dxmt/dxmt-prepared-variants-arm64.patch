@@ -1,0 +1,216 @@
+Let the first draw consume a completed shader translation while the
+cache writer is still batching changes. Keep compression and IR teardown
+outside the shader map lock, and release reflection data independently
+of the IR lifetime.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -272,7 +272,7 @@
+   virtual void ir_ensure() {}
+
+   virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;
+-  virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
++  virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data, uint64_t prepared_size = 0) = 0;
+ };
+
+ template <typename Variant>
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -105,15 +105,18 @@
+
+       SM50GetCompiledBitcode(compile_result, &bitcode);
+       lib_data = WMT::MakeDispatchData(bitcode.Data, bitcode.Size);
+-      /* A prepared variant is only stored: its first draw loads it from the cache. */
++      // MakeDispatchData copies the bytes. Release the compiler output even
++      // when creating the library fails.
++      SM50DestroyBitcode(compile_result);
++      if (!lib_data)
++        return this;
+       if (cache_only_) {
+-        shader_->update_cached_variant(variant_digest_, lib_data);
+-        SM50DestroyBitcode(compile_result);
++        shader_->update_cached_variant(variant_digest_, lib_data, bitcode.Size);
+         return this;
+       }
+       auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
+
+-      if (err) {
++      if (err || !library) {
+         ERR("Failed to create MTLLibrary: ", err.description().getUTF8String());
+         shader_->dump();
+         return this;
+@@ -121,7 +124,6 @@
+
+       shader_->update_cached_variant(variant_digest_, lib_data);
+
+-      SM50DestroyBitcode(compile_result);
+       function_ = library.newFunction(func_name.c_str());
+
+       if (function_ == nullptr) {
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -12,6 +12,7 @@
+ #include "../d3d10/d3d10_shader.hpp"
+ #include "../d3d10/d3d10_input_layout.hpp"
+ #include <algorithm>
++#include <array>
+ #include <cctype>
+ #include <cstring>
+ #include <string>
+@@ -104,6 +105,44 @@
+ static std::atomic<uint64_t> g_ir_released_total{0};
+ static std::atomic<uint64_t> g_dxbc_retained_total{0}; /* as kept, compressed */
+ static std::atomic<uint64_t> g_dxbc_raw_total{0};      /* as the game gave it */
++
++// A completed translation may still be waiting for the writer's SQLite
++// transaction. Hand it directly to the first draw without waiting for disk.
++// Keep at most 8 MiB per device and leave larger results to the disk cache.
++class PreparedVariants {
++  struct Entry {
++    const Shader *shader = nullptr;
++    Sha1Digest variant{};
++    WMT::Reference<WMT::DispatchData> bytes;
++  };
++  std::array<Entry, 64> entries_;
++  size_t next_ = 0;
++  dxmt::mutex lock_;
++
++public:
++  void publish(const Shader *shader, const Sha1Digest &variant, WMT::DispatchData data, uint64_t size) {
++    if (!data || !size || size > 128 * 1024)
++      return;
++    // Retain and release Metal objects outside the lock.
++    Entry entry{shader, variant, data};
++    std::lock_guard<dxmt::mutex> guard(lock_);
++    std::swap(entries_[next_], entry);
++    next_ = (next_ + 1) % entries_.size();
++  }
++
++  WMT::Reference<WMT::DispatchData> take(const Shader *shader, const Sha1Digest &variant) {
++    std::unique_lock<dxmt::mutex> guard(lock_, std::try_to_lock);
++    if (guard) {
++      for (auto &entry : entries_) {
++        if (entry.shader == shader && entry.variant == variant) {
++          entry.shader = nullptr;
++          return std::move(entry.bytes);
++        }
++      }
++    }
++    return {};
++  }
++};
+
+ class PipelineCache : public MTLD3D11PipelineCacheBase {
+
+@@ -152,12 +191,13 @@
+     }
+
+     ~CachedSM50Shader() {
+-      if (shader) {
++      if (shader)
+         SM50Destroy(shader);
+-        if (arguments_info_buffer)
+-          free(arguments_info_buffer);
+-        shader = nullptr;
+-      }
++      // Binding metadata outlives the parsed IR.
++      free(arguments_info_buffer);
++#ifdef DXMT_DEBUG
++      free(bytecode);
++#endif
+       if (dxbc_) {
+         free(dxbc_);
+         dxbc_ = nullptr;
+@@ -300,10 +340,11 @@
+     }
+
+ #ifdef DXMT_DEBUG
+-    void *bytecode;
++    void *bytecode = nullptr;
+     size_t bytecode_length;
+
+     virtual void dump() {
++      if (!bytecode) return;
+       std::fstream dump_out;
+       dump_out.open("shader_dump_" + sha1_.string() + ".cso",
+                     std::ios::out | std::ios::binary);
+@@ -318,15 +359,22 @@
+ #endif
+
+     virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &variant_digest) final {
++      if (cache->prepare_shaders_) {
++        if (auto data = cache->prepared_variants_.take(this, variant_digest))
++          return data;
++      }
+       auto reader = cache->scache_.getReader();
+       if (reader)
+         return reader->get(std::make_pair(sha1_, variant_digest));
+       return {};
+     };
+-    virtual void update_cached_variant(Sha1Digest &variant_digest, WMT::DispatchData data) final {
++    void update_cached_variant(Sha1Digest &variant_digest, WMT::DispatchData data, uint64_t prepared_size) final {
+       auto writer = cache->scache_.getWriter();
+-      if (writer)
++      if (writer) {
++        if (prepared_size)
++          cache->prepared_variants_.publish(this, variant_digest, data, prepared_size);
+         writer->set(std::make_pair(sha1_, variant_digest), data);
++      }
+     }
+   };
+
+@@ -362,6 +410,7 @@
+   };
+
+   ShaderCache& scache_;
++  PreparedVariants prepared_variants_;
+
+   bool release_ir_ =
+       Config::getInstance().getOption<bool>("d3d11.releaseShaderIR", true);
+@@ -464,7 +513,7 @@
+       std::shared_lock<std::shared_mutex> lock(mutex_shares);
+       auto result = shaders_.find(sha1);
+       if (result != shaders_.end()) {
+-        return shaders_.at(sha1).get();
++        return result->second.get();
+       }
+     }
+     sm50_error_t err;
+@@ -476,23 +525,22 @@
+       return nullptr;
+     }
+     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
+-    {
+-      std::unique_lock<std::shared_mutex> lock(mutex_shares);
+-      auto result = shaders_.find(sha1);
+-      if (result != shaders_.end()) {
+-        return shaders_.at(sha1).get();
+-      }
+ #ifdef DXMT_DEBUG
+-      shader->bytecode = malloc(BytecodeLength);
++    shader->bytecode = malloc(BytecodeLength);
++    if (shader->bytecode) {
+       shader->bytecode_length = BytecodeLength;
+       memcpy(shader->bytecode, pBytecode, BytecodeLength);
++    }
+ #endif
+-      if (release_ir_) {
+-        shader->store_dxbc(pBytecode, BytecodeLength);
+-        shader->ir_release_if_idle();
+-      }
+-      return shaders_.emplace(sha1, std::move(shader)).first->second.get();
+-    }
++    // Packing and IR destruction must not block unrelated cache hits.
++    if (release_ir_) {
++      shader->store_dxbc(pBytecode, BytecodeLength);
++      shader->ir_release_if_idle();
++    }
++    std::unique_lock<std::shared_mutex> lock(mutex_shares);
++    // A concurrent creator may have won. The losing object is destroyed
++    // after the lock goes out of scope.
++    return shaders_.try_emplace(sha1, std::move(shader)).first->second.get();
+   }
+
+   virtual HRESULT AddVertexShader(const void *pBytecode,

@@ -1,0 +1,364 @@
+Validate graphics pipeline descriptions as the D3D12 runtime does.
+
+- Descriptions the runtime rejects fail with E_INVALIDARG instead of being
+  built or aborting in Metal: a shader bound to another stage, a format on an
+  inactive render target, stream output without the root signature flag, logic
+  ops with blending, and dual-source blending while another target is written.
+- A format that cannot be rendered to is a null render target. Blending on an
+  integer target fails only if the pixel shader writes it.
+- A null RTV or DSV no longer counts as a render pass attachment.
+- A geometry shader whose input primitive does not match the topology type is
+  E_INVALIDARG.
+- Descriptor heaps start zeroed, so a descriptor that was never written reads
+  as null.
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 5d32bf5..0e74cf6 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -432,11 +432,12 @@ public:
+       for (unsigned i = 0; i < num_rtvs; i++) {
+         if (!rtvs[i].ptr)
+           continue;
+-        effective_rtvs++;
+         auto [Heap, Index] = GetRenderTargetHeap(device_, rtvs[i]);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
++        // a null view binds nothing
+         if (!AttachmentDesc.Texture)
+           continue;
++        effective_rtvs++;
+         auto &rt = render->colors[i];
+         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
+         rt.depth_plane = AttachmentDesc.DepthPlane;
+@@ -447,11 +448,11 @@ public:
+         render_target_array_length = std::max(render_target_array_length, AttachmentDesc.RenderTargetArrayLength);
+       }
+       while (dsv.ptr) {
+-        effective_rtvs++;
+         auto [Heap, Index] = GetRenderTargetHeap(device_, dsv);
+         auto AttachmentDesc = Heap->GetRenderTarget(Index);
+         if (!AttachmentDesc.Texture)
+-          continue;
++          break;
++        effective_rtvs++;
+         auto dsv_planar_flags = DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
+         if (dsv_planar_flags & 1) {
+           auto &rt = render->depth;
+@@ -478,7 +479,8 @@ public:
+       render->render_target_height = render_target_height;
+       render->render_target_array_length = render_target_array_length;
+       if (effective_rtvs == 0) {
+-        render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
++        // a render pass without attachments needs its sample count set explicitly
++        render->default_raster_sample_count = std::max(1u, pso_graphics_ ? pso_graphics_->forced_sample_count : 0u);
+       }
+ 
+       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index f65391a..ea75dd6 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -120,6 +120,9 @@ public:
+           malloc(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage))
+       );
+     }
++    // A descriptor that was never written reads as null, not as whatever the
++    // memory (a recycled buffer allocation or malloc) held before.
++    memset(mapped_argument_buffer_, 0, descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage));
+ 
+     return S_OK;
+   };
+@@ -503,6 +506,7 @@ public:
+       mapped_argument_buffer_ =
+           reinterpret_cast<SamplerGPUStorage *>(malloc(samplers_.size() * sizeof(SamplerGPUStorage)));
+     }
++    memset(mapped_argument_buffer_, 0, samplers_.size() * sizeof(SamplerGPUStorage));
+ 
+     return S_OK;
+   };
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 4199cdc..f31e9e4 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -109,6 +109,7 @@ public:
+   virtual void AddRefPrivate() = 0;
+   virtual void ReleasePrivate() = 0;
+ 
++  D3D12_ROOT_SIGNATURE_FLAGS Flags;
+   uint32_t UploadQwords;
+   uint32_t ParameterSlots;
+   uint32_t const *SlotQwordOffsets;
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index cc71e87..7128cdb 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -232,6 +232,131 @@ ExtractMTLInputLayoutElements(
+   return S_OK;
+ }
+ 
++static bool
++IsDualSourceBlendFactor(D3D12_BLEND Blend) {
++  return (Blend >= D3D12_BLEND_SRC1_COLOR) && (Blend <= D3D12_BLEND_INV_SRC1_ALPHA);
++}
++
++static bool
++IsDualSourceBlending(const D3D12_RENDER_TARGET_BLEND_DESC &RenderTarget) {
++  return RenderTarget.BlendEnable &&
++         (IsDualSourceBlendFactor(RenderTarget.SrcBlend) || IsDualSourceBlendFactor(RenderTarget.DestBlend) ||
++          IsDualSourceBlendFactor(RenderTarget.SrcBlendAlpha) || IsDualSourceBlendFactor(RenderTarget.DestBlendAlpha));
++}
++
++/**
++Program type (D3D10_SB_TOKENIZED_PROGRAM_TYPE) of a DXBC or DXIL container, or ~0u if
++it can't be told. Both the SM4/5 version token and the DXIL program header keep it in
++the upper 16 bits of their first dword.
++*/
++static uint32_t
++GetShaderProgramType(const D3D12_SHADER_BYTECODE &Bytecode) {
++  using namespace microsoft;
++  CDXBCParser Parser;
++  if (FAILED(Parser.ReadDXBC(Bytecode.pShaderBytecode, Bytecode.BytecodeLength)))
++    return ~0u;
++  for (auto FourCC : {DXBC_GenericShaderEx, DXBC_GenericShader, DXBC_DXIL}) {
++    UINT32 Index = Parser.FindNextMatchingBlob(FourCC, 0);
++    if (Index == DXBC_BLOB_NOT_FOUND || Parser.GetBlobSize(Index) < sizeof(uint32_t))
++      continue;
++    return *reinterpret_cast<const uint32_t *>(Parser.GetBlob(Index)) >> 16;
++  }
++  return ~0u;
++}
++
++/**
++Validation the D3D12 runtime applies to a graphics pipeline description before
++a driver sees it. Invalid descriptions fail with E_INVALIDARG.
++
++On success, `PSOutputMask` holds the render targets the pixel shader writes.
++*/
++static HRESULT
++ValidateGraphicsPipelineStateDesc(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, uint32_t &PSOutputMask) {
++  using namespace microsoft;
++  PSOutputMask = 0;
++
++  const std::pair<const D3D12_SHADER_BYTECODE *, uint32_t> stages[] = {
++      {&pDesc->VS, D3D10_SB_VERTEX_SHADER}, {&pDesc->HS, D3D11_SB_HULL_SHADER},
++      {&pDesc->DS, D3D11_SB_DOMAIN_SHADER}, {&pDesc->GS, D3D10_SB_GEOMETRY_SHADER},
++      {&pDesc->PS, D3D10_SB_PIXEL_SHADER},
++  };
++  for (auto [Bytecode, Type] : stages) {
++    if (!Bytecode->pShaderBytecode)
++      continue;
++    auto ProgramType = GetShaderProgramType(*Bytecode);
++    if (ProgramType != ~0u && ProgramType != Type) {
++      WARN("CreateGraphicsPipelineState: shader of type ", ProgramType, " bound to stage of type ", Type);
++      return E_INVALIDARG;
++    }
++  }
++
++  if (pDesc->NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
++    return E_INVALIDARG;
++
++  for (unsigned i = pDesc->NumRenderTargets; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
++    if (pDesc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN) {
++      WARN("CreateGraphicsPipelineState: format of inactive render target ", i, " must be DXGI_FORMAT_UNKNOWN");
++      return E_INVALIDARG;
++    }
++  }
++
++  if (pDesc->StreamOutput.NumEntries && pDesc->pRootSignature) {
++    auto RootSignature = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
++    if (!(RootSignature->Flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT)) {
++      WARN("CreateGraphicsPipelineState: stream output without D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT");
++      return E_INVALIDARG;
++    }
++  }
++
++  if (!pDesc->PS.pShaderBytecode)
++    return S_OK;
++
++  auto &Blend = pDesc->BlendState;
++  for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
++    auto &RenderTarget = Blend.RenderTarget[Blend.IndependentBlendEnable ? i : 0];
++    if (Blend.IndependentBlendEnable && RenderTarget.LogicOpEnable) {
++      WARN("CreateGraphicsPipelineState: IndependentBlendEnable must be FALSE when logic operations are enabled");
++      return E_INVALIDARG;
++    }
++    if (RenderTarget.BlendEnable && RenderTarget.LogicOpEnable) {
++      WARN("CreateGraphicsPipelineState: only one of BlendEnable or LogicOpEnable can be TRUE");
++      return E_INVALIDARG;
++    }
++  }
++
++  CSignatureParser Parser;
++  if (FAILED(DXBCGetOutputSignature(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, &Parser)))
++    return S_OK; // no output signature: the pixel shader writes no render target
++  const D3D11_SIGNATURE_PARAMETER *pParameters;
++  auto NumParameters = Parser.GetParameters(&pParameters);
++  bool DualSource = IsDualSourceBlending(Blend.RenderTarget[0]);
++
++  for (unsigned i = 0; i < NumParameters; i++) {
++    auto Register = pParameters[i].Register;
++    if (Register == ~0u)
++      continue; // SV_Depth, SV_Coverage, SV_StencilRef
++    if (Register >= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
++      WARN("CreateGraphicsPipelineState: pixel shader output register ", Register, " out of bounds");
++      return E_INVALIDARG;
++    }
++    PSOutputMask |= 1u << Register;
++    if (!DualSource || Register == 0)
++      continue;
++    // Dual-source blending reads o1 as the second source of render target 0, so no
++    // other render target the shader writes may be active or blended.
++    if (pDesc->RTVFormats[Register] != DXGI_FORMAT_UNKNOWN) {
++      WARN("CreateGraphicsPipelineState: dual-source blending with active render target ", Register);
++      return E_INVALIDARG;
++    }
++    if (Blend.IndependentBlendEnable && Blend.RenderTarget[Register].BlendEnable) {
++      WARN("CreateGraphicsPipelineState: dual-source blending with blending on render target ", Register);
++      return E_INVALIDARG;
++    }
++  }
++
++  return S_OK;
++}
++
+ HRESULT
+ MTLD3D12PipelineState::InitializeShader(
+     D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
+@@ -265,15 +390,18 @@ protected:
+ 
+   WMT::Reference<WMT::RenderPipelineState> pso;
+ 
++  /* render targets the pixel shader writes, see ValidateGraphicsPipelineStateDesc */
++  uint32_t ps_output_mask_ = 0;
++
+ public:
+   MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
+       MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
+     IsComputePipelineState = FALSE;
+   }
+ 
+-  bool
+-  BlendFactorIsDualSource(D3D12_BLEND Blend) {
+-    return (Blend >= D3D12_BLEND_SRC1_COLOR) && (Blend <= D3D12_BLEND_INV_SRC1_ALPHA);
++  void
++  SetPixelShaderOutputMask(uint32_t Mask) {
++    ps_output_mask_ = Mask;
+   }
+ 
+   template <typename RenderPipelineInfo>
+@@ -294,33 +422,38 @@ public:
+         continue;
+       if (i >= 2 && dual_source_blending)
+         break;
+-      auto &rt = info.colors[i];
+       auto Format = pDesc->RTVFormats[i];
+       if (FAILED(hr = MTLQueryDXGIFormat(device_->GetMTLDevice(), Format, format_desc))) {
+         return hr;
+       }
++      auto format_capability = device_->GetMTLPixelFormatCapability(format_desc.PixelFormat);
++      if (!any_bit_set(format_capability & FormatCapability::Color)) {
++        // The runtime doesn't reject formats that can't be rendered to, the render
++        // target just behaves as if it were not bound.
++        WARN("CreateGraphicsPipelineState: format ", Format, " is not renderable, treated as null");
++        continue;
++      }
++      auto &rt = info.colors[i];
+       rt.pixel_format = format_desc.PixelFormat;
+ 
+       auto renderTarget = pDesc->BlendState.RenderTarget[pDesc->BlendState.IndependentBlendEnable ? i : 0];
+ 
+-      if (renderTarget.BlendEnable && renderTarget.LogicOpEnable)
+-        return E_INVALIDARG;
+-
+-      if (pDesc->BlendState.IndependentBlendEnable && renderTarget.LogicOpEnable)
+-        return E_INVALIDARG;
+-
+       rt.write_mask = kColorWriteMaskMap[renderTarget.RenderTargetWriteMask];
+ 
+       if (rt.pixel_format == WMTPixelFormatRGB9E5Float)
+         rt.write_mask = (rt.write_mask & ~WMTColorWriteMaskAlpha) ? WMTColorWriteMaskAll : 0;
+ 
+-      if (renderTarget.BlendEnable) {
+-        if (!any_bit_set(device_->GetMTLPixelFormatCapability(rt.pixel_format) & FormatCapability::Blend)) {
++      if (renderTarget.BlendEnable && !any_bit_set(format_capability & FormatCapability::Blend)) {
++        // Blending an integer render target fails only if the pixel shader writes it.
++        if (ps_output_mask_ & (1u << i)) {
+           WARN("CreateGraphicsPipelineState: pixel format ", rt.pixel_format, " is not blendable");
+           return E_INVALIDARG;
+         }
+-        if (BlendFactorIsDualSource(renderTarget.SrcBlendAlpha) || BlendFactorIsDualSource(renderTarget.SrcBlend) ||
+-            BlendFactorIsDualSource(renderTarget.DestBlendAlpha) || BlendFactorIsDualSource(renderTarget.DestBlend)) {
++        renderTarget.BlendEnable = false;
++      }
++
++      if (renderTarget.BlendEnable) {
++        if (IsDualSourceBlending(renderTarget)) {
+           dual_source_blending = true;
+         }
+         rt.alpha_blend_operation = kBlendOpMap[renderTarget.BlendOpAlpha];
+@@ -693,6 +826,21 @@ public:
+   }
+ };
+ 
++static bool
++GeometryShaderInputMatchesTopology(uint32_t InputPrimitive, D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType) {
++  using namespace microsoft;
++  switch (TopologyType) {
++  case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT:
++    return InputPrimitive == D3D10_SB_PRIMITIVE_POINT;
++  case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE:
++    return InputPrimitive == D3D10_SB_PRIMITIVE_LINE || InputPrimitive == D3D10_SB_PRIMITIVE_LINE_ADJ;
++  case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE:
++    return InputPrimitive == D3D10_SB_PRIMITIVE_TRIANGLE || InputPrimitive == D3D10_SB_PRIMITIVE_TRIANGLE_ADJ;
++  default:
++    return true;
++  }
++}
++
+ bool
+ is_strip_topology(D3D12_PRIMITIVE_TOPOLOGY topo) {
+   switch (topo) {
+@@ -750,6 +898,13 @@ public:
+         return hr;
+       if (FAILED(hr = InitializeShader(pDesc->GS, &shader_gs, &ref_gs)))
+         return hr;
++      if (!GeometryShaderInputMatchesTopology(ref_gs.GeometryShader.Primitive, pDesc->PrimitiveTopologyType)) {
++        WARN(
++            "CreateGraphicsPipelineState: GS input primitive ", ref_gs.GeometryShader.Primitive,
++            " incompatible with topology type ", pDesc->PrimitiveTopologyType
++        );
++        return E_INVALIDARG;
++      }
+ 
+       {
+         SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
+@@ -1177,6 +1332,9 @@ CreateGraphicsPipelineState(
+     MTLD3D12Device *pDevice, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState
+ ) {
+   InitReturnPtr(ppPipelineState);
++  uint32_t ps_output_mask;
++  if (HRESULT hr = ValidateGraphicsPipelineStateDesc(pDesc, ps_output_mask); FAILED(hr))
++    return hr;
+   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
+   if (pDesc->GS.pShaderBytecode)
+     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice));
+@@ -1184,6 +1342,7 @@ CreateGraphicsPipelineState(
+     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12TessellationGraphicsPipelineStateImpl(pDevice));
+   else
+     pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
++  pso->SetPixelShaderOutputMask(ps_output_mask);
+   HRESULT hr = pso->Initialize(pDesc);
+   if (FAILED(hr))
+     return hr;
+diff --git a/src/d3d12/d3d12_root_signature.cpp b/src/d3d12/d3d12_root_signature.cpp
+index b4e00e8..6ea6fef 100644
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -401,6 +401,7 @@ public:
+       return hr;
+ 
+     auto &desc = deserializer.desc_1_1_.Desc_1_1;
++    Flags = desc.Flags;
+ 
+     if (desc.NumParameters) {
+       if (desc.NumParameters > D3D12_MAX_ROOT_COST)

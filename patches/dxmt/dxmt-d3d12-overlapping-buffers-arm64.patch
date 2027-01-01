@@ -1,0 +1,153 @@
+Recognise a buffer placed over one that shaders write.
+
+Buffers placed at one address cannot be told apart by it. With a plain buffer
+made first and one with the UAV flag over it, vertex work that read the second
+was taken for reading the first and did not wait for the shaders that wrote it.
+The device now keeps where buffers with the flag were placed, and a placed
+buffer that overlaps such a range counts as written by shaders.
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 1d10ded..20c5bab 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -621,18 +621,21 @@ public:
+   WritersOf(D3D12_GPU_VIRTUAL_ADDRESS VA) {
+     if (!VA)
+       return BufferGpuWriters::None;
++    auto epoch = device_->buffer_writers_epoch.load(std::memory_order_acquire);
++    if (epoch != known_buffers_epoch_) {
++      std::fill(std::begin(known_buffers_), std::end(known_buffers_), KnownBuffer{});
++      known_buffers_epoch_ = epoch;
++    }
+     // the list keeps alive what it was told of
+     for (auto &known : known_buffers_)
+       if (VA - known.start < known.length)
+         return known.writers;
+-    uint64_t offset;
+-    auto allocation = device_->LookupBufferByVA(VA, &offset);
+-    if (!allocation || offset >= allocation->length())
+-      return BufferGpuWriters::Any;
+-    known_buffers_[next_known_buffer_++ % std::size(known_buffers_)] = {
+-        VA - offset, allocation->length(), allocation->gpuWriters
+-    };
+-    return allocation->gpuWriters;
++    auto buffer = device_->LookupBufferWriters(VA);
++    if (buffer.length)
++      known_buffers_[next_known_buffer_++ % std::size(known_buffers_)] = {
++          buffer.start, buffer.length, buffer.writers
++      };
++    return buffer.writers;
+   }
+ 
+   /* What may write the buffers that the stages of the coming draw before
+@@ -5096,6 +5099,7 @@ public:
+   };
+   KnownBuffer known_buffers_[8] = {};
+   uint32_t next_known_buffer_ = 0;
++  uint32_t known_buffers_epoch_ = 0;
+ 
+   void STDMETHODCALLTYPE
+   DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index e3f6efe..f33bf7d 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -198,6 +198,11 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   /* Buffers by address, looked up while recording on any thread */
+   dxmt::shared_mutex interval_lock_;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
++  /* Where buffers that shaders may write were placed on heaps, merged, by
++     start. Two buffers at one address cannot be told apart by it, so one that
++     overlaps this may be written by shaders whatever its flags say. A range
++     stays when its buffer goes, for what that wrote may be read later. */
++  std::map<uint64_t, uint64_t> shader_written_;
+ 
+   InternalCommandLibrary command_library;
+   D3D12ResolveHelper resolve_helper_;
+@@ -1186,14 +1191,19 @@ public:
+ 
+   /* What the heap type and the flags of a new buffer promise: the resources
+      of an upload heap stay in GENERIC_READ, those of a readback heap in
+-     COPY_DEST. Placed buffers may share memory with one that promises less;
+-     the aliasing barrier between their uses accounts for that. */
+-  static void
++     COPY_DEST. Placed buffers may share memory with one that promises less
++     (shader_written_). */
++  void
+   NoteBufferAccess(void **ppResource, D3D12_HEAP_TYPE HeapType, D3D12_RESOURCE_FLAGS Flags) {
+-    if (!ppResource || !*ppResource || (Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
++    if (!ppResource || !*ppResource)
+       return;
+     auto resource = static_cast<MTLD3D12Resource *>(reinterpret_cast<ID3D12Resource *>(*ppResource));
+     auto allocation = resource->buffer->current();
++    if (Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
++      if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
++        NoteShaderWritten(allocation->gpuAddress(), allocation->gpuAddress() + allocation->length());
++      return;
++    }
+     if (HeapType == D3D12_HEAP_TYPE_UPLOAD)
+       allocation->gpuWriters = BufferGpuWriters::None;
+     else if (HeapType == D3D12_HEAP_TYPE_DEFAULT)
+@@ -2485,6 +2495,41 @@ public:
+     return iter->second;
+   }
+ 
++  void
++  NoteShaderWritten(uint64_t start, uint64_t end) {
++    std::unique_lock<dxmt::shared_mutex> lock(interval_lock_);
++    auto it = shader_written_.upper_bound(start);
++    if (it != shader_written_.begin() && std::prev(it)->second >= start)
++      --it;
++    if (it != shader_written_.end() && it->first <= start && it->second >= end)
++      return;
++    while (it != shader_written_.end() && it->first <= end) {
++      start = std::min(start, it->first);
++      end = std::max(end, it->second);
++      it = shader_written_.erase(it);
++    }
++    shader_written_.emplace(start, end);
++    buffer_writers_epoch.fetch_add(1, std::memory_order_release);
++  }
++
++  BufferWriters
++  LookupBufferWriters(D3D12_GPU_VIRTUAL_ADDRESS VA) final {
++    std::shared_lock<dxmt::shared_mutex> lock(interval_lock_);
++    auto iter = interval_map_.upper_bound(VA);
++    if (iter == interval_map_.begin())
++      return {};
++    auto &[start, allocation] = *--iter;
++    if (VA - start >= allocation->length())
++      return {};
++    BufferWriters result{start, allocation->length(), allocation->gpuWriters};
++    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap)) {
++      auto written = shader_written_.lower_bound(start + result.length);
++      if (written != shader_written_.begin() && std::prev(written)->second > start)
++        result.writers = BufferGpuWriters::Any;
++    }
++    return result;
++  }
++
+   InternalCommandLibrary &
+   GetLib() {
+     return command_library;
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 2998a97..b69737c 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -411,6 +411,16 @@ public:
+ 
+   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
+ 
++  /* What may write a buffer, by any of the buffers that share its memory */
++  struct BufferWriters {
++    uint64_t start = 0;
++    uint64_t length = 0;
++    BufferGpuWriters writers = BufferGpuWriters::Any;
++  };
++  virtual BufferWriters LookupBufferWriters(D3D12_GPU_VIRTUAL_ADDRESS VA) = 0;
++  /* changes when an earlier answer of LookupBufferWriters() may have */
++  std::atomic<uint32_t> buffer_writers_epoch = 0;
++
+   virtual InternalCommandLibrary& GetLib() = 0;
+ 
+   virtual D3D12ResolveHelper &GetResolveHelper() = 0;

@@ -1,0 +1,163 @@
+ntdll, server: Report section creation to minifilters.
+
+Filters see IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION for every section created
+on a file and may fail it. A request also carries the ids of the process and
+thread that made it.
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index b1cdb1a..e804967 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3114,6 +3114,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+     unsigned int file_access;
+     data_size_t len;
+     struct object_attributes *objattr;
++    struct file_filter_call filter = {0};
+ 
+     *handle = 0;
+ 
+@@ -3140,6 +3141,27 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+ 
+     if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
++    /* Filters see IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION for every
++     * section created on a file, and may fail it. */
++    if (file)
++    {
++        struct wine_filter_io op = { .major = WINE_FILTER_SECTION, .access = access,
++                                     .options = protect, .attributes = sec_flags };
++        if ((ret = file_filter_begin( &filter, file, &op, NULL, NULL )))
++        {
++            free( objattr );
++            return ret;
++        }
++        if (filter.id && (filter.io->flags & 1) && filter.io->status)
++        {
++            ret = file_filter_finish( &filter, filter.io->status, 0 );
++            if (!ret) ret = STATUS_ACCESS_DENIED;
++            free( filter.io );
++            free( objattr );
++            return ret;
++        }
++    }
++
+     SERVER_START_REQ( create_mapping )
+     {
+         req->access      = access;
+@@ -3153,6 +3175,12 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+     }
+     SERVER_END_REQ;
+ 
++    if (filter.id)
++    {
++        /* The post-operation sees the outcome; it cannot change it. */
++        file_filter_finish( &filter, ret, 0 );
++        free( filter.io );
++    }
+     free( objattr );
+     return ret;
+ }
+diff --git a/include/wine/file_filter.h b/include/wine/file_filter.h
+index faef31b..14c8206 100644
+--- a/include/wine/file_filter.h
++++ b/include/wine/file_filter.h
+@@ -8,11 +8,19 @@
+ #define WINE_FILTER_READ 3u
+ #define WINE_FILTER_WRITE 4u
+ #define WINE_FILTER_CLEANUP 18u
++/* IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION is (UCHAR)-1; it travels in a
++ * slot no IRP major uses, so interest stays a 32-bit mask. access is the
++ * section access, options the page protection, attributes the SEC_ flags. */
++#define WINE_FILTER_SECTION 31u
+ struct wine_filter_io
+ {
+     unsigned int major,flags,status,length;
+     unsigned __int64 information,offset,cookie;
+     unsigned int access,options,sharing,disposition,attributes,name_size;
++    /* Filled by the server for the driver host only: who asked, and the
++     * driver host's own handle to the target file, if there is one. */
++    unsigned int requestor_pid,requestor_tid;
++    unsigned __int64 file;
+ };
+ /* Private interface; no remote process pointers cross the broker. */
+ #endif
+diff --git a/server/file_filter_impl.h b/server/file_filter_impl.h
+index 2dd883e..20ac981 100644
+--- a/server/file_filter_impl.h
++++ b/server/file_filter_impl.h
+@@ -8,7 +8,7 @@ struct file_filter_ticket
+     unsigned __int64 id,parent,serial;
+     struct thread *owner,*worker;
+     struct event *caller_event,*worker_event;
+-    obj_handle_t caller_handle,worker_handle,operation_handle,original_handle;
++    obj_handle_t caller_handle,worker_handle,operation_handle,original_handle,listener_handle;
+     unsigned int generation,state,capacity,size,abandoned;
+     void *payload;
+     struct object *irp;
+@@ -28,6 +28,8 @@ static int file_ready(void)
+ static void file_worker_release(struct file_filter_ticket *t)
+ {
+     if(!t->worker)return;
++    if(t->listener_handle)close_handle(t->worker->process,t->listener_handle);
++    t->listener_handle=0;
+     if(t->worker->lifecycle_dispatch==t->id)t->worker->lifecycle_dispatch=0;
+     if(t->worker_handle)close_handle(t->worker->process,t->worker_handle);
+     t->worker_handle=0;release_object(t->worker);t->worker=NULL;
+@@ -81,7 +83,9 @@ static int file_payload(struct file_filter_ticket *t,const void *data,unsigned i
+     if(size!=t->size || size<sizeof(*io) || io->major!=old->major || io->name_size!=old->name_size ||
+        io->length>t->capacity || (io->access&~old->access) || memcmp(io+1,old+1,io->name_size) || (io->information>t->capacity && (io->major==3||io->major==4)))
+     {set_error(STATUS_INVALID_PARAMETER);return 0;}
+-    memcpy(t->payload,data,size);return 1;
++    memcpy(t->payload,data,size);
++    {struct wine_filter_io *out=t->payload;out->requestor_pid=out->requestor_tid=0;out->file=0;}
++    return 1;
+ }
+ DECL_HANDLER(set_file_filter_interest)
+ {
+@@ -115,13 +119,17 @@ DECL_HANDLER(start_file_filter)
+     unsigned int size=get_req_data_size();
+     if(!file_interest||!listener)return;
+     if(size>=sizeof(*io) && (io->major>=32 || !(file_interest&(1u<<io->major))))return;
++    /* The driver host's own image and data mappings are the kernel's, which
++     * filters do not see; they also must not wait on the host's workers. */
++    if(size>=sizeof(*io) && io->major==WINE_FILTER_SECTION && current->process==listener)return;
+     if(size<sizeof(*io)||io->name_size>WINE_FILTER_MAX_NAME||(io->name_size&1)||io->length>WINE_FILTER_MAX_BUFFER ||
+-       size!=sizeof(*io)+io->name_size+io->length || !(io->major==0||io->major==2||io->major==3||io->major==4||io->major==18))
++       size!=sizeof(*io)+io->name_size+io->length || !(io->major==0||io->major==2||io->major==3||io->major==4||io->major==18||io->major==WINE_FILTER_SECTION))
+     {set_error(STATUS_INVALID_PARAMETER);return;}
+     /* FltRegisterFilter rejects the NPFS opt-in flag. These are outside the
+      * registered filesystem scope, including async RPC/SCM pipe traffic.
+      * Disk files and device IRPs retain their existing ticket/ACK contract. */
+     if(io->major==0 && file_create_is_named_pipe(req->handle,io))return;
++    if(io->major==WINE_FILTER_SECTION && !req->handle)return;
+     if(req->handle && io->major!=0)
+     {
+         if(!(obj=get_handle_obj(current->process,req->handle,0,NULL)))return;
+@@ -173,7 +181,19 @@ DECL_HANDLER(begin_file_filter)
+     {set_error(STATUS_INVALID_PARAMETER);return;}
+     t->worker_handle=alloc_handle(current->process,t->worker_event,SYNCHRONIZE,0);if(!t->worker_handle)return;
+     t->worker=(struct thread *)grab_object(current);current->lifecycle_dispatch=t->id;reply->event=t->worker_handle;
+-    set_reply_data(t->payload,t->size);
++    {
++        struct wine_filter_io *io;struct object *obj;
++        if(t->operation_handle && (obj=get_handle_obj(t->owner->process,t->operation_handle,0,NULL)))
++        {
++            /* What the kernel holds for the file object; the I/O manager does
++             * not check a handle's access for kernel-originated requests. */
++            t->listener_handle=alloc_handle_no_access_check(current->process,obj,FILE_READ_DATA|FILE_READ_ATTRIBUTES|SYNCHRONIZE,0);
++            release_object(obj);clear_error();
++        }
++        if(!(io=set_reply_data_size(t->size)))return;
++        memcpy(io,t->payload,t->size);
++        io->requestor_pid=t->owner->process->id;io->requestor_tid=t->owner->id;io->file=t->listener_handle;
++    }
+ }
+ DECL_HANDLER(file_filter_pre_result)
+ {
+@@ -293,4 +313,5 @@ DECL_HANDLER(file_filter_cleanup_handle)
+ }
+ 
+ DECL_HANDLER(query_file_filter_interest)
+-{reply->enabled=listener && req->major<32 && (file_interest&(1u<<req->major));}
++{reply->enabled=listener && req->major<32 && (file_interest&(1u<<req->major)) &&
++                !(req->major==WINE_FILTER_SECTION && current->process==listener);}

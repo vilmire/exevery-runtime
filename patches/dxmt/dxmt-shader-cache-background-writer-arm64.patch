@@ -1,0 +1,251 @@
+Write the persistent shader cache in the background.
+
+A compiler thread stored each shader with a SQLite transaction inside the lock
+that all compiler threads share, so all of them waited for the disk. Entries
+now go to a serial utility queue that commits them in batches. At most 16 MiB
+waits there; an entry beyond that is not stored and is compiled again next
+time. The reader releases its bound key as well.
+
+After Recall's DXMT patches (https://github.com/AsherJN/recall).
+
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -1,5 +1,6 @@
+ #import <Foundation/Foundation.h>
+ #include "sqlite3.h"
++#include <os/lock.h>
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ 
+@@ -78,6 +79,7 @@
+     result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+   }
+   sqlite3_reset(_stmt);
++  sqlite3_clear_bindings(_stmt);
+   return result;
+ }
+ 
+@@ -91,19 +93,39 @@
+ 
+ @end
+ 
++/* Persistence is optional: never make a shader compiler wait for disk or for
++ * space in the persistence queue. Include a fixed allocation allowance so even
++ * empty values cannot create an unbounded number of pending blocks. */
++static const size_t kCachePendingByteLimit = 16 * 1024 * 1024;
++static const size_t kCacheEntryOverhead = 256;
++static const unsigned kCacheTransactionEntryLimit = 32;
++static const int64_t kCacheCommitDelay = 20 * NSEC_PER_MSEC;
++
+ @interface CacheWriter () {
+   sqlite3 *_db;
+   sqlite3_stmt *_stmt;
++  dispatch_queue_t _queue;
++  os_unfair_lock _pendingLock;
++  size_t _pendingBytes;
++  uint64_t _droppedWrites;
++  uint64_t _writeFailures;
++  unsigned _transactionEntries;
++  bool _inTransaction;
++  bool _flushScheduled;
+ }
++- (void)writeKey:(NSData *)key value:(dispatch_data_t)value;
++- (void)commitPendingWrites;
+ @end
+ 
+ @implementation CacheWriter
+ 
+ - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
+   if ((self = [super init])) {
++    _pendingLock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT;
+     NSString *dbPath = resolve_cache_dir(path, true);
+     if (!dbPath) {
+       NSLog(@"[CacheWriter] Failed to resolve cache path");
++      [self release];
+       return nil;
+     }
+ 
+@@ -111,9 +133,14 @@
+     int fd = open([lockPath fileSystemRepresentation], O_RDWR | O_CREAT, 0666);
+     if (fd < 0) {
+       NSLog(@"[CacheWriter] Failed to open file for locking %@", lockPath);
++      [self release];
+       return nil;
+     }
+-    flock(fd, LOCK_EX);
++    if (flock(fd, LOCK_EX) != 0) {
++      close(fd);
++      [self release];
++      return nil;
++    }
+ 
+     if (sqlite3_open_v2(
+             [dbPath fileSystemRepresentation], &_db, //
+@@ -122,60 +149,149 @@
+       NSLog(@"[CacheWriter] Failed to open DB: %s", sqlite3_errmsg(_db));
+       flock(fd, LOCK_UN);
+       close(fd);
++      [self release];
+       return nil;
+     }
+ 
+-    sqlite3_exec(_db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
+-    sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+-
++    /* A competing writer may win; losing a cache update is harmless. */
++    sqlite3_busy_timeout(_db, 0);
++    int rc = sqlite3_exec(_db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+     NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
+     NSString *sqlCreate = [NSString stringWithFormat:@"CREATE TABLE IF NOT EXISTS %@ ("
+                                                       "key BLOB PRIMARY KEY, "
+                                                       "value BLOB NOT NULL);",
+                                                      tableName];
++    if (rc == SQLITE_OK)
++      rc = sqlite3_exec(_db, sqlCreate.UTF8String, NULL, NULL, NULL);
+ 
+-    char *errMsg = NULL;
+-    if (sqlite3_exec(_db, sqlCreate.UTF8String, NULL, NULL, &errMsg) != SQLITE_OK) {
+-      NSLog(@"[CacheWriter] Failed to create table: %s", errMsg);
+-      sqlite3_free(errMsg);
+-    }
+-
+     flock(fd, LOCK_UN);
+     close(fd);
++    if (rc != SQLITE_OK) {
++      NSLog(@"[CacheWriter] Failed to initialize DB: %s", sqlite3_errmsg(_db));
++      [self release];
++      return nil;
++    }
+ 
+     NSString *sqlSet = [NSString stringWithFormat:@"INSERT OR REPLACE INTO %@ (key, value) VALUES (?, ?);", tableName];
+     if (sqlite3_prepare_v2(_db, sqlSet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+       NSLog(@"[CacheWriter] Failed to prepare INSERT: %s", sqlite3_errmsg(_db));
+-      sqlite3_close(_db);
++      [self release];
+       return nil;
+     }
++    _queue = dispatch_queue_create("org.dxmt.shader-cache-writer",
++        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++    if (!_queue) {
++      [self release];
++      return nil;
++    }
+   }
+   return self;
+ }
+ 
+ - (void)set:(NSData *)key value:(dispatch_data_t)value {
+-  sqlite3_reset(_stmt);
+-  sqlite3_clear_bindings(_stmt);
+-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
++  if (!key || !value)
++    return;
++  size_t keyLength = key.length;
++  size_t valueLength = dispatch_data_get_size(value);
++  os_unfair_lock_lock(&_pendingLock);
++  if (keyLength > kCachePendingByteLimit - kCacheEntryOverhead ||
++      valueLength > kCachePendingByteLimit - kCacheEntryOverhead - keyLength ||
++      _pendingBytes > kCachePendingByteLimit - kCacheEntryOverhead - keyLength - valueLength) {
++    _droppedWrites++;
++    os_unfair_lock_unlock(&_pendingLock);
++    return;
++  }
++  size_t cost = keyLength + valueLength + kCacheEntryOverhead;
++  _pendingBytes += cost;
++  os_unfair_lock_unlock(&_pendingLock);
++
++  /* The thunk's NSData wraps borrowed memory: -copy can return that same
++   * immutable wrapper, so explicitly copy bytes before returning to Wine. */
++  NSData *ownedKey = [[NSData alloc] initWithBytes:key.bytes length:keyLength];
++  dispatch_retain(value);
++  dispatch_async(_queue, ^{
++    @autoreleasepool {
++      [self writeKey:ownedKey value:value];
++      [ownedKey release];
++      dispatch_release(value);
++      os_unfair_lock_lock(&self->_pendingLock);
++      self->_pendingBytes -= cost;
++      os_unfair_lock_unlock(&self->_pendingLock);
++    }
++  });
++}
+ 
++/* All SQLite access after initialization stays on _queue. Blocks retain self,
++ * so a caller can release the writer with queued work still outstanding. */
++- (void)writeKey:(NSData *)key value:(dispatch_data_t)value {
++  if (!_inTransaction) {
++    if (sqlite3_exec(_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
++      _writeFailures++;
++      return;
++    }
++    _inTransaction = true;
++  }
++
+   const void *bytes = NULL;
+   size_t length = 0;
+   dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &length);
+-  sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC);
++  int rc = flat ? sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC) : SQLITE_NOMEM;
++  if (rc == SQLITE_OK)
++    rc = sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC);
++  if (rc == SQLITE_OK)
++    rc = sqlite3_step(_stmt);
++  /* STATIC bindings must be cleared before releasing their backing memory. */
++  sqlite3_reset(_stmt);
++  sqlite3_clear_bindings(_stmt);
++  if (flat)
++    dispatch_release(flat);
+ 
+-  if (sqlite3_step(_stmt) != SQLITE_DONE) {
+-    NSLog(@"[CacheWriter] Failed to insert: %s", sqlite3_errmsg(_db));
++  if (rc != SQLITE_DONE) {
++    _writeFailures++;
++    sqlite3_exec(_db, "ROLLBACK;", NULL, NULL, NULL);
++    _inTransaction = false;
++    _transactionEntries = 0;
++    return;
+   }
++  _transactionEntries++;
++  if (_transactionEntries >= kCacheTransactionEntryLimit)
++    [self commitPendingWrites];
+ 
+-  dispatch_release(flat);
+-  sqlite3_reset(_stmt);
++  if (!_flushScheduled) {
++    _flushScheduled = true;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kCacheCommitDelay), _queue, ^{
++      @autoreleasepool {
++        self->_flushScheduled = false;
++        [self commitPendingWrites];
++      }
++    });
++  }
+ }
+ 
++- (void)commitPendingWrites {
++  if (!_inTransaction)
++    return;
++  if (sqlite3_exec(_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
++    _writeFailures++;
++    sqlite3_exec(_db, "ROLLBACK;", NULL, NULL, NULL);
++  }
++  _inTransaction = false;
++  _transactionEntries = 0;
++}
++
+ - (void)dealloc {
++  /* No async block can still be using self at the last release. The delayed
++   * commit bounds idle dirty time, but abrupt process exit may lose its latest
++   * optional cache batch; SQLite WAL recovery preserves committed entries. */
++  [self commitPendingWrites];
++  if (_droppedWrites || _writeFailures)
++    NSLog(@"[CacheWriter] Optional persistence: %llu queue drops, %llu write failures", _droppedWrites, _writeFailures);
+   if (_stmt)
+     sqlite3_finalize(_stmt);
+   if (_db)
+     sqlite3_close(_db);
++  if (_queue)
++    dispatch_release(_queue);
+   [super dealloc];
+ }
+ 

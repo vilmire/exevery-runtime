@@ -1,0 +1,471 @@
+cryptnet: Keep a download apart from the caller that waits for it.
+
+A retrieval with a limit used asynchronous requests, whose callback wrote to the
+stack of CryptRetrieveObjectByUrl(). When the time was over or the caller
+cancelled, the function returned, and what came later was written to a stack and
+a heap block that belonged to something else by then.
+
+The request now runs in a thread of its own on a block that both sides hold a
+reference to. Whoever is last frees it. The limit covers finding the name and
+connecting as well, and cancelling is noticed there too. A request that nobody
+waits for any more ends by itself one second after the limit.
+
+License: LGPL-2.1-or-later
+
+--- a/dlls/cryptnet/cryptnet_main.c
++++ b/dlls/cryptnet/cryptnet_main.c
+@@ -681,129 +681,205 @@ static BOOL retrieval_cancelled(void)
+     return FALSE;
+ }
+ 
+-struct InetContext
+-{
+-    HANDLE event;
+-    DWORD  timeout;
+-    DWORD  error;
++/* A retrieval that the caller waits for has a thread of its own, since the caller may give up at any
++ * time while the request goes on. What the thread uses belongs to this object, which the last of the
++ * two frees. */
++struct download
++{
++    LONG refs;
++    LONG given_up;
++    HANDLE done;
++    WCHAR *host, *path;
++    INTERNET_PORT port;
++    DWORD flags;
++    DWORD timeout;
++    /* the outcome, for the caller once the download is done */
++    DWORD error;
++    CRYPT_DATA_BLOB object;
++    FILETIME expires;
++    BOOL has_expires;
+ };
+ 
+-static struct InetContext *CRYPT_MakeInetContext(DWORD dwTimeout)
++static void release_download(struct download *download)
+ {
+-    struct InetContext *context = CryptMemAlloc(sizeof(struct InetContext));
++    if (InterlockedDecrement(&download->refs)) return;
++    if (download->done) CloseHandle(download->done);
++    CryptMemFree(download->object.pbData);
++    CryptMemFree(download->host);
++    CryptMemFree(download->path);
++    CryptMemFree(download);
++}
+ 
+-    if (context)
++static WCHAR *strdup_len(const WCHAR *str, DWORD len)
++{
++    WCHAR *ret = CryptMemAlloc((len + 1) * sizeof(WCHAR));
++
++    if (!ret) return NULL;
++    memcpy(ret, str, len * sizeof(WCHAR));
++    ret[len] = 0;
++    return ret;
++}
++
++static struct download *create_download(const URL_COMPONENTSW *components, DWORD flags, DWORD timeout)
++{
++    struct download *download = CryptMemAlloc(sizeof(*download));
++
++    if (!download) return NULL;
++    memset(download, 0, sizeof(*download));
++    download->refs = 1;
++    download->host = strdup_len(components->lpszHostName, components->dwHostNameLength);
++    download->path = strdup_len(components->lpszUrlPath, components->dwUrlPathLength);
++    download->port = components->nPort;
++    download->flags = flags;
++    download->timeout = timeout;
++    if (!download->host || !download->path)
+     {
+-        context->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+-        if (!context->event)
+-        {
+-            CryptMemFree(context);
+-            context = NULL;
+-        }
+-        else
+-        {
+-            context->timeout = dwTimeout;
+-            context->error = ERROR_SUCCESS;
+-        }
++        release_download(download);
++        SetLastError(ERROR_OUTOFMEMORY);
++        return NULL;
+     }
+-    return context;
++    return download;
+ }
+ 
+-/* Waits for the end of a request, and lets the caller give it up meanwhile. */
+-static BOOL wait_for_request(struct InetContext *context)
++static BOOL read_object(HINTERNET request, struct download *download)
+ {
+-    const DWORD step = 100;
+-    DWORD wait, left = context->timeout;
++    CRYPT_DATA_BLOB *object = &download->object;
++    DWORD available, count;
++    BYTE *data;
+ 
+     for (;;)
+     {
+-        wait = min(left, step);
+-        if (WaitForSingleObject(context->event, wait) != WAIT_TIMEOUT) break;
+-        if (retrieval_cancelled()) return FALSE;
+-        if (left != INFINITE && !(left -= wait))
++        if (download->given_up)
+         {
+-            SetLastError(ERROR_TIMEOUT);
++            SetLastError(ERROR_CANCELLED);
++            return FALSE;
++        }
++        /* The caller waits itself when there is no limit. */
++        if (!download->timeout && retrieval_cancelled()) return FALSE;
++        if (!InternetQueryDataAvailable(request, &available, 0, 0)) return FALSE;
++        if (!available) return TRUE;
++        if (available > ~0u - object->cbData ||
++            !(data = object->pbData ? CryptMemRealloc(object->pbData, object->cbData + available)
++                                    : CryptMemAlloc(available)))
++        {
++            SetLastError(ERROR_OUTOFMEMORY);
+             return FALSE;
+         }
++        object->pbData = data;
++        if (!InternetReadFile(request, data + object->cbData, available, &count)) return FALSE;
++        if (!count) return TRUE;
++        object->cbData += count;
+     }
+-    if (context->error)
++}
++
++static BOOL run_download(struct download *download)
++{
++    static const WCHAR *types[] =
++    {
++        L"application/x-x509-ca-cert", L"application/x-x509-email-cert",
++        L"application/x-x509-server-cert", L"application/x-x509-user-cert",
++        L"application/x-pkcs7-certificates", L"application/pkix-crl",
++        L"application/x-pkcs7-crl", L"application/x-pkcs7-signature",
++        L"application/x-pkcs7-mime", NULL
++    };
++    HINTERNET session, connection = NULL, request = NULL;
++    DWORD size, error = ERROR_SUCCESS;
++    SYSTEMTIME st;
++    BOOL ret;
++
++    if (!(session = InternetOpenW(NULL, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0)))
+     {
+-        SetLastError(context->error);
++        if (!GetLastError()) SetLastError(ERROR_INTERNET_INTERNAL_ERROR);
+         return FALSE;
+     }
+-    return TRUE;
++    if (download->timeout)
++    {
++        /* The caller watches the time. This ends a request that nobody waits for any more. */
++        DWORD limit = download->timeout < INFINITE - 1000 ? download->timeout + 1000 : INFINITE;
++
++        InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT, &limit, sizeof(limit));
++        InternetSetOptionW(session, INTERNET_OPTION_SEND_TIMEOUT, &limit, sizeof(limit));
++        InternetSetOptionW(session, INTERNET_OPTION_RECEIVE_TIMEOUT, &limit, sizeof(limit));
++    }
++    /* FIXME: use the credentials of the caller for user name and password */
++    ret = (connection = InternetConnectW(session, download->host, download->port, NULL, NULL,
++                                         INTERNET_SERVICE_HTTP, 0, 0)) &&
++          (request = HttpOpenRequestW(connection, NULL, download->path, NULL, NULL, types,
++                                      download->flags, 0)) &&
++          HttpSendRequestW(request, NULL, 0, NULL, 0) &&
++          read_object(request, download);
++    /* 0 would be taken for success */
++    if (!ret && !(error = GetLastError())) error = ERROR_INTERNET_INTERNAL_ERROR;
++    size = sizeof(st);
++    download->has_expires = ret && HttpQueryInfoW(request, HTTP_QUERY_EXPIRES | HTTP_QUERY_FLAG_SYSTEMTIME,
++                                                  &st, &size, NULL) &&
++                            SystemTimeToFileTime(&st, &download->expires);
++    if (request) InternetCloseHandle(request);
++    if (connection) InternetCloseHandle(connection);
++    InternetCloseHandle(session);
++    SetLastError(error);
++    return ret;
+ }
+ 
+-static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
+- struct InetContext *context, PCRYPT_BLOB_ARRAY pObject,
+- PCRYPT_RETRIEVE_AUX_INFO pAuxInfo)
++static DWORD WINAPI download_thread(void *arg)
+ {
+-    CRYPT_DATA_BLOB object = { 0, NULL };
+-    DWORD bytesAvailable;
+-    BOOL ret;
++    struct download *download = arg;
++    HMODULE module = NULL;
+ 
+-    do {
+-        if (retrieval_cancelled())
+-        {
+-            ret = FALSE;
+-            break;
+-        }
+-        if ((ret = InternetQueryDataAvailable(hHttp, &bytesAvailable, 0, 0)))
+-        {
+-            if (bytesAvailable)
+-            {
+-                if (object.pbData)
+-                    object.pbData = CryptMemRealloc(object.pbData,
+-                     object.cbData + bytesAvailable);
+-                else
+-                    object.pbData = CryptMemAlloc(bytesAvailable);
+-                if (object.pbData)
+-                {
+-                    INTERNET_BUFFERSA buffer = { sizeof(buffer), 0 };
++    /* the reference that wait_for_download() took */
++    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                       (const WCHAR *)download_thread, &module);
++    if (!download->given_up) download->error = run_download(download) ? ERROR_SUCCESS : GetLastError();
++    SetEvent(download->done);
++    release_download(download);
++    FreeLibraryAndExitThread(module, 0);
++    return 0;
++}
+ 
+-                    buffer.dwBufferLength = bytesAvailable;
+-                    buffer.lpvBuffer = object.pbData + object.cbData;
+-                    if (!(ret = InternetReadFileExA(hHttp, &buffer, IRF_NO_WAIT,
+-                     (DWORD_PTR)context)))
+-                    {
+-                        if (GetLastError() == ERROR_IO_PENDING)
+-                        {
+-                            ret = wait_for_request(context);
+-                        }
+-                    }
+-                    if (ret)
+-                        object.cbData += buffer.dwBufferLength;
+-                }
+-                else
+-                {
+-                    SetLastError(ERROR_OUTOFMEMORY);
+-                    ret = FALSE;
+-                }
+-            }
+-        }
+-        else if (GetLastError() == ERROR_IO_PENDING)
+-        {
+-            ret = wait_for_request(context);
+-        }
+-    } while (ret && bytesAvailable);
+-    if (ret)
++/* Downloads in another thread until the time is over or the caller cancels. */
++static BOOL wait_for_download(struct download *download)
++{
++    const DWORD step = 100;
++    ULONGLONG now = GetTickCount64(), end = now + download->timeout;
++    HMODULE module;
++    HANDLE thread;
++    DWORD wait, error;
++
++    if (!(download->done = CreateEventW(NULL, TRUE, FALSE, NULL))) return FALSE;
++    /* The code has to stay as long as the thread runs. */
++    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)download_thread, &module))
++        return FALSE;
++    InterlockedIncrement(&download->refs);
++    if (!(thread = CreateThread(NULL, 0, download_thread, download, 0, NULL)))
+     {
+-        pObject->rgBlob = CryptMemAlloc(sizeof(CRYPT_DATA_BLOB));
+-        if (!pObject->rgBlob)
++        error = GetLastError();
++        InterlockedDecrement(&download->refs);
++        FreeLibrary(module);
++        SetLastError(error);
++        return FALSE;
++    }
++    CloseHandle(thread);
++
++    for (;;)
++    {
++        wait = download->timeout == INFINITE ? step : min(step, end - now);
++        if (WaitForSingleObject(download->done, wait) != WAIT_TIMEOUT) break;
++        if (retrieval_cancelled())
+         {
+-            CryptMemFree(object.pbData);
+-            SetLastError(ERROR_OUTOFMEMORY);
+-            ret = FALSE;
++            InterlockedExchange(&download->given_up, TRUE);
++            return FALSE;
+         }
+-        else
++        now = GetTickCount64();
++        if (download->timeout != INFINITE && now >= end)
+         {
+-            pObject->rgBlob[0].cbData = object.cbData;
+-            pObject->rgBlob[0].pbData = object.pbData;
+-            pObject->cBlob = 1;
++            InterlockedExchange(&download->given_up, TRUE);
++            SetLastError(ERROR_TIMEOUT);
++            return FALSE;
+         }
+     }
+-    TRACE("returning %d\n", ret);
+-    return ret;
++    if (!download->error) return TRUE;
++    SetLastError(download->error);
++    return FALSE;
+ }
+ 
+ /* Finds the object specified by pszURL in the cache.  If it's not found,
+@@ -873,68 +949,6 @@ static void CRYPT_CacheURL(LPCWSTR pszURL, const CRYPT_BLOB_ARRAY *pObject,
+             NULL, 0, NULL, NULL);
+ }
+ 
+-static void CALLBACK CRYPT_InetStatusCallback(HINTERNET hInt,
+- DWORD_PTR dwContext, DWORD status, void *statusInfo, DWORD statusInfoLen)
+-{
+-    struct InetContext *context = (struct InetContext *)dwContext;
+-    LPINTERNET_ASYNC_RESULT result;
+-
+-    switch (status)
+-    {
+-    case INTERNET_STATUS_REQUEST_COMPLETE:
+-        result = statusInfo;
+-        context->error = result->dwError;
+-        SetEvent(context->event);
+-    }
+-}
+-
+-static BOOL CRYPT_Connect(const URL_COMPONENTSW *components,
+- struct InetContext *context, PCRYPT_CREDENTIALS pCredentials,
+- HINTERNET *phInt, HINTERNET *phHost)
+-{
+-    BOOL ret;
+-
+-    TRACE("(%s:%d, %p, %p, %p, %p)\n", debugstr_w(components->lpszHostName),
+-     components->nPort, context, pCredentials, phInt, phInt);
+-
+-    *phHost = NULL;
+-    *phInt = InternetOpenW(NULL, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL,
+-     context ? INTERNET_FLAG_ASYNC : 0);
+-    if (*phInt)
+-    {
+-        DWORD service;
+-
+-        if (context)
+-            InternetSetStatusCallbackW(*phInt, CRYPT_InetStatusCallback);
+-        switch (components->nScheme)
+-        {
+-        case INTERNET_SCHEME_FTP:
+-            service = INTERNET_SERVICE_FTP;
+-            break;
+-        case INTERNET_SCHEME_HTTP:
+-            service = INTERNET_SERVICE_HTTP;
+-            break;
+-        default:
+-            service = 0;
+-        }
+-        /* FIXME: use pCredentials for username/password */
+-        *phHost = InternetConnectW(*phInt, components->lpszHostName,
+-         components->nPort, NULL, NULL, service, 0, (DWORD_PTR)context);
+-        if (!*phHost)
+-        {
+-            InternetCloseHandle(*phInt);
+-            *phInt = NULL;
+-            ret = FALSE;
+-        }
+-        else
+-            ret = TRUE;
+-    }
+-    else
+-        ret = FALSE;
+-    TRACE("returning %d\n", ret);
+-    return ret;
+-}
+-
+ static BOOL WINAPI FTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
+  LPCSTR pszObjectOid, DWORD dwRetrievalFlags, DWORD dwTimeout,
+  PCRYPT_BLOB_ARRAY pObject, PFN_FREE_ENCODED_OBJECT_FUNC *ppfnFreeObject,
+@@ -978,72 +992,25 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
+ 
+         if ((ret = CRYPT_CrackUrl(pszURL, &components)))
+         {
+-            HINTERNET hInt, hHost;
+-            struct InetContext *context = NULL;
++            struct download *download = create_download(&components,
++             INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI, dwTimeout);
+ 
+-            if (dwTimeout)
+-                context = CRYPT_MakeInetContext(dwTimeout);
+-            ret = CRYPT_Connect(&components, context, pCredentials, &hInt,
+-             &hHost);
++            ret = download && (dwTimeout ? wait_for_download(download) : run_download(download)) &&
++             (pObject->rgBlob = CryptMemAlloc(sizeof(CRYPT_DATA_BLOB)));
+             if (ret)
+             {
+-                static LPCWSTR types[] =
+-                {
+-                 L"application/x-x509-ca-cert", L"application/x-x509-email-cert",
+-                 L"application/x-x509-server-cert", L"application/x-x509-user-cert",
+-                 L"application/x-pkcs7-certificates", L"application/pkix-crl",
+-                 L"application/x-pkcs7-crl", L"application/x-pkcs7-signature",
+-                 L"application/x-pkcs7-mime", NULL
+-                };
+-                HINTERNET hHttp = HttpOpenRequestW(hHost, NULL,
+-                 components.lpszUrlPath, NULL, NULL, types,
+-                 INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI,
+-                 (DWORD_PTR)context);
+-
+-                if (hHttp)
+-                {
+-                    if (dwTimeout)
+-                    {
+-                        InternetSetOptionW(hHttp,
+-                         INTERNET_OPTION_RECEIVE_TIMEOUT, &dwTimeout,
+-                         sizeof(dwTimeout));
+-                        InternetSetOptionW(hHttp, INTERNET_OPTION_SEND_TIMEOUT,
+-                         &dwTimeout, sizeof(dwTimeout));
+-                    }
+-                    ret = HttpSendRequestExW(hHttp, NULL, NULL, 0,
+-                     (DWORD_PTR)context);
+-                    if (!ret && GetLastError() == ERROR_IO_PENDING)
+-                    {
+-                        ret = wait_for_request(context);
+-                    }
+-                    if (ret &&
+-                     !(ret = HttpEndRequestW(hHttp, NULL, 0, (DWORD_PTR)context)) &&
+-                     GetLastError() == ERROR_IO_PENDING)
+-                    {
+-                        ret = wait_for_request(context);
+-                    }
+-                    if (ret)
+-                        ret = CRYPT_DownloadObject(dwRetrievalFlags, hHttp,
+-                         context, pObject, pAuxInfo);
+-                    if (ret && !(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT))
+-                    {
+-                        SYSTEMTIME st;
+-                        FILETIME ft;
+-                        DWORD len = sizeof(st);
+-
+-                        if (HttpQueryInfoW(hHttp, HTTP_QUERY_EXPIRES | HTTP_QUERY_FLAG_SYSTEMTIME,
+-                                    &st, &len, NULL) && SystemTimeToFileTime(&st, &ft))
+-                            CRYPT_CacheURL(pszURL, pObject, dwRetrievalFlags, ft);
+-                    }
+-                    InternetCloseHandle(hHttp);
+-                }
+-                InternetCloseHandle(hHost);
+-                InternetCloseHandle(hInt);
++                pObject->rgBlob[0] = download->object;
++                pObject->cBlob = 1;
++                memset(&download->object, 0, sizeof(download->object));
++                if (!(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT) && download->has_expires)
++                    CRYPT_CacheURL(pszURL, pObject, dwRetrievalFlags, download->expires);
+             }
+-            if (context)
++            if (download)
+             {
+-                CloseHandle(context->event);
+-                CryptMemFree(context);
++                DWORD error = GetLastError();
++
++                release_download(download);
++                SetLastError(error);
+             }
+             CryptMemFree(components.lpszUrlPath);
+             CryptMemFree(components.lpszHostName);

@@ -1,0 +1,337 @@
+ntoskrnl: Run object callbacks for handles opened in the driver host.
+
+ObOpenObjectByPointer calls the registered pre- and post-operation callbacks in
+altitude order. Handles that other processes open are handled by
+wine-server-remote-ob-handle-callbacks-arm64.patch.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -550,6 +550,10 @@
+     return status;
+ }
+ 
++struct ob_call;
++static NTSTATUS ob_pre_open( void *object, ULONG attr, ACCESS_MASK *access, struct ob_call **ret );
++static void ob_post_open( struct ob_call *call, NTSTATUS status, ACCESS_MASK granted );
++
+ /***********************************************************************
+  *           ObOpenObjectByPointer    (NTOSKRNL.EXE.@)
+  */
+@@ -558,6 +562,9 @@
+                                        KPROCESSOR_MODE mode, HANDLE *handle )
+ {
+     NTSTATUS status;
++    struct ob_call *call;
++    OBJECT_BASIC_INFORMATION basic;
++    ACCESS_MASK granted = 0;
+ 
+     TRACE( "%p %lx %p %lx %p %d %p\n", obj, attr, access_state, access, type, mode, handle );
+ 
+@@ -571,6 +578,13 @@
+     if (access_state) FIXME( "access_state not implemented\n" );
+ 
+     if (type && ObGetObjectType( obj ) != type) return STATUS_OBJECT_TYPE_MISMATCH;
++
++    ObReferenceObject( obj );
++    if ((status = ob_pre_open( obj, attr, &access, &call )))
++    {
++        ObDereferenceObject( obj );
++        return status;
++    }
+ 
+     SERVER_START_REQ( get_kernel_object_handle )
+     {
+@@ -581,6 +595,10 @@
+             *handle = wine_server_ptr_handle( reply->handle );
+     }
+     SERVER_END_REQ;
++    if (!status && !NtQueryObject( *handle, ObjectBasicInformation, &basic, sizeof(basic), NULL ))
++        granted = basic.GrantedAccess;
++    ob_post_open( call, status, granted );
++    ObDereferenceObject( obj );
+     return status;
+ }
+ 
+@@ -3447,31 +3465,92 @@
+ /***********************************************************************
+  *           ObRegisterCallbacks (NTOSKRNL.EXE.@)
+  */
+-/* Object callback registrations: each gets its own handle, an altitude may
+- * be registered once, and only handles handed out can be unregistered. */
++/* Object callbacks for driverhost ObOpenObjectByPointer. This does not
++ * intercept handles opened by ntdll in other Wine processes. */
++struct ob_operation
++{
++    POBJECT_TYPE type;
++    OB_OPERATION operations;
++    POB_PRE_OPERATION_CALLBACK pre;
++    POB_POST_OPERATION_CALLBACK post;
++};
++
+ struct ob_registration
+ {
+     struct list entry;
+-    WCHAR      *altitude;
+-    void       *context;
++    WCHAR *altitude;
++    void *context;
++    unsigned int count, users;
++    struct ob_operation ops[1];
++};
++
++struct ob_call_entry
++{
++    struct ob_registration *reg;
++    struct ob_operation *op;
++    void *context;
++};
++
++struct ob_call
++{
++    unsigned int count;
++    void *object;
++    POBJECT_TYPE type;
++    ULONG flags;
++    struct ob_call_entry entries[1];
+ };
+ 
+ static struct list ob_registrations = LIST_INIT( ob_registrations );
+ DECLARE_CRITICAL_SECTION(ob_registrations_cs);
+-
+-NTSTATUS WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION callback, void **handle)
++static CONDITION_VARIABLE ob_registrations_cv = CONDITION_VARIABLE_INIT;
++
++/* Compare decimal altitude strings without integer overflow. */
++static int ob_compare_altitude( const WCHAR *a, const WCHAR *b )
++{
++    const WCHAR *ae, *be;
++    while (*a == '0') ++a;
++    while (*b == '0') ++b;
++    for (ae = a; *ae && *ae != '.'; ++ae) {}
++    for (be = b; *be && *be != '.'; ++be) {}
++    if (ae - a != be - b) return ae - a < be - b ? -1 : 1;
++    while (a < ae) { if (*a != *b) return *a < *b ? -1 : 1; ++a; ++b; }
++    if (*a == '.') ++a;
++    if (*b == '.') ++b;
++    while (*a || *b)
++    {
++        WCHAR ac = *a ? *a++ : '0', bc = *b ? *b++ : '0';
++        if (ac != bc) return ac < bc ? -1 : 1;
++    }
++    return 0;
++}
++
++NTSTATUS WINAPI ObRegisterCallbacks( POB_CALLBACK_REGISTRATION callback, void **handle )
+ {
+     struct ob_registration *reg, *other;
+-    static int once;
+-
+-    TRACE( "callback %p, handle %p.\n", callback, handle );
++    unsigned int i;
++    BOOL dot = FALSE;
++    struct list *before = &ob_registrations;
+ 
+     if (!callback || !handle || callback->Version != OB_FLT_REGISTRATION_VERSION ||
+         !callback->OperationRegistrationCount || !callback->OperationRegistration ||
+-        !callback->Altitude.Length || !callback->Altitude.Buffer)
+-        return STATUS_INVALID_PARAMETER;
+-
+-    if (!(reg = calloc( 1, sizeof(*reg) ))) return STATUS_INSUFFICIENT_RESOURCES;
++        !callback->Altitude.Length || callback->Altitude.Length % sizeof(WCHAR) ||
++        !callback->Altitude.Buffer) return STATUS_INVALID_PARAMETER;
++    *handle = NULL;
++    for (i = 0; i < callback->Altitude.Length / sizeof(WCHAR); ++i)
++    {
++        WCHAR c = callback->Altitude.Buffer[i];
++        if (c == '.' && i && i + 1 < callback->Altitude.Length / sizeof(WCHAR) && !dot) dot = TRUE;
++        else if (c < '0' || c > '9') return STATUS_INVALID_PARAMETER;
++    }
++    for (i = 0; i < callback->OperationRegistrationCount; ++i)
++    {
++        const OB_OPERATION_REGISTRATION *op = &callback->OperationRegistration[i];
++        if (!op->ObjectType || (*op->ObjectType != *PsProcessType && *op->ObjectType != *PsThreadType) ||
++            !op->Operations || (op->Operations & ~(OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE)) ||
++            (!op->PreOperation && !op->PostOperation)) return STATUS_INVALID_PARAMETER;
++    }
++    if (!(reg = calloc( 1, offsetof(struct ob_registration, ops[callback->OperationRegistrationCount]) )))
++        return STATUS_INSUFFICIENT_RESOURCES;
+     if (!(reg->altitude = malloc( callback->Altitude.Length + sizeof(WCHAR) )))
+     {
+         free( reg );
+@@ -3480,40 +3559,48 @@
+     memcpy( reg->altitude, callback->Altitude.Buffer, callback->Altitude.Length );
+     reg->altitude[callback->Altitude.Length / sizeof(WCHAR)] = 0;
+     reg->context = callback->RegistrationContext;
+-
++    reg->count = callback->OperationRegistrationCount;
++    for (i = 0; i < reg->count; ++i)
++    {
++        const OB_OPERATION_REGISTRATION *op = &callback->OperationRegistration[i];
++        reg->ops[i].type = *op->ObjectType;
++        reg->ops[i].operations = op->Operations;
++        reg->ops[i].pre = op->PreOperation;
++        reg->ops[i].post = op->PostOperation;
++    }
+     EnterCriticalSection( &ob_registrations_cs );
+     LIST_FOR_EACH_ENTRY( other, &ob_registrations, struct ob_registration, entry )
+     {
+-        if (wcscmp( other->altitude, reg->altitude )) continue;
++        int order = ob_compare_altitude( other->altitude, reg->altitude );
++        if (order > 0 && before == &ob_registrations) before = &other->entry;
++        if (order) continue;
+         LeaveCriticalSection( &ob_registrations_cs );
+         free( reg->altitude );
+         free( reg );
+         return STATUS_FLT_INSTANCE_ALTITUDE_COLLISION;
+     }
+-    list_add_tail( &ob_registrations, &reg->entry );
++    list_add_before( before, &reg->entry );
+     LeaveCriticalSection( &ob_registrations_cs );
+-
+-    /* Handle operations on processes and threads happen in other processes
+-     * and in wineserver; they do not reach these callbacks. */
+-    if (!once++) FIXME( "object callbacks are registered but handle operations do not call them yet\n" );
++    WARN( "Ob callbacks cover driverhost ObOpenObjectByPointer only; remote create/duplicate are not intercepted\n" );
+     *handle = reg;
+     return STATUS_SUCCESS;
+ }
+ 
+-/***********************************************************************
+- *           ObUnRegisterCallbacks (NTOSKRNL.EXE.@)
+- */
+-void WINAPI ObUnRegisterCallbacks(void *handle)
++void WINAPI ObUnRegisterCallbacks( void *handle )
+ {
+     struct ob_registration *reg;
+-
+-    TRACE( "%p\n", handle );
+ 
+     EnterCriticalSection( &ob_registrations_cs );
+     LIST_FOR_EACH_ENTRY( reg, &ob_registrations, struct ob_registration, entry )
+     {
+         if (reg != handle) continue;
+         list_remove( &reg->entry );
++        /* No new operation can pin this registration after removal. The
++         * existing pre/transport/post sequence owns it until post returns.
++         * Unregister from a callback participating in that sequence is not
++         * supported: drivers must unregister outside their callbacks. */
++        while (reg->users)
++            SleepConditionVariableCS( &ob_registrations_cv, &ob_registrations_cs, INFINITE );
+         LeaveCriticalSection( &ob_registrations_cs );
+         free( reg->altitude );
+         free( reg );
+@@ -3521,6 +3608,100 @@
+     }
+     LeaveCriticalSection( &ob_registrations_cs );
+     WARN( "%p is not a registration\n", handle );
++}
++
++static NTSTATUS ob_pre_open( void *object, ULONG attr, ACCESS_MASK *access, struct ob_call **ret )
++{
++    struct ob_registration *reg;
++    struct ob_call *call;
++    OB_PRE_OPERATION_PARAMETERS params = {{0}};
++    OB_PRE_OPERATION_INFORMATION info = {0};
++    POBJECT_TYPE type = ObGetObjectType( object );
++    unsigned int count = 0, i;
++    ACCESS_MASK allowed, previous, original = *access;
++
++    *ret = NULL;
++    if (type != *PsProcessType && type != *PsThreadType) return STATUS_SUCCESS;
++    EnterCriticalSection( &ob_registrations_cs );
++    LIST_FOR_EACH_ENTRY( reg, &ob_registrations, struct ob_registration, entry )
++        for (i = 0; i < reg->count; ++i)
++            if (reg->ops[i].type == type && (reg->ops[i].operations & OB_OPERATION_HANDLE_CREATE)) ++count;
++    if (!count)
++    {
++        LeaveCriticalSection( &ob_registrations_cs );
++        return STATUS_SUCCESS;
++    }
++    if (!(call = calloc( 1, offsetof(struct ob_call, entries[count]) )))
++    {
++        LeaveCriticalSection( &ob_registrations_cs );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    call->object = object;
++    call->type = type;
++    call->flags = !!(attr & OBJ_KERNEL_HANDLE);
++    LIST_FOR_EACH_ENTRY( reg, &ob_registrations, struct ob_registration, entry )
++        for (i = 0; i < reg->count; ++i)
++        {
++            if (reg->ops[i].type != type || !(reg->ops[i].operations & OB_OPERATION_HANDLE_CREATE)) continue;
++            call->entries[call->count].reg = reg;
++            call->entries[call->count++].op = &reg->ops[i];
++            ++reg->users;
++        }
++    LeaveCriticalSection( &ob_registrations_cs );
++    /* Only documented modifiable rights may be removed. No callback can
++     * add access, even when an earlier callback removed it. */
++    allowed = type == *PsProcessType ?
++        PROCESS_CREATE_PROCESS | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE | PROCESS_SET_QUOTA |
++        PROCESS_SET_INFORMATION | PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE | PROCESS_VM_OPERATION | PROCESS_VM_WRITE :
++        THREAD_DIRECT_IMPERSONATION | THREAD_IMPERSONATE | THREAD_SET_CONTEXT | THREAD_SET_INFORMATION |
++        THREAD_SET_LIMITED_INFORMATION | THREAD_SET_THREAD_TOKEN | THREAD_SUSPEND_RESUME | THREAD_TERMINATE;
++    for (i = 0; i < call->count; ++i)
++    {
++        struct ob_call_entry *entry = &call->entries[i];
++        if (!entry->op->pre) continue;
++        previous = *access;
++        params.CreateHandleInformation.DesiredAccess = previous;
++        params.CreateHandleInformation.OriginalDesiredAccess = original;
++        info.Operation = OB_OPERATION_HANDLE_CREATE;
++        info.Flags = call->flags;
++        info.Object = object;
++        info.ObjectType = type;
++        info.CallContext = NULL;
++        info.Parameters = &params;
++        entry->op->pre( entry->reg->context, &info );
++        entry->context = info.CallContext;
++        *access = previous & (params.CreateHandleInformation.DesiredAccess | ~allowed);
++    }
++    *ret = call;
++    return STATUS_SUCCESS;
++}
++
++static void ob_post_open( struct ob_call *call, NTSTATUS status, ACCESS_MASK granted )
++{
++    OB_POST_OPERATION_PARAMETERS params = {{0}};
++    OB_POST_OPERATION_INFORMATION info = {0};
++    unsigned int i;
++
++    if (!call) return;
++    for (i = call->count; i; --i)
++    {
++        struct ob_call_entry *entry = &call->entries[i - 1];
++        if (!entry->op->post) continue;
++        params.CreateHandleInformation.GrantedAccess = status ? 0 : granted;
++        info.Operation = OB_OPERATION_HANDLE_CREATE;
++        info.Flags = call->flags;
++        info.Object = call->object;
++        info.ObjectType = call->type;
++        info.CallContext = entry->context;
++        info.ReturnStatus = status;
++        info.Parameters = &params;
++        entry->op->post( entry->reg->context, &info );
++    }
++    EnterCriticalSection( &ob_registrations_cs );
++    for (i = 0; i < call->count; ++i) --call->entries[i].reg->users;
++    WakeAllConditionVariable( &ob_registrations_cv );
++    LeaveCriticalSection( &ob_registrations_cs );
++    free( call );
+ }
+ 
+ /***********************************************************************
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1543,6 +1543,9 @@
+ 
+ typedef ULONG OB_OPERATION;
+ 
++#define OB_OPERATION_HANDLE_CREATE    0x00000001
++#define OB_OPERATION_HANDLE_DUPLICATE 0x00000002
++
+ typedef struct _OB_PRE_CREATE_HANDLE_INFORMATION {
+     ACCESS_MASK DesiredAccess;
+     ACCESS_MASK OriginalDesiredAccess;

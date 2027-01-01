@@ -1,0 +1,166 @@
+Hoist derivatives only where a lane may be missing.
+
+Every derivative outside the entry block of a fragment function was computed at
+entry, pinned there with a volatile store and loaded again for each use, also
+where all lanes of the quad arrive together: in a branch on a constant, after a
+join or after a loop.
+
+A derivative is now hoisted and pinned only after a discard, or when it or a
+use of it is under a branch whose condition may differ within the quad; Metal's
+compiler may sink the derivative that far. A condition counts as the same for
+the quad when it comes from constants and constant buffers alone.
+
+diff --git a/src/airconv/transforms/hoist_derivatives.cpp b/src/airconv/transforms/hoist_derivatives.cpp
+index 31f2575..e9783d1 100644
+--- a/src/airconv/transforms/hoist_derivatives.cpp
++++ b/src/airconv/transforms/hoist_derivatives.cpp
+@@ -1,5 +1,8 @@
+ #include "hoist_derivatives.hpp"
++#include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/CFG.h"
++#include "llvm/Analysis/PostDominators.h"
+ #include "llvm/Analysis/ValueTracking.h"
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/Instructions.h"
+@@ -38,6 +41,96 @@ collectHoistable(Value *V, BasicBlock &Entry, SmallVectorImpl<Instruction *> &To
+   return true;
+ }
+ 
++/* Whether V is known to be the same in every lane of a quad: constants, what
++   is read from constant buffers, and arithmetic on those. */
++static bool
++isUniform(Value *V, unsigned Depth) {
++  if (isa<Constant>(V))
++    return true;
++  if (isa<Argument>(V)) // the inputs of the fragment are not pointers
++    return V->getType()->isPointerTy();
++  auto *I = dyn_cast<Instruction>(V);
++  if (!I || Depth == 0)
++    return false;
++  if (auto *Load = dyn_cast<LoadInst>(I)) {
++    constexpr unsigned kConstantAddressSpace = 2;
++    if (Load->isVolatile() || Load->getPointerAddressSpace() != kConstantAddressSpace)
++      return false;
++  } else if (!isa<BinaryOperator, UnaryOperator, CastInst, CmpInst, SelectInst, GetElementPtrInst, ExtractValueInst,
++                  InsertValueInst, ExtractElementInst, InsertElementInst, ShuffleVectorInst>(I)) {
++    return false;
++  }
++  return all_of(I->operands(), [&](Use &Op) { return isUniform(Op.get(), Depth - 1); });
++}
++
++/* Whether a lane of the quad may be missing at At: discarded before, or gone
++   another way at a branch that decides whether At is reached. */
++static bool
++mayMissLanes(Instruction *At, ArrayRef<CallInst *> Discards, PostDominatorTree &PDT) {
++  for (auto *Discard : Discards) {
++    if (isPotentiallyReachable(Discard, At))
++      return true;
++  }
++  Function &F = *At->getFunction();
++  SmallPtrSet<BasicBlock *, 8> Visited;
++  SmallVector<BasicBlock *, 8> Worklist{At->getParent()};
++  while (!Worklist.empty()) {
++    auto *Block = Worklist.pop_back_val();
++    if (!Visited.insert(Block).second)
++      continue;
++    if (!PDT.getNode(Block))
++      return true;
++    for (auto &Branch : F) {
++      // Block is control dependent on Branch
++      if (PDT.properlyDominates(Block, &Branch) ||
++          none_of(successors(&Branch), [&](BasicBlock *Succ) { return PDT.dominates(Block, Succ); }))
++        continue;
++      auto *Term = Branch.getTerminator();
++      Value *Condition = nullptr;
++      if (auto *Br = dyn_cast<BranchInst>(Term); Br && Br->isConditional())
++        Condition = Br->getCondition();
++      else if (auto *Switch = dyn_cast<SwitchInst>(Term))
++        Condition = Switch->getCondition();
++      else if (Term->getNumSuccessors() == 1)
++        continue;
++      if (!Condition || !isUniform(Condition, 16))
++        return true;
++      Worklist.push_back(&Branch);
++    }
++  }
++  return false;
++}
++
++/* The same for the derivative and for wherever Metal's compiler may sink it:
++   to its uses, along with the arithmetic on it. */
++static bool
++needsHoist(CallInst *Call, ArrayRef<CallInst *> Discards, PostDominatorTree &PDT) {
++  if (mayMissLanes(Call, Discards, PDT))
++    return true;
++  SmallPtrSet<Instruction *, 16> Visited;
++  SmallPtrSet<BasicBlock *, 4> Checked;
++  if (Discards.empty())
++    Checked.insert(Call->getParent());
++  SmallVector<Instruction *, 16> Worklist{Call};
++  while (!Worklist.empty()) {
++    auto *I = Worklist.pop_back_val();
++    if (!Visited.insert(I).second)
++      continue;
++    for (auto &U : I->uses()) {
++      auto *User = cast<Instruction>(U.getUser());
++      auto *At = User;
++      if (auto *Phi = dyn_cast<PHINode>(User))
++        At = Phi->getIncomingBlock(U)->getTerminator();
++      // Without discards the answer is the same for all of a block
++      if ((!Discards.empty() || Checked.insert(At->getParent()).second) && mayMissLanes(At, Discards, PDT))
++        return true;
++      if (!User->getType()->isVoidTy())
++        Worklist.push_back(User);
++    }
++  }
++  return false;
++}
++
+ PreservedAnalyses
+ HoistDerivativesPass::run(Function &F, FunctionAnalysisManager &AM) {
+   if (F.isDeclaration() || !F.getParent()->getNamedMetadata("air.fragment"))
+@@ -45,14 +138,26 @@ HoistDerivativesPass::run(Function &F, FunctionAnalysisManager &AM) {
+ 
+   BasicBlock &Entry = F.getEntryBlock();
+   SmallVector<CallInst *, 8> Derivatives;
++  SmallVector<CallInst *, 4> Discards;
+   for (auto &BB : F) {
+-    if (&BB == &Entry)
+-      continue;
+     for (auto &I : BB) {
+-      if (auto *Call = dyn_cast<CallInst>(&I); Call && isDerivative(*Call))
++      auto *Call = dyn_cast<CallInst>(&I);
++      if (!Call)
++        continue;
++      if (&BB != &Entry && isDerivative(*Call))
+         Derivatives.push_back(Call);
++      else if (auto *Callee = Call->getCalledFunction(); Callee && Callee->getName() == "air.discard_fragment")
++        Discards.push_back(Call);
+     }
+   }
++  if (Derivatives.empty())
++    return PreservedAnalyses::all();
++
++  /* Where all lanes arrive the derivative is right as it is, and pinning it
++     would only cost the memory accesses and, in a branch on a constant that
++     is not taken, the derivative. Decided before anything moves. */
++  auto &PDT = AM.getResult<PostDominatorTreeAnalysis>(F);
++  erase_if(Derivatives, [&](CallInst *Call) { return !needsHoist(Call, Discards, PDT); });
+ 
+   /* Metal's compiler sinks a derivative into the block that uses it again,
+      convergent or not. A volatile round trip through private memory pins it
+diff --git a/src/airconv/transforms/hoist_derivatives.hpp b/src/airconv/transforms/hoist_derivatives.hpp
+index f955e5e..fd82d63 100644
+--- a/src/airconv/transforms/hoist_derivatives.hpp
++++ b/src/airconv/transforms/hoist_derivatives.hpp
+@@ -13,6 +13,9 @@
+  * Metal gives no such guarantee: a lane that returned no longer contributes,
+  * and the derivative reads garbage. At entry every lane of the quad is still
+  * active, and the value is the same wherever it is computed.
++ *
++ * Only where a lane may be missing at the derivative or at a use of it: after
++ * a discard, or under a branch whose condition may differ within the quad.
+  */
+ 
+ namespace llvm::air {

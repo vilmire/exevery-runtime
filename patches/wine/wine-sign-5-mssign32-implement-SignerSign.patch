@@ -1,0 +1,604 @@
+mssign32: Implement SignerSign and SignerSignEx.
+
+SignerSign Authenticode-signs a file. For a file with a SIP the content is the
+SIP's SPC_INDIRECT_DATA_CONTENT, for a catalog it is the catalog's CTL. The
+signature carries SpcSpOpusInfo and SpcStatementType authenticated attributes
+and the signing certificate (plus chain and store certificates per
+dwCertPolicy), replaces any existing signature and is stored through the SIP. A
+PROV_RSA_FULL key signs SHA-2 hashes through the AES provider, as since Windows
+7.
+
+Not implemented (FIXME, E_NOTIMPL): timestamping, SPC-file certificates, PVK
+files and blob subjects. Needs the four wine-sign patches before it.
+
+--- a/dlls/mssign32/mssign32_main.c
++++ b/dlls/mssign32/mssign32_main.c
+@@ -19,10 +19,12 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wincrypt.h"
++#include "wintrust.h"
+ 
+ #include "wine/debug.h"
+ #include "wine/mssign.h"
+@@ -58,24 +60,561 @@
+                     debugstr_w(pwszTmpContainer));
+ }
+ 
++#define SIGNER_SUBJECT_FILE   1
++#define SIGNER_SUBJECT_BLOB   2
++
++#define PVK_TYPE_FILE_NAME    1
++#define PVK_TYPE_KEYCONTAINER 2
++
++static const GUID catalog_subject = { 0xde351a43, 0x8e59, 0x11d0, { 0x8c,0x47,0x00,0xc0,0x4f,0xc2,0x95,0xee }};
++
++static HRESULT hresult_from_last_error(void)
++{
++    DWORD error = GetLastError();
++
++    return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
++}
++
++struct sign_data
++{
++    HCRYPTPROV       prov;
++    DWORD            key_spec;
++    BOOL             free_prov;
++    CRYPT_ATTRIBUTE *auth_attrs;
++    DWORD            auth_count;
++    CRYPT_DATA_BLOB  opus;
++    CRYPT_DATA_BLOB  statement;
++    CERT_BLOB       *certs;
++    DWORD            cert_count;
++    const CERT_CONTEXT *chain_certs[16];
++    DWORD            chain_count;
++    BYTE            *content;
++    DWORD            content_size;
++    BYTE            *msg;
++    DWORD            msg_size;
++};
++
++static void free_sign_data(struct sign_data *data)
++{
++    DWORD i;
++
++    if (data->free_prov) CryptReleaseContext(data->prov, 0);
++    free(data->auth_attrs);
++    LocalFree(data->opus.pbData);
++    LocalFree(data->statement.pbData);
++    free(data->certs);
++    for (i = 0; i < data->chain_count; i++) CertFreeCertificateContext(data->chain_certs[i]);
++    free(data->content);
++    free(data->msg);
++}
++
++/* Opens the key of a PROV_RSA_FULL provider in the AES provider.  The RSA
++ * providers share their key containers; a key that has not been written to
++ * its container yet is carried over in memory, if it may be exported. */
++static BOOL open_key_in_aes_provider(HCRYPTPROV prov, DWORD key_spec, HCRYPTPROV *aes)
++{
++    char container[MAX_PATH];
++    DWORD size, keyset, flags = 0;
++    HCRYPTKEY key, imported;
++    BYTE *blob;
++    BOOL ret;
++
++    size = sizeof(container);
++    if (CryptGetProvParam(prov, PP_CONTAINER, (BYTE *)container, &size, 0))
++    {
++        size = sizeof(keyset);
++        if (CryptGetProvParam(prov, PP_KEYSET_TYPE, (BYTE *)&keyset, &size, 0) && (keyset & CRYPT_MACHINE_KEYSET))
++            flags |= CRYPT_MACHINE_KEYSET;
++        if (CryptAcquireContextA(aes, container, MS_ENH_RSA_AES_PROV_A, PROV_RSA_AES, flags))
++        {
++            if (CryptGetUserKey(*aes, key_spec, &key))
++            {
++                CryptDestroyKey(key);
++                return TRUE;
++            }
++            CryptReleaseContext(*aes, 0);
++        }
++    }
++
++    if (!CryptGetUserKey(prov, key_spec, &key)) return FALSE;
++    ret = CryptExportKey(key, 0, PRIVATEKEYBLOB, 0, NULL, &size) && (blob = malloc(size));
++    if (ret)
++    {
++        if ((ret = CryptExportKey(key, 0, PRIVATEKEYBLOB, 0, blob, &size)))
++        {
++            ret = CryptAcquireContextW(aes, NULL, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_VERIFYCONTEXT);
++            if (ret && !(ret = CryptImportKey(*aes, blob, size, 0, 0, &imported)))
++                CryptReleaseContext(*aes, 0);
++            if (ret) CryptDestroyKey(imported);
++        }
++        SecureZeroMemory(blob, size);
++        free(blob);
++    }
++    CryptDestroyKey(key);
++    return ret;
++}
++
++/* Only PROV_RSA_AES implements the SHA-2 hashes: a PROV_RSA_FULL key signs
++ * them through the AES provider. */
++static void upgrade_provider(struct sign_data *data, ALG_ID hash_alg)
++{
++    DWORD size, type;
++    HCRYPTPROV aes;
++    HCRYPTHASH hash;
++
++    if (CryptCreateHash(data->prov, hash_alg, 0, 0, &hash))
++    {
++        CryptDestroyHash(hash);
++        return;
++    }
++    if (GetLastError() != NTE_BAD_ALGID) return;
++    size = sizeof(type);
++    if (!CryptGetProvParam(data->prov, PP_PROVTYPE, (BYTE *)&type, &size, 0) || type != PROV_RSA_FULL) return;
++    if (!open_key_in_aes_provider(data->prov, data->key_spec, &aes)) return;
++
++    TRACE("signing through the AES provider\n");
++    if (data->free_prov) CryptReleaseContext(data->prov, 0);
++    data->prov = aes;
++    data->free_prov = TRUE;
++}
++
++static HRESULT acquire_signing_key(struct sign_data *data, const CERT_CONTEXT *cert,
++        const SIGNER_PROVIDER_INFO *provider, ALG_ID hash_alg)
++{
++    if (!provider)
++    {
++        if (!CryptAcquireCertificatePrivateKey(cert, 0, NULL, &data->prov, &data->key_spec, &data->free_prov))
++            return hresult_from_last_error();
++        upgrade_provider(data, hash_alg);
++        return S_OK;
++    }
++
++    if (provider->cbSize != sizeof(*provider)) return E_INVALIDARG;
++    switch (provider->dwPvkChoice)
++    {
++    case PVK_TYPE_KEYCONTAINER:
++        if (!CryptAcquireContextW(&data->prov, provider->pwszKeyContainer, provider->pwszProviderName,
++                provider->dwProviderType, 0))
++            return hresult_from_last_error();
++        data->free_prov = TRUE;
++        data->key_spec = provider->dwKeySpec ? provider->dwKeySpec : AT_SIGNATURE;
++        upgrade_provider(data, hash_alg);
++        return S_OK;
++    case PVK_TYPE_FILE_NAME:
++        FIXME("private key files are not supported\n");
++        return E_NOTIMPL;
++    default:
++        return E_INVALIDARG;
++    }
++}
++
++static BOOL add_cert(struct sign_data *data, const CERT_CONTEXT *cert)
++{
++    CERT_BLOB *certs;
++    DWORD i;
++
++    for (i = 0; i < data->cert_count; i++)
++        if (data->certs[i].cbData == cert->cbCertEncoded &&
++            !memcmp(data->certs[i].pbData, cert->pbCertEncoded, cert->cbCertEncoded))
++            return TRUE;
++    if (!(certs = realloc(data->certs, (data->cert_count + 1) * sizeof(*certs))))
++    {
++        SetLastError(ERROR_OUTOFMEMORY);
++        return FALSE;
++    }
++    data->certs = certs;
++    data->certs[data->cert_count].cbData = cert->cbCertEncoded;
++    data->certs[data->cert_count++].pbData = cert->pbCertEncoded;
++    return TRUE;
++}
++
++/* The certificates the signature carries: always the signing certificate,
++ * plus what the certificate policy asks for. */
++static HRESULT collect_certs(struct sign_data *data, const SIGNER_CERT_STORE_INFO *store)
++{
++    const CERT_CONTEXT *cert = NULL;
++
++    if (!add_cert(data, store->pSigningCert)) return hresult_from_last_error();
++
++    if (store->dwCertPolicy & (SIGNER_CERT_POLICY_CHAIN | SIGNER_CERT_POLICY_CHAIN_NO_ROOT))
++    {
++        CERT_CHAIN_PARA para = { sizeof(para) };
++        const CERT_CHAIN_CONTEXT *chain;
++        const CERT_SIMPLE_CHAIN *simple;
++        DWORD i, count;
++
++        if (!CertGetCertificateChain(NULL, store->pSigningCert, NULL, store->hCertStore, &para, 0, NULL, &chain))
++            return hresult_from_last_error();
++        simple = chain->rgpChain[0];
++        count = simple->cElement;
++        /* leave out a self-signed root */
++        if ((store->dwCertPolicy & SIGNER_CERT_POLICY_CHAIN_NO_ROOT) && count > 1 &&
++            (simple->rgpElement[count - 1]->TrustStatus.dwInfoStatus & CERT_TRUST_IS_SELF_SIGNED))
++            count--;
++        for (i = 1; i < count && data->chain_count < ARRAY_SIZE(data->chain_certs); i++)
++        {
++            data->chain_certs[data->chain_count++] =
++                    CertDuplicateCertificateContext(simple->rgpElement[i]->pCertContext);
++            if (!add_cert(data, simple->rgpElement[i]->pCertContext))
++            {
++                CertFreeCertificateChain(chain);
++                return hresult_from_last_error();
++            }
++        }
++        CertFreeCertificateChain(chain);
++    }
++
++    if ((store->dwCertPolicy & SIGNER_CERT_POLICY_STORE) && store->hCertStore)
++    {
++        while ((cert = CertEnumCertificatesInStore(store->hCertStore, cert)))
++        {
++            if (data->chain_count == ARRAY_SIZE(data->chain_certs))
++            {
++                CertFreeCertificateContext(cert);
++                break;
++            }
++            data->chain_certs[data->chain_count++] = CertDuplicateCertificateContext(cert);
++            if (!add_cert(data, cert))
++            {
++                CertFreeCertificateContext(cert);
++                return hresult_from_last_error();
++            }
++        }
++    }
++    return S_OK;
++}
++
++/* The authenticated attributes of an Authenticode signature: SpcSpOpusInfo
++ * (program name and more-info link), SpcStatementType, and those the caller
++ * passes; crypt32 adds the content type and message digest. */
++static HRESULT build_auth_attrs(struct sign_data *data, const SIGNER_SIGNATURE_INFO *signature)
++{
++    static char oid_opus[] = SPC_SP_OPUS_INFO_OBJID;
++    static char oid_statement[] = SPC_STATEMENT_TYPE_OBJID;
++    static char oid_individual[] = SPC_INDIVIDUAL_SP_KEY_PURPOSE_OBJID;
++    static char oid_commercial[] = SPC_COMMERCIAL_SP_KEY_PURPOSE_OBJID;
++    SPC_SP_OPUS_INFO opus = { 0 };
++    SPC_LINK more_info = { SPC_URL_LINK_CHOICE };
++    const SIGNER_ATTR_AUTHCODE *authcode = NULL;
++    DWORD extra = 0, i;
++
++    switch (signature->dwAttrChoice)
++    {
++    case SIGNER_NO_ATTR:
++        break;
++    case SIGNER_AUTHCODE_ATTR:
++        authcode = signature->pAttrAuthcode;
++        if (!authcode || authcode->cbSize != sizeof(*authcode)) return E_INVALIDARG;
++        break;
++    default:
++        return E_INVALIDARG;
++    }
++    if (signature->psAuthenticated) extra = signature->psAuthenticated->cAttr;
++    if (!(data->auth_attrs = calloc(2 + extra, sizeof(*data->auth_attrs)))) return E_OUTOFMEMORY;
++
++    if (authcode && authcode->pwszName && *authcode->pwszName)
++        opus.pwszProgramName = authcode->pwszName;
++    if (authcode && authcode->pwszInfo && *authcode->pwszInfo)
++    {
++        more_info.pwszUrl = (WCHAR *)authcode->pwszInfo;
++        opus.pMoreInfo = &more_info;
++    }
++    if (!CryptEncodeObjectEx(X509_ASN_ENCODING, SPC_SP_OPUS_INFO_OBJID, &opus, CRYPT_ENCODE_ALLOC_FLAG,
++            NULL, &data->opus.pbData, &data->opus.cbData))
++        return hresult_from_last_error();
++    data->auth_attrs[data->auth_count].pszObjId = oid_opus;
++    data->auth_attrs[data->auth_count].cValue = 1;
++    data->auth_attrs[data->auth_count++].rgValue = &data->opus;
++
++    if (authcode)
++    {
++        /* SpcStatementType is a SEQUENCE OF OBJECT IDENTIFIER, the same
++         * encoding as an enhanced key usage list */
++        LPSTR purpose = authcode->fCommercial ? oid_commercial : oid_individual;
++        CERT_ENHKEY_USAGE statement = { 1, &purpose };
++
++        if (!CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, &statement,
++                CRYPT_ENCODE_ALLOC_FLAG, NULL, &data->statement.pbData, &data->statement.cbData))
++            return hresult_from_last_error();
++        data->auth_attrs[data->auth_count].pszObjId = oid_statement;
++        data->auth_attrs[data->auth_count].cValue = 1;
++        data->auth_attrs[data->auth_count++].rgValue = &data->statement;
++    }
++
++    for (i = 0; i < extra; i++)
++        data->auth_attrs[data->auth_count++] = signature->psAuthenticated->rgAttr[i];
++    return S_OK;
++}
++
++/* The content of a catalog's signature is the catalog's CTL. */
++static HRESULT get_catalog_content(struct sign_data *data, HANDLE file)
++{
++    char oid[sizeof(szOID_CTL)];
++    DWORD size, read, oid_size = sizeof(oid);
++    HCRYPTMSG msg;
++    BYTE *buffer;
++    HRESULT hr = S_OK;
++
++    if ((size = GetFileSize(file, NULL)) == INVALID_FILE_SIZE) return hresult_from_last_error();
++    if (!(buffer = malloc(size))) return E_OUTOFMEMORY;
++    if (SetFilePointer(file, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER ||
++        !ReadFile(file, buffer, size, &read, NULL) || read != size)
++    {
++        free(buffer);
++        return hresult_from_last_error();
++    }
++
++    if (!(msg = CryptMsgOpenToDecode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, 0, NULL, NULL)))
++        hr = hresult_from_last_error();
++    else
++    {
++        if (!CryptMsgUpdate(msg, buffer, size, TRUE) ||
++            !CryptMsgGetParam(msg, CMSG_INNER_CONTENT_TYPE_PARAM, 0, oid, &oid_size))
++            hr = hresult_from_last_error();
++        else if (strcmp(oid, szOID_CTL))
++            hr = CRYPT_E_UNEXPECTED_MSG_TYPE;
++        else if (!CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, NULL, &data->content_size))
++            hr = hresult_from_last_error();
++        else if (!(data->content = malloc(data->content_size)))
++            hr = E_OUTOFMEMORY;
++        else if (!CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, data->content, &data->content_size))
++            hr = hresult_from_last_error();
++        CryptMsgClose(msg);
++    }
++    free(buffer);
++    return hr;
++}
++
++/* The content of an Authenticode signature is the SPC_INDIRECT_DATA_CONTENT
++ * the subject's SIP describes it with. */
++static HRESULT get_indirect_content(struct sign_data *data, SIP_DISPATCH_INFO *sip, SIP_SUBJECTINFO *info)
++{
++    SIP_INDIRECT_DATA *indirect;
++    DWORD size = 0, i;
++    BYTE *encoded;
++    BOOL ret;
++
++    /* signing replaces any existing signature */
++    for (i = 0; i < 64; i++)
++        if (!sip->pfRemove || !sip->pfRemove(info, 0)) break;
++
++    if (!sip->pfCreate(info, &size, NULL)) return hresult_from_last_error();
++    if (!(indirect = malloc(size))) return E_OUTOFMEMORY;
++    if (!sip->pfCreate(info, &size, indirect))
++    {
++        free(indirect);
++        return hresult_from_last_error();
++    }
++    ret = CryptEncodeObjectEx(X509_ASN_ENCODING, SPC_INDIRECT_DATA_OBJID, indirect, CRYPT_ENCODE_ALLOC_FLAG,
++            NULL, &encoded, &size);
++    free(indirect);
++    if (!ret) return hresult_from_last_error();
++    if ((data->content = malloc(size)))
++    {
++        memcpy(data->content, encoded, size);
++        data->content_size = size;
++    }
++    LocalFree(encoded);
++    return data->content ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT sign_message(struct sign_data *data, const CERT_CONTEXT *cert, const char *hash_oid,
++        const char *inner_oid, const SIGNER_SIGNATURE_INFO *signature)
++{
++    CMSG_SIGNER_ENCODE_INFO signer = { sizeof(signer) };
++    CMSG_SIGNED_ENCODE_INFO info = { sizeof(info) };
++    HCRYPTMSG msg;
++    HRESULT hr = S_OK;
++
++    signer.pCertInfo = cert->pCertInfo;
++    signer.hCryptProv = data->prov;
++    signer.dwKeySpec = data->key_spec;
++    signer.HashAlgorithm.pszObjId = (char *)hash_oid;
++    signer.cAuthAttr = data->auth_count;
++    signer.rgAuthAttr = data->auth_attrs;
++    if (signature->psUnauthenticated)
++    {
++        signer.cUnauthAttr = signature->psUnauthenticated->cAttr;
++        signer.rgUnauthAttr = signature->psUnauthenticated->rgAttr;
++    }
++    info.cSigners = 1;
++    info.rgSigners = &signer;
++    info.cCertEncoded = data->cert_count;
++    info.rgCertEncoded = data->certs;
++
++    if (!(msg = CryptMsgOpenToEncode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CMSG_SIGNED, &info,
++            (char *)inner_oid, NULL)))
++        return hresult_from_last_error();
++    if (!CryptMsgUpdate(msg, data->content, data->content_size, TRUE) ||
++        !CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, NULL, &data->msg_size))
++        hr = hresult_from_last_error();
++    else if (!(data->msg = malloc(data->msg_size)))
++        hr = E_OUTOFMEMORY;
++    else if (!CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, data->msg, &data->msg_size))
++        hr = hresult_from_last_error();
++    CryptMsgClose(msg);
++    return hr;
++}
++
++static HRESULT sign(DWORD flags, SIGNER_SUBJECT_INFO *subject, SIGNER_CERT *cert,
++        SIGNER_SIGNATURE_INFO *signature, SIGNER_PROVIDER_INFO *provider, const WCHAR *timestamp,
++        CRYPT_ATTRIBUTES *request, void *sip_data, SIGNER_CONTEXT **signer_context)
++{
++    SIP_DISPATCH_INFO sip = { sizeof(sip) };
++    SIP_SUBJECTINFO info = { sizeof(info) };
++    struct sign_data data = { 0 };
++    const SIGNER_CERT_STORE_INFO *store;
++    const SIGNER_FILE_INFO *file_info;
++    const char *hash_oid, *inner_oid;
++    HANDLE file;
++    GUID guid;
++    DWORD index = 0;
++    HRESULT hr;
++
++    if (signer_context) *signer_context = NULL;
++    if (!subject || subject->cbSize != sizeof(*subject) || !cert || cert->cbSize != sizeof(*cert) ||
++        !signature || signature->cbSize != sizeof(*signature))
++        return E_INVALIDARG;
++    if (flags) FIXME("ignoring flags %#lx\n", flags);
++    if (request) FIXME("ignoring timestamp request attributes\n");
++    if (timestamp)
++    {
++        FIXME("time stamping is not supported, timestamp server %s\n", debugstr_w(timestamp));
++        return E_NOTIMPL;
++    }
++
++    switch (subject->dwSubjectChoice)
++    {
++    case SIGNER_SUBJECT_FILE:
++        file_info = subject->pSignerFileInfo;
++        if (!file_info || file_info->cbSize != sizeof(*file_info) ||
++            (!file_info->pwszFileName && (!file_info->hFile || file_info->hFile == INVALID_HANDLE_VALUE)))
++            return E_INVALIDARG;
++        break;
++    case SIGNER_SUBJECT_BLOB:
++        FIXME("signing blobs is not supported\n");
++        return E_NOTIMPL;
++    default:
++        return E_INVALIDARG;
++    }
++
++    switch (cert->dwCertChoice)
++    {
++    case SIGNER_CERT_STORE:
++        store = cert->pCertStoreInfo;
++        if (!store || store->cbSize != sizeof(*store) || !store->pSigningCert) return E_INVALIDARG;
++        break;
++    case SIGNER_CERT_SPC_FILE:
++    case SIGNER_CERT_SPC_CHAIN:
++        FIXME("signing certificates from SPC files are not supported\n");
++        return E_NOTIMPL;
++    default:
++        return E_INVALIDARG;
++    }
++
++    if (!(hash_oid = CertAlgIdToOID(signature->algidHash)) ||
++        GET_ALG_CLASS(signature->algidHash) != ALG_CLASS_HASH)
++        return NTE_BAD_ALGID;
++
++    if (file_info->hFile && file_info->hFile != INVALID_HANDLE_VALUE)
++        file = file_info->hFile;
++    else
++    {
++        file = CreateFileW(file_info->pwszFileName, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
++                NULL, OPEN_EXISTING, 0, NULL);
++        if (file == INVALID_HANDLE_VALUE) return hresult_from_last_error();
++    }
++
++    if (FAILED(hr = acquire_signing_key(&data, store->pSigningCert, provider, signature->algidHash))) goto done;
++    if (FAILED(hr = collect_certs(&data, store))) goto done;
++    if (FAILED(hr = build_auth_attrs(&data, signature))) goto done;
++
++    if (!CryptSIPRetrieveSubjectGuid(file_info->pwszFileName, file, &guid) ||
++        !CryptSIPLoad(&guid, 0, &sip))
++    {
++        hr = hresult_from_last_error();
++        goto done;
++    }
++    info.pgSubjectType = &guid;
++    info.hFile = file;
++    info.pwsFileName = file_info->pwszFileName;
++    info.hProv = data.prov;
++    info.DigestAlgorithm.pszObjId = (char *)hash_oid;
++    info.dwEncodingType = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
++    info.pClientData = sip_data;
++
++    if (IsEqualGUID(&guid, &catalog_subject))
++    {
++        inner_oid = szOID_CTL;
++        hr = get_catalog_content(&data, file);
++    }
++    else
++    {
++        inner_oid = SPC_INDIRECT_DATA_OBJID;
++        hr = get_indirect_content(&data, &sip, &info);
++    }
++    if (FAILED(hr)) goto done;
++    if (FAILED(hr = sign_message(&data, store->pSigningCert, hash_oid, inner_oid, signature))) goto done;
++
++    if (!sip.pfPut(&info, info.dwEncodingType, &index, data.msg_size, data.msg))
++    {
++        hr = hresult_from_last_error();
++        goto done;
++    }
++
++    if (signer_context)
++    {
++        if (!(*signer_context = malloc(sizeof(**signer_context) + data.msg_size)))
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        (*signer_context)->cbSize = sizeof(**signer_context);
++        (*signer_context)->cbBlob = data.msg_size;
++        (*signer_context)->pbBlob = (BYTE *)(*signer_context + 1);
++        memcpy((*signer_context)->pbBlob, data.msg, data.msg_size);
++    }
++    hr = S_OK;
++
++done:
++    free_sign_data(&data);
++    if (file != file_info->hFile) CloseHandle(file);
++    return hr;
++}
++
++/***********************************************************************
++ *      SignerSign (MSSIGN32.@)
++ *
++ * Signs a file with Authenticode: PE and other files that have a SIP get a
++ * signed SPC_INDIRECT_DATA_CONTENT, catalogs get their CTL signed.
++ */
+ HRESULT WINAPI SignerSign(SIGNER_SUBJECT_INFO *subject, SIGNER_CERT *cert, SIGNER_SIGNATURE_INFO *signature,
+         SIGNER_PROVIDER_INFO *provider, const WCHAR *timestamp, CRYPT_ATTRIBUTES *attrs, void *sip_data)
+ {
+-    FIXME("%p %p %p %p %s %p %p stub\n", subject, cert, signature, provider, debugstr_w(timestamp), attrs, sip_data);
+-    return E_NOTIMPL;
++    TRACE("%p %p %p %p %s %p %p\n", subject, cert, signature, provider, debugstr_w(timestamp), attrs, sip_data);
++
++    return sign(0, subject, cert, signature, provider, timestamp, attrs, sip_data, NULL);
+ }
+ 
++/***********************************************************************
++ *      SignerSignEx (MSSIGN32.@)
++ */
+ HRESULT WINAPI SignerSignEx(DWORD flags, SIGNER_SUBJECT_INFO *subject_info, SIGNER_CERT *signer_cert,
+                             SIGNER_SIGNATURE_INFO *signature_info, SIGNER_PROVIDER_INFO *provider_info,
+                             const WCHAR *http_time_stamp, CRYPT_ATTRIBUTES *request, void *sip_data,
+                             SIGNER_CONTEXT **signer_context)
+ {
+-    FIXME("%lx %p %p %p %p %s %p %p %p stub\n", flags, subject_info, signer_cert, signature_info, provider_info,
+-                    wine_dbgstr_w(http_time_stamp), request, sip_data, signer_cert);
+-    return E_NOTIMPL;
++    TRACE("%lx %p %p %p %p %s %p %p %p\n", flags, subject_info, signer_cert, signature_info, provider_info,
++            wine_dbgstr_w(http_time_stamp), request, sip_data, signer_context);
++
++    return sign(flags, subject_info, signer_cert, signature_info, provider_info, http_time_stamp,
++            request, sip_data, signer_context);
+ }
+ 
+ HRESULT WINAPI SignerFreeSignerContext(SIGNER_CONTEXT *signer_context)
+ {
++    TRACE("%p\n", signer_context);
++
++    free(signer_context);
+     return S_OK;
+ }
+--- a/dlls/mssign32/Makefile.in
++++ b/dlls/mssign32/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = mssign32.dll
+ 
++IMPORTS   = crypt32 advapi32
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \

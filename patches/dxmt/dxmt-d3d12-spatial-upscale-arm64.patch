@@ -1,0 +1,1010 @@
+MetalFX spatial upscaling for Direct3D 12 swap chains.
+
+Only the Direct3D 11 swap chain had it. The rules (which swap chains get it,
+the scale kept within the display, the switch and scale of the settings file,
+the window's room) move from d3d11_swapchain.cpp to dxmt/dxmt_spatial_upscale
+and serve both. In Direct3D 12 the queue's thread encodes the scaler before the
+present. Each queued frame keeps the scaler and the image it was given, so a
+change or a resize never touches frames under way.
+
+When MetalFX gives no scaler for the picture's size or format, either swap
+chain presents the back buffer as it is, and the overlay's card says so. The
+Direct3D 12 swap chain also follows dxgi.forceSDR, as the Direct3D 11 one does.
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 4dace014..405d4cb5 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -23,6 +23,7 @@
+ #include "wsi_window.hpp"
+ #include "dxmt_info.hpp"
+ #include "dxmt_presenter.hpp"
++#include "dxmt_spatial_upscale.hpp"
+ #include <atomic>
+ #include <cfloat>
+ #include <format>
+@@ -35,36 +36,6 @@ constexpr size_t kSwapchainLatency = 1;
+ 
+ namespace dxmt {
+ 
+-/* The Mac driver's fixed fullscreen canvas (Exevery's wine-v1-canvas-arm64):
+-   native macOS fullscreen with the backbuffer aspect-fitted at display pixels
+-   and mouse input mapped through the same transform, so a resolution other
+-   than the panel's is letterboxed rather than stretched and clicks land where
+-   they are drawn. The unix side of winemetal.so has no part in it: the canvas
+-   belongs to the window driver, so the request goes to the Mac
+-   driver as a private ExtEscape on the window's DC (MACDRV_ESCAPE_CANVAS in
+-   winemac.drv/macdrv_cocoa.h). A driver without it answers 0 and the swap
+-   chain keeps its display-mode path. */
+-static constexpr int kMacdrvEscapeCanvas = 0x45584301;
+-static constexpr uint32_t kCanvasConfigure = 1, kCanvasFullscreen = 2, kCanvasDisplayPixels = 3;
+-enum : uint32_t { kCanvasLeave = 0, kCanvasEnter = 1, kCanvasQuery = 2 };
+-
+-static uint32_t MacdrvCanvasEscape(HWND hwnd, uint32_t op, uint32_t width, uint32_t height, uint32_t arg) {
+-  using PFN_ExtEscape = int(WINAPI *)(HDC, int, int, LPCSTR, int, LPSTR);
+-  static PFN_ExtEscape ext_escape = [] {
+-    HMODULE gdi32 = LoadLibraryA("gdi32.dll");
+-    return gdi32 ? reinterpret_cast<PFN_ExtEscape>(reinterpret_cast<void *>(GetProcAddress(gdi32, "ExtEscape"))) : nullptr;
+-  }();
+-  struct { uint32_t op, width, height, arg; } in = {op, width, height, arg};
+-  uint32_t out = 0;
+-  HDC dc;
+-  if (!ext_escape || !(dc = GetDC(hwnd)))
+-    return 0;
+-  int handled = ext_escape(dc, kMacdrvEscapeCanvas, sizeof(in), reinterpret_cast<LPCSTR>(&in), sizeof(out),
+-                           reinterpret_cast<LPSTR>(&out));
+-  ReleaseDC(hwnd, dc);
+-  return handled > 0 ? out : 0;
+-}
+-
+ WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format) {
+   switch (format) {
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+@@ -246,7 +217,8 @@ public:
+       device_context_(pDevice->GetImmediateContextPrivate()),
+       hWnd(hWnd),
+       monitor_(wsi::getWindowMonitor(hWnd)),
+-      hud(WMT::DeveloperHUDProperties::instance()) {
++      hud(WMT::DeveloperHUDProperties::instance()),
++      spatial_(hWnd) {
+ 
+     /* Made by CreateSwapChain, which can still refuse a window the driver
+        gives no layer for. */
+@@ -270,10 +242,6 @@ public:
+         native_fullscreen_enabled_ = Config::getInstance().getOption<bool>("dxgi.nativeFullscreen", false);
+     }
+ 
+-    if constexpr (EnableMetalFX) {
+-      scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
+-    }
+-    applied_scale_ = scale_factor; /* what the presenter's contents scale starts at */
+     /* dxgi.forceSDR made the output describe itself as SDR, but the swap chain
+        went on accepting HDR10: a game with HDR saved in its settings asked
+        whether the colour space was supported, was told yes, and presented PQ
+@@ -283,7 +251,7 @@ public:
+ 
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
+                                  pDevice->GetDXMTDevice().queue().cmd_library,
+-                                 scale_factor, desc_.SampleDesc.Count));
++                                 1.0f, desc_.SampleDesc.Count));
+ 
+     frame_latency = kSwapchainLatency;
+     present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
+@@ -858,6 +826,7 @@ public:
+     backbuffer_desc_.Width = desc_.Width;
+     backbuffer_desc_.Height = desc_.Height;
+ 
++    spatial_.retry();
+     ApplyLayerProps();
+ 
+     backbuffer_desc_.Format = desc_.Format;
+@@ -886,138 +855,52 @@ public:
+     return S_OK;
+   };
+ 
+-  /* The image MetalFX spatial upscaling draws into, applied_scale_ times the
+-     back buffer, and the scaler that draws it. */
++  /* The image MetalFX spatial upscaling draws into, the scale in use times the
++     back buffer, and the scaler that draws it. Without a scaler for them the
++     back buffer is presented as it is. */
+   HRESULT CreateUpscaled() {
+     if constexpr (EnableMetalFX) {
+       upscaled_backbuffer_ = nullptr;
+       metalfx_scaler = nullptr;
+       /* Nothing to enlarge (MetalFX off, or no room for it): the back buffer is
+          presented as it is, without a second image or a pass for it. */
+-      if (applied_scale_ == 1.0f)
++      if (spatial_.applied() == 1.0f)
+         return S_OK;
+       D3D11_TEXTURE2D_DESC1 upscaled_desc_ = backbuffer_desc_;
+-      upscaled_desc_.Height *= applied_scale_;
+-      upscaled_desc_.Width *= applied_scale_;
++      upscaled_desc_.Height = spatial_.scaled(desc_.Height);
++      upscaled_desc_.Width = spatial_.scaled(desc_.Width);
+       if (FAILED(dxmt::CreateDeviceTexture2D(
+               device_, &upscaled_desc_, nullptr, reinterpret_cast<ID3D11Texture2D1 **>(&upscaled_backbuffer_)
+           )))
+         return E_FAIL;
+ 
+-      WMTFXSpatialScalerInfo info;
+-      info.input_height = desc_.Height;
+-      info.input_width = desc_.Width;
+-      info.output_height = desc_.Height * applied_scale_;
+-      info.output_width = desc_.Width * applied_scale_;
+-      info.color_format = backbuffer_->texture()->pixelFormat();
+-      info.output_format =upscaled_backbuffer_->texture()->pixelFormat();
+-      metalfx_scaler = new SpatialScaler(device_->GetMTLDevice(), info);
+-      D3D11_ASSERT(metalfx_scaler && "otherwise metalfx failed to initialize");
+-    }
+-    return S_OK;
+-  }
+-
+-  /* MetalFX's scale, changed while the game runs. The app (and the stats
+-     overlay's settings card) write it to the overlay's settings file,
+-     DXMT_OVERLAY_CONFIG, as metalfx_scale=<factor>; winemetal.so watches the
+-     file's other game settings. Checked about four times a second through the
+-     file's modification time, and applied like a resize: the drawable and the
+-     scaler are made again at the new size.
+-
+-     Turning MetalFX off (metalfx_upscaling=false) makes them at the game's own
+-     size: the frame used to go on being enlarged, plainly, to the size MetalFX
+-     had drawn it at, so the output still read 1920x1200 for a 1280x800 game.
+-     As in the overlay, what the file says when the game starts is not applied
+-     (the launch's environment decides then), only a change of the file after. */
+-  void PollLiveScale() {
+-    if constexpr (EnableMetalFX) {
+-      if (live_settings_path_.empty()) {
+-        if (live_settings_checked_)
+-          return;
+-        live_settings_checked_ = true;
+-        std::string unix_path = env::getEnvVar("DXMT_OVERLAY_CONFIG");
+-        if (unix_path.empty() || unix_path[0] != '/')
+-          return;
+-        for (auto &c : unix_path)
+-          if (c == '/')
+-            c = '\\';
+-        live_settings_path_ = "\\\\?\\unix" + unix_path;
+-      }
+-      DWORD now = GetTickCount();
+-      if (now - live_settings_tick_ < 250)
+-        return;
+-      live_settings_tick_ = now;
+-      FollowWindowSize(now);
+-      WIN32_FILE_ATTRIBUTE_DATA attr;
+-      if (!GetFileAttributesExA(live_settings_path_.c_str(), GetFileExInfoStandard, &attr))
+-        return;
+-      if (!CompareFileTime(&attr.ftLastWriteTime, &live_settings_mtime_))
+-        return;
+-      live_settings_mtime_ = attr.ftLastWriteTime;
+-      HANDLE file = CreateFileA(
+-          live_settings_path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+-          OPEN_EXISTING, 0, nullptr
++      metalfx_scaler = spatial_.createScaler(
++          device_->GetMTLDevice(), backbuffer_->texture()->pixelFormat(), upscaled_backbuffer_->texture()->pixelFormat(),
++          desc_.Width, desc_.Height
+       );
+-      if (file == INVALID_HANDLE_VALUE)
+-        return;
+-      char text[4096];
+-      DWORD read = 0;
+-      BOOL ok = ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
+-      CloseHandle(file);
+-      if (!ok)
+-        return;
+-      text[read] = 0;
+-      {
+-        std::lock_guard<dxmt::mutex> live_lock(live_metalfx_mutex_);
+-        if (!live_metalfx_seen_) {
+-          live_metalfx_seen_ = true;
+-          live_metalfx_first_mtime_ = attr.ftLastWriteTime;
+-        } else if (CompareFileTime(&attr.ftLastWriteTime, &live_metalfx_first_mtime_)) {
+-          static constexpr char upscaling[] = "\nmetalfx_upscaling=";
+-          if (const char *on = strstr(text, upscaling))
+-            live_metalfx_off_ = strncmp(on + sizeof(upscaling) - 1, "true", 4) != 0;
+-        }
++      if (!metalfx_scaler) {
++        upscaled_backbuffer_ = nullptr;
++        ApplyLayerProps();
+       }
+-      if (const char *key = strstr(text, "\nmetalfx_scale=")) {
+-        float factor = (float)atof(key + strlen("\nmetalfx_scale="));
+-        if (factor >= 1.0f && factor <= 3.0f)
+-          scale_factor = factor;
+-      }
+-      RemakeUpscaled();
+     }
++    return S_OK;
+   }
+ 
+-  void RemakeUpscaled() {
++  /* MetalFX's switch and scale, changed while the game runs, and the room the
++     window has for it (SpatialUpscaling::poll) */
++  void PollLiveScale() {
+     if constexpr (EnableMetalFX) {
+-      float previous = applied_scale_;
+-      if (EffectiveScale() == previous)
++      if (!spatial_.poll(desc_.Width, desc_.Height))
+         return;
++      float previous = spatial_.applied();
+       ApplyLayerProps();
+       if (FAILED(CreateUpscaled())) {
+-        ERR("MetalFX: could not change the scale to ", applied_scale_);
++        ERR("MetalFX: could not change the scale to ", spatial_.applied());
+         return;
+       }
+-      Logger::info(str::format("MetalFX: ", live_metalfx_off_ ? "off" : "on", ", output scale changed from ", previous,
+-                               " to ", applied_scale_));
+-    }
+-  }
+-
+-  /* The room for MetalFX is the window's, and a window can get its size after
+-     its swap chain was made, or be resized without the game resizing its
+-     buffers: a swap chain can be made while its window is still as small as the
+-     picture, and the scale would then stay at 1 for good although the window is
+-     shown larger later. Looked at again once a second while the scale
+-     is held below the user's, every five seconds otherwise, and followed once
+-     two looks agree, so dragging a window's edge does not remake the images. */
+-  void FollowWindowSize(DWORD now) {
+-    if constexpr (EnableMetalFX) {
+-      if (live_metalfx_off_ || now - window_scale_tick_ < (applied_scale_ < scale_factor ? 1000u : 5000u))
+-        return;
+-      window_scale_tick_ = now;
+-      float scale = EffectiveScale();
+-      if (scale != applied_scale_ && scale == window_scale_)
+-        RemakeUpscaled();
+-      window_scale_ = scale;
++      if (spatial_.applied() != previous)
++        Logger::info(str::format("MetalFX: ", SpatialUpscaling::off() ? "off" : "on", ", output scale changed from ",
++                                 previous, " to ", spatial_.applied()));
+     }
+   }
+ 
+@@ -1118,57 +1001,9 @@ public:
+   UINT CanvasWidth() { return (UINT)(desc_.Width * CanvasDpiScale() + 0.5f); }
+   UINT CanvasHeight() { return (UINT)(desc_.Height * CanvasDpiScale() + 0.5f); }
+ 
+-  /* MetalFX spatial upscaling's scale for this back buffer: the user's, but
+-     never past the pixels of the monitor the window is on. A game that already
+-     renders at (or above) the display's resolution was scaled past it and
+-     shown scaled back down: GPU time and a drawable (and upscaled image) of
+-     several times the display's size for nothing (at 1.75 a 2940x1912 frame on
+-     a display of that size drew 5145x3346). Never below 1. */
+-  float EffectiveScale() {
+-    if constexpr (!EnableMetalFX) {
+-      return scale_factor;
+-    } else {
+-      if (live_metalfx_off_)
+-        return 1.0f;
+-      float scale = scale_factor;
+-      /* Keep the scaler bounded by the physical output, even when the
+-         Windows display mode itself is smaller than the output. */
+-      if (const uint32_t pixels = MacdrvCanvasEscape(hWnd, kCanvasDisplayPixels, 0, 0, 0)) {
+-        if (desc_.Width && desc_.Height)
+-          scale = std::min({scale, float(pixels >> 16) / desc_.Width, float(pixels & 0xffff) / desc_.Height});
+-        return std::max(scale, 1.0f);
+-      }
+-      MONITORINFO mi = {};
+-      mi.cbSize = sizeof(mi);
+-      /* The monitor in real pixels: a game that runs DPI-virtualized (DPI
+-         unaware at a system DPI above 96) sees it scaled down to the size it
+-         renders at, which would cap the upscaling that is meant to undo just
+-         that at 1. */
+-      DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+-      HMONITOR monitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+-      BOOL have_monitor = monitor && GetMonitorInfoW(monitor, &mi);
+-      if (previous)
+-        SetThreadDpiAwarenessContext(previous);
+-      if (have_monitor && desc_.Width && desc_.Height) {
+-        float mw = (float)(mi.rcMonitor.right - mi.rcMonitor.left);
+-        float mh = (float)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+-        if (mw > 0 && mh > 0)
+-          scale = std::min({scale, mw / (float)desc_.Width, mh / (float)desc_.Height});
+-      }
+-      return std::max(scale, 1.0f);
+-    }
+-  }
+-
+   void ApplyLayerProps() {
+     if constexpr (EnableMetalFX) {
+-      float applied = EffectiveScale();
+-      if (applied != applied_scale_) {
+-        presenter->rescale(applied / applied_scale_);
+-        if (applied != scale_factor && !live_metalfx_off_)
+-          Logger::info(str::format("MetalFX: scale ", scale_factor, " kept to ", applied, " for a ", desc_.Width,
+-                                   "x", desc_.Height, " back buffer, within the display"));
+-        applied_scale_ = applied;
+-      }
++      presenter->rescale(spatial_.update(desc_.Width, desc_.Height));
+     }
+     auto target_color_space =
+         ConvertColorSpace(desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+@@ -1176,8 +1011,8 @@ public:
+                               : colorspace_,
+                           LayerSupportEDR());
+     if (presenter->changeLayerProperties(
+-            ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * applied_scale_,
+-            desc_.Height * applied_scale_, desc_.SampleDesc.Count
++            ConvertSwapChainFormat(desc_.Format), target_color_space, spatial_.scaled(desc_.Width),
++            spatial_.scaled(desc_.Height), desc_.SampleDesc.Count
+         ))
+       device_context_->WaitUntilGPUIdle();
+   };
+@@ -1724,22 +1559,8 @@ private:
+ 
+   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
+   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+-  float scale_factor = 1.0;
+-  /* The scale in use: scale_factor kept within the display (EffectiveScale). */
+-  float applied_scale_ = 1.0;
++  SpatialUpscaling spatial_;
+   bool force_sdr_ = false;
+-  std::string live_settings_path_;
+-  bool live_settings_checked_ = false;
+-  DWORD live_settings_tick_ = 0;
+-  DWORD window_scale_tick_ = 0;
+-  float window_scale_ = 0;
+-  FILETIME live_settings_mtime_ = {};
+-  /* MetalFX turned off while the game runs: the process's, so that a swap
+-     chain made later starts with it. */
+-  static inline dxmt::mutex live_metalfx_mutex_;
+-  static inline bool live_metalfx_seen_ = false;
+-  static inline FILETIME live_metalfx_first_mtime_ = {};
+-  static inline std::atomic<bool> live_metalfx_off_ = env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") != "1";
+ };
+ 
+ HRESULT
+@@ -1818,24 +1639,11 @@ CreateSwapChain(
+     ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
+     abort();
+   }
+-  /* Spatial upscaling is for a game's own picture. A swap chain presented
+-   * into another process's window is a browser engine's GPU process drawing a
+-   * page: scaled, the page came out a fraction of its window and gained
+-   * nothing. A game never presents that way. */
+-  /* A game that starts with MetalFX off can have it turned on while it runs,
+-   * so its swap chain is the same one with the scale at 1. A launcher has
+-   * neither variable (its rules take them away) and keeps the plain one. */
+-  const bool live_metalfx =
+-      !env::getEnvVar("DXMT_OVERLAY").empty() && !env::getEnvVar("DXMT_OVERLAY_CONFIG").empty();
+-  if (!cross_process && (live_metalfx || env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1")) {
+-    if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+-      *ppSwapChain = new MTLD3D11SwapChain<true>(
+-          pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, native_view, layer
+-      );
+-      return S_OK;
+-    } else {
+-      WARN("MetalFX spatial scaler is not supported on this device");
+-    }
++  if (SpatialUpscaling::supported(hWnd, pDevice->GetMTLDevice())) {
++    *ppSwapChain = new MTLD3D11SwapChain<true>(
++        pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, native_view, layer
++    );
++    return S_OK;
+   }
+   *ppSwapChain = new MTLD3D11SwapChain<false>(
+       pFactory, pDevice, layer_factory.ptr(), hWnd, pDesc, pFullscreenDesc, native_view, layer
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 5d76e488..451334f6 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -170,6 +170,8 @@ struct QueueOp {
+   // Present
+   Rc<Presenter> presenter{};
+   Com<ID3D12Resource> backbuffer{};
++  WMT::Reference<WMT::Texture> upscaled{};
++  Rc<SpatialScaler> scaler{};
+   std::unique_ptr<Presenter::PresentState> present_state{};
+   HANDLE semaphore{};
+   double present_after = 0;
+@@ -949,10 +951,15 @@ public:
+   }
+ 
+   HRESULT
+-  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
++  Present(
++      Presenter *presenter, ID3D12Resource *backbuffer, WMT::Texture upscaled, const Rc<SpatialScaler> &scaler,
++      HANDLE hLantecyWaitable, double after
++  ) {
+     QueueOp op{QueueOp::Type::Present};
+     op.presenter = presenter;
+     op.backbuffer = backbuffer;
++    op.upscaled = upscaled;
++    op.scaler = scaler;
+     op.present_state = std::make_unique<Presenter::PresentState>(presenter->synchronizeLayerProperties());
+     op.semaphore = hLantecyWaitable;
+     op.present_after = after;
+@@ -1162,11 +1169,20 @@ private:
+     auto &cmdbuf = batch.cmdbuf;
+     auto g = reinterpret_cast<MTLD3D12Resource *>(op.backbuffer.ptr());
+     auto &view = g->texture->view(g->texture->fullView);
++    WMT::Texture picture = view.texture;
++
++    if (op.scaler) {
++      if (batch.profile)
++        profile::begin_other_pass(batch.profile, "metalfx", false);
++      // the scaler itself waits for the fence it is given, and updates it
++      cmdbuf.encodeSpatialScale(op.scaler->scaler(), picture, op.upscaled, fence_);
++      picture = op.upscaled;
++    }
+ 
+     if (batch.profile)
+       profile::begin_other_pass(batch.profile, "present", true);
+     auto drawable = op.presenter->encodeCommands(
+-        cmdbuf, view.texture, op.present_state->metadata,
++        cmdbuf, picture, op.present_state->metadata,
+         [&](auto encoder) { encoder.waitForFence(fence_, WMTRenderStageFragment); },
+         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
+     );
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 13b23dd8..8f382e21 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -41,6 +41,7 @@ namespace dxmt { class Sampler; }
+ #include "dxmt_fence.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "dxmt_scaler.hpp"
+ #include "dxmt_shader_cache.hpp"
+ #include "dxmt_texture.hpp"
+ #include "log/log.hpp"
+@@ -89,7 +90,12 @@ public:
+ 
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
+-  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
++  /* `upscaled` and `scaler` are null, or MetalFX draws the back buffer into the
++     image, which is presented instead */
++  virtual HRESULT Present(
++      Presenter *presenter, ID3D12Resource *backbuffer, WMT::Texture upscaled, const Rc<SpatialScaler> &scaler,
++      HANDLE hLantecyWaitable, double after
++  ) = 0;
+ };
+ 
+ class MTLD3D12Resource : public ID3D12Resource2 {
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index c49cfe1e..f1eae9a5 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -22,6 +22,7 @@
+ #include "dxgi_object.hpp"
+ #include "dxmt_hud_state.hpp"
+ #include "dxmt_presenter.hpp"
++#include "dxmt_spatial_upscale.hpp"
+ #include "dxmt_info.hpp"
+ #include "com/com_pointer.hpp"
+ #include "log/log.hpp"
+@@ -145,7 +146,6 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   Rc<Presenter> presenter;
+   uint32_t frame_latency;
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+-  float scale_factor = 1.0;
+   HUDState hud;
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+@@ -154,8 +154,26 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+ 
+   std::vector<Com<MTLD3D12Resource>> backbuffers_;
+ 
++  /* As in Direct3D 11: an output described as SDR has no HDR swap chains */
++  const bool force_sdr_ = Config::getInstance().getOption<bool>("dxgi.forceSDR", false);
++
++  static bool
++  IsHDRColorSpace(DXGI_COLOR_SPACE_TYPE ColorSpace) {
++    return ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++  }
++
++  /* MetalFX spatial upscaling: the image it draws into, the scale in use
++     times the back buffers, and the scaler; both null while the back buffer is
++     presented as it is */
++  const bool spatial_supported_;
++  SpatialUpscaling spatial_;
++  WMT::Reference<WMT::Texture> upscaled_;
++  Rc<SpatialScaler> scaler_;
++
+   bool
+   LayerSupportEDR() {
++    if (force_sdr_)
++      return false;
+     WMTEDRValue edr_value;
+     MetalLayer_getEDRValue(layer_weak_, &edr_value);
+     return edr_value.maximum_potential_edr_color_component_value > 1.0f;
+@@ -175,6 +193,8 @@ public:
+       monitor_(wsi::getWindowMonitor(hWnd)),
+       desc_(*pDesc),
+       hud(WMT::DeveloperHUDProperties::instance()),
++      spatial_supported_(SpatialUpscaling::supported(hWnd, pDevice->GetMTLDevice())),
++      spatial_(hWnd),
+       lib(pDevice->GetMTLDevice()) {
+ 
+     native_view_ = WMT::CreateMetalViewFromHWND((intptr_t)hWnd, pDevice->GetMTLDevice(), layer_weak_);
+@@ -184,7 +204,7 @@ public:
+       abort();
+     }
+ 
+-    presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
++    presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, 1.0f, desc_.SampleDesc.Count));
+ 
+     // A swap chain with a waitable object leaves the waiting to the
+     // application; Present() of one without waits for a frame to complete
+@@ -520,6 +540,7 @@ public:
+       backbuffer_desc_.Height = desc_.Height;
+     }
+ 
++    spatial_.retry();
+     ApplyLayerProps();
+ 
+     backbuffer_desc_.Format = desc_.Format;
+@@ -543,6 +564,7 @@ public:
+       }
+       backbuffers_.push_back(reinterpret_cast<MTLD3D12Resource *>(backbuffer.ptr()));
+     }
++    CreateUpscaled();
+ 
+     return S_OK;
+   };
+@@ -594,15 +616,65 @@ public:
+     return S_OK;
+   };
+ 
++  /* Frames already queued keep the image and the scaler they were given
++     (QueueOp), so both can be made again at any time. */
++  void
++  CreateUpscaled() {
++    upscaled_ = nullptr;
++    scaler_ = nullptr;
++    // Nothing to enlarge (MetalFX off, or no room for it)
++    if (spatial_.applied() == 1.0f)
++      return;
++    auto device = device_->GetMTLDevice();
++    auto format = backbuffers_[0]->texture->pixelFormat();
++    scaler_ = spatial_.createScaler(device, format, format, desc_.Width, desc_.Height);
++    if (scaler_) {
++      WMTTextureInfo info{};
++      info.pixel_format = format;
++      info.width = spatial_.scaled(desc_.Width);
++      info.height = spatial_.scaled(desc_.Height);
++      info.depth = 1;
++      info.array_length = 1;
++      info.type = WMTTextureType2D;
++      info.mipmap_level_count = 1;
++      info.sample_count = 1;
++      info.usage = WMTTextureUsageShaderRead | WMTTextureUsageRenderTarget;
++      info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
++      upscaled_ = device.newTexture(info);
++      if (!upscaled_) {
++        scaler_ = nullptr;
++        spatial_.fail();
++      }
++    }
++    if (!scaler_)
++      ApplyLayerProps();
++  }
++
++  /* MetalFX's switch and scale, changed while the game runs, and the room the
++     window has for it (SpatialUpscaling::poll) */
++  void
++  PollUpscaling() {
++    if (!spatial_supported_ || !spatial_.poll(desc_.Width, desc_.Height))
++      return;
++    float previous = spatial_.applied();
++    ApplyLayerProps();
++    CreateUpscaled();
++    if (spatial_.applied() != previous)
++      Logger::info(str::format("MetalFX: ", SpatialUpscaling::off() ? "off" : "on", ", output scale changed from ",
++                               previous, " to ", spatial_.applied()));
++  }
++
+   void
+   ApplyLayerProps() {
++    if (spatial_supported_)
++      presenter->rescale(spatial_.update(desc_.Width, desc_.Height));
+     auto target_color_space = ConvertColorSpace(
+         desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
+         LayerSupportEDR()
+     );
+     if (presenter->changeLayerProperties(
+-            ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
+-            desc_.Height * scale_factor, desc_.SampleDesc.Count
++            ConvertSwapChainFormat(desc_.Format), target_color_space, spatial_.scaled(desc_.Width),
++            spatial_.scaled(desc_.Height), desc_.SampleDesc.Count
+         )) {
+       // TODO(d3d12): flush command queue
+     }
+@@ -741,8 +813,10 @@ public:
+       WaitForSingleObject(present_semaphore_, INFINITE);
+     }
+ 
++    PollUpscaling();
++
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
++    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), upscaled_, scaler_, present_semaphore_, vsync_duration);
+ 
+     presentation_count_ += 1;
+ 
+@@ -847,6 +921,10 @@ public:
+   CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override {
+     if (!pColorSpaceSupport)
+       return E_INVALIDARG;
++    if (force_sdr_ && IsHDRColorSpace(ColorSpace)) {
++      *pColorSpaceSupport = 0;
++      return S_OK;
++    }
+     *pColorSpaceSupport = CGColorSpace_checkColorSpaceSupported(ConvertColorSpace(ColorSpace, false))
+                               ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
+                               : 0;
+@@ -870,6 +948,8 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
++    if (force_sdr_ && IsHDRColorSpace(ColorSpace))
++      return E_INVALIDARG; /* what an SDR output answers on Windows */
+     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
+     if (presenter->changeLayerColorSpace(target_color_space)) {
+       // TODO(d3d12): flush command queue
+diff --git a/src/dxmt/dxmt_spatial_upscale.cpp b/src/dxmt/dxmt_spatial_upscale.cpp
+new file mode 100644
+index 00000000..3f8fd1e2
+--- /dev/null
++++ b/src/dxmt/dxmt_spatial_upscale.cpp
+@@ -0,0 +1,229 @@
++#include "dxmt_spatial_upscale.hpp"
++#include "config/config.hpp"
++#include "log/log.hpp"
++#include "util_env.hpp"
++#include "util_string.hpp"
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++
++namespace dxmt {
++
++static constexpr int kMacdrvEscapeCanvas = 0x45584301;
++
++uint32_t
++MacdrvCanvasEscape(HWND hwnd, uint32_t op, uint32_t width, uint32_t height, uint32_t arg) {
++  using PFN_ExtEscape = int(WINAPI *)(HDC, int, int, LPCSTR, int, LPSTR);
++  static PFN_ExtEscape ext_escape = [] {
++    HMODULE gdi32 = LoadLibraryA("gdi32.dll");
++    return gdi32 ? reinterpret_cast<PFN_ExtEscape>(reinterpret_cast<void *>(GetProcAddress(gdi32, "ExtEscape"))) : nullptr;
++  }();
++  struct { uint32_t op, width, height, arg; } in = {op, width, height, arg};
++  uint32_t out = 0;
++  HDC dc;
++  if (!ext_escape || !(dc = GetDC(hwnd)))
++    return 0;
++  int handled = ext_escape(dc, kMacdrvEscapeCanvas, sizeof(in), reinterpret_cast<LPCSTR>(&in), sizeof(out),
++                           reinterpret_cast<LPSTR>(&out));
++  ReleaseDC(hwnd, dc);
++  return handled > 0 ? out : 0;
++}
++
++dxmt::mutex SpatialUpscaling::live_mutex_;
++bool SpatialUpscaling::live_seen_ = false;
++FILETIME SpatialUpscaling::live_first_mtime_ = {};
++std::atomic<bool> SpatialUpscaling::live_off_ = env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") != "1";
++
++SpatialUpscaling::SpatialUpscaling(HWND hWnd) :
++    hWnd_(hWnd),
++    factor_(std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f)) {}
++
++bool
++SpatialUpscaling::supported(HWND hWnd, WMT::Device device) {
++  /* Spatial upscaling is for a game's own picture. A swap chain presented
++   * into another process's window is a browser engine's GPU process drawing a
++   * page: scaled, the page came out a fraction of its window and gained
++   * nothing. A game never presents that way. */
++  DWORD window_pid = 0, root_pid = 0;
++  GetWindowThreadProcessId(hWnd, &window_pid);
++  if (HWND root = GetAncestor(hWnd, GA_ROOT))
++    GetWindowThreadProcessId(root, &root_pid);
++  else
++    root_pid = window_pid;
++  if (window_pid != GetCurrentProcessId() || root_pid != GetCurrentProcessId())
++    return false;
++  /* A game that starts with MetalFX off can have it turned on while it runs,
++   * so its swap chain is the same one with the scale at 1. A launcher has
++   * neither variable (its rules take them away) and keeps the plain one. */
++  const bool live = !env::getEnvVar("DXMT_OVERLAY").empty() && !env::getEnvVar("DXMT_OVERLAY_CONFIG").empty();
++  if (!live && env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") != "1")
++    return false;
++  if (!device.supportsFXSpatialScaler()) {
++    WARN("MetalFX spatial scaler is not supported on this device");
++    return false;
++  }
++  return true;
++}
++
++/* MetalFX spatial upscaling's scale for this back buffer: the user's, but
++   never past the pixels of the monitor the window is on. A game that already
++   renders at (or above) the display's resolution was scaled past it and
++   shown scaled back down: GPU time and a drawable (and upscaled image) of
++   several times the display's size for nothing (at 1.75 a 2940x1912 frame on
++   a display of that size drew 5145x3346). Never below 1. */
++float
++SpatialUpscaling::effective(uint32_t width, uint32_t height) const {
++  if (live_off_ || failed_ || !width || !height)
++    return 1.0f;
++  float scale = factor_;
++  /* Keep the scaler bounded by the physical output, even when the
++     Windows display mode itself is smaller than the output. */
++  if (const uint32_t pixels = MacdrvCanvasEscape(hWnd_, kCanvasDisplayPixels, 0, 0, 0)) {
++    scale = std::min({scale, float(pixels >> 16) / width, float(pixels & 0xffff) / height});
++    return std::max(scale, 1.0f);
++  }
++  MONITORINFO mi = {};
++  mi.cbSize = sizeof(mi);
++  /* The monitor in real pixels: a game that runs DPI-virtualized (DPI
++     unaware at a system DPI above 96) sees it scaled down to the size it
++     renders at, which would cap the upscaling that is meant to undo just
++     that at 1. */
++  DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++  HMONITOR monitor = MonitorFromWindow(hWnd_, MONITOR_DEFAULTTONEAREST);
++  BOOL have_monitor = monitor && GetMonitorInfoW(monitor, &mi);
++  if (previous)
++    SetThreadDpiAwarenessContext(previous);
++  if (have_monitor) {
++    float mw = (float)(mi.rcMonitor.right - mi.rcMonitor.left);
++    float mh = (float)(mi.rcMonitor.bottom - mi.rcMonitor.top);
++    if (mw > 0 && mh > 0)
++      scale = std::min({scale, mw / (float)width, mh / (float)height});
++  }
++  return std::max(scale, 1.0f);
++}
++
++float
++SpatialUpscaling::update(uint32_t width, uint32_t height) {
++  float previous = applied_;
++  float scale = effective(width, height);
++  if (scale == previous)
++    return 1.0f;
++  if (scale != factor_ && !live_off_ && !failed_)
++    Logger::info(str::format("MetalFX: scale ", factor_, " kept to ", scale, " for a ", width, "x", height,
++                             " back buffer, within the display"));
++  applied_ = scale;
++  return scale / previous;
++}
++
++/* MetalFX's scale, changed while the game runs. The app (and the stats
++   overlay's settings card) write it to the overlay's settings file,
++   DXMT_OVERLAY_CONFIG, as metalfx_scale=<factor>; winemetal.so watches the
++   file's other game settings. Checked about four times a second through the
++   file's modification time, and applied like a resize: the drawable and the
++   scaler are made again at the new size.
++
++   Turning MetalFX off (metalfx_upscaling=false) makes them at the game's own
++   size: the frame used to go on being enlarged, plainly, to the size MetalFX
++   had drawn it at, so the output still read 1920x1200 for a 1280x800 game.
++   As in the overlay, what the file says when the game starts is not applied
++   (the launch's environment decides then), only a change of the file after. */
++bool
++SpatialUpscaling::poll(uint32_t width, uint32_t height) {
++  if (settings_path_.empty()) {
++    if (settings_checked_)
++      return false;
++    settings_checked_ = true;
++    std::string unix_path = env::getEnvVar("DXMT_OVERLAY_CONFIG");
++    if (unix_path.empty() || unix_path[0] != '/')
++      return false;
++    for (auto &c : unix_path)
++      if (c == '/')
++        c = '\\';
++    settings_path_ = "\\\\?\\unix" + unix_path;
++  }
++  DWORD now = GetTickCount();
++  if (now - settings_tick_ < 250)
++    return false;
++  settings_tick_ = now;
++  bool changed = followWindow(now, width, height);
++  WIN32_FILE_ATTRIBUTE_DATA attr;
++  if (!GetFileAttributesExA(settings_path_.c_str(), GetFileExInfoStandard, &attr))
++    return changed;
++  if (!CompareFileTime(&attr.ftLastWriteTime, &settings_mtime_))
++    return changed;
++  settings_mtime_ = attr.ftLastWriteTime;
++  HANDLE file = CreateFileA(
++      settings_path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++      OPEN_EXISTING, 0, nullptr
++  );
++  if (file == INVALID_HANDLE_VALUE)
++    return changed;
++  char text[4096];
++  DWORD read = 0;
++  BOOL ok = ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
++  CloseHandle(file);
++  if (!ok)
++    return changed;
++  text[read] = 0;
++  bool was_off = live_off_;
++  {
++    std::lock_guard<dxmt::mutex> lock(live_mutex_);
++    if (!live_seen_) {
++      live_seen_ = true;
++      live_first_mtime_ = attr.ftLastWriteTime;
++    } else if (CompareFileTime(&attr.ftLastWriteTime, &live_first_mtime_)) {
++      static constexpr char upscaling[] = "\nmetalfx_upscaling=";
++      if (const char *on = strstr(text, upscaling))
++        live_off_ = strncmp(on + sizeof(upscaling) - 1, "true", 4) != 0;
++    }
++  }
++  float old_factor = factor_;
++  if (const char *key = strstr(text, "\nmetalfx_scale=")) {
++    float factor = (float)atof(key + strlen("\nmetalfx_scale="));
++    if (factor >= 1.0f && factor <= 3.0f)
++      factor_ = factor;
++  }
++  if (factor_ != old_factor || live_off_ != was_off)
++    failed_ = false;
++  return changed || effective(width, height) != applied_;
++}
++
++/* The room for MetalFX is the window's, and a window can get its size after
++   its swap chain was made, or be resized without the game resizing its
++   buffers: a swap chain can be made while its window is still as small as the
++   picture, and the scale would then stay at 1 for good although the window is
++   shown larger later. Looked at again once a second while the scale
++   is held below the user's, every five seconds otherwise, and followed once
++   two looks agree, so dragging a window's edge does not remake the images. */
++bool
++SpatialUpscaling::followWindow(DWORD now, uint32_t width, uint32_t height) {
++  if (live_off_ || now - window_tick_ < (applied_ < factor_ ? 1000u : 5000u))
++    return false;
++  window_tick_ = now;
++  float scale = effective(width, height);
++  bool changed = scale != applied_ && scale == window_scale_;
++  window_scale_ = scale;
++  return changed;
++}
++
++Rc<SpatialScaler>
++SpatialUpscaling::createScaler(
++    WMT::Device device, WMTPixelFormat input, WMTPixelFormat output, uint32_t width, uint32_t height
++) {
++  WMTFXSpatialScalerInfo info;
++  info.color_format = input;
++  info.output_format = output;
++  info.input_width = width;
++  info.input_height = height;
++  info.output_width = scaled(width);
++  info.output_height = scaled(height);
++  Rc<SpatialScaler> scaler = new SpatialScaler(device, info);
++  if (scaler->scaler())
++    return scaler;
++  failed_ = true;
++  WARN("MetalFX: no spatial scaler for ", width, "x", height, " to ", info.output_width, "x", info.output_height,
++       ", Metal format ", uint32_t(input), "; the picture is shown as the game drew it");
++  return nullptr;
++}
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_spatial_upscale.hpp b/src/dxmt/dxmt_spatial_upscale.hpp
+new file mode 100644
+index 00000000..236a4a6d
+--- /dev/null
++++ b/src/dxmt/dxmt_spatial_upscale.hpp
+@@ -0,0 +1,113 @@
++#pragma once
++
++#include "Metal.hpp"
++#include "dxmt_scaler.hpp"
++#include "rc/util_rc_ptr.hpp"
++#include "thread.hpp"
++#include <atomic>
++#include <string>
++#include <windows.h>
++
++namespace dxmt {
++
++/* The Mac driver's fixed fullscreen canvas (Exevery's wine-v1-canvas-arm64):
++   native macOS fullscreen with the backbuffer aspect-fitted at display pixels
++   and mouse input mapped through the same transform, so a resolution other
++   than the panel's is letterboxed rather than stretched and clicks land where
++   they are drawn. The unix side of winemetal.so has no part in it: the canvas
++   belongs to the window driver, so the request goes to the Mac
++   driver as a private ExtEscape on the window's DC (MACDRV_ESCAPE_CANVAS in
++   winemac.drv/macdrv_cocoa.h). A driver without it answers 0 and the swap
++   chain keeps its display-mode path. */
++constexpr uint32_t kCanvasConfigure = 1, kCanvasFullscreen = 2, kCanvasDisplayPixels = 3;
++enum : uint32_t { kCanvasLeave = 0, kCanvasEnter = 1, kCanvasQuery = 2 };
++
++uint32_t MacdrvCanvasEscape(HWND hwnd, uint32_t op, uint32_t width, uint32_t height, uint32_t arg);
++
++/**
++MetalFX spatial upscaling of a swap chain's picture, shared by Direct3D 11 and
++12: whether a swap chain has it, its scale now, and the changes made to both
++while the game runs. The swap chain owns the image it draws into.
++
++Not thread-safe: used by the thread that presents or resizes.
++*/
++class SpatialUpscaling {
++public:
++  explicit SpatialUpscaling(HWND hWnd);
++
++  /* Whether a swap chain on this window gets it at all. */
++  static bool supported(HWND hWnd, WMT::Device device);
++
++  /* The user turned it off, or the game started without it. */
++  static bool
++  off() {
++    return live_off_;
++  }
++
++  /* The user's scale. */
++  float
++  factor() const {
++    return factor_;
++  }
++
++  /* The scale in use: factor() kept within the display, 1 when off. */
++  float
++  applied() const {
++    return applied_;
++  }
++
++  uint32_t
++  scaled(uint32_t size) const {
++    return (uint32_t)(size * applied_ + 0.5f);
++  }
++
++  /* Decides the scale for a back buffer of this size, and returns the new
++     one over the old one. */
++  float update(uint32_t width, uint32_t height);
++
++  /* Called for every present: whether the scale in use should change
++     (update() then gives it). Looks four times a second at most. */
++  bool poll(uint32_t width, uint32_t height);
++
++  /* The scaler for a back buffer of this size at the scale in use, or null if
++     MetalFX cannot make it: the scale is 1 then from the next update() until
++     retry() or a change of the user's settings. */
++  Rc<SpatialScaler>
++  createScaler(WMT::Device device, WMTPixelFormat input, WMTPixelFormat output, uint32_t width, uint32_t height);
++
++  /* There is no image to draw into either: as when there is no scaler. */
++  void
++  fail() {
++    failed_ = true;
++  }
++
++  /* The back buffers have another size or format. */
++  void
++  retry() {
++    failed_ = false;
++  }
++
++private:
++  float effective(uint32_t width, uint32_t height) const;
++  bool followWindow(DWORD now, uint32_t width, uint32_t height);
++
++  HWND hWnd_;
++  float factor_;
++  float applied_ = 1.0f;
++  bool failed_ = false;
++  std::string settings_path_;
++  bool settings_checked_ = false;
++  DWORD settings_tick_ = 0;
++  FILETIME settings_mtime_ = {};
++  DWORD window_tick_ = 0;
++  float window_scale_ = 0;
++
++  /* MetalFX turned off while the game runs: the process's, so that a swap
++     chain made later starts with it. */
++  static dxmt::mutex live_mutex_;
++  static bool live_seen_;
++  static FILETIME live_first_mtime_;
++  static std::atomic<bool> live_off_;
++};
++
++} // namespace dxmt
+diff --git a/src/dxmt/meson.build b/src/dxmt/meson.build
+index 9d5bfe2b..dbf74294 100644
+--- a/src/dxmt/meson.build
++++ b/src/dxmt/meson.build
+@@ -18,6 +18,7 @@ dxmt_src = [
+   'dxmt_resource_initializer.cpp',
+   'dxmt_shader_cache.cpp',
+   'dxmt_scaler.cpp',
++  'dxmt_spatial_upscale.cpp',
+   'dxmt_subresource.cpp',
+   'dxmt_deptrack.cpp',
+   'dxmt_counter.cpp',

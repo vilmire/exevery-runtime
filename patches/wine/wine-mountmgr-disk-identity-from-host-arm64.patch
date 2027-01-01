@@ -1,0 +1,379 @@
+mountmgr.sys: Report the identity of the host's disk.
+
+A Windows disk always reports its model, firmware revision and serial number,
+and a volume its serial number from when it was formatted. Wine left the disk's
+fields empty, and C:'s serial held nothing but its drive letter. They now come
+from the storage and the file system behind the volume.
+
+diff --git a/dlls/mountmgr.sys/Makefile.in b/dlls/mountmgr.sys/Makefile.in
+index 5d732eb..a147358 100644
+--- a/dlls/mountmgr.sys/Makefile.in
++++ b/dlls/mountmgr.sys/Makefile.in
+@@ -3,7 +3,7 @@ UNIXLIB   = mountmgr.so
+ IMPORTS   = uuid advapi32 ntoskrnl
+ DELAYIMPORTS = user32
+ UNIX_CFLAGS  = $(DBUS_CFLAGS) $(HAL_CFLAGS)
+-UNIX_LIBS    = $(DISKARBITRATION_LIBS) $(SYSTEMCONFIGURATION_LIBS) $(CORESERVICES_LIBS) $(SECURITY_LIBS)
++UNIX_LIBS    = $(DISKARBITRATION_LIBS) $(IOKIT_LIBS) $(SYSTEMCONFIGURATION_LIBS) $(CORESERVICES_LIBS) $(SECURITY_LIBS)
+ 
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index b9078c7..c8d16f2 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -135,6 +135,14 @@ static const GUID *get_default_uuid( int letter )
+     return &guid;
+ }
+ 
++/* a GUID made by get_default_uuid: all zero but the drive letter */
++static BOOL is_placeholder_guid( const GUID *guid )
++{
++    static const BYTE zero[7];
++
++    return !guid->Data1 && !guid->Data2 && !guid->Data3 && !memcmp( guid->Data4, zero, sizeof(zero) );
++}
++
+ /* send notification about a change to a given drive */
+ static void send_notify( int drive, int code )
+ {
+@@ -182,7 +190,7 @@ static void get_filesystem_label( struct volume *volume )
+ static void get_filesystem_serial( struct volume *volume )
+ {
+     char buffer[32];
+-    ULONG size = sizeof(buffer);
++    ULONG size = sizeof(buffer) - 1;
+     struct read_volume_file_params params = { volume->unix_mount, ".windows-serial", buffer, &size };
+ 
+     volume->serial = 0;
+@@ -1035,6 +1043,16 @@ static NTSTATUS set_volume_info( struct volume *volume, struct dos_drive *drive,
+         }
+     }
+ 
++    if (!volume->serial && is_placeholder_guid( &volume->guid ) && volume->unix_mount)
++    {
++        /* The drive-letter placeholder GUID carries nothing but the letter,
++         * which made C: 0x43000000. A Windows volume's serial is fixed when
++         * it is formatted; derive one from the host filesystem's UUID. */
++        struct get_volume_hw_identity_params hw = { volume->unix_mount };
++
++        if (!MOUNTMGR_CALL( get_volume_hw_identity, &hw ) && hw.has_volume_serial)
++            volume->serial = hw.volume_serial;
++    }
+     if (!volume->serial)
+         memcpy(&volume->serial, &volume->guid.Data4[4], sizeof(DWORD));
+ 
+@@ -1576,9 +1594,45 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
+     case StorageDeviceProperty:
+     {
+         STORAGE_DEVICE_DESCRIPTOR *descriptor;
++        struct get_volume_hw_identity_params hw = { NULL };
++        const char *vendor = NULL, *product = NULL, *revision = NULL, *serial = device->disk_serial;
++        STORAGE_BUS_TYPE bus = BusTypeScsi;
+         DWORD len = sizeof(*descriptor);
++        char *ptr;
++
++        /* A fixed disk on Windows always reports its model, firmware revision
++         * and serial. Report the storage that actually backs the volume. */
++        if (device->type == DEVICE_HARDDISK || device->type == DEVICE_HARDDISK_VOL)
++        {
++            if (device->volume && device->volume->unix_mount) hw.path = device->volume->unix_mount;
++            else if (device->unix_device) hw.path = device->unix_device;
++            /* harddisk0 stands for the disk the system drive is on, which on
++             * Windows is the boot disk; report the host disk behind C: */
++            else if (device->type == DEVICE_HARDDISK && !device->devnum.DeviceNumber) hw.path = "c:";
++        }
++        if (hw.path)
++        {
++            if (!MOUNTMGR_CALL( get_volume_hw_identity, &hw ))
++            {
++                if (hw.vendor[0]) vendor = hw.vendor;
++                if (hw.product[0]) product = hw.product;
++                if (hw.revision[0]) revision = hw.revision;
++                if (!serial && hw.serial[0]) serial = hw.serial;
++                switch (hw.interconnect)
++                {
++                case HW_INTERCONNECT_NVME:    bus = BusTypeNvme; break;
++                case HW_INTERCONNECT_USB:     bus = BusTypeUsb; break;
++                case HW_INTERCONNECT_SATA:    bus = BusTypeSata; break;
++                case HW_INTERCONNECT_VIRTUAL: bus = BusTypeFileBackedVirtual; break;
++                default: break;
++                }
++            }
++        }
+ 
+-        if (device->disk_serial) len += strlen( device->disk_serial ) + 1;
++        if (vendor) len += strlen( vendor ) + 1;
++        if (product) len += strlen( product ) + 1;
++        if (revision) len += strlen( revision ) + 1;
++        if (serial) len += strlen( serial ) + 1;
+ 
+         if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(STORAGE_DESCRIPTOR_HEADER))
+             status = STATUS_INVALID_PARAMETER;
+@@ -1592,7 +1646,7 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
+         }
+         else
+         {
+-            FIXME( "Faking StorageDeviceProperty data\n" );
++            if (!product && !serial) FIXME( "Faking StorageDeviceProperty data\n" );
+ 
+             memset( irp->AssociatedIrp.SystemBuffer, 0, irpsp->Parameters.DeviceIoControl.OutputBufferLength );
+             descriptor = irp->AssociatedIrp.SystemBuffer;
+@@ -1602,16 +1656,31 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
+             descriptor->DeviceTypeModifier = 0;
+             descriptor->RemovableMedia = FALSE;
+             descriptor->CommandQueueing = FALSE;
+-            descriptor->VendorIdOffset = 0;
+-            descriptor->ProductIdOffset = 0;
+-            descriptor->ProductRevisionOffset = 0;
+-            descriptor->BusType = BusTypeScsi;
++            descriptor->BusType = bus;
+             descriptor->RawPropertiesLength = 0;
+-            if (!device->disk_serial) descriptor->SerialNumberOffset = 0;
+-            else
++            ptr = (char *)(descriptor + 1);
++            if (vendor)
++            {
++                descriptor->VendorIdOffset = ptr - (char *)descriptor;
++                strcpy( ptr, vendor );
++                ptr += strlen( vendor ) + 1;
++            }
++            if (product)
++            {
++                descriptor->ProductIdOffset = ptr - (char *)descriptor;
++                strcpy( ptr, product );
++                ptr += strlen( product ) + 1;
++            }
++            if (revision)
++            {
++                descriptor->ProductRevisionOffset = ptr - (char *)descriptor;
++                strcpy( ptr, revision );
++                ptr += strlen( revision ) + 1;
++            }
++            if (serial)
+             {
+-                descriptor->SerialNumberOffset = sizeof(*descriptor);
+-                strcpy( (char *)descriptor + descriptor->SerialNumberOffset, device->disk_serial );
++                descriptor->SerialNumberOffset = ptr - (char *)descriptor;
++                strcpy( ptr, serial );
+             }
+             irp->IoStatus.Information = len;
+             status = STATUS_SUCCESS;
+diff --git a/dlls/mountmgr.sys/unixlib.c b/dlls/mountmgr.sys/unixlib.c
+index d638d95..c6c3fc5 100644
+--- a/dlls/mountmgr.sys/unixlib.c
++++ b/dlls/mountmgr.sys/unixlib.c
+@@ -47,7 +47,11 @@
+ #endif
+ #ifdef __APPLE__
+ # include <CoreFoundation/CoreFoundation.h>
++# include <IOKit/IOKitLib.h>
++# include <IOKit/IOBSD.h>
+ # include <sys/param.h>
++# include <sys/mount.h>
++# include <sys/attr.h>
+ #endif
+ #include <unistd.h>
+ 
+@@ -634,6 +638,153 @@ static NTSTATUS get_shell_folder( void *args )
+     return status;
+ }
+ 
++
++#ifdef __APPLE__
++static void copy_trimmed_string( CFTypeRef value, char *buf, size_t size )
++{
++    size_t start = 0, len;
++
++    buf[0] = 0;
++    if (!value || CFGetTypeID( value ) != CFStringGetTypeID()) return;
++    if (!CFStringGetCString( value, buf, size, kCFStringEncodingASCII ))
++    {
++        buf[0] = 0;
++        return;
++    }
++    while (buf[start] == ' ') start++;
++    len = strlen( buf + start );
++    memmove( buf, buf + start, len + 1 );
++    while (len && buf[len - 1] == ' ') buf[--len] = 0;
++}
++
++static CFTypeRef search_parents( io_service_t service, CFStringRef key )
++{
++    return IORegistryEntrySearchCFProperty( service, kIOServicePlane, key, kCFAllocatorDefault,
++                                            kIORegistryIterateRecursively | kIORegistryIterateParents );
++}
++
++/* model, firmware revision, serial and interconnect of the storage device a
++ * BSD node ("disk2s5", "disk0") lives on */
++static void get_bsd_disk_identity( const char *bsd, struct get_volume_hw_identity_params *params )
++{
++    io_service_t service;
++    io_registry_entry_t entry, parent;
++    CFTypeRef value;
++
++    if (!(service = IOServiceGetMatchingService( 0, IOBSDNameMatching( 0, 0, bsd ) ))) return;
++
++    if ((value = search_parents( service, CFSTR("Device Characteristics") )))
++    {
++        if (CFGetTypeID( value ) == CFDictionaryGetTypeID())
++        {
++            copy_trimmed_string( CFDictionaryGetValue( value, CFSTR("Vendor Name") ), params->vendor, sizeof(params->vendor) );
++            copy_trimmed_string( CFDictionaryGetValue( value, CFSTR("Product Name") ), params->product, sizeof(params->product) );
++            copy_trimmed_string( CFDictionaryGetValue( value, CFSTR("Product Revision Level") ), params->revision, sizeof(params->revision) );
++            copy_trimmed_string( CFDictionaryGetValue( value, CFSTR("Serial Number") ), params->serial, sizeof(params->serial) );
++        }
++        CFRelease( value );
++    }
++    if (!params->serial[0] && (value = search_parents( service, CFSTR("USB Serial Number") )))
++    {
++        copy_trimmed_string( value, params->serial, sizeof(params->serial) );
++        CFRelease( value );
++    }
++    if ((value = search_parents( service, CFSTR("Protocol Characteristics") )))
++    {
++        if (CFGetTypeID( value ) == CFDictionaryGetTypeID())
++        {
++            char link[32];
++
++            copy_trimmed_string( CFDictionaryGetValue( value, CFSTR("Physical Interconnect") ), link, sizeof(link) );
++            if (!strcmp( link, "USB" )) params->interconnect = HW_INTERCONNECT_USB;
++            else if (!strcmp( link, "SATA" )) params->interconnect = HW_INTERCONNECT_SATA;
++            else if (!strcmp( link, "Virtual Interface" )) params->interconnect = HW_INTERCONNECT_VIRTUAL;
++        }
++        CFRelease( value );
++    }
++    if (params->interconnect == HW_INTERCONNECT_UNKNOWN)
++    {
++        entry = service;
++        IOObjectRetain( entry );
++        while (entry)
++        {
++            if (IOObjectConformsTo( entry, "IONVMeBlockStorageDevice" )) params->interconnect = HW_INTERCONNECT_NVME;
++            if (IORegistryEntryGetParentEntry( entry, kIOServicePlane, &parent ) != KERN_SUCCESS) parent = 0;
++            IOObjectRelease( entry );
++            entry = parent;
++        }
++    }
++    IOObjectRelease( service );
++}
++#endif
++
++/* The identity of the storage behind a volume or a /dev node: what a Windows
++ * disk reports through IOCTL_STORAGE_QUERY_PROPERTY, and for a mount point a
++ * volume serial derived from the host filesystem's own UUID. Fields stay
++ * empty when the host cannot tell. */
++static NTSTATUS get_volume_hw_identity( void *args )
++{
++    struct get_volume_hw_identity_params *params = args;
++    char *path, resolved[PATH_MAX];
++
++    params->vendor[0] = params->product[0] = params->revision[0] = params->serial[0] = 0;
++    params->interconnect = HW_INTERCONNECT_UNKNOWN;
++    params->volume_serial = 0;
++    params->has_volume_serial = FALSE;
++
++    if (!params->path || !params->path[0]) return STATUS_INVALID_PARAMETER;
++
++#ifdef __APPLE__
++    if (!strncmp( params->path, "/dev/", 5 ))
++    {
++        const char *bsd = params->path + 5;
++        if (!strncmp( bsd, "rdisk", 5 )) bsd++;
++        get_bsd_disk_identity( bsd, params );
++        return STATUS_SUCCESS;
++    }
++#endif
++
++    if (params->path[0] == '/') path = strdup( params->path );
++    else path = get_dosdevices_path( params->path );
++    if (!path) return STATUS_NO_MEMORY;
++    if (!realpath( path, resolved ))
++    {
++        free( path );
++        return STATUS_NO_SUCH_FILE;
++    }
++    free( path );
++
++#ifdef __APPLE__
++    {
++        struct statfs st;
++        struct attrlist attrs = { ATTR_BIT_MAP_COUNT, 0, 0, ATTR_VOL_INFO | ATTR_VOL_UUID, 0, 0, 0 };
++        struct { UINT32 length; unsigned char uuid[16]; } __attribute__((packed)) vol;
++        const char *bsd;
++
++        if (statfs( resolved, &st )) return STATUS_SUCCESS;
++
++        if (!getattrlist( st.f_mntonname, &attrs, &vol, sizeof(vol), 0 ))
++        {
++            /* FNV-1a over the volume UUID and the directory, so two drives
++             * that live on the same host volume still differ */
++            UINT32 hash = 2166136261u;
++            const unsigned char *p;
++            unsigned int i;
++
++            for (i = 0; i < sizeof(vol.uuid); i++) hash = (hash ^ vol.uuid[i]) * 16777619u;
++            for (p = (const unsigned char *)resolved; *p; p++) hash = (hash ^ *p) * 16777619u;
++            params->volume_serial = hash ? hash : 1;
++            params->has_volume_serial = TRUE;
++        }
++
++        bsd = st.f_mntfromname;
++        if (!strncmp( bsd, "/dev/", 5 )) bsd += 5;
++        get_bsd_disk_identity( bsd, params );
++    }
++#endif
++    return STATUS_SUCCESS;
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     run_loop,
+@@ -660,6 +811,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     write_credential,
+     delete_credential,
+     enumerate_credentials,
++    get_volume_hw_identity,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+diff --git a/dlls/mountmgr.sys/unixlib.h b/dlls/mountmgr.sys/unixlib.h
+index 9860367..6920952 100644
+--- a/dlls/mountmgr.sys/unixlib.h
++++ b/dlls/mountmgr.sys/unixlib.h
+@@ -99,6 +99,27 @@ struct get_volume_dos_devices_params
+     unsigned int *dosdev;
+ };
+ 
++enum hw_interconnect
++{
++    HW_INTERCONNECT_UNKNOWN,
++    HW_INTERCONNECT_NVME,
++    HW_INTERCONNECT_USB,
++    HW_INTERCONNECT_SATA,
++    HW_INTERCONNECT_VIRTUAL,
++};
++
++struct get_volume_hw_identity_params
++{
++    const char *path;            /* a mount point (absolute or relative to dosdevices) or a /dev node */
++    char        vendor[64];
++    char        product[64];
++    char        revision[32];
++    char        serial[64];
++    enum hw_interconnect interconnect;
++    ULONG       volume_serial;
++    BOOL        has_volume_serial;
++};
++
+ struct read_volume_file_params
+ {
+     const char *volume;
+@@ -201,6 +222,7 @@ enum mountmgr_funcs
+     unix_write_credential,
+     unix_delete_credential,
+     unix_enumerate_credentials,
++    unix_get_volume_hw_identity,
+     unix_funcs_count
+ };
+ 

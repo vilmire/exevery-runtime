@@ -1,0 +1,190 @@
+diff --git a/dlls/kernel32/sync.c b/dlls/kernel32/sync.c
+--- a/dlls/kernel32/sync.c
++++ b/dlls/kernel32/sync.c
+@@ -36,6 +36,7 @@
+ #include "mmsystem.h"
+ 
+ #include "wine/asm.h"
++#include "wine/list.h"
+ #include "kernel_private.h"
+ 
+ #include "wine/debug.h"
+@@ -881,6 +882,38 @@ MMRESULT WINAPI timeGetDevCaps(TIMECAPS *caps, UINT si
+     caps->wPeriodMin = MMSYSTIME_MININTERVAL;
+     caps->wPeriodMax = MMSYSTIME_MAXINTERVAL;
+     return 0;
++}
++
++/* the periods that were begun and not ended, the shortest first */
++struct timer_period
++{
++    struct list entry;
++    UINT        period;
++    UINT        count;
++};
++
++static struct list timer_periods = LIST_INIT( timer_periods );
++static UINT timer_period;  /* the one requested from the system in ms, 0 for none */
++
++static CRITICAL_SECTION timer_period_cs;
++static CRITICAL_SECTION_DEBUG timer_period_cs_debug =
++{
++    0, 0, &timer_period_cs,
++    { &timer_period_cs_debug.ProcessLocksList, &timer_period_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": timer_period_cs") }
++};
++static CRITICAL_SECTION timer_period_cs = { &timer_period_cs_debug, -1, 0, 0, 0, 0 };
++
++/* ask the system for the shortest period, or for nothing any more; timer_period_cs must be held */
++static void update_timer_period(void)
++{
++    struct list *head = list_head( &timer_periods );
++    UINT period = head ? LIST_ENTRY( head, struct timer_period, entry )->period : 0;
++    ULONG current;
++
++    if (period == timer_period) return;
++    NtSetTimerResolution( period * 10000, period != 0, &current );
++    timer_period = period;
+ }
+ 
+ /******************************************************************************
+@@ -888,13 +921,28 @@ MMRESULT WINAPI timeBeginPeriod(UINT period)
+  */
+ MMRESULT WINAPI timeBeginPeriod(UINT period)
+ {
++    struct timer_period *entry, *new_entry;
++    MMRESULT ret = 0;
++
++    TRACE("(%u)\n", period);
++
+     if (period < MMSYSTIME_MININTERVAL || period > MMSYSTIME_MAXINTERVAL)
+         return TIMERR_NOCANDO;
+ 
+-    if (period > MMSYSTIME_MININTERVAL)
+-        WARN("Stub; we set our timer resolution at minimum\n");
+-
+-    return 0;
++    EnterCriticalSection( &timer_period_cs );
++    LIST_FOR_EACH_ENTRY( entry, &timer_periods, struct timer_period, entry )
++        if (entry->period >= period) break;
++    if (&entry->entry != &timer_periods && entry->period == period) entry->count++;
++    else if ((new_entry = HeapAlloc( GetProcessHeap(), 0, sizeof(*new_entry) )))
++    {
++        new_entry->period = period;
++        new_entry->count = 1;
++        list_add_before( &entry->entry, &new_entry->entry );
++        update_timer_period();
++    }
++    else ret = TIMERR_NOCANDO;
++    LeaveCriticalSection( &timer_period_cs );
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -902,12 +950,26 @@ MMRESULT WINAPI timeEndPeriod(UINT period)
+  */
+ MMRESULT WINAPI timeEndPeriod(UINT period)
+ {
++    struct timer_period *entry;
++
++    TRACE("(%u)\n", period);
++
+     if (period < MMSYSTIME_MININTERVAL || period > MMSYSTIME_MAXINTERVAL)
+         return TIMERR_NOCANDO;
+ 
+-    if (period > MMSYSTIME_MININTERVAL)
+-        WARN("Stub; we set our timer resolution at minimum\n");
+-
++    EnterCriticalSection( &timer_period_cs );
++    LIST_FOR_EACH_ENTRY( entry, &timer_periods, struct timer_period, entry )
++    {
++        if (entry->period != period) continue;
++        if (!--entry->count)
++        {
++            list_remove( &entry->entry );
++            HeapFree( GetProcessHeap(), 0, entry );
++            update_timer_period();
++        }
++        break;
++    }
++    LeaveCriticalSection( &timer_period_cs );
+     return 0;
+ }
+ 
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2797,16 +2797,34 @@ NTSTATUS WINAPI NtSetSystemTime( const LARGE_INTEGER *
+     ERR( "not allowed: difference %d ms\n", (int)(diff / 10000) );
+     return STATUS_PRIVILEGE_NOT_HELD;
+ }
++
++
++/* Waits here follow the clock of the Mac and not a periodic interrupt, so they
++ * are never coarser than 1 ms, and there is no interrupt that a request would
++ * have to speed up. Between that and the finest value a request is what counts. */
++#define TIMER_RES_COARSEST 156250
++#define TIMER_RES_DEFAULT   10000
++#define TIMER_RES_FINEST     5000
+ 
++static pthread_mutex_t timer_res_mutex = PTHREAD_MUTEX_INITIALIZER;
++static ULONG timer_res_request;  /* what this process asked for, 0 for nothing */
+ 
++static ULONG get_timer_resolution( ULONG request )
++{
++    if (!request) return TIMER_RES_DEFAULT;
++    return min( max( request, TIMER_RES_FINEST ), TIMER_RES_DEFAULT );
++}
++
+ /***********************************************************************
+  *              NtQueryTimerResolution (NTDLL.@)
+  */
+ NTSTATUS WINAPI NtQueryTimerResolution( ULONG *min_res, ULONG *max_res, ULONG *current_res )
+ {
+     TRACE( "(%p,%p,%p)\n", min_res, max_res, current_res );
+-    *max_res = *current_res = 10000; /* See NtSetTimerResolution() */
+-    *min_res = 156250;
++
++    *min_res = TIMER_RES_COARSEST;
++    *max_res = TIMER_RES_FINEST;
++    *current_res = get_timer_resolution( timer_res_request );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2816,26 +2834,19 @@ NTSTATUS WINAPI NtSetTimerResolution( ULONG res, BOOLE
+  */
+ NTSTATUS WINAPI NtSetTimerResolution( ULONG res, BOOLEAN set, ULONG *current_res )
+ {
+-    static BOOL has_request = FALSE;
++    ULONG request = set ? max( res, 1 ) : 0;
++    NTSTATUS status = STATUS_SUCCESS;
+ 
+-    TRACE( "(%u,%u,%p), semi-stub!\n", res, set, current_res );
++    TRACE( "(%u,%u,%p)\n", res, set, current_res );
+ 
+-    /* Wine has no support for anything other that 1 ms and does not keep of
+-     * track resolution requests anyway.
+-     * Fortunately NtSetTimerResolution() should ignore requests to lower the
+-     * timer resolution. So by claiming that 'some other process' requested the
+-     * max resolution already, there no need to actually change it.
+-     */
+-    *current_res = 10000;
++    /* a bad pointer must fault before anything changed */
++    *current_res = get_timer_resolution( request );
+ 
+-    /* Just keep track of whether this process requested a specific timer
+-     * resolution.
+-     */
+-    if (!has_request && !set)
+-        return STATUS_TIMER_RESOLUTION_NOT_SET;
+-    has_request = set;
+-
+-    return STATUS_SUCCESS;
++    pthread_mutex_lock( &timer_res_mutex );
++    if (!set && !timer_res_request) status = STATUS_TIMER_RESOLUTION_NOT_SET;
++    else timer_res_request = request;
++    pthread_mutex_unlock( &timer_res_mutex );
++    return status;
+ }
+ 
+ 

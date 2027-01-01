@@ -1,0 +1,444 @@
+Convert the operations of DXIL shader models 6.7 and 6.8.
+
+The device reports shader model 6.8, OPTIONS14 AdvancedTextureOpsSupported, and
+OPTIONS21 SampleCmpGradientAndBias and ExtendedCommandInfo.
+
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index 812e58a..dde3891 100644
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -86,6 +86,7 @@ llvm::Error
+ register_heap_resources(llvm::ArrayRef<const llvm::Function *> functions, dxmt::dxbc::ShaderInfo &info);
+ llvm::Error check_wave_size(const llvm::Module &M);
+ llvm::Error check_64bit_atomics(const llvm::Module &M);
++llvm::Error check_msaa_uav_writes(const llvm::Module &M);
+ 
+ llvm::Expected<std::pair<uint8_t, uint32_t>>
+ resolve_handle(const llvm::Value *handle, const EntryPoint *entry = nullptr) {
+@@ -1165,11 +1166,15 @@ initialize_shader(dxmt::dxbc::SM50ShaderInternal *shader, const Info &info) {
+       case kOpSampleLevel:
+       case kOpSampleGrad:
+       case kOpTextureGather:
++      case kOpTextureGatherRaw:
+         if (auto err = record_usage(false, false, true, false))
+           return err;
+         break;
+       case kOpSampleCmp:
+       case kOpSampleCmpLevelZero:
++      case kOpSampleCmpLevel:
++      case kOpSampleCmpBias:
++      case kOpSampleCmpGrad:
+       case kOpTextureGatherCmp:
+         if (auto err = record_usage(false, false, true, true))
+           return err;
+@@ -1248,6 +1253,10 @@ initialize(
+     errorOut << llvm::toString(std::move(err));
+     SM50_RETURN_ERROR(errorObj, ppError, 2);
+   }
++  if (auto err = check_msaa_uav_writes(*shader->dxil)) {
++    errorOut << llvm::toString(std::move(err));
++    SM50_RETURN_ERROR(errorObj, ppError, 2);
++  }
+ 
+   if (auto err = initialize_shader(shader.get(), parsed->info)) {
+     errorOut << llvm::toString(std::move(err));
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index d8bdd81..d0c9ecf 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -139,6 +139,10 @@ private:
+   int sm6_cs_quads_ = -1;
+   uint32_t sm6_numthreads_[3] = {1, 1, 1};
+   int Sm6ComputeQuadLayout();
++  bool sm6_patching_offsets_ = false;
++  std::optional<llvm::Expected<llvm::Value *>> EmitWithDynamicOffsets(llvm::CallInst &Call, uint32_t OpId);
++  llvm::Expected<llvm::Value *> EmitSampleCmpExt(llvm::CallInst &Call, uint32_t OpId);
++  llvm::Expected<llvm::Value *> EmitGatherRaw(llvm::CallInst &Call);
+   std::optional<llvm::Expected<llvm::Value *>> EmitAtomic64MinMax(llvm::CallInst &Call);
+   llvm::Value *Sm6RemappedLocalId(uint32_t Component);
+   llvm::Value *Sm6QuadDerivative(llvm::Value *Value, bool Y, bool Fine);
+diff --git a/src/airconv/nt/dxil_converter_sm6.cpp b/src/airconv/nt/dxil_converter_sm6.cpp
+index f6a8939..57f9b65 100644
+--- a/src/airconv/nt/dxil_converter_sm6.cpp
++++ b/src/airconv/nt/dxil_converter_sm6.cpp
+@@ -816,6 +816,16 @@ check_64bit_atomics(const llvm::Module &M) {
+   return llvm::Error::success();
+ }
+ 
++/* SM 6.7 writable MSAA textures (RWTexture2DMS): Metal has no shader writes
++   to multisampled textures. Refused before conversion. */
++llvm::Error
++check_msaa_uav_writes(const llvm::Module &M) {
++  for (auto &F : M)
++    if (F.isDeclaration() && !F.use_empty() && F.getName().startswith("dx.op.textureStoreSample."))
++      return unsupported("dxil: writes to multisampled UAVs (RWTexture2DMS) are not supported on Apple GPUs");
++  return llvm::Error::success();
++}
++
+ /* 64-bit unsigned InterlockedMin/Max on a raw or structured buffer. */
+ std::optional<llvm::Expected<llvm::Value *>>
+ Converter::EmitAtomic64MinMax(llvm::CallInst &Call) {
+@@ -1117,6 +1127,284 @@ Converter::EmitComputeCalculateLOD(llvm::CallInst &Call) {
+   );
+ }
+ 
++/* SM 6.7 programmable texel offsets: a non-constant offset on Sample*,
++   SampleCmp* or Gather. The operation is emitted as usual (constant offsets
++   read as 0) and the offset operand of the AIR sample call it produced is then
++   replaced by the run-time value. D3D uses the low four bits of each offset,
++   sign-extended; so does this. */
++static int32_t
++ConstOffset(llvm::Value *V) {
++  if (auto *C = dyn_cast<llvm::ConstantInt>(V))
++    return (int32_t)C->getSExtValue();
++  return 0;
++}
++
++static bool
++IsSampleWithOffsets(uint32_t OpId) {
++  switch (OpId) {
++  case kOpSample:
++  case kOpSampleBias:
++  case kOpSampleLevel:
++  case kOpSampleGrad:
++  case kOpSampleCmp:
++  case kOpSampleCmpLevelZero:
++  case kOpSampleCmpLevel:
++  case kOpSampleCmpGrad:
++  case kOpSampleCmpBias:
++    return true;
++  default:
++    return false;
++  }
++}
++
++std::optional<llvm::Expected<llvm::Value *>>
++Converter::EmitWithDynamicOffsets(llvm::CallInst &Call, uint32_t OpId) {
++  if (sm6_patching_offsets_ || !IsSampleWithOffsets(OpId))
++    return std::nullopt;
++  bool Dynamic = false;
++  for (unsigned i = 7; i < 10; i++)
++    if (!isa<llvm::Constant>(Call.getArgOperand(i)))
++      Dynamic = true;
++  if (!Dynamic)
++    return std::nullopt;
++  llvm::Value *Off[3];
++  for (unsigned i = 0; i < 3; i++) {
++    auto *Arg = Call.getArgOperand(7 + i);
++    if (isa<llvm::UndefValue>(Arg)) {
++      Off[i] = ir.getInt32(0);
++      continue;
++    }
++    auto V = Get(Arg);
++    if (!V)
++      return V.takeError();
++    Off[i] = ir.CreateAShr(ir.CreateShl(*V, 28), 28);
++  }
++  auto *BB = ir.GetInsertBlock();
++  llvm::Instruction *Mark = BB->empty() ? nullptr : &BB->back();
++  sm6_patching_offsets_ = true;
++  auto Inner = TryEmitSm6OpUnmasked(Call, OpId);
++  llvm::Expected<llvm::Value *> Ret = Inner ? std::move(*Inner) : EmitSample(Call, OpId);
++  sm6_patching_offsets_ = false;
++  if (!Ret)
++    return Ret;
++  unsigned Patched = 0;
++  auto It = Mark ? std::next(Mark->getIterator()) : BB->begin();
++  for (; It != BB->end(); ++It) {
++    auto *CI = dyn_cast<llvm::CallInst>(&*It);
++    if (!CI || !CI->getCalledFunction())
++      continue;
++    auto Name = CI->getCalledFunction()->getName();
++    if (!Name.startswith("air.sample"))
++      continue;
++    for (unsigned i = 1; i < CI->arg_size(); i++) {
++      auto *Ty = dyn_cast<llvm::FixedVectorType>(CI->getArgOperand(i)->getType());
++      if (!Ty || !Ty->getElementType()->isIntegerTy(32) || !CI->getArgOperand(i - 1)->getType()->isIntegerTy(1))
++        continue;
++      llvm::IRBuilder<> B(CI);
++      llvm::Value *Vec = llvm::PoisonValue::get(Ty);
++      for (unsigned c = 0; c < Ty->getNumElements(); c++)
++        Vec = B.CreateInsertElement(Vec, Off[c], (uint64_t)c);
++      CI->setArgOperand(i, Vec);
++      Patched++;
++      break;
++    }
++  }
++  if (!Patched) {
++    // 1D textures and cubes take no offset in Metal; D3D has none for cubes.
++    bool OneD = false;
++    if (auto H = ResolveHandleOperand(Call.getArgOperand(1)))
++      if (auto D = GetTextureDescriptor(*H))
++        OneD = D->ResourceKindLogical == Texture::texture1d || D->ResourceKindLogical == Texture::texture1d_array;
++    else
++      llvm::consumeError(H.takeError());
++    if (!OneD)
++      return unsupported("dxil: could not apply a programmable texel offset");
++    return unsupported("dxil: programmable texel offsets on 1D textures are not supported");
++  }
++  return Ret;
++}
++
++/* SM 6.7 SampleCmpLevel and SM 6.8 SampleCmpBias / SampleCmpGrad. */
++llvm::Expected<llvm::Value *>
++Converter::EmitSampleCmpExt(llvm::CallInst &Call, uint32_t OpId) {
++  auto TextureHandle = ResolveHandleOperand(Call.getArgOperand(1));
++  if (!TextureHandle)
++    return TextureHandle.takeError();
++  auto Descriptor = GetTextureDescriptor(*TextureHandle);
++  if (!Descriptor)
++    return unsupported("dxil: no texture descriptor for resource");
++  auto SamplerHandle = ResolveHandleOperand(Call.getArgOperand(2));
++  if (!SamplerHandle)
++    return SamplerHandle.takeError();
++  auto SamplerDescriptor = GetSamplerDescriptor(*SamplerHandle);
++  if (!SamplerDescriptor)
++    return SamplerDescriptor.takeError();
++  auto Texture = MakeTexture(*Descriptor);
++  auto Sampler = SamplerDescriptor->SamplerHandle;
++  llvm::Value *C[4];
++  for (unsigned i = 0; i < 4; i++) {
++    auto V = Get(Call.getArgOperand(3 + i));
++    if (!V)
++      return V.takeError();
++    C[i] = *V;
++  }
++  auto ToIndex = [this](llvm::Value *V) { return air.CreateConvertToSigned(air.CreateFPUnOp(AIRBuilder::rint, V)); };
++  llvm::Value *Coord = nullptr, *Array = nullptr;
++  unsigned GradDims = 2;
++  switch (Descriptor->ResourceKindLogical) {
++  case Texture::depth2d:
++    Coord = MakeVec({C[0], C[1]});
++    break;
++  case Texture::depth2d_array:
++    Coord = MakeVec({C[0], C[1]});
++    Array = ToIndex(C[2]);
++    break;
++  case Texture::depthcube:
++    Coord = MakeVec({C[0], C[1], C[2]});
++    GradDims = 3;
++    break;
++  case Texture::depthcube_array:
++    Coord = MakeVec({C[0], C[1], C[2]});
++    Array = ToIndex(C[3]);
++    GradDims = 3;
++    break;
++  default:
++    return unsupported("dxil: comparison sampling on a non-depth texture kind");
++  }
++  const int32_t Offset[3] = {
++      ConstOffset(Call.getArgOperand(7)), ConstOffset(Call.getArgOperand(8)), ConstOffset(Call.getArgOperand(9))
++  };
++  auto Reference = Get(Call.getArgOperand(10));
++  if (!Reference)
++    return Reference.takeError();
++  llvm::Value *Value = nullptr, *Residency = nullptr;
++  if (OpId == kOpSampleCmpLevel) {
++    auto Lod = Get(Call.getArgOperand(11));
++    if (!Lod)
++      return Lod.takeError();
++    std::tie(Value, Residency) = air.CreateSampleCmp(
++        Texture, Descriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset, sample_level{*Lod}
++    );
++  } else if (OpId == kOpSampleCmpBias) {
++    auto Bias = Get(Call.getArgOperand(11));
++    if (!Bias)
++      return Bias.takeError();
++    auto Clamp = Get(Call.getArgOperand(12));
++    if (!Clamp)
++      return Clamp.takeError();
++    std::tie(Value, Residency) = air.CreateSampleCmp(
++        Texture, Descriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset, sample_bias{*Bias},
++        sample_min_lod_clamp{*Clamp}
++    );
++  } else {
++    // Metal's sample_compare with gradient2d returned the unfiltered texel
++    // instead of the comparison through DXMT's depth views (observed on
++    // Apple GPUs), so the gradients are turned into the
++    // level they select -- log2 of the longer texel-space gradient, at least
++    // the clamp -- and sampled at that level. Exact for the non-anisotropic
++    // filtering of comparison samplers. Cubes (whose level depends on the
++    // face projection) are refused.
++    if (GradDims != 2)
++      return unsupported("dxil: SampleCmpGrad on a cube texture is not supported");
++    llvm::Value *Len[2] = {ConstantFP::get(ir.getFloatTy(), 0.0), ConstantFP::get(ir.getFloatTy(), 0.0)};
++    Texture::Query Sizes[2] = {Texture::width, Texture::height};
++    for (unsigned i = 0; i < GradDims; i++) {
++      auto *Size = ir.CreateUIToFP(
++          air.CreateTextureQuery(Texture, Descriptor->ResourceHandle, Sizes[i], ir.getInt32(0)), ir.getFloatTy()
++      );
++      for (unsigned Axis = 0; Axis < 2; Axis++) {
++        auto G = Get(Call.getArgOperand(11 + Axis * 3 + i));
++        if (!G)
++          return G.takeError();
++        auto *D = ir.CreateFMul(*G, Size);
++        Len[Axis] = ir.CreateFAdd(Len[Axis], ir.CreateFMul(D, D));
++      }
++    }
++    auto Clamp = Get(Call.getArgOperand(17));
++    if (!Clamp)
++      return Clamp.takeError();
++    auto *Lod = ir.CreateFMul(
++        air.CreateFPUnOp(AIRBuilder::log2, air.CreateFPBinOp(AIRBuilder::fmax, Len[0], Len[1])),
++        ConstantFP::get(ir.getFloatTy(), 0.5)
++    );
++    Lod = air.CreateFPBinOp(AIRBuilder::fmax, Lod, *Clamp);
++    std::tie(Value, Residency) = air.CreateSampleCmp(
++        Texture, Descriptor->ResourceHandle, Sampler, Coord, Array, *Reference, Offset, sample_level{Lod}
++    );
++  }
++  if (!Value)
++    return unsupported("dxil: comparison sampling failed");
++  if (Call.getType()->getStructElementType(0)->isHalfTy())
++    Value = air.CreateConvertToHalf(Value);
++  return BuildResRet(Call, Value, Residency);
++}
++
++/* SM 6.7 GatherRaw: the four texels of a 16-, 32- or 64-bit unsigned
++   texture, bit for bit. A 64-bit texel is an R32G32_UINT view: two gathers. */
++llvm::Expected<llvm::Value *>
++Converter::EmitGatherRaw(llvm::CallInst &Call) {
++  auto TextureHandle = ResolveHandleOperand(Call.getArgOperand(1));
++  if (!TextureHandle)
++    return TextureHandle.takeError();
++  auto Descriptor = GetTextureDescriptor(*TextureHandle);
++  if (!Descriptor)
++    return unsupported("dxil: no texture descriptor for resource");
++  auto SamplerHandle = ResolveHandleOperand(Call.getArgOperand(2));
++  if (!SamplerHandle)
++    return SamplerHandle.takeError();
++  auto SamplerDescriptor = GetSamplerDescriptor(*SamplerHandle);
++  if (!SamplerDescriptor)
++    return SamplerDescriptor.takeError();
++  auto Texture = MakeTexture(*Descriptor);
++  // (srv, sampler, coord0..coord3, offset0, offset1)
++  llvm::Value *V[6];
++  for (unsigned i = 0; i < 6; i++) {
++    auto X = Get(Call.getArgOperand(3 + i));
++    if (!X)
++      return X.takeError();
++    V[i] = *X;
++  }
++  auto ToIndex = [this](llvm::Value *X) { return air.CreateConvertToSigned(air.CreateFPUnOp(AIRBuilder::rint, X)); };
++  llvm::Value *Coord = MakeVec({V[0], V[1]}), *Array = nullptr;
++  llvm::Value *Offset = MakeVec({V[4], V[5]});
++  switch (Descriptor->ResourceKindLogical) {
++  case Texture::texture2d:
++    break;
++  case Texture::texture2d_array:
++    Array = ToIndex(V[2]);
++    break;
++  default:
++    return unsupported("dxil: GatherRaw on an unsupported texture kind");
++  }
++  auto *Elem = cast<StructType>(Call.getType())->getElementType(0);
++  auto Gather = [&](uint32_t Component) -> llvm::Value * {
++    auto [Value, Residency] = air.CreateGather(
++        Texture, Descriptor->ResourceHandle, SamplerDescriptor->SamplerHandle, Coord, Array, Offset,
++        ir.getInt32(Component)
++    );
++    if (!Value)
++      return nullptr;
++    auto *VTy = cast<llvm::FixedVectorType>(Value->getType());
++    if (VTy->getElementType()->isFloatingPointTy())
++      Value = ir.CreateBitCast(Value, llvm::FixedVectorType::get(ir.getIntNTy(VTy->getScalarSizeInBits()), 4));
++    return Value;
++  };
++  auto *Lo = Gather(0);
++  if (!Lo)
++    return unsupported("dxil: gather operation failed");
++  llvm::Value *Result;
++  if (Elem->isIntegerTy(64)) {
++    auto *Hi = Gather(1);
++    if (!Hi)
++      return unsupported("dxil: gather operation failed");
++    auto *T64 = llvm::FixedVectorType::get(ir.getInt64Ty(), 4);
++    Result = ir.CreateOr(ir.CreateZExt(Lo, T64), ir.CreateShl(ir.CreateZExt(Hi, T64), 32));
++  } else {
++    Result = ir.CreateZExtOrTrunc(Lo, llvm::FixedVectorType::get(Elem, 4));
++  }
++  return BuildResRet(Call, Result, nullptr);
++}
++
+ /* Wave operations in a pixel shader, without the helper lanes Metal would let
+    in: votes and reductions see the identity from a helper lane, and "first
+    lane" means the first non-helper lane. The 32-bit forms are emitted by the
+@@ -1226,6 +1514,28 @@ Converter::TryEmitSm6Op(llvm::CallInst &Call, uint32_t OpId) {
+ 
+ std::optional<llvm::Expected<llvm::Value *>>
+ Converter::TryEmitSm6OpUnmasked(llvm::CallInst &Call, uint32_t OpId) {
++  if (auto Dyn = EmitWithDynamicOffsets(Call, OpId))
++    return Dyn;
++  switch (OpId) {
++  case kOpSampleCmpLevel:
++  case kOpSampleCmpBias:
++  case kOpSampleCmpGrad:
++    if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER && OpId == kOpSampleCmpBias)
++      return unsupported("dxil: implicit-LOD SampleCmpBias in a compute shader is not supported");
++    return EmitSampleCmpExt(Call, OpId);
++  case kOpTextureGatherRaw:
++    return EmitGatherRaw(Call);
++  case kOpStartVertexLocation:
++    if (!ctx.resource.base_vertex_id)
++      return unsupported("dxil: StartVertexLocation outside a vertex shader");
++    return ctx.resource.base_vertex_id;
++  case kOpStartInstanceLocation:
++    if (!ctx.resource.base_instance_id)
++      return unsupported("dxil: StartInstanceLocation outside a vertex shader");
++    return ctx.resource.base_instance_id;
++  default:
++    break;
++  }
+   if (OpId == kOpAtomicBinOp)
+     return EmitAtomic64MinMax(Call);
+   if (ctx.shader_type == microsoft::D3D11_SB_COMPUTE_SHADER) {
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index f3aaca8..ce48b57 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -512,12 +512,16 @@ public:
+       /* the caller names the highest model it knows; models the runtime does not know are an error */
+       if (out->HighestShaderModel < D3D_SHADER_MODEL_5_1 || out->HighestShaderModel > kHighestKnownShaderModel)
+         return E_INVALIDARG;
+-      // 6.6. Wave ops, packed ops, 16-bit ops, dynamic
+-      // resources, WaveSize and compute-shader derivatives are converted.
+-      // Over the spec: of the 64-bit atomics only unsigned InterlockedMin/Max
+-      // on buffers exist on Apple GPUs; any other 64-bit atomic fails PSO
+-      // creation with E_INVALIDARG and a log line (see OPTIONS9/11).
+-      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_6, out->HighestShaderModel);
++      // 6.8. Converted: wave ops, packed and 16-bit ops,
++      // dynamic resources, WaveSize (and 6.8 ranges), compute-shader
++      // derivatives, QuadAny/QuadAll, helper-lane wave ops,
++      // SV_StartVertexLocation/StartInstanceLocation. Over the spec:
++      // of the 64-bit atomics only unsigned InterlockedMin/Max
++      // on buffers exist on Apple GPUs (others fail PSO creation with
++      // E_INVALIDARG and a log line), and Metal can shade one pixel of a
++      // quad apart from the others when a pixel shader discards, which
++      // IsHelperLane and helper-lane wave ops then see.
++      out->HighestShaderModel = std::min((D3D_SHADER_MODEL)0x68, out->HighestShaderModel);
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS: {
+@@ -795,7 +799,10 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS14))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS14 *>(pFeatureData);
+-      out->AdvancedTextureOpsSupported = FALSE;
++      // Programmable offsets, integer sampling, GatherRaw, SampleCmpLevel.
++      out->AdvancedTextureOpsSupported = TRUE;
++      // Metal has no shader writes to multisampled textures; a shader that
++      // writes one fails PSO creation (E_INVALIDARG, logged).
+       out->WriteableMSAATexturesSupported = FALSE;
+       out->IndependentFrontAndBackStencilRefMaskSupported = FALSE;
+       return S_OK;
+@@ -838,8 +845,8 @@ public:
+       auto *out = reinterpret_cast<d3d12ext::D3D12_FEATURE_DATA_D3D12_OPTIONS21 *>(pFeatureData);
+       out->WorkGraphsTier = d3d12ext::D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED;
+       out->ExecuteIndirectTier = d3d12ext::D3D12_EXECUTE_INDIRECT_TIER_1_0;
+-      out->SampleCmpGradientAndBiasSupported = FALSE;
+-      out->ExtendedCommandInfoSupported = FALSE;
++      out->SampleCmpGradientAndBiasSupported = TRUE;
++      out->ExtendedCommandInfoSupported = TRUE;
+       return S_OK;
+     }
+     case d3d12ext::D3D12_FEATURE_D3D12_OPTIONS22: {

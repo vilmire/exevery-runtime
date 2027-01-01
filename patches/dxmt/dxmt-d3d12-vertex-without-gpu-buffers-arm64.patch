@@ -1,0 +1,741 @@
+Let vertex work that reads no buffer written by the GPU start at once.
+
+A buffer in an upload heap is written by the CPU only, and one without the UAV
+flag by copies and internal passes only. A pass whose stages before
+rasterization read no others, through root descriptors, vertex and index
+buffers, waits for nothing or for the copies alone. Tables, heaps, indirect
+draws and passes with a prepass wait as before. An aliasing barrier for a
+buffer orders the earlier writes.
+
+The reflection changes, so AIRCONV_VERSION goes up. The gain depends on
+dxmt-d3d12-timestamp-queue-arm64.patch: while timestamps hold the frame back
+there is nothing to overlap with. Switch: vertex (DXMT_D3D12_PASSES).
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index b32f4a2..8992fce 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 1039
++#define AIRCONV_VERSION 1042
+ 
+ #ifdef __cplusplus
+ #include <string>
+@@ -119,6 +119,22 @@ enum MTL_SHADER_ACCESS {
+   MTL_SHADER_ACCESS_NO_WRITES = 1 << 1,
+ };
+ 
++enum MTL_SHADER_BINDING_TYPE {
++  MTL_SHADER_BINDING_SRV,
++  MTL_SHADER_BINDING_UAV,
++  MTL_SHADER_BINDING_CBV,
++};
++
++/* Registers a shader declares, Count of ~0u without an end */
++struct MTL_SHADER_BINDING {
++  uint32_t Type; // MTL_SHADER_BINDING_TYPE
++  uint32_t Space;
++  uint32_t Register;
++  uint32_t Count;
++};
++
++#define MTL_SHADER_MAX_REFLECTED_BINDINGS 8
++
+ struct MTL_SHADER_REFLECTION {
+   uint32_t ConstanttBufferTableBindIndex;
+   uint32_t ArgumentBufferBindIndex;
+@@ -144,6 +160,11 @@ struct MTL_SHADER_REFLECTION {
+   uint32_t ThreadsPerPatch;
+   uint32_t ArgumentTableQwords;
+   uint32_t Access; // MTL_SHADER_ACCESS
++  /* If BindingsKnown is set, the shader gets to memory only through the first
++     NumBindings of Bindings (samplers are left out) */
++  uint32_t BindingsKnown;
++  uint32_t NumBindings;
++  struct MTL_SHADER_BINDING Bindings[MTL_SHADER_MAX_REFLECTED_BINDINGS];
+ };
+ 
+ #if defined(__LP64__) || defined(_WIN64)
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index aac006b..3a386f8 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1321,6 +1321,7 @@ AIRCONV_API int SM50Initialize(
+       pRefl->Access |= MTL_SHADER_ACCESS_NO_WRITES;
+     else
+       pRefl->Access = 0;
++    reflect_bindings(*shader_info, *pRefl);
+     pRefl->ConstanttBufferTableBindIndex =
+       sm50_shader->args_reflection_cbuffer.size() > 0 ? 29 : ~0u;
+     pRefl->ArgumentBufferBindIndex =
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 53d1fd6..d1f4388 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -108,6 +108,25 @@ public:
+   uint32_t pull_mode_reg_mask = 0;
+ };
+ 
++/* Fills in the bindings of a shader that reaches memory by them only */
++inline void
++reflect_bindings(const ShaderInfo &info, MTL_SHADER_REFLECTION &refl) {
++  refl.BindingsKnown = 0;
++  refl.NumBindings = 0;
++  if (info.srvMap.size() + info.uavMap.size() + info.cbufferMap.size() > MTL_SHADER_MAX_REFLECTED_BINDINGS)
++    return;
++  auto add = [&](uint32_t type, const ResourceRange &range) {
++    refl.Bindings[refl.NumBindings++] = {type, range.space, range.lower_bound, range.size};
++  };
++  for (auto &[id, srv] : info.srvMap)
++    add(MTL_SHADER_BINDING_SRV, srv.range);
++  for (auto &[id, uav] : info.uavMap)
++    add(MTL_SHADER_BINDING_UAV, uav.range);
++  for (auto &[id, cbuffer] : info.cbufferMap)
++    add(MTL_SHADER_BINDING_CBV, cbuffer.range);
++  refl.BindingsKnown = 1;
++}
++
+ Instruction readInstruction(
+   const microsoft::D3D10ShaderBinary::CInstruction &Inst,
+   ShaderInfo &shader_info, uint32_t phase
+diff --git a/src/airconv/dxil_converter.cpp b/src/airconv/dxil_converter.cpp
+index 7f53bd2..ddd2f83 100644
+--- a/src/airconv/dxil_converter.cpp
++++ b/src/airconv/dxil_converter.cpp
+@@ -1496,6 +1496,9 @@ initialize(
+     pRefl->ArgumentBufferBindIndex = ~0u;
+     pRefl->NumOutputElement = shader->max_output_register;
+     pRefl->Access = access;
++    auto from_heap = shader->dxil->getFunction("dx.op.createHandleFromHeap");
++    if (!from_heap || from_heap->use_empty())
++      dxbc::reflect_bindings(shader->shader_info, *pRefl);
+     switch (shader->shader_type) {
+     case microsoft::D3D12_SB_MESH_SHADER:
+     case microsoft::D3D12_SB_AMPLIFICATION_SHADER:
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index d7bc049..2f71c4f 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -52,6 +52,9 @@ enum PassOption : uint32_t {
+   /* "resolve": a multisample resolve becomes the store action of the pass
+      that drew what it is about */
+   PassOptionResolve = 1u << 6,
++  /* start the vertex work of a pass whose buffers no earlier pass can have
++     written, beside any other work */
++  PassOptionVertex = 1u << 7,
+ };
+ 
+ uint32_t PassOptions();
+@@ -150,6 +153,9 @@ struct RenderEncoderData : EncoderData {
+      after. Nothing is known of internal passes. */
+   uint32_t pre_raster_access = 0;
+   uint32_t pixel_access = 0;
++  /* What may write the buffers that the stages before rasterization read, for
++     all draws */
++  BufferGpuWriters pre_raster_inputs = BufferGpuWriters::Any;
+   /* Its prepass was submitted before: the draws of that execution of the list
+      may still read what this one writes again */
+   mutable std::atomic<bool> prepass_submitted = false;
+@@ -166,6 +172,8 @@ struct RenderEncoderData : EncoderData {
+ };
+ 
+ struct BlitEncoderData : EncoderData {
++  /* the commands whose destination is a buffer that nothing on the GPU reads */
++  uint32_t readback_writes = 0;
+   wmtcmd_blit_nop cmd_head;
+   wmtcmd_base *cmd_tail;
+ 
+@@ -190,6 +198,9 @@ struct AccelerationStructureEncoderData : EncoderData {
+ };
+ 
+ struct ComputeEncoderData : EncoderData {
++  /* a kernel of the implementation may write a buffer that the application's
++     shaders cannot (BufferGpuWriters::Copies) */
++  bool writes_any_buffer = false;
+   wmtcmd_compute_nop cmd_head;
+   wmtcmd_base *cmd_tail;
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index d8b9742..1f677b7 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -362,6 +362,7 @@ public:
+     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
+ 
+     memset(vertex_buffers_.data(), 0, sizeof(vertex_buffers_));
++    std::fill(std::begin(known_buffers_), std::end(known_buffers_), KnownBuffer{});
+ 
+     index_buffer_address = 0;
+     index_buffer_size_ = 0;
+@@ -615,6 +616,50 @@ public:
+     }
+   }
+ 
++  /* What may write the memory at VA */
++  BufferGpuWriters
++  WritersOf(D3D12_GPU_VIRTUAL_ADDRESS VA) {
++    if (!VA)
++      return BufferGpuWriters::None;
++    // the list keeps alive what it was told of
++    for (auto &known : known_buffers_)
++      if (VA - known.start < known.length)
++        return known.writers;
++    uint64_t offset;
++    auto allocation = device_->LookupBufferByVA(VA, &offset);
++    if (!allocation || offset >= allocation->length())
++      return BufferGpuWriters::Any;
++    known_buffers_[next_known_buffer_++ % std::size(known_buffers_)] = {
++        VA - offset, allocation->length(), allocation->gpuWriters
++    };
++    return allocation->gpuWriters;
++  }
++
++  /* What may write the buffers that the stages of the coming draw before
++     rasterization read */
++  BufferGpuWriters
++  PreRasterInputs() {
++    // the arguments of an indirect draw, and what they may change, are read too
++    if (draw_source_ == DrawSource::Indirect || !pso_graphics_->pre_raster_roots_known || !rootsig_graphics_)
++      return BufferGpuWriters::Any;
++    auto writers = draw_source_ == DrawSource::Indexed ? WritersOf(index_buffer_address) : BufferGpuWriters::None;
++    // nothing else changed since the last draw of the pass
++    if (!dirty_state_.any(
++            DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsPipelineState,
++            DirtyState::GraphicsRootSignature
++        ))
++      return writers;
++    for (uint32_t slots = pso_graphics_->slot_mask; slots; slots &= slots - 1)
++      writers = std::max(writers, WritersOf(vertex_buffers_[__builtin_ctz(slots)].BufferLocation));
++    for (uint64_t roots = pso_graphics_->pre_raster_roots; roots; roots &= roots - 1) {
++      uint32_t parameter = __builtin_ctzll(roots);
++      if (parameter >= rootsig_graphics_->ParameterSlots)
++        return BufferGpuWriters::Any;
++      writers = std::max(writers, WritersOf(rootarg_graphics_staging_[rootsig_graphics_->SlotQwordOffsets[parameter]]));
++    }
++    return writers;
++  }
++
+   DrawCallStatus
+   PreDraw(bool SkipResourceBinding = false) {
+     if (list_current_encoder_type_ == EncoderType::Render && pso_graphics_ &&
+@@ -640,6 +685,7 @@ public:
+       render->render_target_count = num_rtvs;
+       render->mergeable = true;
+       render->pre_raster_access = render->pixel_access = ~0u;
++      render->pre_raster_inputs = BufferGpuWriters::None;
+ 
+       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
+ 
+@@ -786,6 +832,8 @@ public:
+       auto render = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+       render->pre_raster_access &= pso_graphics_->pre_raster_access;
+       render->pixel_access &= pso_graphics_->pixel_access;
++      if (render->pre_raster_inputs != BufferGpuWriters::Any)
++        render->pre_raster_inputs = std::max(render->pre_raster_inputs, PreRasterInputs());
+     }
+ 
+     // A mesh shader pipeline draws only with DispatchMesh, and DispatchMesh
+@@ -985,7 +1033,9 @@ public:
+     uint32_t cp_count;
+     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+       return;
++    draw_source_ = DrawSource::Vertices;
+     DrawCallStatus status = PreDraw();
++    draw_source_ = DrawSource::Indirect;
+     if (status == DrawCallStatus::Invalid)
+       return;
+ 
+@@ -1088,7 +1138,9 @@ public:
+     uint32_t cp_count;
+     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
+       return;
++    draw_source_ = DrawSource::Indexed;
+     DrawCallStatus status = PreDraw();
++    draw_source_ = DrawSource::Indirect;
+     if (status == DrawCallStatus::Invalid)
+       return;
+ 
+@@ -2013,6 +2065,7 @@ public:
+      before its next dispatch. */
+   void
+   EncodeComputeFunction(WMT::ComputePipelineState pso, const GPUHeapAllocation &task) {
++    static_cast<ComputeEncoderData *>(allocator_->encoder_current)->writes_any_buffer = true;
+     auto &set_pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+     set_pso.type = WMTComputeCommandSetPSO;
+     set_pso.pso = pso;
+@@ -2198,6 +2251,13 @@ public:
+     return true;
+   }
+ 
++  /* The blit command just encoded writes Dst */
++  void
++  NoteBlitDestination(BufferAllocation *Dst) {
++    if (!Dst->gpuReadable)
++      static_cast<BlitEncoderData *>(allocator_->encoder_current)->readback_writes++;
++  }
++
+   void STDMETHODCALLTYPE
+   CopyBufferRegion(
+       ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 ByteCount
+@@ -2215,6 +2275,7 @@ public:
+     cmd_cp.src_offset = SrcOffset;
+     cmd_cp.dst_offset = DstOffset;
+     cmd_cp.copy_length = ByteCount;
++    NoteBlitDestination(static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current());
+   };
+ 
+   /* A copy between a block-compressed texture and an uncompressed one, whose
+@@ -2304,6 +2365,8 @@ public:
+     task->to_d24 = ToD24;
+ 
+     EnsureComputePass();
++    // DstAddress may be a copy destination
++    static_cast<ComputeEncoderData *>(allocator_->encoder_current)->writes_any_buffer = true;
+     auto &use_temp = allocator_->EncodeComputeCommand<wmtcmd_compute_useresource>();
+     use_temp.type = WMTComputeCommandUseResource;
+     use_temp.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
+@@ -2606,6 +2669,7 @@ public:
+         cmd_cp.origin = {src_box.left, src_box.top, src_box.front};
+         cmd_cp.size = {src_box.right - src_box.left, src_box.bottom - src_box.top, src_box.back - src_box.front};
+         cmd_cp.dst = dst->current()->buffer();
++        NoteBlitDestination(dst->current());
+         cmd_cp.offset = pDst->PlacedFootprint.Offset + (DstX / block_width) * dst_format.BytesPerTexel +
+                         (DstY / block_width) * pDst->PlacedFootprint.Footprint.RowPitch + DstZ * dst_depth_pitch;
+         cmd_cp.bytes_per_row = pDst->PlacedFootprint.Footprint.RowPitch;
+@@ -2644,6 +2708,7 @@ public:
+       cmd_cp.src_offset = 0;
+       cmd_cp.dst = pDst->buffer->current()->buffer();
+       cmd_cp.dst_offset = 0;
++      NoteBlitDestination(pDst->buffer->current());
+       return;
+     }
+ 
+@@ -3213,6 +3278,24 @@ public:
+     for (UINT i = 0; i < Count; i++)
+       to_resolve_dest_ |= barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+                           (barriers[i].Transition.StateAfter & D3D12_RESOURCE_STATE_RESOLVE_DEST);
++    /* A buffer that comes into use may hold what was written through the one
++       before it, which says nothing of who may write this one (NoteBufferAccess) */
++    for (UINT i = 0; i < Count; i++) {
++      if (barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
++        continue;
++      auto after = static_cast<MTLD3D12Resource *>(barriers[i].Aliasing.pResourceAfter);
++      if ((after && !after->buffer) || !(PassOptions() & PassOptionVertex) || !PreBlit())
++        continue;
++      // stands for the writes of the passes before; a pass without commands might be dropped
++      auto Dummy = allocator_->AllocateGPUHeap(4, 16);
++      auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
++      fill.type = WMTBlitCommandFillBuffer;
++      fill.buffer = Dummy.buffer;
++      fill.offset = Dummy.offset;
++      fill.length = 4;
++      fill.value = 0;
++      break;
++    }
+   };
+ 
+   /* Whether the barrier may stand between two draws: one of them wrote, or is
+@@ -3854,6 +3937,7 @@ public:
+       cmd_cp.src_offset = sizeof(uint64_t) * StartIndex;
+       cmd_cp.dst_offset = AlignedDstBufferOffset;
+       cmd_cp.copy_length = sizeof(uint64_t) * QueryCount;
++      NoteBlitDestination(Dst->buffer->current());
+       break;
+     }
+     case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: {
+@@ -4991,6 +5075,15 @@ public:
+ 
+   /* set while DispatchMesh runs PreDraw */
+   bool predraw_mesh_ = false;
++  enum class DrawSource : uint8_t { Indirect, Vertices, Indexed };
++  DrawSource draw_source_ = DrawSource::Indirect; // of the draw that PreDraw() is for
++  struct KnownBuffer {
++    uint64_t start;
++    uint64_t length;
++    BufferGpuWriters writers;
++  };
++  KnownBuffer known_buffers_[8] = {};
++  uint32_t next_known_buffer_ = 0;
+ 
+   void STDMETHODCALLTYPE
+   DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) {
+@@ -5006,7 +5099,9 @@ public:
+       return;
+     }
+     predraw_mesh_ = true;
++    draw_source_ = DrawSource::Vertices;
+     DrawCallStatus status = PreDraw();
++    draw_source_ = DrawSource::Indirect;
+     predraw_mesh_ = false;
+     if (status == DrawCallStatus::Invalid)
+       return;
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 429a787..591b065 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -52,12 +52,14 @@ constexpr uint32_t kTimestampSamplesPerBuffer = 256u;
+ uint32_t
+ PassOptions() {
+   static const uint32_t options = [] {
+-    constexpr uint32_t kDefault = PassOptionClear | PassOptionMerge | PassOptionOverlap | PassOptionResolve;
++    constexpr uint32_t kDefault = PassOptionClear | PassOptionMerge | PassOptionOverlap | PassOptionResolve |
++                                  PassOptionVertex;
+     constexpr std::pair<const char *, uint32_t> kNames[] = {
+         {"clear", PassOptionClear},
+         {"merge", PassOptionMerge},
+         {"overlap", PassOptionOverlap},
+         {"resolve", PassOptionResolve},
++        {"vertex", PassOptionVertex},
+     };
+     auto value = env::getEnvVar("DXMT_D3D12_PASSES");
+     if (value.empty())
+@@ -187,6 +189,12 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   */
+   WMT::Reference<WMT::Fence> fence_;
+   WMT::Reference<WMT::Fence> buffer_fence_;
++  /*
++  `copy_fence_` is updated likewise by the passes that may write a buffer the shaders of the application cannot write
++  (BufferGpuWriters::Copies). Stages before rasterization that read no others wait for it alone, beside the compute
++  passes of the application, and those that read only what the CPU wrote wait for nothing.
++  */
++  WMT::Reference<WMT::Fence> copy_fence_;
+ 
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+   /* the blit that carries a timestamp sample, and the one that orders a tile
+@@ -322,6 +330,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       encoder.waitForFence(fence_);
+       encoder.updateFence(fence_);
+       encoder.updateFence(buffer_fence_);
++      encoder.updateFence(copy_fence_);
+       encoder.endEncoding();
+     }
+     sparse_->Enqueue(std::move(update));
+@@ -584,6 +593,7 @@ public:
+ 
+     fence_ = metal_device.newFence();
+     buffer_fence_ = metal_device.newFence();
++    copy_fence_ = metal_device.newFence();
+ 
+     WMT::Reference<WMT::Error> err;
+     auto occlusion_query_resolve_function = device_->GetLib().getLibrary().newFunction("cs_occlusion_query_resolve");
+@@ -1411,12 +1421,16 @@ private:
+ 
+     uint32_t pre_raster_access = ~0u, pixel_access = ~0u;
+     bool rewrites = false;
++    auto inputs = PassOptions() & PassOptionVertex ? BufferGpuWriters::None : BufferGpuWriters::Any;
+     for (size_t i = begin; i < end; i++) {
+       auto pass = static_cast<const RenderEncoderData *>(recorded_[i].data);
+-      if (pass->cmd_prepass_tail->type != WMTComputeCommandNop)
++      bool prepares = pass->cmd_prepass_tail->type != WMTComputeCommandNop;
++      if (prepares)
+         rewrites |= pass->prepass_submitted.exchange(true, std::memory_order_relaxed);
+       pre_raster_access &= pass->pre_raster_access;
+       pixel_access &= pass->pixel_access;
++      // the prepass reads arguments, which shaders may have written
++      inputs = std::max(inputs, prepares ? BufferGpuWriters::Any : pass->pre_raster_inputs);
+     }
+     constexpr uint32_t kBuffersOnly = MTL_SHADER_ACCESS_NO_TEXTURES | MTL_SHADER_ACCESS_NO_WRITES;
+     // see buffer_fence_
+@@ -1424,7 +1438,10 @@ private:
+     bool writes = !(pre_raster_access & pixel_access & MTL_SHADER_ACCESS_NO_WRITES);
+     /* The prepass reads arguments, from buffers, and what it writes only this pass reads, unless the list ran before:
+        then the commands and arguments an earlier execution draws with are written again (rewrites) */
+-    WMT::Fence before_draws = early ? buffer_fence_ : fence_;
++    WMT::Fence before_draws = !early                                ? fence_
++                              : inputs == BufferGpuWriters::Any     ? buffer_fence_
++                              : inputs == BufferGpuWriters::Copies  ? copy_fence_
++                                                                    : WMT::Fence{};
+ 
+     /* What prepares the draws of the later passes goes before the first too:
+        without a hazard between them, none of it depends on the passes before */
+@@ -1452,7 +1469,8 @@ private:
+     if (batch.profile)
+       profile::begin_pass(batch.profile, data, &render_pass_info);
+     auto encoder = batch.cmdbuf.renderCommandEncoder(render_pass_info);
+-    encoder.waitForFence(before_draws, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
++    if (before_draws)
++      encoder.waitForFence(before_draws, WMTRenderStageVertex | WMTRenderStageObject | WMTRenderStageMesh);
+     if (early)
+       encoder.waitForFence(fence_, WMTRenderStageFragment);
+     encoder.encodeCommands(&data->cmd_head);
+@@ -1465,9 +1483,35 @@ private:
+     encoder.updateFence(fence_, WMTRenderStageFragment);
+     if (writes)
+       encoder.updateFence(buffer_fence_, WMTRenderStageFragment);
++    // stream output
++    if (!(pre_raster_access & MTL_SHADER_ACCESS_NO_WRITES))
++      encoder.updateFence(copy_fence_, WMTRenderStageFragment);
+     encoder.endEncoding();
+   }
+ 
++  /* Whether a blit pass may write a buffer that something on the GPU reads */
++  static bool
++  WritesReadableBuffer(const BlitEncoderData *data) {
++    if (!(PassOptions() & PassOptionVertex))
++      return true;
++    uint32_t writes = 0;
++    for (auto command = (wmtcmd_base *)&data->cmd_head; command; command = (wmtcmd_base *)command->next.get()) {
++      switch (command->type) {
++      case WMTBlitCommandNop:
++      case WMTBlitCommandCopyFromBufferToTexture:
++      case WMTBlitCommandCopyFromBufferToTextureWithBlitOption:
++      case WMTBlitCommandCopyFromTextureToTexture:
++      case WMTBlitCommandCopyTexture:
++      case WMTBlitCommandGenerateMipmaps:
++        break;
++      default:
++        writes++;
++        break;
++      }
++    }
++    return writes != data->readback_writes;
++  }
++
+   void
+   EncodePass(SubmissionBatch &batch, size_t index, WMT::Buffer visibility_buffer) {
+     auto current = recorded_[index].data;
+@@ -1485,7 +1529,10 @@ private:
+       encoder.waitForFence(fence_);
+       encoder.encodeCommands(&data->cmd_head);
+       encoder.updateFence(fence_);
+-      encoder.updateFence(buffer_fence_);
++      if (WritesReadableBuffer(data)) {
++        encoder.updateFence(buffer_fence_);
++        encoder.updateFence(copy_fence_);
++      }
+       encoder.endEncoding();
+       break;
+     }
+@@ -1496,6 +1543,7 @@ private:
+       encoder.encodeCommands(&data->cmd_head);
+       encoder.updateFence(fence_);
+       encoder.updateFence(buffer_fence_);
++      encoder.updateFence(copy_fence_);
+       encoder.endEncoding();
+       break;
+     }
+@@ -1506,6 +1554,8 @@ private:
+       encoder.encodeCommands(&data->cmd_head);
+       encoder.updateFence(fence_);
+       encoder.updateFence(buffer_fence_);
++      if (data->writes_any_buffer)
++        encoder.updateFence(copy_fence_);
+       encoder.endEncoding();
+       break;
+     }
+@@ -1569,6 +1619,7 @@ private:
+ 
+       encoder.updateFence(fence_);
+       encoder.updateFence(buffer_fence_);
++      encoder.updateFence(copy_fence_);
+       encoder.endEncoding();
+       break;
+     }
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index d6edf8d..e3f6efe 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -1184,6 +1184,24 @@ public:
+     return __ret;
+   };
+ 
++  /* What the heap type and the flags of a new buffer promise: the resources
++     of an upload heap stay in GENERIC_READ, those of a readback heap in
++     COPY_DEST. Placed buffers may share memory with one that promises less;
++     the aliasing barrier between their uses accounts for that. */
++  static void
++  NoteBufferAccess(void **ppResource, D3D12_HEAP_TYPE HeapType, D3D12_RESOURCE_FLAGS Flags) {
++    if (!ppResource || !*ppResource || (Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
++      return;
++    auto resource = static_cast<MTLD3D12Resource *>(reinterpret_cast<ID3D12Resource *>(*ppResource));
++    auto allocation = resource->buffer->current();
++    if (HeapType == D3D12_HEAP_TYPE_UPLOAD)
++      allocation->gpuWriters = BufferGpuWriters::None;
++    else if (HeapType == D3D12_HEAP_TYPE_DEFAULT)
++      allocation->gpuWriters = BufferGpuWriters::Copies;
++    else if (HeapType == D3D12_HEAP_TYPE_READBACK)
++      allocation->gpuReadable = false;
++  }
++
+   HRESULT STDMETHODCALLTYPE
+   CreateCommittedResource(
+       const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+@@ -1227,9 +1245,12 @@ public:
+           this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource, FormatViews
+       );
+     case D3D12_RESOURCE_DIMENSION_BUFFER:
+-      return CreateCommittedBuffer(
++      hr = CreateCommittedBuffer(
+           this, pHeapProps, HeapFlags, pDesc, InitialState, OptimizedClearValue, riid, ppResource
+       );
++      if (SUCCEEDED(hr))
++        NoteBufferAccess(ppResource, pHeapProps->Type, pDesc->Flags);
++      return hr;
+     default:
+       break;
+     }
+@@ -1289,7 +1310,10 @@ public:
+           this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource, FormatViews
+       );
+     case D3D12_RESOURCE_DIMENSION_BUFFER:
+-      return CreatePlacedBuffer(this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource);
++      hr = CreatePlacedBuffer(this, d3d12heap, Offset, pDesc, InitialState, OptimizedClearValue, riid, ppResource);
++      if (SUCCEEDED(hr))
++        NoteBufferAccess(ppResource, heap_desc.Properties.Type, pDesc->Flags);
++      return hr;
+     default:
+       break;
+     }
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b8d16d3..2998a97 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -148,6 +148,16 @@ public:
+   // where the CBV/SRV/UAV and sampler heap addresses go; ~0u otherwise.
+   uint32_t HeapQwordOffset = ~0u;
+ 
++  /* The parameters that are root constants or descriptors */
++  struct RootRegister {
++    uint32_t parameter;
++    D3D12_ROOT_PARAMETER_TYPE type;
++    D3D12_SHADER_VISIBILITY visibility;
++    uint32_t space;
++    uint32_t reg;
++  };
++  std::vector<RootRegister> RootRegisters;
++
+   size_t NumStaticSamplers;
+   uint64_t const *EncodedStaticSamplers;
+ };
+@@ -215,6 +225,10 @@ public:
+      shader. 0, nothing is known, unless a kind of pipeline sets them. */
+   uint32_t pre_raster_access = 0;
+   uint32_t pixel_access = 0;
++  /* If known, the stages before rasterization read no buffers but those of
++     the input assembler and of these root descriptors (a bit per parameter) */
++  bool pre_raster_roots_known = false;
++  uint64_t pre_raster_roots = 0;
+   /* The pipeline's color attachment formats (WMTPixelFormatInvalid where it
+      has none) and sample count: a render pass must have an attachment of
+      each, for Apple GPUs lay out tile memory by them */
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index cfccf41..f29f39a 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -38,6 +38,42 @@
+ 
+ namespace dxmt {
+ 
++/* Adds the root descriptors a shader reads to Mask. False if it reads, or may
++   read, what a descriptor table or heap tells of. */
++static bool
++AddRootDescriptors(
++    ID3D12RootSignature *pRootSignature, D3D12_SHADER_VISIBILITY Stage, const MTL_SHADER_REFLECTION &Refl,
++    uint64_t &Mask
++) {
++  if (!Refl.BindingsKnown || !pRootSignature)
++    return false;
++  auto &registers = static_cast<MTLD3D12RootSignature *>(pRootSignature)->RootRegisters;
++  for (uint32_t i = 0; i < Refl.NumBindings; i++) {
++    auto &binding = Refl.Bindings[i];
++    if (binding.Count != 1)
++      return false;
++    auto found = std::find_if(registers.begin(), registers.end(), [&](const MTLD3D12RootSignature::RootRegister &r) {
++      if (r.reg != binding.Register || r.space != binding.Space ||
++          (r.visibility != D3D12_SHADER_VISIBILITY_ALL && r.visibility != Stage))
++        return false;
++      switch (binding.Type) {
++      case MTL_SHADER_BINDING_SRV:
++        return r.type == D3D12_ROOT_PARAMETER_TYPE_SRV;
++      case MTL_SHADER_BINDING_UAV:
++        return r.type == D3D12_ROOT_PARAMETER_TYPE_UAV;
++      case MTL_SHADER_BINDING_CBV:
++        return r.type == D3D12_ROOT_PARAMETER_TYPE_CBV || r.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++      }
++      return false;
++    });
++    if (found == registers.end() || found->parameter >= 64)
++      return false;
++    if (found->type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
++      Mask |= 1ull << found->parameter;
++  }
++  return true;
++}
++
+ constexpr WMTCompareFunction kCompareFunctionMap[] = {
+     WMTCompareFunctionNever, // padding 0
+     WMTCompareFunctionNever, // 1 - 1
+@@ -1108,6 +1144,8 @@ public:
+ 
+       if (!is_stream_output) {
+         pre_raster_access = ref_vs.Access;
++        pre_raster_roots_known =
++            AddRootDescriptors(pDesc->pRootSignature, D3D12_SHADER_VISIBILITY_VERTEX, ref_vs, pre_raster_roots);
+         pixel_access = pDesc->PS.pShaderBytecode ? ref_ps.Access : ~0u;
+       }
+ 
+@@ -2709,6 +2747,10 @@ public:
+ 
+     is_mesh = 1;
+     pre_raster_access = ref_ms.Access & (as_.pShaderBytecode ? ref_as.Access : ~0u);
++    pre_raster_roots_known =
++        AddRootDescriptors(pDesc->pRootSignature, D3D12_SHADER_VISIBILITY_MESH, ref_ms, pre_raster_roots) &&
++        (!as_.pShaderBytecode ||
++         AddRootDescriptors(pDesc->pRootSignature, D3D12_SHADER_VISIBILITY_AMPLIFICATION, ref_as, pre_raster_roots));
+     pixel_access = pDesc->PS.pShaderBytecode ? ref_ps.Access : ~0u;
+     mesh_threadgroup_size = {
+         std::max(1u, ref_ms.ThreadgroupSize[0]), std::max(1u, ref_ms.ThreadgroupSize[1]),
+diff --git a/src/d3d12/d3d12_root_signature.cpp b/src/d3d12/d3d12_root_signature.cpp
+index e852c81..09631ac 100644
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -464,6 +464,17 @@ public:
+       HeapQwordOffset = total_qwords;
+       UploadQwords = total_qwords + kRootSignatureHeapQwords;
+     }
++    for (unsigned i = 0; i < desc.NumParameters; i++) {
++      auto &parameter = desc.pParameters[i];
++      if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
++        continue;
++      bool constants = parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++      RootRegisters.push_back(
++          {i, parameter.ParameterType, parameter.ShaderVisibility,
++           constants ? parameter.Constants.RegisterSpace : parameter.Descriptor.RegisterSpace,
++           constants ? parameter.Constants.ShaderRegister : parameter.Descriptor.ShaderRegister}
++      );
++    }
+     ParameterSlots = qword_offsets_.size();
+     SlotQwordOffsets = qword_offsets_.data();
+ 
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index cb4f994..b880529 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -45,6 +45,15 @@ enum class BufferAllocationFlag : uint32_t {
+   PlacementSparse = 8,
+ };
+ 
++/* What on the GPU may write a buffer, from the least to the most */
++enum class BufferGpuWriters : uint8_t {
++  None,
++  /* copies, fills, stream output and the implementation's own kernels, not
++     the shaders of the application */
++  Copies,
++  Any,
++};
++
+ struct BufferViewKey {
+   union {
+     struct {
+@@ -157,6 +166,8 @@ public:
+ 
+   DXMT_RESOURCE_RESIDENCY_STATE residencyState;
+   small_vector<GenericAccessTracker, 1> fenceTrackers;
++  BufferGpuWriters gpuWriters = BufferGpuWriters::Any;
++  bool gpuReadable = true;
+ 
+ private:
+   BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags);

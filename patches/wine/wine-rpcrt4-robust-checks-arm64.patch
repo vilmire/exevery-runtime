@@ -1,0 +1,803 @@
+rpcrt4: Interfaces built with /robust have their counts compared
+
+The size and the length of an array, the arm of a union and the IID of an
+interface pointer are in the data twice: with the object and as the parameter or
+field that the program reads. The other side can let them differ. Interfaces built
+with midl /robust ask for the comparison, at once or when all is unmarshalled, by
+a flag for each side; it was ignored. Others are left as they are, as on Windows.
+A server may answer with less than the client asked for.
+
+License: LGPL-2.1-or-later
+
+--- a/dlls/rpcrt4/ndr_marshall.c
++++ b/dlls/rpcrt4/ndr_marshall.c
+@@ -39,9 +39,11 @@
+ 
+ #include "ndr_misc.h"
+ #include "rpcndr.h"
+-#include "ndrtypes.h"
++#include "ndr_stubless.h"
+ 
++#include "unknwn.h"
+ #include "wine/debug.h"
++#include "wine/exception.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ole);
+ 
+@@ -474,8 +476,302 @@
+ static inline unsigned char *get_variance_base(const MIDL_STUB_MESSAGE *pStubMsg, unsigned char *pMemory)
+ {
+   return pStubMsg->pCorrMemory ? pStubMsg->pCorrMemory : pMemory;
++}
++
++/* flags of a correlation descriptor */
++#define FC_ROBUST_EARLY       0x01 /* the other value comes first */
++#define FC_ROBUST_SPLIT       0x02 /* the other value goes only the other way */
++#define FC_ROBUST_DONT_CHECK  0x08
++
++/* a value that has to agree with another one in the same message */
++struct correlation
++{
++    PFORMAT_STRING desc;
++    unsigned char *object; /* the array, union or interface pointer */
++    unsigned char *memory; /* the structure with the pointer to it */
++    enum correlation_kind kind;
++    ULONG value;
++    ULONG offset;
++    unsigned char switch_type;
++    IID iid;
++};
++
++/* The other value may come later, or be in memory that is filled at the end, so
++ * that most values are kept until everything is there. */
++struct _NDR_CORRELATION_INFO
++{
++    struct correlation *entries;
++    unsigned int count;
++    unsigned int size;
++    BOOL heap;
++    const NDR_PARAM_OIF *params;
++    unsigned int params_count;
++    struct correlation cache[1];
++};
++
++/* what we cannot find ourselves is no reason to refuse a call */
++static BOOL is_known_correlation(PFORMAT_STRING desc)
++{
++    switch (desc[0] & 0xf0)
++    {
++    case FC_CONSTANT_CONFORMANCE:
++        return TRUE;
++    case FC_NORMAL_CONFORMANCE:
++    case FC_POINTER_CONFORMANCE:
++    case FC_TOP_LEVEL_CONFORMANCE:
++        break;
++    default: /* nothing says what the offset means for arrays of arrays */
++        return FALSE;
++    }
++
++    switch (desc[1])
++    {
++    case FC_CALLBACK:
++        return TRUE;
++    case 0:
++    case FC_DEREFERENCE:
++    case FC_ADD_1:
++    case FC_SUB_1:
++    case FC_MULT_2:
++    case FC_DIV_2:
++        break;
++    default:
++        return FALSE;
++    }
++
++    switch (desc[0] & 0xf)
++    {
++    case FC_BYTE:
++    case FC_CHAR:
++    case FC_SMALL:
++    case FC_USMALL:
++    case FC_SHORT:
++    case FC_USHORT:
++    case FC_LONG:
++    case FC_ULONG:
++    case FC_HYPER:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++static const NDR_PARAM_OIF *find_correlation_param(const MIDL_STUB_MESSAGE *pStubMsg, PFORMAT_STRING desc)
++{
++    const struct _NDR_CORRELATION_INFO *info = pStubMsg->pCorrInfo;
++    unsigned int i;
++
++    if (desc[1] == FC_CALLBACK) return NULL;
++    for (i = 0; i < info->params_count; i++)
++        if (info->params[i].stack_offset == *(const unsigned short *)&desc[2]) return &info->params[i];
++    return NULL;
++}
++
++static BOOL needs_correlation_check(const MIDL_STUB_MESSAGE *pStubMsg, PFORMAT_STRING desc)
++{
++    const NDR_PARAM_OIF *param;
++
++    if (!pStubMsg->pCorrInfo || !desc || !IsConformanceOrVariancePresent(desc)) return FALSE;
++    if (desc[4] & FC_ROBUST_DONT_CHECK) return FALSE;
++    if ((desc[4] & FC_ROBUST_SPLIT) && pStubMsg->IsClient) return FALSE;
++    if (!is_known_correlation(desc)) return FALSE;
++    if ((desc[0] & 0xf0) != FC_TOP_LEVEL_CONFORMANCE) return TRUE;
++    /* the arguments are not known in inline stubs */
++    if (!pStubMsg->StackTop) return FALSE;
++    /* a parameter that only the server sends has no value before the call */
++    return pStubMsg->IsClient || !(param = find_correlation_param(pStubMsg, desc)) || param->attr.IsIn;
+ }
+ 
++static BOOL is_checked_at_once(PFORMAT_STRING desc)
++{
++    switch (desc[0] & 0xf0)
++    {
++    case FC_CONSTANT_CONFORMANCE:  return TRUE;
++    case FC_TOP_LEVEL_CONFORMANCE: return (desc[4] & FC_ROBUST_EARLY) && desc[1] != FC_CALLBACK;
++    default:                       return FALSE;
++    }
++}
++
++/* A server may change its copy of a parameter that is not sent back, and says
++ * then how much there is by that. */
++static BOOL server_can_send_less(const MIDL_STUB_MESSAGE *pStubMsg, PFORMAT_STRING desc)
++{
++    const NDR_PARAM_OIF *param;
++
++    if (!pStubMsg->IsClient || (desc[0] & 0xf0) != FC_TOP_LEVEL_CONFORMANCE) return FALSE;
++    return !(param = find_correlation_param(pStubMsg, desc)) || !param->attr.IsOut;
++}
++
++static BOOL is_correlation_valid(MIDL_STUB_MESSAGE *pStubMsg, const struct correlation *corr)
++{
++    ULONG_PTR count = corr->kind == CORRELATION_IID ? (ULONG_PTR)&corr->iid : corr->value;
++
++    pStubMsg->Memory = corr->memory;
++    pStubMsg->Offset = 0;
++    ComputeConformanceOrVariance(pStubMsg, corr->object, corr->desc, 0, &count);
++
++    switch (corr->kind)
++    {
++    case CORRELATION_IID:
++        return IsEqualGUID(count ? (const IID *)count : &IID_IUnknown, &corr->iid);
++    case CORRELATION_SWITCH:
++        switch (corr->switch_type)
++        {
++        case FC_BYTE:
++        case FC_CHAR:
++        case FC_SMALL:
++        case FC_USMALL:
++            return (UCHAR)count == corr->value;
++        case FC_WCHAR:
++        case FC_SHORT:
++        case FC_USHORT:
++        case FC_ENUM16:
++            return (USHORT)count == corr->value;
++        default:
++            return (ULONG)count == corr->value;
++        }
++    case CORRELATION_VARIANCE:
++        if (pStubMsg->Offset != corr->offset) return FALSE;
++        /* fall through */
++    default:
++        if ((corr->desc[0] & 0xf) != FC_HYPER || corr->desc[1] == FC_CALLBACK) count = (ULONG)count;
++        return corr->value == count || (corr->value < count && server_can_send_less(pStubMsg, corr->desc));
++    }
++}
++
++static void check_correlation(MIDL_STUB_MESSAGE *pStubMsg, const struct correlation *corr)
++{
++    unsigned char *memory = pStubMsg->Memory, *stack_top = pStubMsg->StackTop;
++    ULONG_PTR max_count = pStubMsg->MaxCount;
++    ULONG actual_count = pStubMsg->ActualCount, offset = pStubMsg->Offset;
++    BOOL valid;
++
++    __TRY
++    {
++        valid = is_correlation_valid(pStubMsg, corr);
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        /* a pointer to the other value is NULL */
++        valid = FALSE;
++    }
++    __ENDTRY
++
++    pStubMsg->Memory = memory;
++    pStubMsg->StackTop = stack_top;
++    pStubMsg->MaxCount = max_count;
++    pStubMsg->ActualCount = actual_count;
++    pStubMsg->Offset = offset;
++
++    if (!valid)
++    {
++        WARN("value %lx, offset %lx of kind %u does not agree with descriptor %02x %02x %d\n", corr->value, corr->offset,
++             corr->kind, corr->desc[0], corr->desc[1], *(const short *)&corr->desc[2]);
++        RpcRaiseException(RPC_X_INVALID_BOUND);
++    }
++}
++
++static void check_correlation_at_once(MIDL_STUB_MESSAGE *pStubMsg, enum correlation_kind kind, PFORMAT_STRING desc)
++{
++    struct correlation corr = { desc };
++
++    if (!needs_correlation_check(pStubMsg, desc) || !is_checked_at_once(desc)) return;
++    corr.kind = kind;
++    corr.value = kind == CORRELATION_VARIANCE ? pStubMsg->ActualCount : pStubMsg->MaxCount;
++    corr.offset = pStubMsg->Offset;
++    check_correlation(pStubMsg, &corr);
++}
++
++static void add_correlation(MIDL_STUB_MESSAGE *pStubMsg, struct correlation *corr)
++{
++    struct _NDR_CORRELATION_INFO *info = pStubMsg->pCorrInfo;
++
++    corr->memory = pStubMsg->Memory;
++    if (is_checked_at_once(corr->desc))
++    {
++        check_correlation(pStubMsg, corr);
++        return;
++    }
++    if (info->count == info->size)
++    {
++        unsigned int size = info->size * 2;
++        struct correlation *entries;
++
++        if (info->entries == info->cache)
++        {
++            if ((entries = malloc(size * sizeof(*entries)))) memcpy(entries, info->entries, info->count * sizeof(*entries));
++        }
++        else entries = realloc(info->entries, size * sizeof(*entries));
++        if (!entries) RpcRaiseException(RPC_X_NO_MEMORY);
++        info->entries = entries;
++        info->size = size;
++    }
++    info->entries[info->count++] = *corr;
++}
++
++static void add_conformance(MIDL_STUB_MESSAGE *pStubMsg, unsigned char *object, PFORMAT_STRING desc)
++{
++    struct correlation corr = { desc, object, NULL, CORRELATION_CONFORMANCE, pStubMsg->MaxCount };
++
++    /* ReadConformance has seen to the others */
++    if (needs_correlation_check(pStubMsg, desc) && !is_checked_at_once(desc)) add_correlation(pStubMsg, &corr);
++}
++
++static void add_variance(MIDL_STUB_MESSAGE *pStubMsg, unsigned char *object, PFORMAT_STRING desc)
++{
++    struct correlation corr = { desc, object, NULL, CORRELATION_VARIANCE, pStubMsg->ActualCount, pStubMsg->Offset };
++
++    if (needs_correlation_check(pStubMsg, desc) && !is_checked_at_once(desc)) add_correlation(pStubMsg, &corr);
++}
++
++static void add_switch(MIDL_STUB_MESSAGE *pStubMsg, unsigned char *object, PFORMAT_STRING desc, unsigned char type, ULONG value)
++{
++    struct correlation corr = { desc, object, NULL, CORRELATION_SWITCH, value, 0, type };
++
++    if (needs_correlation_check(pStubMsg, desc)) add_correlation(pStubMsg, &corr);
++}
++
++/* object is the pointer to the interface, which is where the offset in a structure counts from */
++void add_iid_correlation(MIDL_STUB_MESSAGE *pStubMsg, unsigned char *object, PFORMAT_STRING desc, const IID *iid)
++{
++    struct correlation corr = { desc, object, NULL, CORRELATION_IID };
++
++    if (!needs_correlation_check(pStubMsg, desc)) return;
++    /* the sender counts from the object itself, so that this cannot be found */
++    if ((desc[0] & 0xf0) == FC_NORMAL_CONFORMANCE) return;
++    corr.iid = *iid;
++    add_correlation(pStubMsg, &corr);
++}
++
++static void add_array(MIDL_STUB_MESSAGE *pStubMsg, unsigned char *object, PFORMAT_STRING pFormat)
++{
++    switch (pFormat[0])
++    {
++    case FC_CARRAY:
++        add_conformance(pStubMsg, object, pFormat + 4);
++        break;
++    case FC_CVARRAY:
++    case FC_BOGUS_ARRAY:
++        add_conformance(pStubMsg, object, pFormat + 4);
++        if (pFormat[0] == FC_BOGUS_ARRAY) object = get_variance_base(pStubMsg, object);
++        add_variance(pStubMsg, object, SkipConformance(pStubMsg, pFormat + 4));
++        break;
++    case FC_C_CSTRING:
++    case FC_C_WSTRING:
++        if (pFormat[1] == FC_STRING_SIZED) add_conformance(pStubMsg, object, pFormat + 2);
++        break;
++    }
++}
++
++static void check_correlations(MIDL_STUB_MESSAGE *pStubMsg, unsigned int first)
++{
++    struct _NDR_CORRELATION_INFO *info = pStubMsg->pCorrInfo;
++    unsigned int i;
++
++    for (i = first; i < info->count; i++) check_correlation(pStubMsg, &info->entries[i]);
++    info->count = first;
++}
++
+ static PFORMAT_STRING ReadConformance(MIDL_STUB_MESSAGE *pStubMsg, PFORMAT_STRING pFormat)
+ {
+   align_pointer(&pStubMsg->Buffer, 4);
+@@ -484,6 +780,7 @@
+   pStubMsg->MaxCount = NDR_LOCAL_UINT32_READ(pStubMsg->Buffer);
+   pStubMsg->Buffer += 4;
+   TRACE("unmarshalled conformance is %Id\n", pStubMsg->MaxCount);
++  check_correlation_at_once(pStubMsg, CORRELATION_CONFORMANCE, pFormat);
+   return SkipConformance(pStubMsg, pFormat);
+ }
+ 
+@@ -514,6 +811,7 @@
+     RpcRaiseException(RPC_S_INVALID_BOUND);
+     return NULL;
+   }
++  check_correlation_at_once(pStubMsg, CORRELATION_VARIANCE, pFormat);
+ 
+ done:
+   return SkipConformance(pStubMsg, pFormat);
+@@ -1262,7 +1560,7 @@
+                                                  unsigned char fMustAlloc)
+ {
+   unsigned char *Mark = pStubMsg->BufferMark;
+-  unsigned rep, count, stride;
++  unsigned rep, count, stride, array;
+   unsigned i;
+   unsigned char *saved_buffer = NULL;
+ 
+@@ -1288,17 +1586,20 @@
+       rep = 1;
+       stride = 0;
+       count = 1;
++      array = 0;
+       pFormat += 2;
+       break;
+     case FC_FIXED_REPEAT:
+       rep = *(const WORD*)&pFormat[2];
+       stride = *(const WORD*)&pFormat[4];
++      array = *(const WORD*)&pFormat[6];
+       count = *(const WORD*)&pFormat[8];
+       pFormat += 10;
+       break;
+     case FC_VARIABLE_REPEAT:
+       rep = (pFormat[1] == FC_VARIABLE_OFFSET) ? pStubMsg->ActualCount : pStubMsg->MaxCount;
+       stride = *(const WORD*)&pFormat[2];
++      array = *(const WORD*)&pFormat[4];
+       count = *(const WORD*)&pFormat[6];
+       pFormat += 8;
+       break;
+@@ -1314,7 +1615,11 @@
+         unsigned char **bufdstptr = (unsigned char **)(bufdstbase + *(const SHORT*)&info[2]);
+         unsigned char **memsrcptr = (unsigned char **)(memsrcbase + *(const SHORT*)&info[0]);
+         unsigned char *bufptr = bufbase + *(const SHORT*)&info[2];
++        unsigned char *saved_memory = pStubMsg->Memory;
++
++        pStubMsg->Memory = stride == sizeof(void *) ? pSrcMemoryPtrs : memsrcbase + array;
+         PointerUnmarshall(pStubMsg, bufptr, bufdstptr, *memsrcptr, info+4, fMustAlloc);
++        pStubMsg->Memory = saved_memory;
+       }
+     }
+     pFormat += 8 * count;
+@@ -2179,6 +2484,7 @@
+   unsigned char alignment;
+   unsigned char *saved_buffer, *pMemory;
+   ULONG i, offset, count;
++  const PFORMAT_STRING array_format = pFormat;
+ 
+   switch (fc)
+   {
+@@ -2205,6 +2511,7 @@
+ 
+       saved_buffer = pStubMsg->Buffer;
+       safe_buffer_increment(pStubMsg, bufsize);
++      add_array(pStubMsg, *ppMemory, array_format);
+ 
+       pStubMsg->BufferMark = saved_buffer;
+       EmbeddedPointerUnmarshall(pStubMsg, saved_buffer, *ppMemory, pFormat, fMustAlloc);
+@@ -2237,9 +2544,10 @@
+         *ppMemory = NdrAllocateZero(pStubMsg, memsize);
+       saved_buffer = pStubMsg->Buffer;
+       safe_buffer_increment(pStubMsg, bufsize);
++      add_array(pStubMsg, *ppMemory, array_format);
+ 
+       pStubMsg->BufferMark = saved_buffer;
+-      EmbeddedPointerUnmarshall(pStubMsg, saved_buffer, *ppMemory, pFormat,
++      EmbeddedPointerUnmarshall(pStubMsg, saved_buffer, *ppMemory + offset, pFormat,
+                                 fMustAlloc);
+ 
+       memcpy(*ppMemory + offset, saved_buffer, bufsize);
+@@ -2290,6 +2598,7 @@
+         safe_buffer_increment(pStubMsg, bufsize);
+       else
+         safe_copy_from_buffer(pStubMsg, *ppMemory, bufsize);
++      add_array(pStubMsg, *ppMemory, array_format);
+ 
+       if (*pFormat == FC_C_CSTRING)
+         TRACE("string=%s\n", debugstr_a((char*)*ppMemory));
+@@ -2312,6 +2621,7 @@
+       fMustAlloc = TRUE;
+     if (fMustAlloc)
+       *ppMemory = NdrAllocateZero(pStubMsg, memsize);
++    add_array(pStubMsg, *ppMemory, array_format);
+ 
+     align_pointer(&pStubMsg->Buffer, alignment);
+     saved_buffer = pStubMsg->Buffer;
+@@ -3733,7 +4043,7 @@
+   unsigned size = *(const WORD*)(pFormat+2);
+   PFORMAT_STRING conf_array = NULL;
+   PFORMAT_STRING pointer_desc = NULL;
+-  unsigned char *pMemory;
++  unsigned char *pMemory, *OldMemory = pStubMsg->Memory, *OldCorrMemory = pStubMsg->pCorrMemory;
+   BOOL pointer_buffer_mark_set = FALSE;
+   ULONG count = 0;
+   ULONG max_count = 0;
+@@ -3791,6 +4101,8 @@
+     fMustAlloc = TRUE;
+   if (fMustAlloc)
+     *ppMemory = NdrAllocateZero(pStubMsg, size);
++  pStubMsg->Memory = *ppMemory;
++  pStubMsg->pCorrMemory = *ppMemory + size - array_size;
+ 
+   pMemory = ComplexUnmarshall(pStubMsg, *ppMemory, pFormat, pointer_desc, fMustAlloc);
+ 
+@@ -3806,6 +4118,9 @@
+                                        FALSE /* fUseBufferMemoryServer */,
+                                        TRUE /* fUnmarshall */);
+   }
++
++  pStubMsg->Memory = OldMemory;
++  pStubMsg->pCorrMemory = OldCorrMemory;
+ 
+   if (pointer_buffer_mark_set)
+   {
+@@ -4859,7 +5174,7 @@
+                                 unsigned char fMustAlloc)
+ {
+     const NDR_CSTRUCT_FORMAT *pCStructFormat = (const NDR_CSTRUCT_FORMAT *)pFormat;
+-    PFORMAT_STRING pCArrayFormat;
++    PFORMAT_STRING pCArrayFormat, array_format;
+     ULONG esize, bufsize;
+     unsigned char *saved_buffer;
+ 
+@@ -4882,6 +5197,7 @@
+     }
+     esize = *(const WORD*)(pCArrayFormat+2);
+ 
++    array_format = pCArrayFormat;
+     pCArrayFormat = ReadConformance(pStubMsg, pCArrayFormat + 4);
+ 
+     align_pointer(&pStubMsg->Buffer, pCStructFormat->alignment + 1);
+@@ -4910,6 +5226,7 @@
+ 
+     saved_buffer = pStubMsg->BufferMark = pStubMsg->Buffer;
+     safe_buffer_increment(pStubMsg, pCStructFormat->memory_size + bufsize);
++    add_array(pStubMsg, *ppMemory + pCStructFormat->memory_size, array_format);
+     if (pCStructFormat->type == FC_CPSTRUCT)
+         EmbeddedPointerUnmarshall(pStubMsg, saved_buffer, *ppMemory, pFormat, fMustAlloc);
+ 
+@@ -5159,6 +5476,7 @@
+     /* mark the start of the array data */
+     saved_array_buffer = pStubMsg->Buffer;
+     safe_buffer_increment(pStubMsg, bufsize);
++    add_array(pStubMsg, *ppMemory + pCVStructFormat->memory_size, pCVArrayFormat);
+ 
+     EmbeddedPointerUnmarshall(pStubMsg, saved_buffer, *ppMemory, pFormat, fMustAlloc);
+ 
+@@ -5582,6 +5900,7 @@
+     DWORD size, elements, esize;
+     ULONG bufsize;
+     unsigned char *saved_buffer;
++    PFORMAT_STRING variance;
+     ULONG offset;
+ 
+     TRACE("(%p, %p, %p, %d)\n", pStubMsg, ppMemory, pFormat, fMustAlloc);
+@@ -5616,6 +5935,7 @@
+     esize = *(const WORD*)pFormat;
+     pFormat += sizeof(WORD);
+ 
++    variance = pFormat;
+     pFormat = ReadVariance(pStubMsg, pFormat, elements);
+ 
+     align_pointer(&pStubMsg->Buffer, alignment);
+@@ -5629,8 +5949,9 @@
+         *ppMemory = NdrAllocateZero(pStubMsg, size);
+     saved_buffer = pStubMsg->BufferMark = pStubMsg->Buffer;
+     safe_buffer_increment(pStubMsg, bufsize);
++    add_variance(pStubMsg, get_variance_base(pStubMsg, *ppMemory), variance);
+ 
+-    EmbeddedPointerUnmarshall(pStubMsg, saved_buffer, *ppMemory, pFormat, fMustAlloc);
++    EmbeddedPointerUnmarshall(pStubMsg, saved_buffer, *ppMemory + offset, pFormat, fMustAlloc);
+ 
+     memcpy(*ppMemory + offset, saved_buffer, bufsize);
+ 
+@@ -6373,9 +6694,11 @@
+ {
+     LONG discriminant;
+     unsigned short size;
++    PFORMAT_STRING desc;
+ 
+     TRACE("(%p, %p, %p, %d)\n", pStubMsg, ppMemory, pFormat, fMustAlloc);
+     pFormat++;
++    desc = pFormat;
+ 
+     /* Unmarshall discriminant */
+     discriminant = unmarshall_discriminant(pStubMsg, &pFormat);
+@@ -6397,6 +6720,7 @@
+      * clearing the memory we pass in to the unmarshaller */
+     if (fMustAlloc)
+         memset(*ppMemory, 0, size);
++    add_switch(pStubMsg, *ppMemory, desc + 1, desc[0], discriminant);
+ 
+     return union_arm_unmarshall(pStubMsg, ppMemory, discriminant, pFormat, FALSE);
+ }
+@@ -6598,6 +6922,8 @@
+     PFORMAT_STRING desc = get_xmit_type(pFormat);
+     WORD memsize = *(const WORD *)&pFormat[4];
+     unsigned char *value = NULL, *transmit;
++    void *memory_list = pStubMsg->pMemoryList;
++    unsigned int correlations = pStubMsg->pCorrInfo ? pStubMsg->pCorrInfo->count : 0;
+     NDR_UNMARSHALL m;
+     NDR_FREE f;
+ 
+@@ -6610,6 +6936,9 @@
+     }
+     /* a copy of its own, since the conversion may change it */
+     m(pStubMsg, &value, desc, TRUE);
++    /* it is freed below */
++    if (pStubMsg->pCorrInfo) check_correlations(pStubMsg, correlations);
++    pStubMsg->pMemoryList = memory_list;
+     transmit = is_xmit_pointer(desc) ? (unsigned char *)&value : value;
+ 
+     if (fMustAlloc || !*ppMemory)
+@@ -7509,10 +7838,40 @@
+     return ContextHandle;
+ }
+ 
++static struct _NDR_CORRELATION_INFO *init_correlation_info(void *memory, ULONG size)
++{
++    struct _NDR_CORRELATION_INFO *info = (void *)(((ULONG_PTR)memory + sizeof(void *) - 1) & ~(sizeof(void *) - 1));
++    ULONG skip = (char *)info - (char *)memory;
++    BOOL heap = FALSE;
++
++    if (!memory || size < skip + sizeof(*info))
++    {
++        if (!(info = malloc(sizeof(*info)))) RpcRaiseException(RPC_X_NO_MEMORY);
++        size = sizeof(*info);
++        skip = 0;
++        heap = TRUE;
++    }
++    info->entries = info->cache;
++    info->count = 0;
++    info->size = (size - skip - offsetof(struct _NDR_CORRELATION_INFO, cache)) / sizeof(info->cache[0]);
++    info->heap = heap;
++    info->params = NULL;
++    info->params_count = 0;
++    return info;
++}
++
++/* the parameters say which values a server sends back */
++void set_correlation_params(MIDL_STUB_MESSAGE *pStubMsg, const NDR_PARAM_OIF *params, unsigned int count)
++{
++    pStubMsg->pCorrInfo->params = params;
++    pStubMsg->pCorrInfo->params_count = count;
++}
++
+ /***********************************************************************
+  *           NdrCorrelationInitialize [RPCRT4.@]
+  *
+- * Initializes correlation validity checking.
++ * Initializes correlation validity checking. The memory for it is used until
++ * NdrCorrelationFree.
+  *
+  * PARAMS
+  *  pStubMsg    [I] MIDL_STUB_MESSAGE used during unmarshalling.
+@@ -7531,13 +7890,14 @@
+         pStubMsg->CorrDespIncrement = 2; /* size of the normal (non-range) /robust payload */
+ 
+     pStubMsg->fHasNewCorrDesc = TRUE;
+-    pStubMsg->pCorrInfo = pMemory;
++    pStubMsg->pCorrInfo = init_correlation_info(pMemory, CacheSize);
+ }
+ 
+ /***********************************************************************
+  *           NdrCorrelationPass [RPCRT4.@]
+  *
+- * Performs correlation validity checking.
++ * Checks the values that could not be checked when they were unmarshalled.
++ * Raises an exception if one does not agree with its other value.
+  *
+  * PARAMS
+  *  pStubMsg    [I] MIDL_STUB_MESSAGE used during unmarshalling.
+@@ -7547,7 +7907,8 @@
+  */
+ void WINAPI NdrCorrelationPass(PMIDL_STUB_MESSAGE pStubMsg)
+ {
+-    FIXME("(%p): stub\n", pStubMsg);
++    TRACE("(%p)\n", pStubMsg);
++    if (pStubMsg->pCorrInfo) check_correlations(pStubMsg, 0);
+ }
+ 
+ /***********************************************************************
+@@ -7564,5 +7925,11 @@
+  */
+ void WINAPI NdrCorrelationFree(PMIDL_STUB_MESSAGE pStubMsg)
+ {
+-    /* FIXME: free memory  */
++    struct _NDR_CORRELATION_INFO *info = pStubMsg->pCorrInfo;
++
++    TRACE("(%p)\n", pStubMsg);
++    if (!info) return;
++    pStubMsg->pCorrInfo = NULL;
++    if (info->entries != info->cache) free(info->entries);
++    if (info->heap) free(info);
+ }
+--- a/dlls/rpcrt4/ndr_misc.h
++++ b/dlls/rpcrt4/ndr_misc.h
+@@ -50,6 +50,9 @@
+     return ret;
+ }
+ 
++enum correlation_kind { CORRELATION_CONFORMANCE, CORRELATION_VARIANCE, CORRELATION_SWITCH, CORRELATION_IID };
++void add_iid_correlation(MIDL_STUB_MESSAGE *pStubMsg, unsigned char *object, PFORMAT_STRING desc, const IID *iid);
++
+ typedef unsigned char* (WINAPI *NDR_MARSHALL)  (PMIDL_STUB_MESSAGE, unsigned char*, PFORMAT_STRING);
+ typedef unsigned char* (WINAPI *NDR_UNMARSHALL)(PMIDL_STUB_MESSAGE, unsigned char**,PFORMAT_STRING, unsigned char);
+ typedef void           (WINAPI *NDR_BUFFERSIZE)(PMIDL_STUB_MESSAGE, unsigned char*, PFORMAT_STRING);
+--- a/dlls/rpcrt4/ndr_ole.c
++++ b/dlls/rpcrt4/ndr_ole.c
+@@ -338,6 +338,17 @@
+ 
+     hr = RpcStream_Create(pStubMsg, FALSE, &size, &stream);
+     if (hr == S_OK) {
++      const unsigned char *objref = pStubMsg->Buffer + sizeof(DWORD);
++
++      /* signature, flags and IID are the start of every OBJREF */
++      if (pFormat && pFormat[0] == FC_IP && pFormat[1] != FC_CONSTANT_IID &&
++          size >= 2 * sizeof(ULONG) + sizeof(IID) && size <= pStubMsg->BufferEnd - objref)
++      {
++        IID iid;
++
++        memcpy(&iid, objref + 2 * sizeof(ULONG), sizeof(iid));
++        add_iid_correlation(pStubMsg, (unsigned char *)ppMemory, pFormat + 2, &iid);
++      }
+       if (size != 0)
+         hr = CoUnmarshalInterface(stream, &IID_NULL, (void **)unk);
+ 
+--- a/dlls/rpcrt4/ndr_stubless.c
++++ b/dlls/rpcrt4/ndr_stubless.c
+@@ -660,6 +660,17 @@
+     }
+     *count = i;
+     return (PFORMAT_STRING)args;
++}
++
++/* Only an interface that was built for it has its values checked. */
++static void init_correlation(MIDL_STUB_MESSAGE *stub_msg, void *cache, ULONG size, INTERPRETER_OPT_FLAGS2 flags,
++                             BOOL check, PFORMAT_STRING params, unsigned int number_of_params)
++{
++    NdrCorrelationInitialize(stub_msg, cache, size, 0);
++    if (flags.Unused & 0x2) /* has range on conformance */
++        stub_msg->CorrDespIncrement = 12;
++    if (check) set_correlation_params(stub_msg, (const NDR_PARAM_OIF *)params, number_of_params);
++    else NdrCorrelationFree(stub_msg);
+ }
+ 
+ struct ndr_client_call_ctx
+@@ -730,6 +741,7 @@
+         NdrProxyInitialize(This, &rpc_msg, stub_msg, stub_desc, procedure_number);
+     }
+ 
++    stub_msg->pCorrInfo = NULL;
+     finally_ctx.stub_msg = stub_msg;
+     finally_ctx.Oif_flags = Oif_flags;
+     finally_ctx.ext_flags = ext_flags;
+@@ -769,9 +781,8 @@
+         if (ext_flags.HasNewCorrDesc)
+         {
+             /* initialize extra correlation package */
+-            NdrCorrelationInitialize(stub_msg, NdrCorrCache, sizeof(NdrCorrCache), 0);
+-            if (ext_flags.Unused & 0x2) /* has range on conformance */
+-                stub_msg->CorrDespIncrement = 12;
++            init_correlation(stub_msg, NdrCorrCache, sizeof(NdrCorrCache), ext_flags,
++                             ext_flags.ClientCorrCheck, format, number_of_params);
+         }
+ 
+         /* order of phases:
+@@ -842,6 +853,7 @@
+         TRACE( "UNMARSHAL\n" );
+         client_do_args(stub_msg, format, STUBLESS_UNMARSHAL, fpu_args,
+                        number_of_params, (unsigned char *)&retval);
++        NdrCorrelationPass(stub_msg);
+     }
+     __FINALLY_CTX(ndr_client_call_finally, &finally_ctx)
+ 
+@@ -1370,9 +1382,8 @@
+         if (ext_flags.HasNewCorrDesc)
+         {
+             /* initialize extra correlation package */
+-            NdrCorrelationInitialize(&stubMsg, NdrCorrCache, sizeof(NdrCorrCache), 0);
+-            if (ext_flags.Unused & 0x2) /* has range on conformance */
+-                stubMsg.CorrDespIncrement = 12;
++            init_correlation(&stubMsg, NdrCorrCache, sizeof(NdrCorrCache), ext_flags,
++                             ext_flags.ServerCorrCheck, pFormat, number_of_params);
+         }
+     }
+     else
+@@ -1447,6 +1458,7 @@
+         case STUBLESS_MUSTFREE:
+         case STUBLESS_FREE:
+             retval_ptr = stub_do_args(&stubMsg, pFormat, phase, number_of_params);
++            if (phase == STUBLESS_UNMARSHAL) NdrCorrelationPass(&stubMsg);
+             break;
+         default:
+             ERR("shouldn't reach here. phase %d\n", phase);
+@@ -1650,9 +1662,8 @@
+     if (ext_flags.HasNewCorrDesc)
+     {
+         /* initialize extra correlation package */
+-        NdrCorrelationInitialize(pStubMsg, async_call_data->NdrCorrCache, sizeof(async_call_data->NdrCorrCache), 0);
+-        if (ext_flags.Unused & 0x2) /* has range on conformance */
+-            pStubMsg->CorrDespIncrement = 12;
++        init_correlation(pStubMsg, async_call_data->NdrCorrCache, sizeof(async_call_data->NdrCorrCache), ext_flags,
++                         ext_flags.ClientCorrCheck, pFormat, async_call_data->number_of_params);
+     }
+ 
+     /* order of phases:
+@@ -1805,8 +1816,17 @@
+ 
+     /* 2. UNMARSHAL */
+     TRACE( "UNMARSHAL\n" );
+-    client_do_args(pStubMsg, async_call_data->pParamFormat, STUBLESS_UNMARSHAL,
+-                   FALSE, async_call_data->number_of_params, Reply);
++    __TRY
++    {
++        client_do_args(pStubMsg, async_call_data->pParamFormat, STUBLESS_UNMARSHAL,
++                       FALSE, async_call_data->number_of_params, Reply);
++        NdrCorrelationPass(pStubMsg);
++    }
++    __EXCEPT_ALL
++    {
++        status = GetExceptionCode();
++    }
++    __ENDTRY
+ 
+ cleanup:
+     if (pStubMsg->fHasNewCorrDesc)
+@@ -2064,9 +2084,8 @@
+         if (ext_flags.HasNewCorrDesc)
+         {
+             /* initialize extra correlation package */
+-            NdrCorrelationInitialize(async_call_data->pStubMsg, async_call_data->NdrCorrCache, sizeof(async_call_data->NdrCorrCache), 0);
+-            if (ext_flags.Unused & 0x2) /* has range on conformance */
+-                async_call_data->pStubMsg->CorrDespIncrement = 12;
++            init_correlation(async_call_data->pStubMsg, async_call_data->NdrCorrCache, sizeof(async_call_data->NdrCorrCache),
++                             ext_flags, ext_flags.ServerCorrCheck, pFormat, async_call_data->number_of_params);
+         }
+     }
+     else
+@@ -2087,6 +2106,7 @@
+     /* 1. UNMARSHAL */
+     TRACE("UNMARSHAL\n");
+     stub_do_args(async_call_data->pStubMsg, pFormat, STUBLESS_UNMARSHAL, async_call_data->number_of_params);
++    NdrCorrelationPass(async_call_data->pStubMsg);
+ 
+     /* 2. INITOUT */
+     TRACE("INITOUT\n");
+--- a/dlls/rpcrt4/ndr_stubless.h
++++ b/dlls/rpcrt4/ndr_stubless.h
+@@ -223,6 +223,8 @@
+ } NDR_EHD_CONTEXT;
+ 
+ #pragma pack(pop)
++
++void set_correlation_params(MIDL_STUB_MESSAGE *pStubMsg, const NDR_PARAM_OIF *params, unsigned int count);
+ 
+ struct async_call_data
+ {

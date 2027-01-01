@@ -1,0 +1,196 @@
+ntoskrnl: Run drivers when exevery_ntoskrnl.dll is not available.
+
+The module may refuse to load, be switched off, or be absent from a runtime
+built from public sources only. ntoskrnl.exe raised an exception from the first
+of its routines a driver called, or from MmGetSystemRoutineAddress, which ended
+the driver host with every driver in it.
+
+Its routines are now ordinary missing exports. A driver that imports one is not
+started, and its start fails with the loader's status; MmGetSystemRoutineAddress
+returns NULL; a driver that calls one it found by itself fails in its own start.
+Every driver that needs none of them runs. The module is loaded only before a
+driver that is not Wine's own.
+
+The prologue of the thunks' resolver is described to the unwinder, so an
+exception can pass it and ends one driver rather than the host.
+
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -6056,8 +6056,8 @@ NTSTATUS WINAPI PsLookupProcessThreadByCid( CLIENT_ID *cid, PEPROCESS *process,
+ }
+ 
+ 
+-void *exevery_thunk_target( void *addr );
+-void exevery_thunks_resolve_all(void);
++static void *exevery_routine( void *addr );
++static NTSTATUS exevery_prepare_driver( HMODULE module, const WCHAR *name, BOOL *available );
+ 
+ /***********************************************************************
+  *           MmGetSystemRoutineAddress   (NTOSKRNL.EXE.@)
+@@ -6079,7 +6079,7 @@ PVOID WINAPI MmGetSystemRoutineAddress(PUNICODE_STRING SystemRoutineName)
+         hMod = GetModuleHandleW( ntoskrnlW );
+         pFunc = GetProcAddress( hMod, routineNameA.Buffer );
+         /* an export the extension module implements: its routine, not the thunk */
+-        if (pFunc) pFunc = exevery_thunk_target( pFunc );
++        if (pFunc) pFunc = exevery_routine( pFunc );
+         if (!pFunc)
+         {
+            hMod = LoadLibraryW( halW );
+@@ -6948,6 +6948,36 @@ static void kldr_remove_driver( void *section )
+     KeLeaveCriticalRegion();
+ }
+ 
++static LONG WINAPI missing_export_filter( EXCEPTION_POINTERS *ptrs )
++{
++    DWORD code = ptrs->ExceptionRecord->ExceptionCode;
++
++    /* a thunk without its routine, or an import the loader could not bind */
++    return code == STATUS_ENTRYPOINT_NOT_FOUND || code == EXCEPTION_WINE_STUB ? EXCEPTION_EXECUTE_HANDLER
++                                                                              : EXCEPTION_CONTINUE_SEARCH;
++}
++
++/* Without the extension module a driver that calls a routine nobody has (it
++ * can find one of the module's in the export table by itself) fails to start
++ * instead of taking the driver host down. */
++static NTSTATUS call_driver_init_without_extension( DRIVER_OBJECT *driver_object, UNICODE_STRING *keyname )
++{
++    NTSTATUS status;
++
++    __TRY
++    {
++        status = driver_object->DriverInit( driver_object, keyname );
++    }
++    __EXCEPT( missing_export_filter )
++    {
++        ERR( "driver %s not started: it called a kernel routine that is not available without Exevery's kernel modules\n",
++             debugstr_us(keyname) );
++        status = STATUS_ENTRYPOINT_NOT_FOUND;
++    }
++    __ENDTRY
++    return status;
++}
++
+ /* call the driver init entry point */
+ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING *keyname )
+ {
+@@ -6955,6 +6985,7 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     NTSTATUS status;
+     const IMAGE_NT_HEADERS *nt;
+     const WCHAR *driver_name;
++    BOOL extension;
+     HMODULE module;
+ 
+     /* Retrieve driver name from the keyname */
+@@ -6978,8 +7009,9 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer) );
+ 
+     /* before the driver runs: see exevery_thunks.h */
+-    exevery_thunks_resolve_all();
+-    status = driver_object->DriverInit( driver_object, keyname );
++    if ((status = exevery_prepare_driver( module, driver_name, &extension ))) return status;
++    if (extension) status = driver_object->DriverInit( driver_object, keyname );
++    else status = call_driver_init_without_extension( driver_object, keyname );
+ 
+     TRACE_(relay)( "\1Ret  driver init %p (obj=%p,str=%s) retval=%08lx\n",
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer), status );
+@@ -8876,6 +8908,100 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+ #include "exevery_thunks.h"
+ #endif
+ 
++/* exevery_ntoskrnl.dll may be absent (a runtime built from public sources
++ * only), switched off (WINE_EXEVERY_KERNEL=0) or refuse to load. Its routines are
++ * then missing exports: a driver that imports one does not start, one that
++ * asks for one by name gets NULL, and every other driver runs. */
++
++/* the routine behind an export, or NULL if it is the module's and cannot be had */
++/* the last driver start could not have the module; the log says why */
++static BOOL exevery_unavailable;
++
++static void *exevery_routine( void *addr )
++{
++    const char *p = addr;
++    unsigned int index;
++
++    if (p < exevery_thunks_start || p >= exevery_thunks_end) return addr;
++    if ((p - exevery_thunks_start) % EXEVERY_THUNK_SIZE) return addr;
++    index = (p - exevery_thunks_start) / EXEVERY_THUNK_SIZE;
++    if (exevery_thunk_slots[index]) return exevery_thunk_slots[index];
++    return exevery_unavailable ? NULL : exevery_thunk_lookup( index );
++}
++
++/* the name of the first import of a driver that only the module can satisfy */
++static const char *exevery_find_import( HMODULE module )
++{
++    /* data exports, which the spec file forwards */
++    static const char *const data[] = { "HalDispatchTable", "KiBugCheckData", "SeExports" };
++    const IMAGE_IMPORT_DESCRIPTOR *desc;
++    const IMAGE_THUNK_DATA *names, *addrs;
++    unsigned int i;
++    ULONG size;
++
++    if (!(desc = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &size ))) return NULL;
++    for (; desc->Name && desc->FirstThunk; desc++)
++    {
++        addrs = get_rva( module, desc->FirstThunk );
++        names = desc->OriginalFirstThunk ? get_rva( module, desc->OriginalFirstThunk ) : NULL;
++        for (; addrs->u1.Function; addrs++)
++        {
++            const char *p = (const char *)(ULONG_PTR)addrs->u1.Function;
++
++            if (p >= exevery_thunks_start && p < exevery_thunks_end)
++                return exevery_thunk_names[(p - exevery_thunks_start) / EXEVERY_THUNK_SIZE];
++            if (names && !IMAGE_SNAP_BY_ORDINAL( names->u1.Ordinal ) &&
++                !stricmp( get_rva( module, desc->Name ), "ntoskrnl.exe" ))
++            {
++                const IMAGE_IMPORT_BY_NAME *import = get_rva( module, names->u1.AddressOfData );
++
++                for (i = 0; i < ARRAY_SIZE(data); i++)
++                    if (!strcmp( (const char *)import->Name, data[i] )) return data[i];
++            }
++            if (names) names++;
++        }
++    }
++    return NULL;
++}
++
++/* Called before a driver's entry point: makes the module's routines ready
++ * (see exevery_thunks.h). Wine's own drivers need none of them, so a system
++ * without other drivers never loads the module. */
++static NTSTATUS exevery_prepare_driver( HMODULE module, const WCHAR *name, BOOL *available )
++{
++    LDR_DATA_TABLE_ENTRY *ldr = find_ldr_module( module );
++    UNICODE_STRING str;
++    const char *import;
++    NTSTATUS status;
++    HMODULE ext;
++
++    *available = TRUE;
++    if (ldr && (ldr->Flags & LDR_WINE_INTERNAL)) return STATUS_SUCCESS;
++
++    RtlInitUnicodeString( &str, L"exevery_ntoskrnl.dll" );
++    if (!(status = LdrLoadDll( NULL, 0, &str, &ext )))
++    {
++        exevery_unavailable = FALSE;
++        exevery_thunks_resolve_all();
++        return STATUS_SUCCESS;
++    }
++    exevery_unavailable = TRUE;
++    *available = FALSE;
++    if (!(import = exevery_find_import( module )))
++    {
++        if (status != STATUS_DLL_INIT_FAILED)
++            ERR( "driver %s runs without the routines of exevery_ntoskrnl.dll, which is not available (%#lx)\n",
++                 debugstr_w(name), status );
++        return STATUS_SUCCESS;
++    }
++    if (status == STATUS_DLL_INIT_FAILED)  /* the module has told the log why */
++        WARN( "driver %s not started: it needs %s\n", debugstr_w(name), import );
++    else
++        ERR( "driver %s not started: it needs %s from exevery_ntoskrnl.dll, which is not available (%#lx)\n",
++             debugstr_w(name), import, status );
++    return status;
++}
++
+ 
+ /* LSA logon processes. secur32.dll implements them; on ARM64
+  * loading it starts the SamSs service (lsass) and waits for it, which

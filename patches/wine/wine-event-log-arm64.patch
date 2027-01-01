@@ -1,0 +1,1131 @@
+advapi32: Keep an event log.
+
+ReportEvent only wrote to the debug output and every log was empty. Each log is
+now a file in the format of the logs before Windows Vista, under
+windows\Logs\EventLog. What is reported can be read in both directions and by
+number, counted, saved to a backup, opened from one and cleared; NotifyChange-
+EventLog sets its event. A source is looked up in the registry as on Windows.
+The oldest records go when a log reaches one megabyte.
+
+The Event Log service reports its start to the System log, where programs look
+for the time of the last start. The records name the computer by its NetBIOS
+name. There is still no service for the newer Evt functions to ask.
+
+diff --git a/dlls/advapi32/eventlog.c b/dlls/advapi32/eventlog.c
+--- a/dlls/advapi32/eventlog.c
++++ b/dlls/advapi32/eventlog.c
+@@ -25,6 +25,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winerror.h"
++#include "winreg.h"
+ #include "winternl.h"
+ #include "wmistr.h"
+ #define _WMI_SOURCE_
+@@ -32,12 +33,620 @@
+ #include "evntprov.h"
+ 
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ #include "advapi32_misc.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(advapi);
+ WINE_DECLARE_DEBUG_CHANNEL(eventlog);
++
++/* Every log is a file in the format of the event logs before Windows Vista: a header, the records from the
++ * oldest to the newest, and a record that marks the end. Programs lock the file while they use it. */
++
++#define EVT_SIGNATURE   0x654c664c  /* LfLe */
++#define EVT_MAX_SIZE    0x100000
++#define EVT_MAX_RECORD  0xf000
++
++struct evt_header
++{
++    DWORD size;
++    DWORD signature;
++    DWORD major;
++    DWORD minor;
++    DWORD start;        /* offset of the oldest record */
++    DWORD end;          /* offset of the end record */
++    DWORD next;         /* number of the next record */
++    DWORD oldest;       /* number of the oldest record, 0 when there is none */
++    DWORD max_size;
++    DWORD flags;
++    DWORD retention;
++    DWORD size2;
++};
++
++struct evt_end
++{
++    DWORD size;
++    DWORD marks[4];
++    DWORD start;
++    DWORD end;
++    DWORD next;
++    DWORD oldest;
++    DWORD size2;
++};
++
++struct event_log
++{
++    struct list entry;
++    LONG   refs;
++    WCHAR *path;
++    WCHAR *source;      /* the name it was opened with, NULL for a backup */
++    WCHAR *name;        /* of the log, NULL for a backup */
++    BOOL   started;     /* a sequential read goes on at position */
++    DWORD  position;
++    HANDLE changed;     /* event that every writer pulses */
++    HANDLE notify;      /* event of the program */
++    HANDLE wait;
++    DWORD  notified;    /* number of the next record at the last notification */
++};
++
++static struct list event_logs = LIST_INIT( event_logs );
++
++static CRITICAL_SECTION event_logs_cs;
++static CRITICAL_SECTION_DEBUG event_logs_cs_debug =
++{
++    0, 0, &event_logs_cs,
++    { &event_logs_cs_debug.ProcessLocksList, &event_logs_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": event_logs_cs") }
++};
++static CRITICAL_SECTION event_logs_cs = { &event_logs_cs_debug, -1, 0, 0, 0, 0 };
++
++static const WCHAR eventlog_key[] = L"System\\CurrentControlSet\\Services\\Eventlog";
++
++static void release_event_log( struct event_log *log )
++{
++    if (InterlockedDecrement( &log->refs )) return;
++    if (log->changed) CloseHandle( log->changed );
++    if (log->notify) CloseHandle( log->notify );
++    free( log->path );
++    free( log->source );
++    free( log->name );
++    free( log );
++}
++
++static struct event_log *grab_event_log( HANDLE handle )
++{
++    struct event_log *log;
++
++    EnterCriticalSection( &event_logs_cs );
++    LIST_FOR_EACH_ENTRY( log, &event_logs, struct event_log, entry )
++    {
++        if (log != handle) continue;
++        InterlockedIncrement( &log->refs );
++        LeaveCriticalSection( &event_logs_cs );
++        return log;
++    }
++    LeaveCriticalSection( &event_logs_cs );
++    SetLastError( ERROR_INVALID_HANDLE );
++    return NULL;
++}
++
++static HANDLE add_event_log( WCHAR *path, const WCHAR *name, const WCHAR *source )
++{
++    struct event_log *log = calloc( 1, sizeof(*log) );
++
++    if (!path || !log || (name && !(log->name = wcsdup( name ))) || (source && !(log->source = wcsdup( source ))))
++    {
++        if (log) free( log->name );
++        free( log );
++        free( path );
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return NULL;
++    }
++    log->refs = 1;
++    log->path = path;
++    EnterCriticalSection( &event_logs_cs );
++    list_add_tail( &event_logs, &log->entry );
++    LeaveCriticalSection( &event_logs_cs );
++    return log;
++}
++
++static BOOL close_event_log( HANDLE handle )
++{
++    struct event_log *log;
++
++    EnterCriticalSection( &event_logs_cs );
++    LIST_FOR_EACH_ENTRY( log, &event_logs, struct event_log, entry )
++    {
++        if (log != handle) continue;
++        list_remove( &log->entry );
++        LeaveCriticalSection( &event_logs_cs );
++        /* waits for a callback that still runs */
++        if (log->wait) UnregisterWaitEx( log->wait, INVALID_HANDLE_VALUE );
++        release_event_log( log );
++        return TRUE;
++    }
++    LeaveCriticalSection( &event_logs_cs );
++    SetLastError( ERROR_INVALID_HANDLE );
++    return FALSE;
++}
++
++static BOOL is_local_server( const WCHAR *server )
++{
++    WCHAR name[MAX_COMPUTERNAME_LENGTH + 1];
++    DWORD size = ARRAY_SIZE(name);
++
++    if (!server || !server[0]) return TRUE;
++    if (server[0] == '\\' && server[1] == '\\') server += 2;
++    if (!wcscmp( server, L"." )) return TRUE;
++    if (GetComputerNameW( name, &size ) && !wcsicmp( server, name )) return TRUE;
++    WARN( "%s is another computer\n", debugstr_w(server) );
++    SetLastError( RPC_S_SERVER_UNAVAILABLE );
++    return FALSE;
++}
++
++/* The log of this name or the one that has a source of this name. Anything unknown goes to the Application log. */
++static WCHAR *find_log_name( const WCHAR *name )
++{
++    WCHAR log[256], *ret = NULL;
++    HKEY key, log_key, source_key;
++    DWORD i, size;
++
++    if (!name[0] || wcschr( name, '\\' ) || RegOpenKeyExW( HKEY_LOCAL_MACHINE, eventlog_key, 0, KEY_READ, &key ))
++        return wcsdup( L"Application" );
++
++    for (i = 0; !ret; i++)
++    {
++        size = ARRAY_SIZE(log);
++        if (RegEnumKeyExW( key, i, log, &size, NULL, NULL, NULL, NULL )) break;
++        if (!wcsicmp( log, name )) ret = wcsdup( log );
++    }
++    for (i = 0; !ret; i++)
++    {
++        size = ARRAY_SIZE(log);
++        if (RegEnumKeyExW( key, i, log, &size, NULL, NULL, NULL, NULL )) break;
++        if (RegOpenKeyExW( key, log, 0, KEY_READ, &log_key )) continue;
++        if (!RegOpenKeyExW( log_key, name, 0, KEY_READ, &source_key ))
++        {
++            ret = wcsdup( log );
++            RegCloseKey( source_key );
++        }
++        RegCloseKey( log_key );
++    }
++    RegCloseKey( key );
++    /* the name is also that of a file */
++    if (ret && wcspbrk( ret, L"/:*?\"<>|" ))
++    {
++        free( ret );
++        ret = NULL;
++    }
++    return ret ? ret : wcsdup( L"Application" );
++}
++
++/* not in system32, where 32-bit programs would get a folder of their own */
++static WCHAR *get_log_path( const WCHAR *name )
++{
++    UINT len = GetWindowsDirectoryW( NULL, 0 ) + ARRAY_SIZE(L"\\Logs\\EventLog\\.evt") + wcslen( name );
++    WCHAR *path = malloc( len * sizeof(WCHAR) );
++
++    if (!path) return NULL;
++    GetWindowsDirectoryW( path, len );
++    wcscat( path, L"\\Logs" );
++    CreateDirectoryW( path, NULL );
++    wcscat( path, L"\\EventLog" );
++    CreateDirectoryW( path, NULL );
++    wcscat( path, L"\\" );
++    wcscat( path, name );
++    wcscat( path, L".evt" );
++    return path;
++}
++
++static BOOL read_at( HANDLE file, DWORD offset, void *data, DWORD size )
++{
++    OVERLAPPED ov = { .Offset = offset };
++    DWORD count;
++
++    if (!size) return TRUE;
++    if (!ReadFile( file, data, size, &count, &ov )) return FALSE;
++    if (count == size) return TRUE;
++    SetLastError( ERROR_EVENTLOG_FILE_CORRUPT );
++    return FALSE;
++}
++
++static BOOL write_at( HANDLE file, DWORD offset, const void *data, DWORD size )
++{
++    OVERLAPPED ov = { .Offset = offset };
++    DWORD count;
+ 
++    return WriteFile( file, data, size, &count, &ov ) && count == size;
++}
++
++/* the header goes last, so that a program that ends in between leaves the log as it was */
++static BOOL write_log_end( HANDLE file, const struct evt_header *header )
++{
++    struct evt_end end = { sizeof(end), { 0x11111111, 0x22222222, 0x33333333, 0x44444444 },
++                           header->start, header->end, header->next, header->oldest, sizeof(end) };
++
++    return write_at( file, header->end, &end, sizeof(end) ) && write_at( file, 0, header, sizeof(*header) );
++}
++
++static BOOL cut_log_file( HANDLE file, const struct evt_header *header )
++{
++    SetFilePointer( file, header->end + sizeof(struct evt_end), NULL, FILE_BEGIN );
++    return SetEndOfFile( file );
++}
++
++static BOOL init_log_file( HANDLE file, struct evt_header *header )
++{
++    memset( header, 0, sizeof(*header) );
++    header->size = header->size2 = sizeof(*header);
++    header->signature = EVT_SIGNATURE;
++    header->major = header->minor = 1;
++    header->start = header->end = sizeof(*header);
++    header->next = 1;
++    header->max_size = EVT_MAX_SIZE;
++    return write_log_end( file, header ) && cut_log_file( file, header );
++}
++
++/* opens and locks the file of a log; closing the file unlocks it */
++static HANDLE open_log_file( const WCHAR *path, BOOL write, struct evt_header *header )
++{
++    OVERLAPPED ov = { .OffsetHigh = 0x7fffffff };
++    LARGE_INTEGER size;
++    HANDLE file;
++
++    file = CreateFileW( path, write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                        write ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0 );
++    if (file == INVALID_HANDLE_VALUE) return file;
++
++    if (LockFileEx( file, write ? LOCKFILE_EXCLUSIVE_LOCK : 0, 0, 1, 0, &ov ) && GetFileSizeEx( file, &size ))
++    {
++        if (size.QuadPart >= sizeof(*header) && read_at( file, 0, header, sizeof(*header) ) &&
++            header->size == sizeof(*header) && header->signature == EVT_SIGNATURE &&
++            header->start == sizeof(*header) && header->end >= header->start && header->end < size.QuadPart &&
++            (!header->oldest || header->oldest < header->next))
++            return file;
++        if (write && init_log_file( file, header )) return file;
++        SetLastError( ERROR_EVENTLOG_FILE_CORRUPT );
++    }
++    CloseHandle( file );
++    return INVALID_HANDLE_VALUE;
++}
++
++/* the header and, if asked for, the records; a log that nobody wrote to yet is an empty one */
++static BOOL load_log( const struct event_log *log, struct evt_header *header, BYTE **data )
++{
++    HANDLE file = open_log_file( log->path, FALSE, header );
++    BOOL ret = TRUE;
++
++    if (data) *data = NULL;
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        if (!log->name || (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND))
++            return FALSE;
++        memset( header, 0, sizeof(*header) );
++        header->start = header->end = sizeof(*header);
++        header->next = 1;
++        return TRUE;
++    }
++    if (data)
++    {
++        if (!(*data = malloc( header->end - header->start + 1 )))
++        {
++            SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++            ret = FALSE;
++        }
++        else if (!(ret = read_at( file, header->start, *data, header->end - header->start )))
++        {
++            free( *data );
++            *data = NULL;
++        }
++    }
++    CloseHandle( file );
++    return ret;
++}
++
++static const EVENTLOGRECORD *get_record( const struct evt_header *header, const BYTE *data, DWORD offset )
++{
++    const EVENTLOGRECORD *record = (const EVENTLOGRECORD *)(data + offset);
++    DWORD left = header->end - header->start - offset;
++
++    if (left < sizeof(*record) || record->Length < sizeof(*record) || record->Length > left ||
++        record->Length % sizeof(DWORD))
++        return NULL;
++    /* the lengths of the parts come from a file that anybody can write */
++    if (record->UserSidOffset > record->Length || record->UserSidLength > record->Length - record->UserSidOffset ||
++        record->DataOffset > record->Length || record->DataLength > record->Length - record->DataOffset ||
++        record->StringOffset > record->DataOffset)
++        return NULL;
++    return record;
++}
++
++/* takes away the oldest records until there is room again */
++static BOOL shorten_log( HANDLE file, struct evt_header *header, DWORD room )
++{
++    DWORD offset = 0, size = header->end - header->start;
++    const EVENTLOGRECORD *record = NULL;
++    BYTE *data;
++    BOOL ret;
++
++    if (!(data = malloc( size + 1 ))) return FALSE;
++    if (!read_at( file, header->start, data, size ))
++    {
++        free( data );
++        return FALSE;
++    }
++    while (offset < size && (record = get_record( header, data, offset )) &&
++           size - offset + room > EVT_MAX_SIZE / 4 * 3)
++        offset += record->Length;
++    if (offset >= size) record = NULL;
++
++    header->oldest = record ? record->RecordNumber : 0;
++    header->end = header->start + (record ? size - offset : 0);
++    ret = (!record || write_at( file, header->start, data + offset, size - offset )) &&
++          write_log_end( file, header ) && cut_log_file( file, header );
++    free( data );
++    return ret;
++}
++
++static HANDLE open_changed_event( const WCHAR *name )
++{
++    WCHAR buffer[300];
++
++    swprintf( buffer, ARRAY_SIZE(buffer), L"Global\\EventLogChanged_%s", name );
++    return CreateEventW( NULL, TRUE, FALSE, buffer );
++}
++
++static void CALLBACK log_changed( void *context, BOOLEAN timeout )
++{
++    struct event_log *log = context;
++    struct evt_header header;
++
++    /* also called now and then, since a pulse only reaches those that wait in that moment */
++    if (!load_log( log, &header, NULL ) || header.next == log->notified) return;
++    log->notified = header.next;
++    SetEvent( log->notify );
++}
++
++static BOOL append_record( const struct event_log *log, EVENTLOGRECORD *record )
++{
++    struct evt_header header;
++    HANDLE file, event;
++    BOOL ret;
++
++    if ((file = open_log_file( log->path, TRUE, &header )) == INVALID_HANDLE_VALUE) return FALSE;
++    ret = header.end + record->Length + sizeof(struct evt_end) <= EVT_MAX_SIZE ||
++          shorten_log( file, &header, record->Length );
++    if (ret)
++    {
++        DWORD offset = header.end;
++
++        record->RecordNumber = header.next++;
++        if (!header.oldest) header.oldest = record->RecordNumber;
++        header.end += record->Length;
++        ret = write_at( file, offset, record, record->Length ) && write_log_end( file, &header );
++    }
++    CloseHandle( file );
++    if (ret && (event = open_changed_event( log->name )))
++    {
++        PulseEvent( event );
++        CloseHandle( event );
++    }
++    return ret;
++}
++
++/* copies a string of a record as ANSI, and returns the one after it */
++static const WCHAR *add_ansi_string( const WCHAR *str, const WCHAR *end, BYTE *dst, DWORD *pos, DWORD size )
++{
++    DWORD len = 0;
++
++    while (str + len < end && str[len]) len++;
++    *pos += WideCharToMultiByte( CP_ACP, 0, str, len, (char *)dst + *pos, size - *pos - 1, NULL, NULL );
++    dst[(*pos)++] = 0;
++    return str + min( len + 1, end - str );
++}
++
++static EVENTLOGRECORD *record_to_ansi( const EVENTLOGRECORD *record )
++{
++    const BYTE *base = (const BYTE *)record;
++    const WCHAR *str = (const WCHAR *)(record + 1), *end = (const WCHAR *)(base + record->DataOffset);
++    /* a character takes at most two bytes in the code pages of Windows and three in UTF-8 */
++    DWORD i, pos = sizeof(*record), size = record->Length * 2 + record->NumStrings + 32;
++    EVENTLOGRECORD *ret = calloc( 1, size );
++    BYTE *dst = (BYTE *)ret;
++
++    if (!ret) return NULL;
++    *ret = *record;
++    str = add_ansi_string( str, end, dst, &pos, size );  /* source */
++    add_ansi_string( str, end, dst, &pos, size );        /* computer */
++    pos = (pos + 7) & ~7;
++    ret->UserSidOffset = pos;
++    memcpy( dst + pos, base + record->UserSidOffset, record->UserSidLength );
++    pos += record->UserSidLength;
++    ret->StringOffset = pos;
++    str = (const WCHAR *)(base + record->StringOffset);
++    for (i = 0; i < record->NumStrings; i++) str = add_ansi_string( str, end, dst, &pos, size );
++    ret->DataOffset = pos;
++    memcpy( dst + pos, base + record->DataOffset, record->DataLength );
++    pos = (pos + record->DataLength + 3) & ~3;
++    ret->Length = pos + sizeof(DWORD);
++    *(DWORD *)(dst + pos) = ret->Length;
++    return ret;
++}
++
++static BOOL read_event_log( HANDLE handle, DWORD flags, DWORD number, BYTE *buffer, DWORD size, DWORD *read,
++                            DWORD *needed, BOOL ansi )
++{
++    BOOL forwards = !!(flags & EVENTLOG_FORWARDS_READ), seek = !!(flags & EVENTLOG_SEEK_READ);
++    DWORD offset, count, total, position, error = ERROR_SUCCESS, *offsets = NULL;
++    const EVENTLOGRECORD *record;
++    struct evt_header header;
++    struct event_log *log;
++    BYTE *data;
++
++    if (!read || !needed || !buffer || seek == !!(flags & EVENTLOG_SEQUENTIAL_READ) ||
++        forwards == !!(flags & EVENTLOG_BACKWARDS_READ))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!(log = grab_event_log( handle ))) return FALSE;
++    if (!load_log( log, &header, &data ))
++    {
++        release_event_log( log );
++        return FALSE;
++    }
++    *read = *needed = 0;
++
++    /* the records have consecutive numbers */
++    total = header.oldest ? header.next - header.oldest : 0;
++    if (total > (header.end - header.start) / sizeof(*record)) error = ERROR_EVENTLOG_FILE_CORRUPT;
++    else if (total && !(offsets = malloc( total * sizeof(*offsets) ))) error = ERROR_NOT_ENOUGH_MEMORY;
++    for (count = offset = 0; !error && count < total; count++)
++    {
++        if (!(record = get_record( &header, data, offset ))) error = ERROR_EVENTLOG_FILE_CORRUPT;
++        else
++        {
++            offsets[count] = offset;
++            offset += record->Length;
++        }
++    }
++
++    if (seek) position = number;
++    else if (log->started) position = log->position;
++    else position = forwards ? header.oldest : header.next - 1;
++
++    if (!error && seek && (!total || position < header.oldest || position >= header.next)) error = ERROR_INVALID_PARAMETER;
++    if (!error && !seek && log->started && position > header.next)  /* cleared meanwhile */
++    {
++        log->started = FALSE;
++        error = ERROR_EVENTLOG_FILE_CHANGED;
++    }
++    /* the oldest ones may have made room */
++    if (!error && forwards && position < header.oldest) position = header.oldest;
++
++    while (!error && total && position >= header.oldest && position < header.next)
++    {
++        EVENTLOGRECORD *converted = NULL;
++
++        record = (const EVENTLOGRECORD *)(data + offsets[position - header.oldest]);
++        if (ansi && !(record = converted = record_to_ansi( record )))
++        {
++            error = ERROR_NOT_ENOUGH_MEMORY;
++            break;
++        }
++        if (record->Length > size - *read)
++        {
++            if (!*read)
++            {
++                *needed = record->Length;
++                error = ERROR_INSUFFICIENT_BUFFER;
++            }
++            free( converted );
++            break;
++        }
++        memcpy( buffer + *read, record, record->Length );
++        *read += record->Length;
++        free( converted );
++        if (forwards) position++;
++        else position--;
++        log->started = TRUE;
++        log->position = position;
++    }
++    if (!error && !*read) error = ERROR_HANDLE_EOF;
++
++    free( offsets );
++    free( data );
++    release_event_log( log );
++    if (error) SetLastError( error );
++    return !error;
++}
++
++static BOOL report_event( HANDLE handle, WORD type, WORD category, DWORD id, SID *sid, WORD count, DWORD data_size,
++                          const WCHAR **strings, const void *data )
++{
++    WCHAR computer[MAX_COMPUTERNAME_LENGTH + 1];
++    DWORD i, sid_size = sid ? RtlLengthSid( sid ) : 0, len = ARRAY_SIZE(computer);
++    struct event_log *log;
++    EVENTLOGRECORD *record;
++    LARGE_INTEGER now;
++    ULONGLONG size;
++    WCHAR *str;
++    BYTE *ptr;
++    BOOL ret;
++
++    if (!data) data_size = 0;
++    if (!GetComputerNameW( computer, &len )) computer[0] = 0;
++    if (!(log = grab_event_log( handle ))) return FALSE;
++    if (!log->name)  /* a backup */
++    {
++        release_event_log( log );
++        SetLastError( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++
++    size = sizeof(*record) + (wcslen( log->source ) + wcslen( computer ) + 2) * sizeof(WCHAR) +
++           sid_size + (ULONGLONG)data_size + 4 * sizeof(DWORD);
++    for (i = 0; i < count; i++) size += ((strings[i] ? wcslen( strings[i] ) : 0) + 1) * sizeof(WCHAR);
++    if (size > EVT_MAX_RECORD || !(record = calloc( 1, size )))
++    {
++        release_event_log( log );
++        SetLastError( size > EVT_MAX_RECORD ? RPC_S_INVALID_BOUND : ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++
++    record->Reserved = EVT_SIGNATURE;
++    NtQuerySystemTime( &now );
++    RtlTimeToSecondsSince1970( &now, &record->TimeGenerated );
++    record->TimeWritten = record->TimeGenerated;
++    record->EventID = id;
++    switch (type)
++    {
++    case EVENTLOG_ERROR_TYPE:
++    case EVENTLOG_WARNING_TYPE:
++    case EVENTLOG_INFORMATION_TYPE:
++    case EVENTLOG_AUDIT_SUCCESS:
++    case EVENTLOG_AUDIT_FAILURE:
++        record->EventType = type;
++        break;
++    default:
++        record->EventType = EVENTLOG_SUCCESS;
++        break;
++    }
++    record->EventCategory = category;
++    record->NumStrings = count;
++
++    str = (WCHAR *)(record + 1);
++    wcscpy( str, log->source );
++    str += wcslen( str ) + 1;
++    wcscpy( str, computer );
++    str += wcslen( str ) + 1;
++
++    record->UserSidOffset = ((BYTE *)str - (BYTE *)record + 7) & ~7;
++    record->UserSidLength = sid_size;
++    if (sid) memcpy( (BYTE *)record + record->UserSidOffset, sid, sid_size );
++
++    record->StringOffset = record->UserSidOffset + sid_size;
++    str = (WCHAR *)((BYTE *)record + record->StringOffset);
++    for (i = 0; i < count; i++)
++    {
++        if (strings[i]) wcscpy( str, strings[i] );
++        str += wcslen( str ) + 1;
++    }
++
++    record->DataOffset = (BYTE *)str - (BYTE *)record;
++    record->DataLength = data_size;
++    if (data_size) memcpy( str, data, data_size );
++    ptr = (BYTE *)record + ((record->DataOffset + data_size + 3) & ~3);
++    record->Length = ptr - (BYTE *)record + sizeof(DWORD);
++    *(DWORD *)ptr = record->Length;
++
++    ret = append_record( log, record );
++    free( record );
++    release_event_log( log );
++    return ret;
++}
++
+ /******************************************************************************
+  * BackupEventLogA [ADVAPI32.@]
+  *
+@@ -71,27 +680,42 @@ BOOL WINAPI BackupEventLogW( HANDLE hEventLog, LPCWSTR
+  */
+ BOOL WINAPI BackupEventLogW( HANDLE hEventLog, LPCWSTR lpBackupFileName )
+ {
+-    FIXME("(%p,%s) stub\n", hEventLog, debugstr_w(lpBackupFileName));
++    struct evt_header header, copy;
++    struct event_log *log;
++    BYTE *data;
++    HANDLE file;
++    BOOL ret;
+ 
++    TRACE("(%p,%s)\n", hEventLog, debugstr_w(lpBackupFileName));
++
+     if (!lpBackupFileName)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
++    if (!(log = grab_event_log(hEventLog))) return FALSE;
++    ret = load_log(log, &header, &data);
++    release_event_log(log);
++    if (!ret) return FALSE;
+ 
+-    if (!hEventLog)
++    file = CreateFileW(lpBackupFileName, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
++    if (file == INVALID_HANDLE_VALUE)
+     {
+-        SetLastError(ERROR_INVALID_HANDLE);
++        if (GetLastError() == ERROR_FILE_EXISTS) SetLastError(ERROR_ALREADY_EXISTS);
++        free(data);
+         return FALSE;
+     }
+-
+-    if (GetFileAttributesW(lpBackupFileName) != INVALID_FILE_ATTRIBUTES)
++    if ((ret = init_log_file(file, &copy)))
+     {
+-        SetLastError(ERROR_ALREADY_EXISTS);
+-        return FALSE;
++        copy.next = header.next;
++        copy.oldest = header.oldest;
++        copy.end += header.end - header.start;
++        ret = (!data || write_at(file, copy.start, data, header.end - header.start)) && write_log_end(file, &copy);
+     }
+-
+-    return TRUE;
++    CloseHandle(file);
++    if (!ret) DeleteFileW(lpBackupFileName);
++    free(data);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -128,15 +752,23 @@ BOOL WINAPI ClearEventLogW( HANDLE hEventLog, LPCWSTR 
+  */
+ BOOL WINAPI ClearEventLogW( HANDLE hEventLog, LPCWSTR lpBackupFileName )
+ {
+-    FIXME("(%p,%s) stub\n", hEventLog, debugstr_w(lpBackupFileName));
++    struct evt_header header;
++    struct event_log *log;
++    HANDLE file;
++    BOOL ret = FALSE;
+ 
+-    if (!hEventLog)
++    TRACE("(%p,%s)\n", hEventLog, debugstr_w(lpBackupFileName));
++
++    if (!(log = grab_event_log(hEventLog))) return FALSE;
++    if (!log->name) SetLastError(ERROR_INVALID_HANDLE);
++    else if ((!lpBackupFileName || BackupEventLogW(hEventLog, lpBackupFileName)) &&
++             (file = open_log_file(log->path, TRUE, &header)) != INVALID_HANDLE_VALUE)
+     {
+-        SetLastError(ERROR_INVALID_HANDLE);
+-        return FALSE;
++        ret = init_log_file(file, &header);
++        CloseHandle(file);
+     }
+-
+-    return TRUE;
++    release_event_log(log);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -153,15 +785,8 @@ BOOL WINAPI CloseEventLog( HANDLE hEventLog )
+  */
+ BOOL WINAPI CloseEventLog( HANDLE hEventLog )
+ {
+-    FIXME("(%p) stub\n", hEventLog);
+-
+-    if (!hEventLog)
+-    {
+-        SetLastError(ERROR_INVALID_HANDLE);
+-        return FALSE;
+-    }
+-
+-    return TRUE;
++    TRACE("(%p)\n", hEventLog);
++    return close_event_log(hEventLog);
+ }
+ 
+ /******************************************************************************
+@@ -195,8 +820,8 @@ BOOL WINAPI DeregisterEventSource( HANDLE hEventLog )
+  */
+ BOOL WINAPI DeregisterEventSource( HANDLE hEventLog )
+ {
+-    FIXME("(%p) stub\n", hEventLog);
+-    return TRUE;
++    TRACE("(%p)\n", hEventLog);
++    return close_event_log(hEventLog);
+ }
+ 
+ /******************************************************************************
+@@ -246,19 +871,18 @@ BOOL WINAPI GetEventLogInformation( HANDLE hEventLog, 
+ {
+     EVENTLOG_FULL_INFORMATION *efi;
+ 
+-    FIXME("(%p, %ld, %p, %ld, %p) stub\n", hEventLog, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
++    struct event_log *log;
+ 
++    TRACE("(%p, %ld, %p, %ld, %p)\n", hEventLog, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded);
++
+     if (dwInfoLevel != EVENTLOG_FULL_INFO)
+     {
+         SetLastError(ERROR_INVALID_LEVEL);
+         return FALSE;
+     }
+ 
+-    if (!hEventLog)
+-    {
+-        SetLastError(ERROR_INVALID_HANDLE);
+-        return FALSE;
+-    }
++    if (!(log = grab_event_log(hEventLog))) return FALSE;
++    release_event_log(log);
+ 
+     if (!lpBuffer || !pcbBytesNeeded)
+     {
+@@ -276,7 +900,7 @@ BOOL WINAPI GetEventLogInformation( HANDLE hEventLog, 
+         return FALSE;
+     }
+ 
+-    /* Pretend the log is not full */
++    /* never full, since new records take the place of the oldest ones */
+     efi = (EVENTLOG_FULL_INFORMATION *)lpBuffer;
+     efi->dwFull = 0;
+ 
+@@ -299,23 +923,21 @@ BOOL WINAPI GetNumberOfEventLogRecords( HANDLE hEventL
+  */
+ BOOL WINAPI GetNumberOfEventLogRecords( HANDLE hEventLog, PDWORD NumberOfRecords )
+ {
+-    FIXME("(%p,%p) stub\n", hEventLog, NumberOfRecords);
++    struct evt_header header;
++    struct event_log *log;
++    BOOL ret;
+ 
++    TRACE("(%p,%p)\n", hEventLog, NumberOfRecords);
++
+     if (!NumberOfRecords)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
+-
+-    if (!hEventLog)
+-    {
+-        SetLastError(ERROR_INVALID_HANDLE);
+-        return FALSE;
+-    }
+-
+-    *NumberOfRecords = 0;
+-
+-    return TRUE;
++    if (!(log = grab_event_log(hEventLog))) return FALSE;
++    if ((ret = load_log(log, &header, NULL))) *NumberOfRecords = header.oldest ? header.next - header.oldest : 0;
++    release_event_log(log);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -334,23 +956,21 @@ BOOL WINAPI GetOldestEventLogRecord( HANDLE hEventLog,
+  */
+ BOOL WINAPI GetOldestEventLogRecord( HANDLE hEventLog, PDWORD OldestRecord )
+ {
+-    FIXME("(%p,%p) stub\n", hEventLog, OldestRecord);
++    struct evt_header header;
++    struct event_log *log;
++    BOOL ret;
+ 
++    TRACE("(%p,%p)\n", hEventLog, OldestRecord);
++
+     if (!OldestRecord)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
+-
+-    if (!hEventLog)
+-    {
+-        SetLastError(ERROR_INVALID_HANDLE);
+-        return FALSE;
+-    }
+-
+-    *OldestRecord = 0;
+-
+-    return TRUE;
++    if (!(log = grab_event_log(hEventLog))) return FALSE;
++    if ((ret = load_log(log, &header, NULL))) *OldestRecord = header.oldest;
++    release_event_log(log);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -369,8 +989,31 @@ BOOL WINAPI NotifyChangeEventLog( HANDLE hEventLog, HA
+  */
+ BOOL WINAPI NotifyChangeEventLog( HANDLE hEventLog, HANDLE hEvent )
+ {
+-	FIXME("(%p,%p) stub\n", hEventLog, hEvent);
+-	return TRUE;
++    struct evt_header header;
++    struct event_log *log;
++    BOOL ret = FALSE;
++
++    TRACE("(%p,%p)\n", hEventLog, hEvent);
++
++    if (!(log = grab_event_log(hEventLog))) return FALSE;
++    EnterCriticalSection(&event_logs_cs);
++    if (!log->name) SetLastError(ERROR_INVALID_HANDLE);
++    else if (log->notify) SetLastError(ERROR_INVALID_PARAMETER);
++    else if (load_log(log, &header, NULL) &&
++             DuplicateHandle(GetCurrentProcess(), hEvent, GetCurrentProcess(), &log->notify, EVENT_MODIFY_STATE, FALSE, 0))
++    {
++        log->notified = header.next;
++        ret = (log->changed || (log->changed = open_changed_event(log->name))) &&
++              RegisterWaitForSingleObject(&log->wait, log->changed, log_changed, log, 5000, WT_EXECUTEDEFAULT);
++        if (!ret)
++        {
++            CloseHandle(log->notify);
++            log->notify = NULL;
++        }
++    }
++    LeaveCriticalSection(&event_logs_cs);
++    release_event_log(log);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -408,28 +1051,20 @@ HANDLE WINAPI OpenBackupEventLogW( LPCWSTR lpUNCServer
+  */
+ HANDLE WINAPI OpenBackupEventLogW( LPCWSTR lpUNCServerName, LPCWSTR lpFileName )
+ {
+-    FIXME("(%s,%s) stub\n", debugstr_w(lpUNCServerName), debugstr_w(lpFileName));
++    struct evt_header header;
++    HANDLE file;
+ 
++    TRACE("(%s,%s)\n", debugstr_w(lpUNCServerName), debugstr_w(lpFileName));
++
+     if (!lpFileName)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return NULL;
+     }
+-
+-    if (lpUNCServerName && lpUNCServerName[0])
+-    {
+-        FIXME("Remote server not supported\n");
+-        SetLastError(RPC_S_SERVER_UNAVAILABLE);
+-        return NULL;
+-    }
+-
+-    if (GetFileAttributesW(lpFileName) == INVALID_FILE_ATTRIBUTES)
+-    {
+-        SetLastError(ERROR_FILE_NOT_FOUND);
+-        return NULL;
+-    }
+-
+-    return (HANDLE)0xcafe4242;
++    if (!is_local_server(lpUNCServerName)) return NULL;
++    if ((file = open_log_file(lpFileName, FALSE, &header)) == INVALID_HANDLE_VALUE) return NULL;
++    CloseHandle(file);
++    return add_event_log(wcsdup(lpFileName), NULL, NULL);
+ }
+ 
+ /******************************************************************************
+@@ -467,22 +1102,21 @@ HANDLE WINAPI OpenEventLogW( LPCWSTR uncname, LPCWSTR 
+  */
+ HANDLE WINAPI OpenEventLogW( LPCWSTR uncname, LPCWSTR source )
+ {
+-    FIXME("(%s,%s) stub\n", debugstr_w(uncname), debugstr_w(source));
++    WCHAR *name;
++    HANDLE ret;
+ 
++    TRACE("(%s,%s)\n", debugstr_w(uncname), debugstr_w(source));
++
+     if (!source)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return NULL;
+     }
+-
+-    if (uncname && uncname[0])
+-    {
+-        FIXME("Remote server not supported\n");
+-        SetLastError(RPC_S_SERVER_UNAVAILABLE);
+-        return NULL;
+-    }
+-
+-    return (HANDLE)0xcafe4242;
++    if (!is_local_server(uncname)) return NULL;
++    if (!(name = find_log_name(source))) return NULL;
++    ret = add_event_log(get_log_path(name), name, source);
++    free(name);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -507,11 +1141,11 @@ BOOL WINAPI ReadEventLogA( HANDLE hEventLog, DWORD dwR
+ BOOL WINAPI ReadEventLogA( HANDLE hEventLog, DWORD dwReadFlags, DWORD dwRecordOffset,
+     LPVOID lpBuffer, DWORD nNumberOfBytesToRead, DWORD *pnBytesRead, DWORD *pnMinNumberOfBytesNeeded )
+ {
+-    FIXME("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p) stub\n", hEventLog, dwReadFlags,
++    TRACE("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p)\n", hEventLog, dwReadFlags,
+           dwRecordOffset, lpBuffer, nNumberOfBytesToRead, pnBytesRead, pnMinNumberOfBytesNeeded);
+ 
+-    SetLastError(ERROR_HANDLE_EOF);
+-    return FALSE;
++    return read_event_log(hEventLog, dwReadFlags, dwRecordOffset, lpBuffer, nNumberOfBytesToRead,
++                          pnBytesRead, pnMinNumberOfBytesNeeded, TRUE);
+ }
+ 
+ /******************************************************************************
+@@ -522,11 +1156,11 @@ BOOL WINAPI ReadEventLogW( HANDLE hEventLog, DWORD dwR
+ BOOL WINAPI ReadEventLogW( HANDLE hEventLog, DWORD dwReadFlags, DWORD dwRecordOffset,
+     LPVOID lpBuffer, DWORD nNumberOfBytesToRead, DWORD *pnBytesRead, DWORD *pnMinNumberOfBytesNeeded )
+ {
+-    FIXME("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p) stub\n", hEventLog, dwReadFlags,
++    TRACE("(%p,0x%08lx,0x%08lx,%p,0x%08lx,%p,%p)\n", hEventLog, dwReadFlags,
+           dwRecordOffset, lpBuffer, nNumberOfBytesToRead, pnBytesRead, pnMinNumberOfBytesNeeded);
+ 
+-    SetLastError(ERROR_HANDLE_EOF);
+-    return FALSE;
++    return read_event_log(hEventLog, dwReadFlags, dwRecordOffset, lpBuffer, nNumberOfBytesToRead,
++                          pnBytesRead, pnMinNumberOfBytesNeeded, FALSE);
+ }
+ 
+ /******************************************************************************
+@@ -549,7 +1183,7 @@ HANDLE WINAPI RegisterEventSourceA( LPCSTR lpUNCServer
+     UNICODE_STRING lpSourceNameW;
+     HANDLE ret;
+ 
+-    FIXME("(%s,%s): stub\n", debugstr_a(lpUNCServerName), debugstr_a(lpSourceName));
++    TRACE("(%s,%s)\n", debugstr_a(lpUNCServerName), debugstr_a(lpSourceName));
+ 
+     RtlCreateUnicodeStringFromAsciiz(&lpUNCServerNameW, lpUNCServerName);
+     RtlCreateUnicodeStringFromAsciiz(&lpSourceNameW, lpSourceName);
+@@ -566,8 +1200,23 @@ HANDLE WINAPI RegisterEventSourceW( LPCWSTR lpUNCServe
+  */
+ HANDLE WINAPI RegisterEventSourceW( LPCWSTR lpUNCServerName, LPCWSTR lpSourceName )
+ {
+-    FIXME("(%s,%s): stub\n", debugstr_w(lpUNCServerName), debugstr_w(lpSourceName));
+-    return (HANDLE)0xcafe4242;
++    WCHAR *name;
++    HANDLE ret = NULL;
++
++    TRACE("(%s,%s)\n", debugstr_w(lpUNCServerName), debugstr_w(lpSourceName));
++
++    if (!lpSourceName)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return NULL;
++    }
++    if (!is_local_server(lpUNCServerName)) return NULL;
++    if (!(name = find_log_name(lpSourceName))) return NULL;
++    /* only the system itself reports there */
++    if (!wcsicmp(name, L"Security")) SetLastError(ERROR_ACCESS_DENIED);
++    else ret = add_event_log(get_log_path(name), name, lpSourceName);
++    free(name);
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -603,13 +1252,15 @@ BOOL WINAPI ReportEventA ( HANDLE hEventLog, WORD wTyp
+     UINT i;
+     BOOL ret;
+ 
+-    FIXME("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p): stub\n", hEventLog,
++    TRACE("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p)\n", hEventLog,
+           wType, wCategory, dwEventID, lpUserSid, wNumStrings, dwDataSize, lpStrings, lpRawData);
+ 
+-    if (wNumStrings == 0) return TRUE;
+-    if (!lpStrings) return TRUE;
+-
+-    wideStrArray = malloc(sizeof(WCHAR *) * wNumStrings);
++    if (!lpStrings) wNumStrings = 0;
++    if (!(wideStrArray = malloc(sizeof(WCHAR *) * (wNumStrings + 1))))
++    {
++        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++        return FALSE;
++    }
+     for (i = 0; i < wNumStrings; i++)
+     {
+         RtlCreateUnicodeStringFromAsciiz(&str, lpStrings[i]);
+@@ -636,19 +1287,16 @@ BOOL WINAPI ReportEventW( HANDLE hEventLog, WORD wType
+ {
+     UINT i;
+ 
+-    FIXME("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p): stub\n", hEventLog,
++    TRACE("(%p,0x%04x,0x%04x,0x%08lx,%p,0x%04x,0x%08lx,%p,%p)\n", hEventLog,
+           wType, wCategory, dwEventID, lpUserSid, wNumStrings, dwDataSize, lpStrings, lpRawData);
+ 
+-    /* partial stub */
++    if (!lpStrings) wNumStrings = 0;
+ 
+-    if (wNumStrings == 0) return TRUE;
+-    if (!lpStrings) return TRUE;
+-
+     for (i = 0; i < wNumStrings; i++)
+     {
+         const WCHAR *line = lpStrings[i];
+ 
+-        while (*line)
++        while (line && *line)
+         {
+             const WCHAR *next = wcschr( line, '\n' );
+ 
+@@ -676,7 +1324,8 @@ BOOL WINAPI ReportEventW( HANDLE hEventLog, WORD wType
+             line = next;
+         }
+     }
+-    return TRUE;
++    return report_event(hEventLog, wType, wCategory, dwEventID, lpUserSid, wNumStrings, dwDataSize,
++                        lpStrings, lpRawData);
+ }
+ 
+ /******************************************************************************
+diff --git a/dlls/wevtsvc/wevtsvc.c b/dlls/wevtsvc/wevtsvc.c
+--- a/dlls/wevtsvc/wevtsvc.c
++++ b/dlls/wevtsvc/wevtsvc.c
+@@ -23,6 +23,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winsvc.h"
++#include "netevent.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(eventlog);
+@@ -63,6 +64,18 @@ static void WINAPI eventlog_handler(DWORD control)
+     }
+ }
+ 
++/* programs look here for the time of the last start of the system */
++static void report_start(void)
++{
++    struct { SYSTEMTIME time; DWORD reserved[2]; } data = { 0 };
++    HANDLE log = RegisterEventSourceW(NULL, L"EventLog");
++
++    if (!log) return;
++    GetLocalTime(&data.time);
++    ReportEventW(log, EVENTLOG_INFORMATION_TYPE, 0, EVENT_EventlogStarted, NULL, 0, sizeof(data), NULL, &data);
++    DeregisterEventSource(log);
++}
++
+ void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
+ {
+     TRACE("starting Event Log Service\n");
+@@ -74,9 +87,10 @@ void WINAPI ServiceMain(DWORD argc, LPWSTR *argv)
+         return;
+     }
+ 
++    done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+     eventlog_update_status(SERVICE_RUNNING);
++    report_start();
+ 
+-    done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+     WaitForSingleObject(done_event, INFINITE);
+     CloseHandle(done_event);
+ 
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -1141,6 +1141,7 @@ HKLM,"System\CurrentControlSet\Services\Eventlog\Syste
+ HKLM,"System\CurrentControlSet\Services\Dnscache\Parameters",,16
+ HKLM,"System\CurrentControlSet\Services\Eventlog\Application",,16
+ HKLM,"System\CurrentControlSet\Services\Eventlog\System","Sources",0x10000,""
++HKLM,"System\CurrentControlSet\Services\Eventlog\System\EventLog",,16
+ HKLM,"System\CurrentControlSet\Services\Tcpip\Parameters","DataBasePath",,"%12%\etc"
+ HKLM,"System\CurrentControlSet\Services\Tcpip6\Parameters",,16
+ HKLM,"System\CurrentControlSet\Services\VxD\MSTCP",,16

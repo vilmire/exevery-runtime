@@ -1,0 +1,169 @@
+Runs the drivers of the system in the first session of a prefix as well.
+
+The services start before wineboot has put the files of a new prefix in place. So a driver that was
+registered then found no winedevice.exe and no file of its own, stayed stopped and was not tried again until
+the next session. MountMgr, which the setup itself starts, has its files, but its x64 host ended at once:
+xtajit64.dll was not in the prefix, and the loader looked for it by its full path only. The setup then ran
+without a mount manager. After an update that brings new drivers the first session was the same.
+
+- ntdll: while a prefix is set up, xtajit64.dll and the ARM64X modules that an x64 process needs are taken from
+  the runtime, as other modules already are.
+- wineboot: when the files are in place, the drivers that start with the system and have not been started are
+  started, in the order of their start types. A session without an update does nothing of this.
+- services.exe: a driver without a file fails with ERROR_FILE_NOT_FOUND, as on Windows. Until now a host was
+  started for it, of the wrong machine, because the file says which.
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3212,14 +3212,22 @@
+     for (i = 0; ; i++)
+     {
+         swprintf( dllpath, ARRAY_SIZE(dllpath), L"WINEDLLDIR%u", i );
+-        if (get_env_var( dllpath, wcslen(pe_dir) + wcslen(name) + 1, new_name )) break;
++        if (get_env_var( dllpath, wcslen(L"\\aarch64-windows") + wcslen(name) + 1, new_name )) break;
+         len = new_name->Length;
+         RtlAppendUnicodeToString( new_name, pe_dir );
+         RtlAppendUnicodeToString( new_name, L"\\" );
++        RtlAppendUnicodeToString( new_name, name );
++        status = open_dll_file( new_name, pwm, mapping, image_info, id );
++        if (status != STATUS_DLL_NOT_FOUND) goto done;
++        new_name->Length = len;
++#ifdef __arm64ec__
++        /* most are ARM64X files, which are with those of the ARM64 side */
++        RtlAppendUnicodeToString( new_name, L"\\aarch64-windows\\" );
+         RtlAppendUnicodeToString( new_name, name );
+         status = open_dll_file( new_name, pwm, mapping, image_info, id );
+         if (status != STATUS_DLL_NOT_FOUND) goto done;
+         new_name->Length = len;
++#endif
+         RtlAppendUnicodeToString( new_name, L"\\" );
+         RtlAppendUnicodeToString( new_name, name );
+         status = open_dll_file( new_name, pwm, mapping, image_info, id );
+@@ -4339,6 +4347,7 @@
+     KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+     UNICODE_STRING nameW = RTL_CONSTANT_STRING( L"\\Registry\\Machine\\Software\\Microsoft\\Wow64\\amd64" );
+     WCHAR module[64] = L"C:\\windows\\system32\\xtajit64.dll";
++    const ULONG dirlen = wcslen( L"C:\\windows\\system32\\" );
+     OBJECT_ATTRIBUTES attr;
+     WINE_MODREF *wm;
+     NTSTATUS status;
+@@ -4348,7 +4357,6 @@
+     if (!NtOpenKey( &key, KEY_READ | KEY_WOW64_64KEY, &attr ))
+     {
+         UNICODE_STRING valueW = RTL_CONSTANT_STRING( L"" );
+-        ULONG dirlen = wcslen( L"C:\\windows\\system32\\" );
+         ULONG size = sizeof(buffer);
+ 
+         if (!NtQueryValueKey( key, &valueW, KeyValuePartialInformation, buffer, size, &size ) && info->Type == REG_SZ)
+@@ -4359,8 +4367,12 @@
+         NtClose( key );
+     }
+ 
+-    if ((status = load_dll( NULL, module, 0, &wm, FALSE )) ||
+-        (status = arm64ec_process_init( wm->ldr.DllBase )))
++    status = load_dll( NULL, module, 0, &wm, FALSE );
++    /* its file is not there yet at the start of a new prefix; the x64 driver host already is needed then */
++    if (status == STATUS_DLL_NOT_FOUND && is_prefix_bootstrap)
++        status = load_dll( NULL, module + dirlen, 0, &wm, FALSE );
++
++    if (status || (status = arm64ec_process_init( wm->ldr.DllBase )))
+     {
+         ERR( "could not load %s, status %lx\n", debugstr_w(module), status );
+         NtTerminateProcess( GetCurrentProcess(), status );
+diff --git a/programs/services/services.c b/programs/services/services.c
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -1047,6 +1047,16 @@
+ {
+     WCHAR system_dir[MAX_PATH], *image = get_driver_image_path(*path);
+     DWORD type;
++
++    /* Without its file nothing says which host the driver belongs to, so none is started for it.
++     * (That of a 32-bit driver is not looked for: its directory is another one.) */
++    if (image && !service_entry->is_wow64 && GetFileAttributesW(image) == INVALID_FILE_ATTRIBUTES &&
++        (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND))
++    {
++        WINE_WARN("no file %s for the driver %s\n", debugstr_w(image), debugstr_w(service_entry->name));
++        free(image);
++        return ERROR_FILE_NOT_FOUND;
++    }
+ 
+     if (!is_win64)
+         *is_wow64 = FALSE;
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1799,8 +1799,64 @@
+ 
+     CloseHandle( pi.hThread );
+     return pi.hProcess;
++}
++
++/* Whether a driver starts with the system but was not started in this session, because there was no file for it. */
++static BOOL is_driver_missed( const WCHAR *name, DWORD start_type )
++{
++    DWORD start, mark = 0, size = sizeof(start);
++    WCHAR key[MAX_PATH];
++
++    lstrcpyW( key, L"System\\CurrentControlSet\\Services\\" );
++    if (lstrlenW( key ) + lstrlenW( name ) >= ARRAY_SIZE(key)) return FALSE;
++    lstrcatW( key, name );
++    if (RegGetValueW( HKEY_LOCAL_MACHINE, key, L"Start", RRF_RT_REG_DWORD, NULL, &start, &size ) || start != start_type)
++        return FALSE;
++    /* the services leave it out as well */
++    size = sizeof(mark);
++    return RegGetValueW( HKEY_LOCAL_MACHINE, key, L"ExeveryKernel", RRF_RT_REG_DWORD, NULL, &mark, &size ) || mark != 1 ||
++           (exevery_kernel_part( L"drivers" ) && exevery_kernel_part( L"system" ));
+ }
+ 
++/* The services start before the files of a new prefix, or those that a newer runtime brings, are there. The
++ * drivers among them, and those registered since, could not start then, so they do now. */
++static void start_missed_drivers(void)
++{
++    ENUM_SERVICE_STATUS_PROCESSW *drivers = NULL;
++    DWORD size = 0, count = 0, type, i;
++    SC_HANDLE manager, service;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE ))) return;
++
++    while (!EnumServicesStatusExW( manager, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_INACTIVE, (BYTE *)drivers,
++                                   size, &size, &count, NULL, NULL ))
++    {
++        count = 0;
++        free( drivers );
++        if (GetLastError() != ERROR_MORE_DATA || !(drivers = malloc( size += 1024 )))
++        {
++            WINE_WARN( "Couldn't list the drivers: error %lu\n", GetLastError() );
++            CloseServiceHandle( manager );
++            return;
++        }
++    }
++
++    for (type = SERVICE_BOOT_START; type <= SERVICE_AUTO_START; type++)
++    {
++        for (i = 0; i < count; i++)
++        {
++            if (drivers[i].ServiceStatusProcess.dwWin32ExitCode != ERROR_SERVICE_NEVER_STARTED) continue;
++            if (!is_driver_missed( drivers[i].lpServiceName, type )) continue;
++            if (!(service = OpenServiceW( manager, drivers[i].lpServiceName, SERVICE_START ))) continue;
++            if (!StartServiceW( service, 0, NULL ))
++                WINE_WARN( "Couldn't start %s: error %lu\n", debugstr_w(drivers[i].lpServiceName), GetLastError() );
++            CloseServiceHandle( service );
++        }
++    }
++    free( drivers );
++    CloseServiceHandle( manager );
++}
++
+ static void install_root_pnp_devices(void)
+ {
+     static const struct
+@@ -1942,6 +1998,7 @@
+             }
+             DestroyWindow( hwnd );
+         }
++        start_missed_drivers();
+         install_root_pnp_devices();
+         update_user_profile();
+ 

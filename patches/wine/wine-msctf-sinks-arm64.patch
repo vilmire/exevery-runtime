@@ -1,0 +1,813 @@
+diff --git a/dlls/msctf/msctf.c b/dlls/msctf/msctf.c
+--- a/dlls/msctf/msctf.c
++++ b/dlls/msctf/msctf.c
+@@ -379,8 +379,11 @@
+     {
+         if (IsEqualCLSID(catid,&ats->ats->LanguageProfile.catid))
+         {
++            ITfThreadMgrEx *tm = TlsGetValue(tlsIndex);
++
+             deactivate_given_ts(ats->ats);
+             list_remove(&ats->entry);
++            if (tm) ThreadMgr_OnProfileActivated(tm, &ats->ats->LanguageProfile, FALSE);
+             free(ats->ats);
+             free(ats);
+             /* we are guaranteeing there is only 1 */
+@@ -449,6 +452,7 @@
+ 
+     entry->ats = actsvr;
+     list_add_head(&AtsList, &entry->entry);
++    ThreadMgr_OnProfileActivated(tm, &actsvr->LanguageProfile, TRUE);
+ 
+     return S_OK;
+ }
+diff --git a/dlls/msctf/msctf_internal.h b/dlls/msctf/msctf_internal.h
+--- a/dlls/msctf/msctf_internal.h
++++ b/dlls/msctf/msctf_internal.h
+@@ -55,6 +55,7 @@
+ extern HRESULT Context_Initialize(ITfContext *cxt, ITfDocumentMgr *manager);
+ extern HRESULT Context_Uninitialize(ITfContext *cxt);
+ extern void    ThreadMgr_OnDocumentMgrDestruction(ITfThreadMgr *tm, ITfDocumentMgr *mgr);
++extern void    ThreadMgr_OnProfileActivated(ITfThreadMgrEx *tm, const TF_LANGUAGEPROFILE *profile, BOOL activated);
+ extern HRESULT TF_SELECTION_to_TS_SELECTION_ACP(const TF_SELECTION *tf, TS_SELECTION_ACP *tsAcp);
+ 
+ /* cookie function */
+diff --git a/dlls/msctf/threadmgr.c b/dlls/msctf/threadmgr.c
+--- a/dlls/msctf/threadmgr.c
++++ b/dlls/msctf/threadmgr.c
+@@ -47,6 +47,7 @@
+     GUID            guid;
+     TF_PRESERVEDKEY prekey;
+     LPWSTR          description;
++    ULONG           description_len;
+     TfClientId      tid;
+ } PreservedKey;
+ 
+@@ -63,6 +64,13 @@
+     ITfDocumentMgr  *docmgr;
+ } AssociatedWindow;
+ 
++struct ui_element
++{
++    struct list entry;
++    DWORD id;
++    ITfUIElement *element;
++};
++
+ typedef struct tagACLMulti {
+     ITfThreadMgrEx ITfThreadMgrEx_iface;
+     ITfSource ITfSource_iface;
+@@ -94,7 +102,11 @@
+ 
+     struct list AssociatedFocusWindows;
+     HHOOK  focusHook;
++    HHOOK  key_trace_hook;
++    HHOOK  thread_focus_hook;
+ 
++    struct list ui_elements;
++
+     /* kept as separate lists to reduce unnecessary iterations */
+     struct list     ActiveLanguageProfileNotifySink;
+     struct list     DisplayAttributeNotifySink;
+@@ -331,6 +343,31 @@
+     func_provider_GetDescription,
+     func_provider_GetFunction,
+ };
++
++/* A sink may remove itself or others while it is called, so the calls go to a copy of the list. */
++static UINT copy_sinks(struct list *list, IUnknown ***ret)
++{
++    UINT count = list_count(list), i = 0;
++    Sink *sink;
++
++    *ret = NULL;
++    if (!count || !(*ret = malloc(count * sizeof(**ret)))) return 0;
++    LIST_FOR_EACH_ENTRY(sink, list, Sink, entry)
++    {
++        (*ret)[i] = sink->interfaces.pIUnknown;
++        IUnknown_AddRef((*ret)[i]);
++        i++;
++    }
++    return count;
++}
++
++static void release_sinks(IUnknown **sinks, UINT count)
++{
++    UINT i;
++
++    for (i = 0; i < count; i++) IUnknown_Release(sinks[i]);
++    free(sinks);
++}
+ 
+ static void ThreadMgr_Destructor(ThreadMgr *This)
+ {
+@@ -339,6 +376,10 @@
+     /* unhook right away */
+     if (This->focusHook)
+         UnhookWindowsHookEx(This->focusHook);
++    if (This->key_trace_hook)
++        UnhookWindowsHookEx(This->key_trace_hook);
++    if (This->thread_focus_hook)
++        UnhookWindowsHookEx(This->thread_focus_hook);
+ 
+     TlsSetValue(tlsIndex,NULL);
+     TRACE("destroying %p\n", This);
+@@ -377,6 +418,14 @@
+         free(wnd);
+     }
+ 
++    LIST_FOR_EACH_SAFE(cursor, cursor2, &This->ui_elements)
++    {
++        struct ui_element *element = LIST_ENTRY(cursor, struct ui_element, entry);
++        list_remove(cursor);
++        ITfUIElement_Release(element->element);
++        free(element);
++    }
++
+     CompartmentMgr_Destructor(This->CompartmentMgr);
+ 
+     free(This);
+@@ -425,6 +474,13 @@
+     {
+         ITfThreadMgrEx_AddRef(iface);
+         return S_OK;
++    }
++
++    if (IsEqualIID(iid, &GUID_COMPARTMENT_EMPTYCONTEXT))
++    {
++        /* the name of a compartment of a context and of no interface */
++        TRACE("%s is not an interface\n", debugstr_guid(iid));
++        return E_NOINTERFACE;
+     }
+ 
+     WARN("unsupported interface: %s\n", debugstr_guid(iid));
+@@ -796,6 +852,79 @@
+ /*****************************************************
+  * ITfSource functions
+  *****************************************************/
++/* called when the thread takes a key message from its queue, before the window gets it */
++static LRESULT CALLBACK key_trace_hook_proc(int code, WPARAM wparam, LPARAM lparam)
++{
++    ThreadMgr *This = TlsGetValue(tlsIndex);
++    IUnknown **sinks;
++    UINT i, count;
++
++    if (This && code == HC_ACTION)
++    {
++        ThreadMgr_AddRef(&This->ITfThreadMgrEx_iface);
++        count = copy_sinks(&This->KeyTraceEventSink, &sinks);
++        for (i = 0; i < count; i++)
++        {
++            ITfKeyTraceEventSink *sink = (ITfKeyTraceEventSink *)sinks[i];
++            if (lparam & 0x80000000) ITfKeyTraceEventSink_OnKeyTraceUp(sink, wparam, lparam);
++            else ITfKeyTraceEventSink_OnKeyTraceDown(sink, wparam, lparam);
++        }
++        release_sinks(sinks, count);
++        ThreadMgr_Release(&This->ITfThreadMgrEx_iface);
++    }
++    return CallNextHookEx(0, code, wparam, lparam);
++}
++
++/* called after a window procedure; the thread has the focus while one of its windows has it */
++static LRESULT CALLBACK thread_focus_hook_proc(int code, WPARAM wparam, LPARAM lparam)
++{
++    const CWPRETSTRUCT *msg = (const CWPRETSTRUCT *)lparam;
++    ThreadMgr *This = TlsGetValue(tlsIndex);
++    IUnknown **sinks;
++    UINT i, count;
++
++    /* wParam names the other window, which may be one of the same thread */
++    if (This && code == HC_ACTION && (msg->message == WM_SETFOCUS || msg->message == WM_KILLFOCUS) &&
++        GetWindowThreadProcessId((HWND)msg->wParam, NULL) != GetCurrentThreadId())
++    {
++        ThreadMgr_AddRef(&This->ITfThreadMgrEx_iface);
++        count = copy_sinks(&This->ThreadFocusSink, &sinks);
++        for (i = 0; i < count; i++)
++        {
++            ITfThreadFocusSink *sink = (ITfThreadFocusSink *)sinks[i];
++            if (msg->message == WM_SETFOCUS) ITfThreadFocusSink_OnSetThreadFocus(sink);
++            else ITfThreadFocusSink_OnKillThreadFocus(sink);
++        }
++        release_sinks(sinks, count);
++        ThreadMgr_Release(&This->ITfThreadMgrEx_iface);
++    }
++    return CallNextHookEx(0, code, wparam, lparam);
++}
++
++/* tells the sinks of the thread that a text service was activated or deactivated */
++void ThreadMgr_OnProfileActivated(ITfThreadMgrEx *iface, const TF_LANGUAGEPROFILE *profile, BOOL activated)
++{
++    ThreadMgr *This = impl_from_ITfThreadMgrEx(iface);
++    IUnknown **sinks;
++    UINT i, count;
++
++    ThreadMgr_AddRef(iface);
++    count = copy_sinks(&This->ActiveLanguageProfileNotifySink, &sinks);
++    for (i = 0; i < count; i++)
++        ITfActiveLanguageProfileNotifySink_OnActivated((ITfActiveLanguageProfileNotifySink *)sinks[i],
++                                                       &profile->clsid, &profile->guidProfile, activated);
++    release_sinks(sinks, count);
++
++    count = copy_sinks(&This->InputProcessorProfileActivationSink, &sinks);
++    for (i = 0; i < count; i++)
++        ITfInputProcessorProfileActivationSink_OnActivated((ITfInputProcessorProfileActivationSink *)sinks[i],
++                                                           TF_PROFILETYPE_INPUTPROCESSOR, profile->langid,
++                                                           &profile->clsid, &profile->catid, &profile->guidProfile,
++                                                           NULL, activated ? TF_IPSINK_FLAG_ACTIVE : 0);
++    release_sinks(sinks, count);
++    ThreadMgr_Release(iface);
++}
++
+ static HRESULT WINAPI ThreadMgrSource_AdviseSink(ITfSource *iface,
+         REFIID riid, IUnknown *punk, DWORD *pdwCookie)
+ {
+@@ -811,34 +940,38 @@
+ 
+     if (IsEqualIID(riid, &IID_ITfThreadFocusSink))
+     {
+-        WARN("semi-stub for ITfThreadFocusSink: sink won't be used.\n");
+-        return advise_sink(&This->ThreadFocusSink, &IID_ITfThreadFocusSink, COOKIE_MAGIC_THREADFOCUSSINK, punk, pdwCookie);
++        HRESULT hr = advise_sink(&This->ThreadFocusSink, &IID_ITfThreadFocusSink,
++                                 COOKIE_MAGIC_THREADFOCUSSINK, punk, pdwCookie);
++        if (SUCCEEDED(hr) && !This->thread_focus_hook &&
++            !(This->thread_focus_hook = SetWindowsHookExW(WH_CALLWNDPROCRET, thread_focus_hook_proc, 0, GetCurrentThreadId())))
++            WARN("no window procedure hook, error %lu\n", GetLastError());
++        return hr;
+     }
+ 
+     if (IsEqualIID(riid, &IID_ITfActiveLanguageProfileNotifySink))
+     {
+-        WARN("semi-stub for ITfActiveLanguageProfileNotifySink: sink won't be used.\n");
+         return advise_sink(&This->ActiveLanguageProfileNotifySink, &IID_ITfActiveLanguageProfileNotifySink,
+                             COOKIE_MAGIC_ACTIVELANGSINK, punk, pdwCookie);
+     }
+ 
+     if (IsEqualIID(riid, &IID_ITfKeyTraceEventSink))
+     {
+-        WARN("semi-stub for ITfKeyTraceEventSink: sink won't be used.\n");
+-        return advise_sink(&This->KeyTraceEventSink, &IID_ITfKeyTraceEventSink,
+-                           COOKIE_MAGIC_KEYTRACESINK, punk, pdwCookie);
++        HRESULT hr = advise_sink(&This->KeyTraceEventSink, &IID_ITfKeyTraceEventSink,
++                                 COOKIE_MAGIC_KEYTRACESINK, punk, pdwCookie);
++        if (SUCCEEDED(hr) && !This->key_trace_hook &&
++            !(This->key_trace_hook = SetWindowsHookExW(WH_KEYBOARD, key_trace_hook_proc, 0, GetCurrentThreadId())))
++            WARN("no keyboard hook, error %lu\n", GetLastError());
++        return hr;
+     }
+ 
+     if (IsEqualIID(riid, &IID_ITfUIElementSink))
+     {
+-        WARN("semi-stub for ITfUIElementSink: sink won't be used.\n");
+         return advise_sink(&This->UIElementSink, &IID_ITfUIElementSink,
+                            COOKIE_MAGIC_UIELEMENTSINK, punk, pdwCookie);
+     }
+ 
+     if (IsEqualIID(riid, &IID_ITfInputProcessorProfileActivationSink))
+     {
+-        WARN("semi-stub for ITfInputProcessorProfileActivationSink: sink won't be used.\n");
+         return advise_sink(&This->InputProcessorProfileActivationSink, &IID_ITfInputProcessorProfileActivationSink,
+                            COOKIE_MAGIC_INPUTPROCESSORPROFILEACTIVATIONSINK, punk, pdwCookie);
+     }
+@@ -851,6 +984,7 @@
+ {
+     ThreadMgr *This = impl_from_ITfSource(iface);
+     DWORD magic;
++    HRESULT hr;
+ 
+     TRACE("(%p) %lx\n",This,pdwCookie);
+ 
+@@ -861,7 +995,18 @@
+         && magic != COOKIE_MAGIC_ACTIVELANGSINK)
+         return E_INVALIDARG;
+ 
+-    return unadvise_sink(pdwCookie);
++    hr = unadvise_sink(pdwCookie);
++    if (This->key_trace_hook && list_empty(&This->KeyTraceEventSink))
++    {
++        UnhookWindowsHookEx(This->key_trace_hook);
++        This->key_trace_hook = NULL;
++    }
++    if (This->thread_focus_hook && list_empty(&This->ThreadFocusSink))
++    {
++        UnhookWindowsHookEx(This->thread_focus_hook);
++        This->thread_focus_hook = NULL;
++    }
++    return hr;
+ }
+ 
+ static const ITfSourceVtbl ThreadMgrSourceVtbl =
+@@ -980,48 +1125,140 @@
+ 
+     *pclsid = This->foregroundTextService;
+     return S_OK;
++}
++
++enum key_event { TEST_KEY_DOWN, TEST_KEY_UP, KEY_DOWN, KEY_UP };
++
++static BOOL match_modifier(UINT modifiers, UINT any, UINT left, UINT right, int vk_left, int vk_right)
++{
++    BOOL left_down = GetKeyState(vk_left) < 0, right_down = GetKeyState(vk_right) < 0;
++
++    if (modifiers & any) return left_down || right_down;
++    return left_down == !!(modifiers & left) && right_down == !!(modifiers & right);
++}
++
++static PreservedKey *find_pressed_preserved_key(ThreadMgr *This, WPARAM vkey, BOOL up)
++{
++    PreservedKey *key;
++
++    LIST_FOR_EACH_ENTRY(key, &This->CurrentPreservedKeys, PreservedKey, entry)
++    {
++        UINT modifiers = key->prekey.uModifiers;
++
++        if (key->prekey.uVKey != vkey || up != !!(modifiers & TF_MOD_ON_KEYUP)) continue;
++        if (modifiers & TF_MOD_IGNORE_ALL_MODIFIER) return key;
++        if (match_modifier(modifiers, TF_MOD_ALT, TF_MOD_LALT, TF_MOD_RALT, VK_LMENU, VK_RMENU) &&
++            match_modifier(modifiers, TF_MOD_CONTROL, TF_MOD_LCONTROL, TF_MOD_RCONTROL, VK_LCONTROL, VK_RCONTROL) &&
++            match_modifier(modifiers, TF_MOD_SHIFT, TF_MOD_LSHIFT, TF_MOD_RSHIFT, VK_LSHIFT, VK_RSHIFT))
++            return key;
++    }
++    return NULL;
++}
++
++static HRESULT send_preserved_key(PreservedKey *key, ITfContext *context, BOOL *eaten)
++{
++    ITfKeyEventSink *sink = NULL;
++    GUID guid = key->guid;
++    HRESULT hr;
++
++    get_textservice_sink(key->tid, &IID_ITfKeyEventSink, (IUnknown **)&sink);
++    if (!sink) return S_OK;
++    ITfKeyEventSink_AddRef(sink);
++    hr = ITfKeyEventSink_OnPreservedKey(sink, context, &guid, eaten);
++    ITfKeyEventSink_Release(sink);
++    return hr;
++}
++
++/* offers a key of the application to the text service in the foreground */
++static HRESULT send_key(ThreadMgr *This, enum key_event event, WPARAM wparam, LPARAM lparam, BOOL *eaten)
++{
++    ITfKeyEventSink *sink = This->foregroundKeyEventSink;
++    ITfContext *context = NULL;
++    PreservedKey *key;
++    HRESULT hr = S_OK;
++
++    if (!eaten) return E_INVALIDARG;
++    *eaten = FALSE;
++
++    /* without a document in focus there is nothing a text service could write to */
++    if (!This->focus || FAILED(ITfDocumentMgr_GetTop(This->focus, &context)) || !context) return S_OK;
++
++    if ((key = find_pressed_preserved_key(This, wparam, event == TEST_KEY_UP || event == KEY_UP)))
++    {
++        if (event == TEST_KEY_DOWN || event == TEST_KEY_UP) *eaten = TRUE;
++        else hr = send_preserved_key(key, context, eaten);
++    }
++    else if (sink)
++    {
++        ITfKeyEventSink_AddRef(sink);
++        switch (event)
++        {
++        case TEST_KEY_DOWN: hr = ITfKeyEventSink_OnTestKeyDown(sink, context, wparam, lparam, eaten); break;
++        case TEST_KEY_UP:   hr = ITfKeyEventSink_OnTestKeyUp(sink, context, wparam, lparam, eaten); break;
++        case KEY_DOWN:      hr = ITfKeyEventSink_OnKeyDown(sink, context, wparam, lparam, eaten); break;
++        case KEY_UP:        hr = ITfKeyEventSink_OnKeyUp(sink, context, wparam, lparam, eaten); break;
++        }
++        ITfKeyEventSink_Release(sink);
++    }
++    ITfContext_Release(context);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_TestKeyDown(ITfKeystrokeMgr *iface,
+         WPARAM wParam, LPARAM lParam, BOOL *pfEaten)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    *pfEaten = FALSE;
+-    return S_OK;
++
++    TRACE("(%p) %Ix %Ix %p\n", This, wParam, lParam, pfEaten);
++    return send_key(This, TEST_KEY_DOWN, wParam, lParam, pfEaten);
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_TestKeyUp(ITfKeystrokeMgr *iface,
+         WPARAM wParam, LPARAM lParam, BOOL *pfEaten)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    *pfEaten = FALSE;
+-    return S_OK;
++
++    TRACE("(%p) %Ix %Ix %p\n", This, wParam, lParam, pfEaten);
++    return send_key(This, TEST_KEY_UP, wParam, lParam, pfEaten);
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_KeyDown(ITfKeystrokeMgr *iface,
+         WPARAM wParam, LPARAM lParam, BOOL *pfEaten)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    return E_NOTIMPL;
++
++    TRACE("(%p) %Ix %Ix %p\n", This, wParam, lParam, pfEaten);
++    return send_key(This, KEY_DOWN, wParam, lParam, pfEaten);
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_KeyUp(ITfKeystrokeMgr *iface,
+         WPARAM wParam, LPARAM lParam, BOOL *pfEaten)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    return E_NOTIMPL;
++
++    TRACE("(%p) %Ix %Ix %p\n", This, wParam, lParam, pfEaten);
++    return send_key(This, KEY_UP, wParam, lParam, pfEaten);
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_GetPreservedKey(ITfKeystrokeMgr *iface,
+         ITfContext *pic, const TF_PRESERVEDKEY *pprekey, GUID *pguid)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    return E_NOTIMPL;
++    PreservedKey *key;
++
++    TRACE("(%p) %p (%x %x) %p\n", This, pic, pprekey ? pprekey->uVKey : 0, pprekey ? pprekey->uModifiers : 0, pguid);
++
++    if (!pic || !pprekey || !pguid)
++        return E_INVALIDARG;
++
++    LIST_FOR_EACH_ENTRY(key, &This->CurrentPreservedKeys, PreservedKey, entry)
++    {
++        if (key->prekey.uVKey != pprekey->uVKey || key->prekey.uModifiers != pprekey->uModifiers) continue;
++        *pguid = key->guid;
++        return S_OK;
++    }
++    *pguid = GUID_NULL;
++    return S_FALSE;
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_IsPreservedKey(ITfKeystrokeMgr *iface,
+@@ -1087,6 +1324,7 @@
+         }
+         memcpy(newkey->description, pchDesc, cchDesc*sizeof(WCHAR));
+     }
++    newkey->description_len = cchDesc;
+ 
+     list_add_head(&This->CurrentPreservedKeys,&newkey->entry);
+ 
+@@ -1120,30 +1358,69 @@
+     free(key);
+ 
+     return S_OK;
++}
++
++static PreservedKey *find_preserved_key(ThreadMgr *This, REFGUID guid)
++{
++    PreservedKey *key;
++
++    LIST_FOR_EACH_ENTRY(key, &This->CurrentPreservedKeys, PreservedKey, entry)
++        if (IsEqualGUID(&key->guid, guid)) return key;
++    return NULL;
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_SetPreservedKeyDescription(ITfKeystrokeMgr *iface,
+         REFGUID rguid, const WCHAR *pchDesc, ULONG cchDesc)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    return E_NOTIMPL;
++    WCHAR *description;
++    PreservedKey *key;
++
++    TRACE("(%p) %s %s\n", This, debugstr_guid(rguid), debugstr_wn(pchDesc, cchDesc));
++
++    if (!rguid || (cchDesc && !pchDesc) || !(key = find_preserved_key(This, rguid)))
++        return E_INVALIDARG;
++
++    if (!(description = malloc(max(cchDesc, 1) * sizeof(WCHAR))))
++        return E_OUTOFMEMORY;
++    memcpy(description, pchDesc, cchDesc * sizeof(WCHAR));
++    free(key->description);
++    key->description = description;
++    key->description_len = cchDesc;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_GetPreservedKeyDescription(ITfKeystrokeMgr *iface,
+         REFGUID rguid, BSTR *pbstrDesc)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    return E_NOTIMPL;
++    PreservedKey *key;
++
++    TRACE("(%p) %s %p\n", This, debugstr_guid(rguid), pbstrDesc);
++
++    if (!pbstrDesc)
++        return E_INVALIDARG;
++    *pbstrDesc = NULL;
++    if (!rguid || !(key = find_preserved_key(This, rguid)))
++        return E_INVALIDARG;
++    *pbstrDesc = SysAllocStringLen(key->description, key->description_len);
++    return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
+ }
+ 
+ static HRESULT WINAPI KeystrokeMgr_SimulatePreservedKey(ITfKeystrokeMgr *iface,
+         ITfContext *pic, REFGUID rguid, BOOL *pfEaten)
+ {
+     ThreadMgr *This = impl_from_ITfKeystrokeMgr(iface);
+-    FIXME("STUB:(%p)\n",This);
+-    return E_NOTIMPL;
++    PreservedKey *key;
++
++    TRACE("(%p) %p %s %p\n", This, pic, debugstr_guid(rguid), pfEaten);
++
++    if (!pic || !rguid || !pfEaten)
++        return E_INVALIDARG;
++    *pfEaten = FALSE;
++    if (!(key = find_preserved_key(This, rguid)))
++        return S_OK;
++    return send_preserved_key(key, pic, pfEaten);
+ }
+ 
+ static const ITfKeystrokeMgrVtbl KeystrokeMgrVtbl =
+@@ -1429,49 +1706,259 @@
+     ThreadMgr *This = impl_from_ITfUIElementMgr(iface);
+ 
+     return ITfThreadMgrEx_Release(&This->ITfThreadMgrEx_iface);
++}
++
++struct enum_ui_elements
++{
++    IEnumTfUIElements IEnumTfUIElements_iface;
++    LONG ref;
++    UINT pos, count;
++    ITfUIElement *elements[1];
++};
++
++static struct enum_ui_elements *impl_from_IEnumTfUIElements(IEnumTfUIElements *iface)
++{
++    return CONTAINING_RECORD(iface, struct enum_ui_elements, IEnumTfUIElements_iface);
++}
++
++static HRESULT WINAPI enum_ui_elements_QueryInterface(IEnumTfUIElements *iface, REFIID iid, void **out)
++{
++    TRACE("(%p) %s %p\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IEnumTfUIElements))
++    {
++        IEnumTfUIElements_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    WARN("unsupported interface: %s\n", debugstr_guid(iid));
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI enum_ui_elements_AddRef(IEnumTfUIElements *iface)
++{
++    struct enum_ui_elements *enumerator = impl_from_IEnumTfUIElements(iface);
++    return InterlockedIncrement(&enumerator->ref);
++}
++
++static ULONG WINAPI enum_ui_elements_Release(IEnumTfUIElements *iface)
++{
++    struct enum_ui_elements *enumerator = impl_from_IEnumTfUIElements(iface);
++    ULONG ref = InterlockedDecrement(&enumerator->ref);
++    UINT i;
++
++    if (!ref)
++    {
++        for (i = 0; i < enumerator->count; i++) ITfUIElement_Release(enumerator->elements[i]);
++        free(enumerator);
++    }
++    return ref;
++}
++
++static struct enum_ui_elements *create_enum_ui_elements(UINT count);
++
++static HRESULT WINAPI enum_ui_elements_Clone(IEnumTfUIElements *iface, IEnumTfUIElements **out)
++{
++    struct enum_ui_elements *enumerator = impl_from_IEnumTfUIElements(iface), *clone;
++    UINT i;
++
++    TRACE("(%p) %p\n", iface, out);
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!(clone = create_enum_ui_elements(enumerator->count))) return E_OUTOFMEMORY;
++    for (i = 0; i < enumerator->count; i++)
++    {
++        clone->elements[i] = enumerator->elements[i];
++        ITfUIElement_AddRef(clone->elements[i]);
++    }
++    clone->pos = enumerator->pos;
++    *out = &clone->IEnumTfUIElements_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI enum_ui_elements_Next(IEnumTfUIElements *iface, ULONG count, ITfUIElement **elements,
++                                            ULONG *fetched)
++{
++    struct enum_ui_elements *enumerator = impl_from_IEnumTfUIElements(iface);
++    ULONG i;
++
++    TRACE("(%p) %lu %p %p\n", iface, count, elements, fetched);
++
++    if (!elements) return E_POINTER;
++    for (i = 0; i < count && enumerator->pos < enumerator->count; i++)
++    {
++        elements[i] = enumerator->elements[enumerator->pos++];
++        ITfUIElement_AddRef(elements[i]);
++    }
++    if (fetched) *fetched = i;
++    return i == count ? S_OK : S_FALSE;
++}
++
++static HRESULT WINAPI enum_ui_elements_Reset(IEnumTfUIElements *iface)
++{
++    TRACE("(%p)\n", iface);
++    impl_from_IEnumTfUIElements(iface)->pos = 0;
++    return S_OK;
+ }
+ 
++static HRESULT WINAPI enum_ui_elements_Skip(IEnumTfUIElements *iface, ULONG count)
++{
++    struct enum_ui_elements *enumerator = impl_from_IEnumTfUIElements(iface);
++    ULONG skip = min(count, enumerator->count - enumerator->pos);
++
++    TRACE("(%p) %lu\n", iface, count);
++    enumerator->pos += skip;
++    return skip == count ? S_OK : S_FALSE;
++}
++
++static const IEnumTfUIElementsVtbl enum_ui_elements_vtbl =
++{
++    enum_ui_elements_QueryInterface,
++    enum_ui_elements_AddRef,
++    enum_ui_elements_Release,
++    enum_ui_elements_Clone,
++    enum_ui_elements_Next,
++    enum_ui_elements_Reset,
++    enum_ui_elements_Skip
++};
++
++static struct enum_ui_elements *create_enum_ui_elements(UINT count)
++{
++    struct enum_ui_elements *enumerator;
++
++    if (!(enumerator = calloc(1, offsetof(struct enum_ui_elements, elements[count + 1])))) return NULL;
++    enumerator->IEnumTfUIElements_iface.lpVtbl = &enum_ui_elements_vtbl;
++    enumerator->ref = 1;
++    enumerator->count = count;
++    return enumerator;
++}
++
++static struct ui_element *find_ui_element(ThreadMgr *This, DWORD id)
++{
++    struct ui_element *element;
++
++    LIST_FOR_EACH_ENTRY(element, &This->ui_elements, struct ui_element, entry)
++        if (element->id == id) return element;
++    return NULL;
++}
++
+ static HRESULT WINAPI UIElementMgr_BeginUIElement(ITfUIElementMgr *iface, ITfUIElement *element,
+                                                   BOOL *show, DWORD *id)
+ {
++    static LONG last_id;
+     ThreadMgr *This = impl_from_ITfUIElementMgr(iface);
++    struct ui_element *entry;
++    IUnknown **sinks;
++    UINT i, count;
+ 
+-    FIXME("STUB:(%p)\n", This);
+-    return E_NOTIMPL;
++    TRACE("(%p) %p %p %p\n", This, element, show, id);
++
++    if (!element || !show || !id)
++        return E_INVALIDARG;
++    if (!(entry = malloc(sizeof(*entry))))
++        return E_OUTOFMEMORY;
++
++    entry->id = InterlockedIncrement(&last_id);
++    entry->element = element;
++    ITfUIElement_AddRef(element);
++    list_add_tail(&This->ui_elements, &entry->entry);
++    *id = entry->id;
++    *show = TRUE;
++
++    /* an application that draws the element itself does not want the text service to show it */
++    count = copy_sinks(&This->UIElementSink, &sinks);
++    for (i = 0; i < count; i++)
++    {
++        BOOL sink_show = TRUE;
++        if (SUCCEEDED(ITfUIElementSink_BeginUIElement((ITfUIElementSink *)sinks[i], *id, &sink_show)) && !sink_show)
++            *show = FALSE;
++    }
++    release_sinks(sinks, count);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI UIElementMgr_UpdateUIElement(ITfUIElementMgr *iface, DWORD id)
+ {
+     ThreadMgr *This = impl_from_ITfUIElementMgr(iface);
++    IUnknown **sinks;
++    UINT i, count;
+ 
+-    FIXME("STUB:(%p)\n", This);
+-    return E_NOTIMPL;
++    TRACE("(%p) %lu\n", This, id);
++
++    if (!find_ui_element(This, id))
++        return E_INVALIDARG;
++    count = copy_sinks(&This->UIElementSink, &sinks);
++    for (i = 0; i < count; i++) ITfUIElementSink_UpdateUIElement((ITfUIElementSink *)sinks[i], id);
++    release_sinks(sinks, count);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI UIElementMgr_EndUIElement(ITfUIElementMgr *iface, DWORD id)
+ {
+     ThreadMgr *This = impl_from_ITfUIElementMgr(iface);
++    struct ui_element *element;
++    IUnknown **sinks;
++    UINT i, count;
+ 
+-    FIXME("STUB:(%p)\n", This);
+-    return E_NOTIMPL;
++    TRACE("(%p) %lu\n", This, id);
++
++    if (!find_ui_element(This, id))
++        return E_INVALIDARG;
++    count = copy_sinks(&This->UIElementSink, &sinks);
++    for (i = 0; i < count; i++) ITfUIElementSink_EndUIElement((ITfUIElementSink *)sinks[i], id);
++    release_sinks(sinks, count);
++
++    if ((element = find_ui_element(This, id)))
++    {
++        list_remove(&element->entry);
++        ITfUIElement_Release(element->element);
++        free(element);
++    }
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI UIElementMgr_GetUIElement(ITfUIElementMgr *iface, DWORD id,
+                                                 ITfUIElement **element)
+ {
+     ThreadMgr *This = impl_from_ITfUIElementMgr(iface);
++    struct ui_element *entry;
+ 
+-    FIXME("STUB:(%p)\n", This);
+-    return E_NOTIMPL;
++    TRACE("(%p) %lu %p\n", This, id, element);
++
++    if (!element)
++        return E_INVALIDARG;
++    *element = NULL;
++    if (!(entry = find_ui_element(This, id)))
++        return E_INVALIDARG;
++    *element = entry->element;
++    ITfUIElement_AddRef(*element);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI UIElementMgr_EnumUIElements(ITfUIElementMgr *iface,
+                                                   IEnumTfUIElements **enum_elements)
+ {
+     ThreadMgr *This = impl_from_ITfUIElementMgr(iface);
++    struct enum_ui_elements *enumerator;
++    struct ui_element *entry;
++    UINT i = 0;
++
++    TRACE("(%p) %p\n", This, enum_elements);
+ 
+-    FIXME("STUB:(%p)\n", This);
+-    return E_NOTIMPL;
++    if (!enum_elements)
++        return E_INVALIDARG;
++    *enum_elements = NULL;
++    if (!(enumerator = create_enum_ui_elements(list_count(&This->ui_elements))))
++        return E_OUTOFMEMORY;
++    LIST_FOR_EACH_ENTRY(entry, &This->ui_elements, struct ui_element, entry)
++    {
++        enumerator->elements[i++] = entry->element;
++        ITfUIElement_AddRef(entry->element);
++    }
++    *enum_elements = &enumerator->IEnumTfUIElements_iface;
++    return S_OK;
+ }
+ 
+ static const ITfUIElementMgrVtbl ThreadMgrUIElementMgrVtbl =
+@@ -1569,6 +2056,7 @@
+     list_init(&This->CurrentPreservedKeys);
+     list_init(&This->CreatedDocumentMgrs);
+     list_init(&This->AssociatedFocusWindows);
++    list_init(&This->ui_elements);
+ 
+     list_init(&This->ActiveLanguageProfileNotifySink);
+     list_init(&This->DisplayAttributeNotifySink);

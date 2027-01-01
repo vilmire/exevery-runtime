@@ -1,0 +1,859 @@
+Metal's tessellator: one thread for each patch, 32 patches in a threadgroup.
+
+The object function that keeps the patches of a draw had one thread for each
+control point, 8 patches of triangles in a threadgroup, and all data between
+the stages in threadgroup memory. Now one thread shades the points of a patch,
+runs the phases of the hull shader one instance after the other in its own
+memory, and keeps the patch only when it is drawn.
+
+Indirect draws, whose threadgroups the GPU counts, keep their layout: the first
+thread of each patch does the work there. Patches with more than 2 KB between
+the stages keep the threads they had.
+
+diff --git a/src/airconv/air_type.cpp b/src/airconv/air_type.cpp
+index c0b5da7a..814e7cc7 100644
+--- a/src/airconv/air_type.cpp
++++ b/src/airconv/air_type.cpp
+@@ -114,7 +114,7 @@ AirType::AirType(LLVMContext &context) : context(context) {
+       _int, // first group
+       _int, // groups of an instance
+       _int, // capacity
+-      _int, // reserved
++      _int, // flags
+     },
+     "dxmt_tessellation_patches"
+   );
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index cfa8d558..e6576d92 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 1060
++#define AIRCONV_VERSION 1061
+ 
+ #ifdef __cplusplus
+ #include <string>
+@@ -83,6 +83,9 @@ struct MTL_TESSELLATOR_REFLECTION {
+   /* the bytes SM50_TESSELLATION_CAPTURE_PATCHES takes for the patches of an
+      object threadgroup */
+   uint32_t PatchGroupSize;
++  /* whether its threads take a whole patch each, with
++     SM50_TESSELLATION_PATCHES_EACH_THREAD */
++  uint32_t WholePatches;
+ };
+ 
+ struct MTL_GEOMETRY_SHADER_PASS_THROUGH {
+@@ -378,7 +381,14 @@ struct SM50_TESSELLATION_PATCHES {
+   uint32_t groups_per_instance;
+   /* how many groups and factors have room for */
+   uint32_t capacity;
+-  uint32_t reserved;
++  uint32_t flags;
++};
++
++enum SM50_TESSELLATION_PATCHES_FLAG {
++  /* Not the threadgroups of the mesh pipeline, but a grid of threads in one
++     dimension with a patch each. More threads than capacity has patches do
++     nothing. Only for WholePatches. */
++  SM50_TESSELLATION_PATCHES_EACH_THREAD = 1,
+ };
+ 
+ enum SM50_TESSELLATION_CAPTURE_PASS {
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index f0579c97..e75455c0 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -193,6 +193,16 @@ struct io_binding_map {
+   llvm::Value *patch_id = nullptr;
+ 
+   llvm::Value *thread_id_in_patch = nullptr;
++  /* Where a thread that does a whole patch counts the control points and the
++     instances of a phase, each of which is otherwise a thread of its own */
++  llvm::Value *thread_id_in_patch_counter = nullptr;
++
++  llvm::Value *
++  load_thread_id_in_patch(llvm::IRBuilderBase &ir) const {
++    if (thread_id_in_patch_counter)
++      return ir.CreateLoad(ir.getInt32Ty(), thread_id_in_patch_counter);
++    return thread_id_in_patch;
++  }
+ 
+   llvm::Value *gs_instance_id = nullptr;
+ 
+diff --git a/src/airconv/dxbc_converter_basicblock.cpp b/src/airconv/dxbc_converter_basicblock.cpp
+index c2703666..bbe7c8a7 100644
+--- a/src/airconv/dxbc_converter_basicblock.cpp
++++ b/src/airconv/dxbc_converter_basicblock.cpp
+@@ -90,9 +90,35 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
+       return builder.CreateICmpEQ(element, builder.getInt32(0));
+   };
+ 
++  /* A thread that does a whole patch runs the instances of a phase one after
++     the other: what goes to the end of the phase comes to the next instance,
++     and the last one goes on behind it */
++  struct PhaseLoop {
++    llvm::BasicBlock *test;
++    llvm::BasicBlock *after;
++  };
++  std::unordered_map<BasicBlock *, PhaseLoop> loops;
++  auto counter = ctx.resource.thread_id_in_patch_counter;
++  if (counter) {
++    for (auto &[current, bb] : visit_order) {
++      if (auto instance = std::get_if<BasicBlockInstanceBarrier>(&current->target))
++        loops[instance->sync] = {
++          llvm::BasicBlock::Create(context, "phase_test", function),
++          llvm::BasicBlock::Create(context, "phase_after", function)
++        };
++    }
++  }
++
+   auto bb_pop = builder.GetInsertBlock();
+   for (auto &[current, bb] : visit_order) {
+     builder.SetInsertPoint(bb);
++    if (auto loop = loops.find(current); loop != loops.end()) {
++      builder.CreateStore(
++        builder.CreateAdd(builder.CreateLoad(builder.getInt32Ty(), counter), builder.getInt32(1)), counter
++      );
++      builder.CreateBr(loop->second.test);
++      builder.SetInsertPoint(loop->second.after);
++    }
+ 
+     current->instructions.for_each(dxbc);
+ 
+@@ -137,10 +163,17 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
+             [&](BasicBlockInstanceBarrier instance) -> llvm::Error {
+               auto target_true_bb = visited[instance.active];
+               auto target_false_bb = visited[instance.sync];
++              if (counter) {
++                auto &loop = loops[instance.sync];
++                builder.CreateStore(builder.getInt32(0), counter);
++                builder.CreateBr(loop.test);
++                builder.SetInsertPoint(loop.test);
++                target_false_bb = loop.after;
++              }
+               builder.CreateCondBr(
+                 ctx.builder.CreateICmp(
+                   llvm::CmpInst::ICMP_ULT,
+-                  ctx.resource.thread_id_in_patch,
++                  ctx.resource.load_thread_id_in_patch(builder),
+                   ctx.builder.getInt32(instance.instance_count)
+                 ),
+                 target_true_bb, target_false_bb
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index 98c57915..1232e772 100644
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -178,6 +178,16 @@ create_patch_group_type(llvm::LLVMContext &context, air::AirType &types, SM50Sha
+   );
+ }
+ 
++/* Whether a thread of SM50_TESSELLATION_CAPTURE_PATCHES does a whole patch, in
++   its own memory: not with patches that take much of that */
++static bool
++keeps_whole_patches(SM50ShaderInternal *pHullStage) {
++  uint32_t registers = pHullStage->input_control_point_count * pHullStage->max_input_register +
++                       pHullStage->output_control_point_count * pHullStage->max_output_register +
++                       pHullStage->max_patch_constant_output_register;
++  return registers * 16 <= 2048;
++}
++
+ MTL_TESSELLATOR_REFLECTION
+ reflect_tessellator(SM50ShaderInternal *pHullStage) {
+   uint32_t patches = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
+@@ -190,6 +200,7 @@ reflect_tessellator(SM50ShaderInternal *pHullStage) {
+       .OutputControlPoints = (uint16_t)pHullStage->output_control_point_count,
+       .PatchGroupSize = patches * pHullStage->output_control_point_count * pHullStage->max_output_register * 16 +
+                         ((scalars + 3) & ~3u) * 4,
++      .WholePatches = keeps_whole_patches(pHullStage),
+   };
+ }
+ 
+@@ -394,16 +405,25 @@ convert_dxbc_vertex_hull_shader(
+   uint32_t threads_per_patch = next_pow2(pHullStage->hull_maximum_threads_per_patch);
+   uint32_t patch_per_group = next_pow2(32 / threads_per_patch);
+ 
++  SM50_SHADER_TESSELLATION_CAPTURE_DATA *capture = nullptr;
++  args_get_data<SM50_SHADER_TESSELLATION_CAPTURE, SM50_SHADER_TESSELLATION_CAPTURE_DATA>(pArgs, &capture);
++  bool keep_patches = capture && capture->kind == SM50_TESSELLATION_CAPTURE_PATCHES;
++  if (keep_patches)
++    capture = nullptr;
++  bool whole_patches = keep_patches && keeps_whole_patches(pHullStage);
++  // that the memory between the stages is for
++  uint32_t patches_in_memory = whole_patches ? 1 : patch_per_group;
++
+   auto hs_output_per_point_type = llvm::ArrayType::get(types._int4, max_hs_output_register);
+   auto hs_output_per_patch_type =
+       llvm::ArrayType::get(hs_output_per_point_type, pHullStage->output_control_point_count);
+-  auto hs_output_per_group_type = llvm::ArrayType::get(hs_output_per_patch_type, patch_per_group);
++  auto hs_output_per_group_type = llvm::ArrayType::get(hs_output_per_patch_type, patches_in_memory);
+   auto hs_output_per_point_type_float = llvm::ArrayType::get(types._float4, max_hs_output_register);
+   auto hs_output_per_patch_type_float =
+       llvm::ArrayType::get(hs_output_per_point_type_float, pHullStage->output_control_point_count);
+ 
+   auto hs_pcout_per_patch_type = llvm::ArrayType::get(types._int4, max_patch_constant_output_register);
+-  auto hs_pcout_per_group_type = llvm::ArrayType::get(hs_pcout_per_patch_type, patch_per_group);
++  auto hs_pcout_per_group_type = llvm::ArrayType::get(hs_pcout_per_patch_type, patches_in_memory);
+   auto hs_pcout_per_patch_type_float = llvm::ArrayType::get(types._float4, max_patch_constant_output_register);
+ 
+   auto hs_pcout_per_patch_scaler_type = llvm::ArrayType::get(types._int, pHullStage->patch_constant_scalars.size());
+@@ -413,12 +433,6 @@ convert_dxbc_vertex_hull_shader(
+   uint32_t workload_layout =
+       get_workload_layout(get_integer_factor(pHullStage->max_tesselation_factor, pHullStage), patch_per_group);
+ 
+-  SM50_SHADER_TESSELLATION_CAPTURE_DATA *capture = nullptr;
+-  args_get_data<SM50_SHADER_TESSELLATION_CAPTURE, SM50_SHADER_TESSELLATION_CAPTURE_DATA>(pArgs, &capture);
+-  bool keep_patches = capture && capture->kind == SM50_TESSELLATION_CAPTURE_PATCHES;
+-  if (keep_patches)
+-    capture = nullptr;
+-
+   func_signature.UseMaxMeshWorkgroupSize(keep_patches ? 1 : max_workload_count * patch_per_group);
+ 
+   const char *capture_primitive = nullptr;
+@@ -447,6 +461,7 @@ convert_dxbc_vertex_hull_shader(
+   uint32_t thread_id_idx = func_signature.DefineInput(air::InputThreadPositionInThreadgroup{});
+   // (batched_patch_id_start, instance_id, 0)
+   uint32_t tg_id_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
++  uint32_t thread_in_grid_idx = whole_patches ? func_signature.DefineInput(air::InputThreadPositionInGrid{}) : ~0u;
+   func_signature.DefineInput(air::InputMeshGridProperties{});
+   uint32_t draw_argument_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
+       .buffer_size = {},
+@@ -521,21 +536,45 @@ convert_dxbc_vertex_hull_shader(
+   auto output_reg_per_point_type = llvm::ArrayType::get(types._int4, max_vs_output_register);
+   auto output_reg_per_patch_type =
+       llvm::ArrayType::get(output_reg_per_point_type, pHullStage->input_control_point_count);
+-  auto output_reg_per_group_type = llvm::ArrayType::get(output_reg_per_patch_type, patch_per_group);
++  auto output_reg_per_group_type = llvm::ArrayType::get(output_reg_per_patch_type, patches_in_memory);
+   auto output_reg_per_point_type_float = llvm::ArrayType::get(types._float4, max_vs_output_register);
+   auto output_reg_per_patch_type_float =
+       llvm::ArrayType::get(output_reg_per_point_type_float, pHullStage->input_control_point_count);
+ 
+-  llvm::GlobalVariable *vertex_out = new llvm::GlobalVariable(
+-      module, output_reg_per_group_type, false, llvm::GlobalValue::InternalLinkage,
+-      llvm::UndefValue::get(output_reg_per_group_type), "vertex_out_hull_in", nullptr,
+-      llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+-  );
+-  vertex_out->setAlignment(llvm::Align(4));
++  // What the threads of a patch share, or the one thread has
++  auto patch_memory = [&](llvm::Type *type, const char *name) -> llvm::Value * {
++    if (whole_patches)
++      return builder.CreateAlloca(type, nullptr, name);
++    auto variable = new llvm::GlobalVariable(
++        module, type, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(type), name, nullptr,
++        llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
++    );
++    variable->setAlignment(llvm::Align(4));
++    return variable;
++  };
++  auto address_space = [](llvm::Value *pointer) {
++    return llvm::cast<llvm::PointerType>(pointer->getType())->getAddressSpace();
++  };
++  auto vertex_out = patch_memory(output_reg_per_group_type, "vertex_out_hull_in");
+ 
+   auto thread_position_in_group = function->getArg(thread_id_idx);
+-  auto control_point_id_in_patch = builder.CreateExtractElement(thread_position_in_group, (uint32_t)0);
+-  auto patch_offset_in_group = builder.CreateExtractElement(thread_position_in_group, 1);
++  llvm::Value *control_point_id_in_patch = builder.CreateExtractElement(thread_position_in_group, (uint32_t)0);
++  llvm::Value *patch_offset_in_group = builder.CreateExtractElement(thread_position_in_group, 1);
++  llvm::Value *patch_in_memory = whole_patches ? builder.getInt32(0) : patch_offset_in_group;
++  auto whole_patch_end = whole_patches ? llvm::BasicBlock::Create(context, "whole_patch_end", function) : nullptr;
++  auto next_vertex = whole_patches ? llvm::BasicBlock::Create(context, "next_vertex", function) : vertex_stage_end;
++  auto thread_counter = whole_patches ? builder.CreateAlloca(types._int, nullptr, "instance_of_phase") : nullptr;
++
++  // two halves for each three or four edges, then the inside
++  auto patch_factors = [&]() {
++    uint32_t ints = pHullStage->tessellation_domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD ? 3 : 2;
++    auto patch = builder.CreateAdd(
++        builder.CreateMul(patches_slot, builder.getInt32(patch_per_group)), patch_offset_in_group
++    );
++    return builder.CreateGEP(
++        types._int, builder.CreateExtractValue(patches, {1}), {builder.CreateMul(patch, builder.getInt32(ints))}
++    );
++  };
+ 
+   {
+     /* Vertex Shader Zone */
+@@ -564,6 +603,34 @@ convert_dxbc_vertex_hull_shader(
+       // a row of threadgroups, of which this draw is a part
+       patches = builder.CreateLoad(types._dxmt_tessellation_patches, function->getArg(payload_idx));
+       auto in_part = builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)0);
++      if (whole_patches) {
++        /* With SM50_TESSELLATION_PATCHES_EACH_THREAD in a grid of threads that
++           are a patch each, and those past the part have none. Else in
++           threadgroups as the mesh pipeline has them, for indirect draws: the
++           first thread of each patch does it, and the others nothing. */
++        auto each = builder.CreateICmpNE(
++            builder.CreateAnd(
++                builder.CreateExtractValue(patches, {5}), builder.getInt32(SM50_TESSELLATION_PATCHES_EACH_THREAD)
++            ),
++            builder.getInt32(0)
++        );
++        auto in_grid = builder.CreateExtractElement(function->getArg(thread_in_grid_idx), (uint32_t)0);
++        auto has_patch = builder.CreateSelect(
++            each,
++            builder.CreateICmpULT(
++                in_grid,
++                builder.CreateMul(builder.CreateExtractValue(patches, {4}), builder.getInt32(patch_per_group))
++            ),
++            builder.CreateICmpEQ(control_point_id_in_patch, builder.getInt32(0))
++        );
++        in_part = builder.CreateSelect(each, builder.CreateUDiv(in_grid, builder.getInt32(patch_per_group)), in_part);
++        patch_offset_in_group = builder.CreateSelect(
++            each, builder.CreateURem(in_grid, builder.getInt32(patch_per_group)), patch_offset_in_group
++        );
++        auto begin = llvm::BasicBlock::Create(context, "whole_patch", function);
++        builder.CreateCondBr(has_patch, begin, whole_patch_end);
++        builder.SetInsertPoint(begin);
++      }
+       patches_slot = air.CreateIntBinOp(
+           llvm::air::AIRBuilder::min, in_part,
+           builder.CreateSub(builder.CreateExtractValue(patches, {4}), builder.getInt32(1))
+@@ -594,6 +661,37 @@ convert_dxbc_vertex_hull_shader(
+     );
+     patch_id = builder.CreateAdd(batched_patch_start, patch_offset_in_group);
+     instance_id = builder.CreateExtractElement(threadgroup_position_in_grid, (uint32_t)1);
++
++    if (whole_patches) {
++      auto device_int = types._int->getPointerTo((uint32_t)air::AddressSpace::device);
++      bool quad = pHullStage->tessellation_domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD;
++      auto absent = llvm::BasicBlock::Create(context, "absent_patch", function);
++      auto first_vertex = llvm::BasicBlock::Create(context, "first_vertex", function);
++      auto vertex = llvm::BasicBlock::Create(context, "vertex", function);
++      builder.CreateCondBr(builder.CreateICmpULT(patch_id, patch_count), first_vertex, absent);
++      // The patches past the end of the draw are not drawn
++      builder.SetInsertPoint(absent);
++      auto absent_factors = builder.CreateBitCast(patch_factors(), device_int);
++      for (unsigned i = 0; i < (quad ? 3 : 2); i++)
++        builder.CreateStore(
++            builder.getInt32(0), builder.CreateGEP(types._int, absent_factors, {builder.getInt32(i)})
++        );
++      builder.CreateBr(whole_patch_end);
++      builder.SetInsertPoint(first_vertex);
++      builder.CreateBr(vertex);
++      builder.SetInsertPoint(vertex);
++      auto index = builder.CreatePHI(types._int, 2);
++      index->addIncoming(builder.getInt32(0), first_vertex);
++      builder.SetInsertPoint(next_vertex);
++      auto next = builder.CreateAdd(index, builder.getInt32(1));
++      index->addIncoming(next, next_vertex);
++      builder.CreateCondBr(
++          builder.CreateICmpULT(next, builder.getInt32(pHullStage->input_control_point_count)), vertex,
++          vertex_stage_end
++      );
++      builder.SetInsertPoint(vertex);
++      control_point_id_in_patch = index;
++    }
+     auto control_point_index = builder.CreateAdd(
+         builder.CreateMul(patch_id, builder.getInt32(pHullStage->input_control_point_count)), control_point_id_in_patch
+     );
+@@ -620,10 +718,10 @@ convert_dxbc_vertex_hull_shader(
+ 
+     // of type "output_reg_per_point_type"
+     resource_map.output.ptr_int4 = builder.CreateGEP(
+-        output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group, control_point_id_in_patch}
++        output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_in_memory, control_point_id_in_patch}
+     );
+     resource_map.output.ptr_float4 = builder.CreateBitCast(
+-        resource_map.output.ptr_int4, output_reg_per_point_type_float->getPointerTo(vertex_out->getAddressSpace())
++        resource_map.output.ptr_int4, output_reg_per_point_type_float->getPointerTo(address_space(vertex_out))
+     );
+ 
+     resource_map.output_element_count = max_vs_output_register;
+@@ -650,7 +748,7 @@ convert_dxbc_vertex_hull_shader(
+             ),
+             builder.CreateICmp(llvm::CmpInst::ICMP_ULT, patch_id, patch_count)
+         ),
+-        index_check, vertex_stage_end
++        index_check, next_vertex
+     );
+     builder.SetInsertPoint(index_check);
+ 
+@@ -757,10 +855,11 @@ convert_dxbc_vertex_hull_shader(
+       return err;
+     }
+ 
+-    builder.CreateBr(vertex_stage_end);
++    builder.CreateBr(next_vertex);
+     builder.SetInsertPoint(vertex_stage_end);
+ 
+-    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
++    if (!whole_patches)
++      air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+   }
+ 
+   {
+@@ -773,16 +872,6 @@ convert_dxbc_vertex_hull_shader(
+     auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue_hull", function);
+ 
+     llvm::Value *payload;
+-    // two halves for each three or four edges, then the inside
+-    auto patch_factors = [&]() {
+-      uint32_t ints = pHullStage->tessellation_domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD ? 3 : 2;
+-      auto patch = builder.CreateAdd(
+-          builder.CreateMul(patches_slot, builder.getInt32(patch_per_group)), patch_offset_in_group
+-      );
+-      return builder.CreateGEP(
+-          types._int, builder.CreateExtractValue(patches, {1}), {builder.CreateMul(patch, builder.getInt32(ints))}
+-      );
+-    };
+     if (keep_patches) {
+       payload = builder.CreateGEP(
+           payload_struct_type,
+@@ -800,9 +889,9 @@ convert_dxbc_vertex_hull_shader(
+     assert(pHullStage->input_control_point_count != ~0u);
+ 
+     resource_map.input.ptr_int4 =
+-        builder.CreateGEP(output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_offset_in_group});
++        builder.CreateGEP(output_reg_per_group_type, vertex_out, {builder.getInt32(0), patch_in_memory});
+     resource_map.input.ptr_float4 = builder.CreateBitCast(
+-        resource_map.input.ptr_int4, output_reg_per_patch_type_float->getPointerTo(vertex_out->getAddressSpace())
++        resource_map.input.ptr_int4, output_reg_per_patch_type_float->getPointerTo(address_space(vertex_out))
+     );
+     resource_map.input_element_count = max_vs_output_register;
+ 
+@@ -815,19 +904,20 @@ convert_dxbc_vertex_hull_shader(
+         builder.getInt32(32) // so all phases are effectively skipped
+     );
+ 
++    if (whole_patches) {
++      resource_map.thread_id_in_patch = builder.getInt32(0);
++      resource_map.thread_id_in_patch_counter = thread_counter;
++      builder.CreateStore(builder.getInt32(0), thread_counter);
++    }
++
+     if (hull_shader_info.no_control_point_phase_passthrough) {
+       // TODO: check this out carefully......
+       assert(pHullStage->output_control_point_count != ~0u);
+ 
+-      if (hull_shader_info.output_control_point_read) {
+-        llvm::GlobalVariable *control_point_phase_out = new llvm::GlobalVariable(
+-            module, hs_output_per_group_type, false, llvm::GlobalValue::InternalLinkage,
+-            llvm::UndefValue::get(hs_output_per_group_type), "hull_control_point_phase_out", nullptr,
+-            llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+-        );
+-        control_point_phase_out->setAlignment(llvm::Align(4));
++      if (hull_shader_info.output_control_point_read || whole_patches) {
++        auto control_point_phase_out = patch_memory(hs_output_per_group_type, "hull_control_point_phase_out");
+         resource_map.output.ptr_int4 = builder.CreateGEP(
+-            hs_output_per_group_type, control_point_phase_out, {builder.getInt32(0), patch_offset_in_group}
++            hs_output_per_group_type, control_point_phase_out, {builder.getInt32(0), patch_in_memory}
+         );
+ 
+         resource_map.hull_cp_passthrough_dst = builder.CreateGEP(
+@@ -836,7 +926,7 @@ convert_dxbc_vertex_hull_shader(
+         );
+         resource_map.hull_cp_passthrough_src = builder.CreateGEP(
+             hs_output_per_group_type, control_point_phase_out,
+-            {builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
++            {builder.getInt32(0), patch_in_memory, resource_map.thread_id_in_patch}
+         );
+         resource_map.hull_cp_passthrough_type = hs_output_per_point_type;
+       } else {
+@@ -870,24 +960,19 @@ convert_dxbc_vertex_hull_shader(
+       );
+       resource_map.hull_cp_passthrough_src = builder.CreateGEP(
+           output_reg_per_group_type, vertex_out,
+-          {builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
++          {builder.getInt32(0), patch_in_memory, resource_map.thread_id_in_patch}
+       );
+       resource_map.hull_cp_passthrough_type = hs_output_per_point_type;
+     }
+ 
+     if (max_patch_constant_output_register) {
+       /* all instances write to the same output (threadgroup memory) */
+-      llvm::GlobalVariable *patch_constant_out = new llvm::GlobalVariable(
+-          module, hs_pcout_per_group_type, false, llvm::GlobalValue::InternalLinkage,
+-          llvm::UndefValue::get(hs_pcout_per_group_type), "hull_patch_constant_out", nullptr,
+-          llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+-      );
+-      patch_constant_out->setAlignment(llvm::Align(4));
++      auto patch_constant_out = patch_memory(hs_pcout_per_group_type, "hull_patch_constant_out");
+       resource_map.patch_constant_output.ptr_int4 =
+-          builder.CreateGEP(hs_pcout_per_group_type, patch_constant_out, {builder.getInt32(0), patch_offset_in_group});
++          builder.CreateGEP(hs_pcout_per_group_type, patch_constant_out, {builder.getInt32(0), patch_in_memory});
+       resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
+           resource_map.patch_constant_output.ptr_int4,
+-          hs_pcout_per_patch_type_float->getPointerTo((uint32_t)air::AddressSpace::threadgroup)
++          hs_pcout_per_patch_type_float->getPointerTo(address_space(patch_constant_out))
+       );
+     }
+ 
+@@ -921,7 +1006,8 @@ convert_dxbc_vertex_hull_shader(
+ 
+     builder.SetInsertPoint(epilogue_bb);
+ 
+-    if (hull_shader_info.output_control_point_read || !hull_shader_info.no_control_point_phase_passthrough) {
++    if (!whole_patches &&
++        (hull_shader_info.output_control_point_read || !hull_shader_info.no_control_point_phase_passthrough)) {
+       // if fork/join phase reads control point phase output, or control point phase is absent
+       // then we need to perform a memcpy from threadgroup memory to payload memory
+       // otherwise output is written to payload memory directly
+@@ -959,10 +1045,13 @@ convert_dxbc_vertex_hull_shader(
+     auto dispatch_mesh = llvm::BasicBlock::Create(context, "dispatch_mesh", function);
+     auto real_return = llvm::BasicBlock::Create(context, "real_return", function);
+ 
+-    builder.CreateCondBr(
+-        builder.CreateICmp(llvm::CmpInst::ICMP_EQ, resource_map.thread_id_in_patch, builder.getInt32(0)),
+-        write_patch_constant, real_return
+-    );
++    if (whole_patches)
++      builder.CreateBr(write_patch_constant);
++    else
++      builder.CreateCondBr(
++          builder.CreateICmp(llvm::CmpInst::ICMP_EQ, resource_map.thread_id_in_patch, builder.getInt32(0)),
++          write_patch_constant, real_return
++      );
+ 
+     builder.SetInsertPoint(write_patch_constant);
+     auto epilogue_result = epilogue.Run(function->getReturnType(), io);
+@@ -975,6 +1064,69 @@ convert_dxbc_vertex_hull_shader(
+ 
+     auto max_tess_factor_value = air.getFloat(final_maxtessfactor);
+ 
++    // The constants of a patch that is not drawn are not read
++    llvm::BasicBlock *dropped = nullptr;
++    if (whole_patches) {
++      dropped = llvm::BasicBlock::Create(context, "dropped_patch", function);
++      auto drawn = llvm::BasicBlock::Create(context, "drawn_patch", function);
++      unsigned edges = pHullStage->tessellation_domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD ? 4 : 3;
++      auto factor_type = llvm::ArrayType::get(types._int4, max_patch_constant_output_register);
++      std::array<llvm::Value *, 4> edge = {};
++      for (auto &scalar : pHullStage->patch_constant_scalars)
++        if (scalar.tess_factor_index >= 0 && scalar.tess_factor_index < (int)edges)
++          edge[scalar.tess_factor_index] = builder.CreateLoad(
++              types._int,
++              builder.CreateGEP(
++                  factor_type, resource_map.patch_constant_output.ptr_int4,
++                  {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
++              )
++          );
++      /* As dxmt.tess_patch_factors has it: an edge that is not above 0, or not
++         a number. By the bits, which fast math leaves alone. */
++      llvm::Value *all = builder.getTrue();
++      for (unsigned i = 0; i < edges; i++) {
++        if (!edge[i])
++          all = builder.getFalse(); // a factor that is not written is 0
++        else
++          all = builder.CreateAnd(
++              all, builder.CreateICmpULT(
++                       builder.CreateSub(edge[i], builder.getInt32(1)), builder.getInt32(0x7f800000)
++                   )
++          );
++      }
++      builder.CreateCondBr(all, drawn, dropped);
++      builder.SetInsertPoint(dropped);
++      auto dropped_factors = patch_factors();
++      for (unsigned i = 0; i < (edges == 4 ? 3 : 2); i++)
++        builder.CreateStore(
++            builder.getInt32(0), builder.CreateGEP(types._int, dropped_factors, {builder.getInt32(i)})
++        );
++      builder.CreateBr(whole_patch_end);
++      builder.SetInsertPoint(drawn);
++
++      auto point_type = llvm::ArrayType::get(types._int4, max_hs_output_register);
++      auto points_from = resource_map.output.ptr_int4;
++      auto from_type = points_from->getType()->getNonOpaquePointerElementType();
++      for (uint32_t point = 0; point < pHullStage->output_control_point_count; point++)
++        for (uint32_t reg = 0; reg < max_hs_output_register; reg++)
++          builder.CreateStore(
++              builder.CreateLoad(
++                  types._int4, builder.CreateGEP(
++                                   from_type, points_from,
++                                   {builder.getInt32(0), builder.getInt32(point), builder.getInt32(reg)}
++                               )
++              ),
++              builder.CreateGEP(
++                  point_type,
++                  builder.CreateGEP(
++                      payload_struct_type, payload,
++                      {builder.getInt32(0), builder.getInt32(0), patch_offset_in_group, builder.getInt32(point)}
++                  ),
++                  {builder.getInt32(0), builder.getInt32(reg)}
++              )
++          );
++    }
++
+     for (unsigned i = 0; i < pHullStage->patch_constant_scalars.size(); i++) {
+       auto pc_scalar = pHullStage->patch_constant_scalars[i];
+       auto dst_ptr = builder.CreateGEP(
+@@ -1024,6 +1176,24 @@ convert_dxbc_vertex_hull_shader(
+       );
+       builder.CreateBr(real_return);
+       builder.SetInsertPoint(real_return);
++      if (whole_patches) {
++        builder.CreateBr(whole_patch_end);
++        builder.SetInsertPoint(whole_patch_end);
++        air.CreateSetMeshProperties(air.getInt3(0, 0, 0));
++        builder.CreateRetVoid();
++        // What the loops use is there once
++        llvm::SmallVector<llvm::AllocaInst *, 16> memory;
++        for (auto &block : *function)
++          if (&block != entry_bb_global)
++            for (auto &instruction : block)
++              if (auto alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
++                  alloca && llvm::isa<llvm::ConstantInt>(alloca->getArraySize()))
++                memory.push_back(alloca);
++        for (auto alloca : memory)
++          alloca->moveBefore(&*entry_bb_global->getFirstInsertionPt());
++        module.getOrInsertNamedMetadata("air.object")->addOperand(function_metadata);
++        return llvm::Error::success();
++      }
+       // The patches past the end of the draw are not drawn, and no mesh is
+       auto absent = llvm::BasicBlock::Create(context, "absent_patch", function);
+       auto present = llvm::BasicBlock::Create(context, "present_patch", function);
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 9c52825c..435d8248 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -48,9 +48,14 @@ Converter::LoadOperandIndex(const IndexByTempComponent &SrcOpIndex) {
+   return ir.CreateAdd(Rel, ir.getInt32(SrcOpIndex.offset));
+ }
+ 
++bool
++Converter::OneThreadForPatch() const {
++  return res.thread_id_in_patch_counter;
++}
++
+ llvm::Value *
+ Converter::LoadOperandIndex(const IndexByControlPointId &SrcOpIndex) {
+-  return ir.CreateAdd(res.thread_id_in_patch, ir.getInt32(SrcOpIndex.offset));
++  return ir.CreateAdd(res.load_thread_id_in_patch(ir), ir.getInt32(SrcOpIndex.offset));
+ }
+ 
+ llvm::Value *
+@@ -255,7 +260,7 @@ Converter::LoadOperand(const SrcOperandAttribute &SrcOp, mask_t Mask) {
+   case InputAttribute::OutputControlPointId:
+   case InputAttribute::ForkInstanceId:
+   case InputAttribute::JoinInstanceId: {
+-    Ret = res.thread_id_in_patch;
++    Ret = res.load_thread_id_in_patch(ir);
+     break;
+   }
+   case InputAttribute::CoverageMask: {
+@@ -604,7 +609,7 @@ Converter::StoreOperandHull(const DstOperandOutput &DstOp, llvm::Value *Value) {
+   auto Handle = res.output.ptr_int4;
+   auto TyHandle = GetArrayType(Handle);
+ 
+-  auto CPId = res.thread_id_in_patch;
++  auto CPId = res.load_thread_id_in_patch(ir);
+   auto RegId = ir.getInt32(DstOp.regid);
+ 
+   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
+@@ -671,7 +676,7 @@ Converter::StoreOperandHull(const DstOperandIndexableOutput &DstOp, llvm::Value
+   auto Handle = res.output.ptr_int4;
+   auto TyHandle = GetArrayType(Handle);
+   auto Index = ir.CreateAdd(
+-      ir.CreateMul(res.thread_id_in_patch, ir.getInt32(res.output_element_count)), LoadOperandIndex(DstOp.regindex)
++      ir.CreateMul(res.load_thread_id_in_patch(ir), ir.getInt32(res.output_element_count)), LoadOperandIndex(DstOp.regindex)
+   );
+ 
+   if ((DstOp._.mask & kMaskAll) == kMaskAll) {
+diff --git a/src/airconv/nt/dxbc_converter_base.hpp b/src/airconv/nt/dxbc_converter_base.hpp
+index 21a71a4b..5751cfa3 100644
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -275,8 +275,13 @@ public:
+     air.CreateDiscard();
+   }
+ 
++  bool OneThreadForPatch() const;
++
+   void
+   operator()(const InstSync &sync) {
++    // Nothing to wait for where one thread does the whole patch
++    if (OneThreadForPatch())
++      return;
+     using namespace llvm::air;
+     MemFlags mem_flag = sync.tgsm_memory_barrier ? MemFlags::Threadgroup : MemFlags::None;
+     if (sync.uav_boundary != InstSync::UAVBoundary::none) {
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 2fe68ec7..c8b10bb3 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -92,6 +92,10 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
+ 
+   auto PCFStart = pcf_ ? llvm::BasicBlock::Create(air.getContext(), "pcf_start", ctx.function) : nullptr;
+   auto PCFEnd = pcf_ ? llvm::BasicBlock::Create(air.getContext(), "pcf_end", ctx.function) : nullptr;
++  auto *counter = ctx.resource.thread_id_in_patch_counter;
++  auto CPNext = counter && entry.function && output_control_point_count_
++                    ? llvm::BasicBlock::Create(air.getContext(), "cp_next", ctx.function)
++                    : nullptr;
+ 
+   if (entry.function) {
+     for (auto &BB : *entry.function) {
+@@ -113,7 +117,7 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
+         if (isa<PHINode>(&Inst))
+           continue;
+         if (Inst.isTerminator()) {
+-          if (auto err = TranslateTerminator(&Inst, pcf_ ? PCFStart : ReturnBB))
++          if (auto err = TranslateTerminator(&Inst, CPNext ? CPNext : pcf_ ? PCFStart : ReturnBB))
+             return err;
+           break;
+         }
+@@ -158,12 +162,16 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
+       }
+     }
+     ir.SetInsertPoint(PCFStart);
+-    ir.CreateCondBr(
+-        ir.CreateICmp(llvm::CmpInst::ICMP_EQ, ctx.resource.thread_id_in_patch, ir.getInt32(0)),
+-        block_map_[&pcf_->getEntryBlock()], PCFEnd
+-    );
++    if (counter)
++      ir.CreateBr(block_map_[&pcf_->getEntryBlock()]);
++    else
++      ir.CreateCondBr(
++          ir.CreateICmp(llvm::CmpInst::ICMP_EQ, ctx.resource.thread_id_in_patch, ir.getInt32(0)),
++          block_map_[&pcf_->getEntryBlock()], PCFEnd
++      );
+     ir.SetInsertPoint(PCFEnd);
+-    air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
++    if (!counter)
++      air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+     ir.CreateBr(ReturnBB);
+     if (!entry.function)
+       return PCFStart;
+@@ -172,6 +180,24 @@ Converter::Run(llvm::BasicBlock *ReturnBB) {
+   if (output_control_point_count_) {
+     auto cp_active = llvm::BasicBlock::Create(air.getContext(), "cp_active", ctx.function);
+     auto cp_end = llvm::BasicBlock::Create(air.getContext(), "cp_end", ctx.function);
++    if (counter) {
++      // One thread runs all of them, one after the other
++      auto cp_loop = llvm::BasicBlock::Create(air.getContext(), "cp_loop", ctx.function);
++      ir.SetInsertPoint(cp_active);
++      ir.CreateStore(ir.getInt32(0), counter);
++      ir.CreateBr(cp_loop);
++      ir.SetInsertPoint(cp_loop);
++      ir.CreateCondBr(
++          ir.CreateICmpULT(ir.CreateLoad(ir.getInt32Ty(), counter), ir.getInt32(output_control_point_count_)),
++          block_map_[&entry.function->getEntryBlock()], cp_end
++      );
++      ir.SetInsertPoint(CPNext);
++      ir.CreateStore(ir.CreateAdd(ir.CreateLoad(ir.getInt32Ty(), counter), ir.getInt32(1)), counter);
++      ir.CreateBr(cp_loop);
++      ir.SetInsertPoint(cp_end);
++      ir.CreateBr(pcf_ ? PCFStart : ReturnBB);
++      return cp_active;
++    }
+     ir.SetInsertPoint(cp_active);
+     auto is_active_control_point_thread = ctx.builder.CreateICmp(
+         llvm::CmpInst::ICMP_ULT, ctx.resource.thread_id_in_patch, ctx.builder.getInt32(output_control_point_count_)
+@@ -1113,7 +1139,7 @@ Converter::EmitDxilOp(CallInst &Call) {
+     return ir.CreateBitCast(*Operand, MapType(Call.getType()));
+   }
+   case kOpOutputControlPointID:
+-    return ctx.resource.thread_id_in_patch;
++    return ctx.resource.load_thread_id_in_patch(ir);
+   case kOpDomainLocation: {
+     auto Component = asU32(Call.getOperand(1));
+     if (!Component)
+@@ -2142,7 +2168,7 @@ Converter::EmitStoreOutput(const CallInst &Call) {
+   SmallVector<llvm::Value *> RegIdxs;
+   RegIdxs.push_back(ir.getInt32(0));
+   if (ctx.shader_type == microsoft::D3D11_SB_HULL_SHADER)
+-    RegIdxs.push_back(ctx.resource.thread_id_in_patch);
++    RegIdxs.push_back(ctx.resource.load_thread_id_in_patch(ir));
+   RegIdxs.push_back(ir.getInt32(Reg));
+   RegIdxs.push_back(ir.getInt32(Lane));
+ 
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 31959a4f..53c49a46 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -335,6 +335,7 @@ public:
+     pPipeline->Patches = {
+         capture_, draw_, hull_.Tessellator.PatchGroupSize,
+         uint32_t(hull_.Tessellator.Domain == kQuad ? sizeof(uint16_t[6]) : sizeof(uint16_t[4])),
++        bool(hull_.Tessellator.WholePatches),
+         hull_.Tessellator.OutputControlPoints,
+         bool(desc_.VertexShader->reflection().UAVSlotMask | hull_.UAVSlotMask),
+         pair_.number,
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 6b3454b7..f28e5bd3 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1436,6 +1436,10 @@ public:
+     record.first_group = Part.first_group;
+     record.groups_per_instance = Part.groups_per_instance;
+     record.capacity = Part.threadgroups;
++    // 32 patches in a threadgroup, however many PatchGroupSize is for
++    bool each_thread = tess_patches_->whole && !Part.indirect;
++    if (each_thread)
++      record.flags = SM50_TESSELLATION_PATCHES_EACH_THREAD;
+ 
+     GPUHeapAllocation predicated{};
+     if (predicate_latch_ && !Part.indirect) {
+@@ -1481,6 +1485,10 @@ public:
+       capture.type = WMTRenderCommandDrawMeshThreadgroups;
+       capture.threadgroup_per_grid = {Part.threadgroups, 1, 1};
+       capture.object_threadgroup_size = {threads_per_patch, patches_per_threadgroup, 1};
++      if (each_thread) {
++        capture.threadgroup_per_grid.width = (Part.threadgroups * patches_per_threadgroup + 31) / 32;
++        capture.object_threadgroup_size = {32, 1, 1};
++      }
+       capture.mesh_threadgroup_size = {1, 1, 1};
+     }
+ 
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index a1fbab55..50414490 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -311,6 +311,7 @@ public:
+     WMT::Reference<WMT::RenderPipelineState> draw;
+     uint32_t group_size;  // bytes for each object threadgroup
+     uint32_t factor_size; // bytes for each patch
++    bool whole;           // MTL_TESSELLATOR_REFLECTION::WholePatches
+     uint32_t control_points;
+     bool writes; // the vertex or hull shader does
+     uint32_t pair; // D3D12TessellationPair::number
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 762ad6e4..1f5a1a7d 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -2076,6 +2076,7 @@ private:
+     }
+     patches_.group_size = tessellator.PatchGroupSize;
+     patches_.pair = pair_->number();
++    patches_.whole = tessellator.WholePatches;
+     patches_.factor_size = tessellator.Domain == kQuad ? sizeof(uint16_t[6]) : sizeof(uint16_t[4]);
+     patches_.control_points = tessellator.OutputControlPoints;
+     patches_.writes = !(ref_vs.Access & ref_hs.Access & MTL_SHADER_ACCESS_NO_WRITES);
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 1973eebb..d6d6e8b1 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1095,6 +1095,10 @@ ArgumentEncodingContext::encodeTessellationPatchPart(TessellationPatchPart const
+   record.first_group = part.first_group;
+   record.groups_per_instance = part.groups_per_instance;
+   record.capacity = part.groups;
++  // 32 patches in a threadgroup, however many PatchGroupSize is for
++  bool each_thread = pipeline.whole_patches && !part.dispatch;
++  if (each_thread)
++    record.flags = SM50_TESSELLATION_PATCHES_EACH_THREAD;
+ 
+   if (!tess_gather_tail_)
+     beginTessellationGathering();
+@@ -1132,6 +1136,10 @@ ArgumentEncodingContext::encodeTessellationPatchPart(TessellationPatchPart const
+     capture.type = WMTRenderCommandDrawMeshThreadgroups;
+     capture.threadgroup_per_grid = {part.groups, 1, 1};
+     capture.object_threadgroup_size = {tess_threads_per_patch, patches_per_threadgroup, 1};
++    if (each_thread) {
++      capture.threadgroup_per_grid.width = (part.groups * patches_per_threadgroup + 31) / 32;
++      capture.object_threadgroup_size = {32, 1, 1};
++    }
+     capture.mesh_threadgroup_size = {1, 1, 1};
+   }
+ 
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 6225f2e3..3cdacba2 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -334,6 +334,7 @@ struct TessellationPatchPipeline {
+   /* bytes of the patches of an object threadgroup, and of the factors of one */
+   uint32_t group_size;
+   uint32_t factor_size;
++  bool whole_patches; // MTL_TESSELLATOR_REFLECTION::WholePatches
+   uint32_t control_points;
+   /* the vertex or hull shader writes more than its output */
+   bool writes;

@@ -1,0 +1,178 @@
+services.exe: Run the runtime's own drivers in the x64 driver host.
+
+On ARM64 x64 drivers had a driver host of their own, apart from the runtime's
+drivers in the ARM64 one. The server lists the names of both, but a driver
+could open only those of its own host by name, and got no device, image or
+request of the others. Windows has one kernel. The runtime's drivers exist for
+both machines (Wine's as ARM64X images, which stay native code there), so with
+the part "drivers" of WINE_EXEVERY_KERNEL on they all run in the x64 host.
+ARM64 drivers which are not the runtime's keep a host of their own.
+
+A fault in a driver ends its host, and now drives, network and controllers with
+it. They are started again, without the driver of others that was there. When a
+host with only the runtime's drivers ends, nothing is started again, as before.
+
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -43,6 +43,7 @@
+     HANDLE control_mutex;
+     HANDLE control_pipe;
+     HANDLE overlapped_event;
++    BOOL other_drivers;              /* a driver host that ran a driver which is not the runtime's */
+ };
+ 
+ struct service_entry
+@@ -64,6 +65,7 @@
+     BOOL marked_for_delete;
+     BOOL is_wow64;
+     USHORT machine;  /* driver host: machine to start winedevice as, 0 = native */
++    BOOL builtin_driver;             /* its image, last started, is one of the runtime's */
+     BOOL delayed_autostart;
+     BOOL exevery_kernel;             /* registered by our kernel compatibility, and off with it */
+     struct list handles;
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -857,27 +857,35 @@
+ }
+ 
+ #ifdef __aarch64__
+-/* The machine of a driver image, or 0 when it cannot be read. */
+-static USHORT get_driver_machine(const WCHAR *path)
++/* The machine of a driver image, or 0 when it cannot be read, and whether it is
++ * one of the runtime's, which exist for both machines. */
++static USHORT get_driver_machine(const WCHAR *path, BOOL *builtin)
+ {
++    static const char signature[] = "Wine builtin DLL";
++    char mark[sizeof(signature)];
+     IMAGE_DOS_HEADER dos;
+     DWORD sig = 0, read;
+     IMAGE_FILE_HEADER fh;
+     USHORT machine = 0;
+     HANDLE file;
+ 
++    *builtin = FALSE;
+     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, 0);
+     if (file != INVALID_HANDLE_VALUE)
+     {
+         if (ReadFile(file, &dos, sizeof(dos), &read, NULL) && read == sizeof(dos) &&
+             dos.e_magic == IMAGE_DOS_SIGNATURE &&
++            ReadFile(file, mark, sizeof(mark), &read, NULL) && read == sizeof(mark) &&
+             SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+             ReadFile(file, &sig, sizeof(sig), &read, NULL) && sig == IMAGE_NT_SIGNATURE &&
+             ReadFile(file, &fh, sizeof(fh), &read, NULL) && read == sizeof(fh))
++        {
+             machine = fh.Machine;
++            *builtin = !memcmp(mark, signature, sizeof(signature));
++        }
+         CloseHandle(file);
+     }
+-    TRACE("%s: machine %04x\n", debugstr_w(path), machine);
++    TRACE("%s: machine %04x, builtin %u\n", debugstr_w(path), machine, *builtin);
+     return machine;
+ }
+ #endif
+@@ -901,12 +909,17 @@
+     /* The driver's image decides, not the program that made the service: a
+      * 32-bit installer adds 64-bit drivers.
+      * An x64 driver cannot load into a native ARM64 driver host. winedevice is
+-     * ARM64X, so start a separate host as x64 (ARM64EC) for it. */
++     * ARM64X, so start a host as x64 (ARM64EC) for it. The runtime's own drivers
++     * run there as well: Windows has one kernel, in which an x64 driver finds
++     * every other driver, its image and its devices. */
+     {
+-        USHORT driver_machine = image ? get_driver_machine(image) : 0;
++        BOOL builtin = FALSE;
++        USHORT driver_machine = image ? get_driver_machine(image, &builtin) : 0;
+ 
++        service_entry->builtin_driver = builtin;
+         if (driver_machine) *is_wow64 = (driver_machine == IMAGE_FILE_MACHINE_I386);
+-        if (!*is_wow64 && driver_machine == IMAGE_FILE_MACHINE_AMD64)
++        if (!*is_wow64 && (driver_machine == IMAGE_FILE_MACHINE_AMD64 ||
++                           (builtin && exevery_kernel_part(L"drivers"))))
+             *machine = IMAGE_FILE_MACHINE_AMD64;
+     }
+ #endif
+@@ -1151,6 +1164,7 @@
+ 
+         service_entry->process = grab_process(process);
+         service_entry->shared_process = *shared_process = TRUE;
++        if (!service_entry->builtin_driver) process->other_drivers = TRUE;
+         process->use_count++;
+         service_unlock(service_entry);
+ 
+@@ -1445,8 +1459,57 @@
+     RegCloseKey( key );
+ }
+ 
++/* start again what the list says, as at the start of the system */
++static DWORD WINAPI restart_drivers_proc( void *arg )
++{
++    struct service_entry **services = arg;
++    unsigned int i, count;
++    DWORD err;
++
++    for (count = 0; services[count]; count++) ;
++    qsort(services, count, sizeof(services[0]), compare_service);
++    scmdatabase_lock_startup(active_database, INFINITE);
++    for (i = 0; i < count; i++)
++    {
++        if (WaitForSingleObject(exit_event, 0) && (err = service_start(services[i], 0, NULL)) &&
++            err != ERROR_SERVICE_ALREADY_RUNNING)
++            WINE_ERR("%s does not start again: %lu\n", debugstr_w(services[i]->name), err);
++        release_service(services[i]);
++    }
++    scmdatabase_unlock_startup(active_database);
++    free(services);
++    return 0;
++}
++
++/* A fault in a driver ends its host. Drives, network and controllers are also
++ * driven there, by drivers that did nothing wrong, and come back without the
++ * others. If such a host ends too it is their own fault, and nothing is started
++ * again. The database is locked. */
++static struct service_entry **get_drivers_to_restart( struct scmdatabase *db, DWORD pid )
++{
++    struct service_entry *service, **list = NULL, **grown;
++    unsigned int count = 0, size = 0;
++
++    LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
++    {
++        if (!service->process || service->process->process_id != pid || !service->process->other_drivers) continue;
++        if (service->status.dwCurrentState != SERVICE_RUNNING || !service->builtin_driver || is_marked_for_delete(service)) continue;
++        if (count + 1 >= size)
++        {
++            size = size ? size * 2 : 64;
++            if (!(grown = realloc(list, size * sizeof(*list)))) break;
++            list = grown;
++        }
++        list[count++] = grab_service(service);
++        list[count] = NULL;
++    }
++    return list;
++}
++
+ static DWORD WINAPI process_monitor_thread_proc( void *arg )
+ {
++    struct service_entry **restart;
++    HANDLE thread;
+     struct scmdatabase *db = active_database;
+     struct service_entry *service;
+     struct process_entry *process;
+@@ -1463,6 +1526,7 @@
+         pid = (ULONG_PTR)overlapped;
+         WINE_TRACE("pid %04lx exited.\n", pid);
+         scmdatabase_lock(db);
++        restart = get_drivers_to_restart(db, pid);
+         LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
+         {
+             if (service->status.dwCurrentState != SERVICE_RUNNING || !service->process
+@@ -1484,6 +1548,9 @@
+             notify_service_state(service);
+         }
+         scmdatabase_unlock(db);
++        if (!restart) continue;
++        WINE_WARN("driver host %04lx ended with a driver of others, starting the runtime's again\n", pid);
++        if ((thread = CreateThread(NULL, 0, restart_drivers_proc, restart, 0, NULL))) CloseHandle(thread);
+     }
+     WINE_TRACE("Terminating.\n");
+     return 0;

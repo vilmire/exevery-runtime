@@ -1,0 +1,166 @@
+The lock of a split atomic doesn't stay with an ended thread.
+
+A thread that another process ends in the middle of a locked access across 16
+bytes leaves the lock behind, and whoever waits for it takes it over once the
+owner is gone. Three owners were taken for living ones: one whose id a thread of
+another process has by now, one whose id a new thread of this process has, and
+one that ended with exit code 259 while someone still had a handle to it.
+
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1613,6 +1613,8 @@
+ }
+ 
+ NTSTATUS ThreadInit() {
++  FEX::Windows::SplitAtomic::InitThread();
++
+   // Wine calls this in a syscall callback, where it suspends a thread cooperatively, but only once the thread has a
+   // suspend doorbell, which is set up at the end. A thread suspended at once here could hold ThreadCreationMutex, which
+   // threads in the JIT or in other syscall callbacks may need before they can suspend. So until then the thread uses a
+--- a/Source/Windows/Common/SplitAtomic.cpp
++++ b/Source/Windows/Common/SplitAtomic.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "SplitAtomic.h"
++#include "Threads.h"
+ 
+ #include <FEXCore/Utils/TypeDefines.h>
+ 
+@@ -22,7 +23,7 @@
+ // - Before the first change both words are tested for writing. An access that faults anyway, since the protection changed in
+ //   between, returns with the fault, and the lower half is put back. No exception leaves with the lock held.
+ // - Wine stops an emulated thread only between blocks, so a suspended one holds no lock. A thread that another process ends
+-//   can: a waiting thread takes over the lock of one that is gone.
++//   can: a waiting thread takes over the lock of one that is gone, and a new thread frees what one with its id left.
+ // An aligned load of one half can see it a moment before the other changes, and an aligned atomic on both halves at once
+ // between the two steps of a compare and exchange can make it fail with a half written.
+ namespace FEX::Windows::SplitAtomic {
+@@ -124,20 +125,6 @@
+ 
+   std::array<std::atomic<uint32_t>, FEXCore::Utils::FEX_PAGE_SIZE / 16> Locks {};
+ 
+-  bool ThreadIsGone(uint32_t ThreadId) {
+-    HANDLE Thread;
+-    CLIENT_ID Id {.UniqueProcess = nullptr, .UniqueThread = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(ThreadId))};
+-    OBJECT_ATTRIBUTES Attr {};
+-    Attr.Length = sizeof(Attr);
+-    if (NtOpenThread(&Thread, THREAD_QUERY_LIMITED_INFORMATION, &Attr, &Id)) {
+-      return true;
+-    }
+-    THREAD_BASIC_INFORMATION Info;
+-    const bool Gone = !NtQueryInformationThread(Thread, ThreadBasicInformation, &Info, sizeof(Info), nullptr) && Info.ExitStatus != STATUS_PENDING;
+-    NtClose(Thread);
+-    return Gone;
+-  }
+-
+   class ScopedLock {
+   public:
+     explicit ScopedLock(uint64_t Boundary)
+@@ -157,7 +144,7 @@
+           continue;
+         }
+         NtYieldExecution();
+-        if (Owner && Tries % OwnerCheckTries == 0 && ThreadIsGone(Owner) &&
++        if (Owner && Tries % OwnerCheckTries == 0 && IsThreadGone(Owner) &&
+             Lock.compare_exchange_strong(Owner, Self, std::memory_order_acquire, std::memory_order_relaxed)) {
+           return;
+         }
+@@ -165,7 +152,9 @@
+     }
+ 
+     ~ScopedLock() {
+-      Lock.store(0, std::memory_order_release);
++      // Another thread has it if this one was ended just now and still ran
++      uint32_t Owner = GetCurrentThreadId();
++      Lock.compare_exchange_strong(Owner, 0, std::memory_order_release, std::memory_order_relaxed);
+     }
+ 
+   private:
+@@ -322,6 +311,16 @@
+     }
+   }
+ } // namespace
++
++void InitThread() {
++  const uint32_t Self = GetCurrentThreadId();
++  for (auto& Lock : Locks) {
++    uint32_t Owner = Self;
++    if (Lock.load(std::memory_order_relaxed) == Self) {
++      Lock.compare_exchange_strong(Owner, 0, std::memory_order_release, std::memory_order_relaxed);
++    }
++  }
++}
+ 
+ Result Handle(EXCEPTION_RECORD& Rec, uint64_t* X, uint64_t& Pc) {
+   const auto Inst = Decode(*reinterpret_cast<const uint32_t*>(Pc), X);
+--- a/Source/Windows/Common/SplitAtomic.h
++++ b/Source/Windows/Common/SplitAtomic.h
+@@ -15,6 +15,9 @@
+   Fault,    ///< Nothing was changed, and Rec is the fault of the access on x86
+ };
+ 
++/// Called in each new thread: frees locks left by a former thread with the same id, which others would take for this one's.
++void InitThread();
++
+ /// Carries out the instruction at Pc, for which Rec was raised, with the registers in X.
+ Result Handle(EXCEPTION_RECORD& Rec, uint64_t* X, uint64_t& Pc);
+ 
+--- a/Source/Windows/Common/Threads.cpp
++++ b/Source/Windows/Common/Threads.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <atomic>
+ 
++#include <ntstatus.h>
+ #include <winternl.h>
+ #include <windows.h>
+ 
+@@ -255,5 +256,25 @@
+     (void)Request.release();
+   }
+   return SuspendedThreads;
++}
++
++bool IsThreadGone(DWORD ThreadId) {
++  ScopedHandle Thread;
++  CLIENT_ID Id {.UniqueProcess = nullptr, .UniqueThread = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(ThreadId))};
++  OBJECT_ATTRIBUTES Attr {};
++  Attr.Length = sizeof(Attr);
++  if (const auto Status = NtOpenThread(&*Thread, THREAD_QUERY_LIMITED_INFORMATION, &Attr, &Id)) {
++    *Thread = INVALID_HANDLE_VALUE;
++    // A program can deny itself access to its threads
++    return Status != STATUS_ACCESS_DENIED;
++  }
++
++  constexpr auto ThreadIsTerminated = static_cast<THREADINFOCLASS>(20);
++  ULONG Terminated {};
++  if (!NtQueryInformationThread(*Thread, ThreadIsTerminated, &Terminated, sizeof(Terminated), nullptr) && Terminated) {
++    return true;
++  }
++  THREAD_BASIC_INFORMATION Info;
++  return !NtQueryInformationThread(*Thread, ThreadBasicInformation, &Info, sizeof(Info), nullptr) && !IsThreadOfCurrentProcess(Info);
+ }
+ } // namespace FEX::Windows
+--- a/Source/Windows/Common/Threads.h
++++ b/Source/Windows/Common/Threads.h
+@@ -12,4 +12,9 @@
+ // stopped, and returns the ones it suspended. See the definition. Suspend must be a FEX function: under ARM64EC, the
+ // address of an ntdll export is its x64 entry, which can't be called from here.
+ fextl::vector<HANDLE> SuspendThreadsForTermination(const fextl::vector<HANDLE>& Threads, NTSTATUS (*Suspend)(HANDLE));
++
++// Whether the thread of this process that had the id has ended. Another process can have the id by now. The exit code says
++// nothing, as a thread can end with STATUS_PENDING. This doesn't wait for the handle: the server holds even a wait without a
++// timeout of a thread it has marked suspended.
++bool IsThreadGone(DWORD ThreadId);
+ } // namespace FEX::Windows
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1133,6 +1133,8 @@
+ }
+ 
+ void BTCpuThreadInit() {
++  FEX::Windows::SplitAtomic::InitThread();
++
+   // Wine suspends a thread without a CPU area at once, which could leave ThreadCreationMutex held by a suspended thread.
+   // So until FrontendThreadData sets up the thread's own area, the thread uses one on the stack and enters the syscall
+   // callback state in it, see EnterSyscallCallback. Taking the mutex is then cooperative, so a thread that starts while

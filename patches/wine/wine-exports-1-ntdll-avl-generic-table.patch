@@ -1,0 +1,794 @@
+ntdll: Implement the Rtl*GenericTableAvl family.
+
+RTL_AVL_TABLE is a balanced tree that the caller owns and locks. Each element is
+one AllocateRoutine allocation: RTL_BALANCED_LINKS, then the caller's data.
+Wine's functions were stubs or missing, so a driver got NULL for everything it
+inserted.
+
+dlls/ntdll/avltable.c is an AVL tree with the sentinel BalancedRoot. Elements
+never move, so returned pointers stay valid. RestartKey moves to the in-order
+predecessor when its element is deleted, so deleting while enumerating works.
+The Full variants and RtlLookupFirstMatchingElementGenericTableAvl share the
+search and are included; RtlEnumerateGenericTableLikeADirectory is not, and
+DepthOfTree is not maintained. The prototype of RtlInsertElementGenericTableAvl
+in ntddk.h takes its documented PVOID/BOOLEAN* form.
+
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -242,6 +242,14 @@
+     PRTL_AVL_FREE_ROUTINE FreeRoutine;
+     void *TableContext;
+ } RTL_AVL_TABLE, *PRTL_AVL_TABLE;
++
++typedef enum _TABLE_SEARCH_RESULT
++{
++    TableEmptyTree,
++    TableFoundNode,
++    TableInsertAsLeft,
++    TableInsertAsRight
++} TABLE_SEARCH_RESULT;
+ 
+ typedef struct _PS_CREATE_NOTIFY_INFO {
+     SIZE_T Size;
+@@ -302,19 +310,26 @@
+ void      WINAPI RtlCopyString(STRING*,const STRING*);
+ PRTL_SPLAY_LINKS WINAPI RtlDelete(PRTL_SPLAY_LINKS);
+ BOOLEAN   WINAPI RtlDeleteElementGenericTable(PRTL_GENERIC_TABLE,PVOID);
++BOOLEAN   WINAPI RtlDeleteElementGenericTableAvl(PRTL_AVL_TABLE,void *);
+ void      WINAPI RtlDeleteNoSplay(PRTL_SPLAY_LINKS,PRTL_SPLAY_LINKS *);
+ void *    WINAPI RtlEnumerateGenericTable(PRTL_GENERIC_TABLE,BOOLEAN);
++void *    WINAPI RtlEnumerateGenericTableAvl(PRTL_AVL_TABLE,BOOLEAN);
+ void *    WINAPI RtlEnumerateGenericTableWithoutSplaying(PRTL_GENERIC_TABLE,PVOID*);
+ void *    WINAPI RtlEnumerateGenericTableWithoutSplayingAvl(PRTL_AVL_TABLE,PVOID*);
+ BOOLEAN   WINAPI RtlEqualString(const STRING*,const STRING*,BOOLEAN);
+ void *    WINAPI RtlGetElementGenericTable(PRTL_GENERIC_TABLE,ULONG);
++void *    WINAPI RtlGetElementGenericTableAvl(PRTL_AVL_TABLE,ULONG);
+ void      WINAPI RtlInitializeGenericTable(PRTL_GENERIC_TABLE,PRTL_GENERIC_COMPARE_ROUTINE,PRTL_GENERIC_ALLOCATE_ROUTINE,PRTL_GENERIC_FREE_ROUTINE,void *);
+ void      WINAPI RtlInitializeGenericTableAvl(PRTL_AVL_TABLE,PRTL_AVL_COMPARE_ROUTINE,PRTL_AVL_ALLOCATE_ROUTINE, PRTL_AVL_FREE_ROUTINE,void *);
+ PVOID     WINAPI RtlInsertElementGenericTable(PRTL_GENERIC_TABLE,PVOID,CLONG,PBOOLEAN);
+-void      WINAPI RtlInsertElementGenericTableAvl(PRTL_AVL_TABLE,void *,ULONG,BOOL*);
++void *    WINAPI RtlInsertElementGenericTableAvl(PRTL_AVL_TABLE,void *,ULONG,BOOLEAN*);
++void *    WINAPI RtlInsertElementGenericTableFullAvl(PRTL_AVL_TABLE,void *,ULONG,BOOLEAN*,void *,TABLE_SEARCH_RESULT);
+ BOOLEAN   WINAPI RtlIsGenericTableEmpty(PRTL_GENERIC_TABLE);
++BOOLEAN   WINAPI RtlIsGenericTableEmptyAvl(PRTL_AVL_TABLE);
+ void *    WINAPI RtlLookupElementGenericTable(PRTL_GENERIC_TABLE,void *);
+ void *    WINAPI RtlLookupElementGenericTableAvl(PRTL_AVL_TABLE,void *);
++void *    WINAPI RtlLookupElementGenericTableFullAvl(PRTL_AVL_TABLE,void *,void **,TABLE_SEARCH_RESULT*);
++void *    WINAPI RtlLookupFirstMatchingElementGenericTableAvl(PRTL_AVL_TABLE,void *,void **);
+ void      WINAPI RtlMapGenericMask(ACCESS_MASK*,const GENERIC_MAPPING*);
+ ULONG     WINAPI RtlNumberGenericTableElements(PRTL_GENERIC_TABLE);
+ ULONG     WINAPI RtlNumberGenericTableElementsAvl(PRTL_AVL_TABLE);
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -14,6 +14,7 @@
+ SOURCES = \
+ 	actctx.c \
+ 	atom.c \
++	avltable.c \
+ 	crypt.c \
+ 	debugbuffer.c \
+ 	env.c \
+diff --git a/dlls/ntdll/avltable.c b/dlls/ntdll/avltable.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/ntdll/avltable.c
+@@ -0,0 +1,604 @@
++/*
++ * AVL generic tables (Rtl*GenericTableAvl)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * Layout, as documented for the AVL table routines:
++ *
++ * - Every element is one allocation made through the table's AllocateRoutine,
++ *   of sizeof(RTL_BALANCED_LINKS) plus the caller's data size. The links come
++ *   first and the caller's data follows them; callers are told not to touch
++ *   the first sizeof(RTL_BALANCED_LINKS) bytes of an element. FreeRoutine is
++ *   given the start of that allocation.
++ * - BalancedRoot is a sentinel: the tree hangs off BalancedRoot.RightChild,
++ *   and the top node's Parent is &BalancedRoot.
++ * - Balance is height(right) - height(left), always -1, 0 or 1.
++ * - Elements never move once inserted: deletion relinks nodes rather than
++ *   copying data between them, so a pointer returned to the caller stays
++ *   valid until that element itself is deleted.
++ * - RestartKey belongs to RtlEnumerateGenericTableAvl. Deleting the element it
++ *   points to moves it to that element's in-order predecessor, so an
++ *   enumeration that deletes the element it was just handed continues with
++ *   the next one.
++ * - OrderedPointer/WhichOrderedElement cache the last element found by index
++ *   (WhichOrderedElement is 1-based, 0 means no cache). Any insertion or
++ *   deletion drops the cache.
++ *
++ * The routines do no locking; the caller serialises access, as documented.
++ */
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "ddk/ntddk.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
++
++#define AVL_DATA(node) ((void *)((RTL_BALANCED_LINKS *)(node) + 1))
++#define AVL_NODE(data) ((RTL_BALANCED_LINKS *)(data) - 1)
++
++static inline RTL_BALANCED_LINKS *avl_root( RTL_AVL_TABLE *table )
++{
++    return table->BalancedRoot.RightChild;
++}
++
++static inline void avl_replace_child( RTL_BALANCED_LINKS *parent, RTL_BALANCED_LINKS *old,
++                                      RTL_BALANCED_LINKS *new )
++{
++    if (parent->LeftChild == old) parent->LeftChild = new;
++    else parent->RightChild = new;
++}
++
++static void avl_rotate_left( RTL_BALANCED_LINKS *node )
++{
++    RTL_BALANCED_LINKS *pivot = node->RightChild;
++
++    node->RightChild = pivot->LeftChild;
++    if (pivot->LeftChild) pivot->LeftChild->Parent = node;
++    pivot->Parent = node->Parent;
++    avl_replace_child( node->Parent, node, pivot );
++    pivot->LeftChild = node;
++    node->Parent = pivot;
++}
++
++static void avl_rotate_right( RTL_BALANCED_LINKS *node )
++{
++    RTL_BALANCED_LINKS *pivot = node->LeftChild;
++
++    node->LeftChild = pivot->RightChild;
++    if (pivot->RightChild) pivot->RightChild->Parent = node;
++    pivot->Parent = node->Parent;
++    avl_replace_child( node->Parent, node, pivot );
++    pivot->RightChild = node;
++    node->Parent = pivot;
++}
++
++static RTL_BALANCED_LINKS *avl_first( RTL_AVL_TABLE *table )
++{
++    RTL_BALANCED_LINKS *node = avl_root( table );
++
++    if (node) while (node->LeftChild) node = node->LeftChild;
++    return node;
++}
++
++static RTL_BALANCED_LINKS *avl_last( RTL_AVL_TABLE *table )
++{
++    RTL_BALANCED_LINKS *node = avl_root( table );
++
++    if (node) while (node->RightChild) node = node->RightChild;
++    return node;
++}
++
++static RTL_BALANCED_LINKS *avl_next( RTL_AVL_TABLE *table, RTL_BALANCED_LINKS *node )
++{
++    RTL_BALANCED_LINKS *parent;
++
++    if (node->RightChild)
++    {
++        node = node->RightChild;
++        while (node->LeftChild) node = node->LeftChild;
++        return node;
++    }
++    for (;;)
++    {
++        parent = node->Parent;
++        if (parent == &table->BalancedRoot) return NULL;
++        if (parent->LeftChild == node) return parent;
++        node = parent;
++    }
++}
++
++static RTL_BALANCED_LINKS *avl_prev( RTL_AVL_TABLE *table, RTL_BALANCED_LINKS *node )
++{
++    RTL_BALANCED_LINKS *parent;
++
++    if (node->LeftChild)
++    {
++        node = node->LeftChild;
++        while (node->RightChild) node = node->RightChild;
++        return node;
++    }
++    for (;;)
++    {
++        parent = node->Parent;
++        if (parent == &table->BalancedRoot) return NULL;
++        if (parent->RightChild == node) return parent;
++        node = parent;
++    }
++}
++
++static TABLE_SEARCH_RESULT avl_find( RTL_AVL_TABLE *table, void *buffer, RTL_BALANCED_LINKS **result )
++{
++    RTL_BALANCED_LINKS *node = avl_root( table );
++
++    *result = NULL;
++    if (!node) return TableEmptyTree;
++    for (;;)
++    {
++        switch (table->CompareRoutine( table, buffer, AVL_DATA(node) ))
++        {
++        case GenericLessThan:
++            if (!node->LeftChild)
++            {
++                *result = node;
++                return TableInsertAsLeft;
++            }
++            node = node->LeftChild;
++            break;
++        case GenericGreaterThan:
++            if (!node->RightChild)
++            {
++                *result = node;
++                return TableInsertAsRight;
++            }
++            node = node->RightChild;
++            break;
++        default:
++            *result = node;
++            return TableFoundNode;
++        }
++    }
++}
++
++/* the subtree under node->Parent grew by one level on the side of node */
++static void avl_rebalance_insert( RTL_AVL_TABLE *table, RTL_BALANCED_LINKS *node )
++{
++    RTL_BALANCED_LINKS *parent, *grandchild;
++
++    for (parent = node->Parent; parent != &table->BalancedRoot; node = parent, parent = node->Parent)
++    {
++        if (node == parent->LeftChild)
++        {
++            if (parent->Balance > 0) { parent->Balance = 0; return; }
++            if (!parent->Balance) { parent->Balance = -1; continue; }
++            if (node->Balance < 0)
++            {
++                avl_rotate_right( parent );
++                parent->Balance = node->Balance = 0;
++            }
++            else
++            {
++                grandchild = node->RightChild;
++                avl_rotate_left( node );
++                avl_rotate_right( parent );
++                node->Balance = grandchild->Balance > 0 ? -1 : 0;
++                parent->Balance = grandchild->Balance < 0 ? 1 : 0;
++                grandchild->Balance = 0;
++            }
++            return;
++        }
++        else
++        {
++            if (parent->Balance < 0) { parent->Balance = 0; return; }
++            if (!parent->Balance) { parent->Balance = 1; continue; }
++            if (node->Balance > 0)
++            {
++                avl_rotate_left( parent );
++                parent->Balance = node->Balance = 0;
++            }
++            else
++            {
++                grandchild = node->LeftChild;
++                avl_rotate_right( node );
++                avl_rotate_left( parent );
++                node->Balance = grandchild->Balance < 0 ? 1 : 0;
++                parent->Balance = grandchild->Balance > 0 ? -1 : 0;
++                grandchild->Balance = 0;
++            }
++            return;
++        }
++    }
++}
++
++/* the subtree on the given side of node shrank by one level */
++static void avl_rebalance_delete( RTL_AVL_TABLE *table, RTL_BALANCED_LINKS *node, BOOL left )
++{
++    RTL_BALANCED_LINKS *sibling, *grandchild;
++
++    while (node != &table->BalancedRoot)
++    {
++        if (left)
++        {
++            if (node->Balance < 0) node->Balance = 0;
++            else if (!node->Balance) { node->Balance = 1; return; }
++            else
++            {
++                sibling = node->RightChild;
++                if (!sibling->Balance)
++                {
++                    avl_rotate_left( node );
++                    node->Balance = 1;
++                    sibling->Balance = -1;
++                    return;
++                }
++                if (sibling->Balance > 0)
++                {
++                    avl_rotate_left( node );
++                    node->Balance = sibling->Balance = 0;
++                    node = sibling;
++                }
++                else
++                {
++                    grandchild = sibling->LeftChild;
++                    avl_rotate_right( sibling );
++                    avl_rotate_left( node );
++                    node->Balance = grandchild->Balance > 0 ? -1 : 0;
++                    sibling->Balance = grandchild->Balance < 0 ? 1 : 0;
++                    grandchild->Balance = 0;
++                    node = grandchild;
++                }
++            }
++        }
++        else
++        {
++            if (node->Balance > 0) node->Balance = 0;
++            else if (!node->Balance) { node->Balance = -1; return; }
++            else
++            {
++                sibling = node->LeftChild;
++                if (!sibling->Balance)
++                {
++                    avl_rotate_right( node );
++                    node->Balance = -1;
++                    sibling->Balance = 1;
++                    return;
++                }
++                if (sibling->Balance < 0)
++                {
++                    avl_rotate_right( node );
++                    node->Balance = sibling->Balance = 0;
++                    node = sibling;
++                }
++                else
++                {
++                    grandchild = sibling->RightChild;
++                    avl_rotate_left( sibling );
++                    avl_rotate_right( node );
++                    node->Balance = grandchild->Balance < 0 ? 1 : 0;
++                    sibling->Balance = grandchild->Balance > 0 ? -1 : 0;
++                    grandchild->Balance = 0;
++                    node = grandchild;
++                }
++            }
++        }
++        /* the subtree rooted at node is now one level shorter */
++        left = (node->Parent->LeftChild == node);
++        node = node->Parent;
++    }
++}
++
++static void avl_unlink( RTL_AVL_TABLE *table, RTL_BALANCED_LINKS *node )
++{
++    RTL_BALANCED_LINKS *start, *child, *succ;
++    BOOL left;
++
++    if (node->LeftChild && node->RightChild)
++    {
++        /* move the in-order successor, which has no left child, into node's place */
++        succ = node->RightChild;
++        while (succ->LeftChild) succ = succ->LeftChild;
++        if (succ->Parent == node)
++        {
++            start = succ;
++            left = FALSE;
++        }
++        else
++        {
++            start = succ->Parent;
++            left = TRUE;
++            start->LeftChild = succ->RightChild;
++            if (succ->RightChild) succ->RightChild->Parent = start;
++            succ->RightChild = node->RightChild;
++            succ->RightChild->Parent = succ;
++        }
++        succ->LeftChild = node->LeftChild;
++        succ->LeftChild->Parent = succ;
++        succ->Parent = node->Parent;
++        avl_replace_child( node->Parent, node, succ );
++        succ->Balance = node->Balance;
++    }
++    else
++    {
++        child = node->LeftChild ? node->LeftChild : node->RightChild;
++        start = node->Parent;
++        left = (start->LeftChild == node);
++        if (left) start->LeftChild = child;
++        else start->RightChild = child;
++        if (child) child->Parent = start;
++    }
++    avl_rebalance_delete( table, start, left );
++}
++
++static inline void avl_drop_cache( RTL_AVL_TABLE *table )
++{
++    table->OrderedPointer = NULL;
++    table->WhichOrderedElement = 0;
++}
++
++/***********************************************************************
++ *           RtlInitializeGenericTableAvl  (NTDLL.@)
++ */
++void WINAPI RtlInitializeGenericTableAvl( PRTL_AVL_TABLE table, PRTL_AVL_COMPARE_ROUTINE compare,
++                                          PRTL_AVL_ALLOCATE_ROUTINE allocate, PRTL_AVL_FREE_ROUTINE free,
++                                          void *context )
++{
++    TRACE( "table %p, compare %p, allocate %p, free %p, context %p.\n", table, compare, allocate, free, context );
++
++    memset( table, 0, sizeof(*table) );
++    table->BalancedRoot.Parent = &table->BalancedRoot;
++    table->CompareRoutine = compare;
++    table->AllocateRoutine = allocate;
++    table->FreeRoutine = free;
++    table->TableContext = context;
++}
++
++/***********************************************************************
++ *           RtlLookupElementGenericTableFullAvl  (NTDLL.@)
++ */
++void * WINAPI RtlLookupElementGenericTableFullAvl( PRTL_AVL_TABLE table, void *buffer, void **node_or_parent,
++                                                   TABLE_SEARCH_RESULT *search_result )
++{
++    RTL_BALANCED_LINKS *node;
++
++    TRACE( "table %p, buffer %p, node_or_parent %p, search_result %p.\n", table, buffer, node_or_parent, search_result );
++
++    *search_result = avl_find( table, buffer, &node );
++    *node_or_parent = node;
++    return *search_result == TableFoundNode ? AVL_DATA(node) : NULL;
++}
++
++/***********************************************************************
++ *           RtlLookupElementGenericTableAvl  (NTDLL.@)
++ */
++void * WINAPI RtlLookupElementGenericTableAvl( PRTL_AVL_TABLE table, void *buffer )
++{
++    RTL_BALANCED_LINKS *node;
++
++    TRACE( "table %p, buffer %p.\n", table, buffer );
++
++    return avl_find( table, buffer, &node ) == TableFoundNode ? AVL_DATA(node) : NULL;
++}
++
++/***********************************************************************
++ *           RtlLookupFirstMatchingElementGenericTableAvl  (NTDLL.@)
++ *
++ * Returns the first element, in table order, that the compare routine
++ * reports equal to buffer, and leaves restart_key positioned on it so that
++ * RtlEnumerateGenericTableWithoutSplayingAvl continues after it.
++ */
++void * WINAPI RtlLookupFirstMatchingElementGenericTableAvl( PRTL_AVL_TABLE table, void *buffer, void **restart_key )
++{
++    RTL_BALANCED_LINKS *node, *prev;
++
++    TRACE( "table %p, buffer %p, restart_key %p.\n", table, buffer, restart_key );
++
++    if (avl_find( table, buffer, &node ) != TableFoundNode)
++    {
++        *restart_key = NULL;
++        return NULL;
++    }
++    while ((prev = avl_prev( table, node )) &&
++           table->CompareRoutine( table, buffer, AVL_DATA(prev) ) == GenericEqual)
++        node = prev;
++    *restart_key = node;
++    return AVL_DATA(node);
++}
++
++/***********************************************************************
++ *           RtlInsertElementGenericTableFullAvl  (NTDLL.@)
++ */
++void * WINAPI RtlInsertElementGenericTableFullAvl( PRTL_AVL_TABLE table, void *buffer, ULONG size,
++                                                   BOOLEAN *new_element, void *node_or_parent,
++                                                   TABLE_SEARCH_RESULT search_result )
++{
++    RTL_BALANCED_LINKS *parent = node_or_parent, *node;
++
++    TRACE( "table %p, buffer %p, size %lu, new_element %p, node_or_parent %p, search_result %u.\n",
++           table, buffer, size, new_element, node_or_parent, search_result );
++
++    if (search_result == TableFoundNode)
++    {
++        if (new_element) *new_element = FALSE;
++        return AVL_DATA(parent);
++    }
++
++    if (size > ~0u - sizeof(RTL_BALANCED_LINKS) ||
++        !(node = table->AllocateRoutine( table, sizeof(RTL_BALANCED_LINKS) + size )))
++    {
++        if (new_element) *new_element = FALSE;
++        return NULL;
++    }
++
++    memset( node, 0, sizeof(*node) );
++    memcpy( AVL_DATA(node), buffer, size );
++
++    switch (search_result)
++    {
++    case TableEmptyTree:
++        table->BalancedRoot.RightChild = node;
++        node->Parent = &table->BalancedRoot;
++        break;
++    case TableInsertAsLeft:
++        parent->LeftChild = node;
++        node->Parent = parent;
++        break;
++    default:
++        parent->RightChild = node;
++        node->Parent = parent;
++        break;
++    }
++    avl_rebalance_insert( table, node );
++
++    table->NumberGenericTableElements++;
++    avl_drop_cache( table );
++    if (new_element) *new_element = TRUE;
++    return AVL_DATA(node);
++}
++
++/***********************************************************************
++ *           RtlInsertElementGenericTableAvl  (NTDLL.@)
++ */
++void * WINAPI RtlInsertElementGenericTableAvl( PRTL_AVL_TABLE table, void *buffer, ULONG size, BOOLEAN *new_element )
++{
++    RTL_BALANCED_LINKS *node;
++    TABLE_SEARCH_RESULT result;
++
++    TRACE( "table %p, buffer %p, size %lu, new_element %p.\n", table, buffer, size, new_element );
++
++    result = avl_find( table, buffer, &node );
++    return RtlInsertElementGenericTableFullAvl( table, buffer, size, new_element, node, result );
++}
++
++/***********************************************************************
++ *           RtlDeleteElementGenericTableAvl  (NTDLL.@)
++ */
++BOOLEAN WINAPI RtlDeleteElementGenericTableAvl( PRTL_AVL_TABLE table, void *buffer )
++{
++    RTL_BALANCED_LINKS *node;
++
++    TRACE( "table %p, buffer %p.\n", table, buffer );
++
++    if (avl_find( table, buffer, &node ) != TableFoundNode) return FALSE;
++
++    if (table->RestartKey == node) table->RestartKey = avl_prev( table, node );
++    avl_unlink( table, node );
++    table->NumberGenericTableElements--;
++    table->DeleteCount++;
++    avl_drop_cache( table );
++    table->FreeRoutine( table, node );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           RtlEnumerateGenericTableWithoutSplayingAvl  (NTDLL.@)
++ */
++void * WINAPI RtlEnumerateGenericTableWithoutSplayingAvl( PRTL_AVL_TABLE table, void **restart_key )
++{
++    RTL_BALANCED_LINKS *node;
++
++    TRACE( "table %p, restart_key %p.\n", table, restart_key );
++
++    if (!avl_root( table )) return NULL;
++    if (!*restart_key) node = avl_first( table );
++    else node = avl_next( table, *restart_key );
++    if (!node) return NULL;
++    *restart_key = node;
++    return AVL_DATA(node);
++}
++
++/***********************************************************************
++ *           RtlEnumerateGenericTableAvl  (NTDLL.@)
++ */
++void * WINAPI RtlEnumerateGenericTableAvl( PRTL_AVL_TABLE table, BOOLEAN restart )
++{
++    void *key;
++    void *ret;
++
++    TRACE( "table %p, restart %u.\n", table, restart );
++
++    if (restart) table->RestartKey = NULL;
++    key = table->RestartKey;
++    ret = RtlEnumerateGenericTableWithoutSplayingAvl( table, &key );
++    table->RestartKey = key;
++    return ret;
++}
++
++/***********************************************************************
++ *           RtlGetElementGenericTableAvl  (NTDLL.@)
++ *
++ * index is 0-based; out-of-range indices return NULL.
++ */
++void * WINAPI RtlGetElementGenericTableAvl( PRTL_AVL_TABLE table, ULONG index )
++{
++    ULONG count = table->NumberGenericTableElements, target, current;
++    RTL_BALANCED_LINKS *node;
++
++    TRACE( "table %p, index %lu.\n", table, index );
++
++    if (index >= count) return NULL;
++    target = index + 1;
++
++    current = table->WhichOrderedElement;
++    node = table->OrderedPointer;
++    if (!node || !current)
++    {
++        /* no cache: start from whichever end is closer */
++        if (target - 1 <= count - target) { node = avl_first( table ); current = 1; }
++        else { node = avl_last( table ); current = count; }
++    }
++    else if (target < current && target - 1 < current - target)
++    {
++        node = avl_first( table );
++        current = 1;
++    }
++    else if (target > current && count - target < target - current)
++    {
++        node = avl_last( table );
++        current = count;
++    }
++
++    while (current < target) { node = avl_next( table, node ); current++; }
++    while (current > target) { node = avl_prev( table, node ); current--; }
++
++    table->OrderedPointer = node;
++    table->WhichOrderedElement = target;
++    return AVL_DATA(node);
++}
++
++/******************************************************************************
++ *  RtlNumberGenericTableElementsAvl  (NTDLL.@)
++ */
++ULONG WINAPI RtlNumberGenericTableElementsAvl( PRTL_AVL_TABLE table )
++{
++    TRACE( "table %p.\n", table );
++
++    return table->NumberGenericTableElements;
++}
++
++/******************************************************************************
++ *  RtlIsGenericTableEmptyAvl  (NTDLL.@)
++ */
++BOOLEAN WINAPI RtlIsGenericTableEmptyAvl( PRTL_AVL_TABLE table )
++{
++    TRACE( "table %p.\n", table );
++
++    return !avl_root( table );
++}
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -617,7 +617,7 @@
+ @ stdcall RtlDeleteCriticalSection(ptr)
+ @ stdcall -arch=!i386 RtlDeleteGrowableFunctionTable(ptr)
+ @ stdcall RtlDeleteElementGenericTable(ptr ptr)
+-@ stub RtlDeleteElementGenericTableAvl
++@ stdcall RtlDeleteElementGenericTableAvl(ptr ptr)
+ @ cdecl -arch=!i386 RtlDeleteFunctionTable(ptr)
+ @ stdcall RtlDeleteNoSplay(ptr ptr)
+ @ stub RtlDeleteOwnersRanges
+@@ -662,7 +662,7 @@
+ @ stdcall RtlEnterCriticalSection(ptr)
+ @ stub RtlEnumProcessHeaps
+ @ stdcall RtlEnumerateGenericTable(ptr long)
+-# @ stub RtlEnumerateGenericTableAvl
++@ stdcall RtlEnumerateGenericTableAvl(ptr long)
+ # @ stub RtlEnumerateGenericTableLikeADirectory
+ @ stdcall RtlEnumerateGenericTableWithoutSplaying(ptr ptr)
+ @ stdcall RtlEnumerateGenericTableWithoutSplayingAvl(ptr ptr)
+@@ -741,7 +741,7 @@
+ @ stdcall RtlGetCurrentTransaction()
+ @ stdcall RtlGetDaclSecurityDescriptor(ptr ptr ptr ptr)
+ @ stdcall RtlGetElementGenericTable(ptr long)
+-# @ stub RtlGetElementGenericTableAvl
++@ stdcall RtlGetElementGenericTableAvl(ptr long)
+ @ stdcall RtlGetEnabledExtendedFeatures(int64)
+ @ stdcall RtlGetExePath(wstr ptr)
+ @ stdcall RtlGetExtendedContextLength(long ptr)
+@@ -825,6 +825,7 @@
+ # @ stub RtlInitializeStackTraceDataBase
+ @ stdcall RtlInsertElementGenericTable(ptr ptr long ptr)
+ @ stdcall RtlInsertElementGenericTableAvl(ptr ptr long ptr)
++@ stdcall RtlInsertElementGenericTableFullAvl(ptr ptr long ptr ptr long)
+ @ cdecl -arch=!i386 RtlInstallFunctionTableCallback(long long long ptr ptr wstr)
+ @ stdcall RtlInt64ToUnicodeString(int64 long ptr)
+ @ stdcall RtlIntegerToChar(long long long ptr)
+@@ -860,7 +861,7 @@
+ @ stdcall RtlIsDosDeviceName_U(wstr)
+ @ stdcall -arch=x86_64 -norelay RtlIsEcCode(ptr)
+ @ stdcall RtlIsGenericTableEmpty(ptr)
+-# @ stub RtlIsGenericTableEmptyAvl
++@ stdcall RtlIsGenericTableEmptyAvl(ptr)
+ @ stdcall RtlIsNameLegalDOS8Dot3(ptr ptr ptr)
+ @ stdcall RtlIsNormalizedString(long wstr long ptr)
+ @ stdcall RtlIsProcessorFeaturePresent(long)
+@@ -895,6 +896,8 @@
+ @ stdcall RtlLookupAtomInAtomTable(ptr wstr ptr)
+ @ stdcall RtlLookupElementGenericTable(ptr ptr)
+ @ stdcall RtlLookupElementGenericTableAvl(ptr ptr)
++@ stdcall RtlLookupElementGenericTableFullAvl(ptr ptr ptr ptr)
++@ stdcall RtlLookupFirstMatchingElementGenericTableAvl(ptr ptr ptr)
+ @ stdcall -arch=!i386 RtlLookupFunctionEntry(long ptr ptr)
+ @ stdcall -arch=!i386 RtlLookupFunctionTable(long ptr ptr)
+ @ stdcall RtlMakeSelfRelativeSD(ptr ptr ptr)
+diff --git a/dlls/ntdll/rtl.c b/dlls/ntdll/rtl.c
+--- a/dlls/ntdll/rtl.c
++++ b/dlls/ntdll/rtl.c
+@@ -1575,53 +1575,6 @@
+     if (tree->root) tree->root->Red = 0;
+ }
+ 
+-/***********************************************************************
+- *           RtlInitializeGenericTableAvl  (NTDLL.@)
+- */
+-void WINAPI RtlInitializeGenericTableAvl(PRTL_AVL_TABLE table, PRTL_AVL_COMPARE_ROUTINE compare,
+-                                         PRTL_AVL_ALLOCATE_ROUTINE allocate, PRTL_AVL_FREE_ROUTINE free, void *context)
+-{
+-    FIXME("%p %p %p %p %p: stub\n", table, compare, allocate, free, context);
+-}
+-
+-/******************************************************************************
+- *           RtlEnumerateGenericTableWithoutSplayingAvl  (NTDLL.@)
+- */
+-void * WINAPI RtlEnumerateGenericTableWithoutSplayingAvl(RTL_AVL_TABLE *table, PVOID *previous)
+-{
+-    static int warn_once;
+-
+-    if (!warn_once++)
+-        FIXME("(%p, %p) stub!\n", table, previous);
+-    return NULL;
+-}
+-
+-/******************************************************************************
+- *  RtlNumberGenericTableElementsAvl  (NTDLL.@)
+- */
+-ULONG WINAPI RtlNumberGenericTableElementsAvl(RTL_AVL_TABLE *table)
+-{
+-    FIXME("(%p) stub!\n", table);
+-    return 0;
+-}
+-
+-/***********************************************************************
+- *           RtlInsertElementGenericTableAvl  (NTDLL.@)
+- */
+-void WINAPI RtlInsertElementGenericTableAvl(PRTL_AVL_TABLE table, void *buffer, ULONG size, BOOL *element)
+-{
+-    FIXME("%p %p %lu %p: stub\n", table, buffer, size, element);
+-}
+-
+-/******************************************************************************
+- *           RtlLookupElementGenericTableAvl  (NTDLL.@)
+- */
+-void * WINAPI RtlLookupElementGenericTableAvl(PRTL_AVL_TABLE table, void *buffer)
+-{
+-    FIXME("(%p, %p) stub!\n", table, buffer);
+-    return NULL;
+-}
+-
+ /*********************************************************************
+  *           RtlQueryPackageIdentity [NTDLL.@]
+  */

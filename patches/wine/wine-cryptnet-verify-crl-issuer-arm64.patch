@@ -1,0 +1,534 @@
+cryptnet: check who signed a revocation list, and what it covers
+
+A list from a distribution point was believed as it came. Whoever could change
+plain HTTP could hide a revocation with an empty list, or invent one. Its dates
+and extensions were not looked at either.
+
+A list now counts only if the issuer of the certificate signed it and may sign
+lists, it is current, and nothing critical in it is unknown (RFC 5280, 5.2, 5.3
+and 6.3.3). An entry for the certificate then means that it is revoked. That
+there is none only makes it good if the list is complete and covers the
+certificate: not a delta list, a list for some reasons, for the other kind of
+certificates or for another distribution point. Entries of an indirect list
+belong to the issuer they name.
+
+If a list is of no use the next distribution point is asked, and a list from the
+URL cache is retrieved again. Results kept by earlier versions are not used any
+more.
+
+The lists that the caller passes were already verified, but only the first was
+used, extensions were ignored, and a key usage of two bytes was read wrongly.
+
+An extension that cannot be decoded is reported as offline. The chain engine
+takes the error of the decoder for success.
+
+License: LGPL-2.1-or-later
+
+--- a/dlls/cryptnet/cryptnet_main.c
++++ b/dlls/cryptnet/cryptnet_main.c
+@@ -1629,7 +1629,7 @@
+  */
+ 
+ /* The number changes when entries of earlier versions must not be used any more. */
+-static const char revocation_cache_signature[] = "Wine cached revocation 2";
++static const char revocation_cache_signature[] = "Wine cached revocation 3";
+ 
+ #define CACHED_CERT_HASH_SIZE 20
+ 
+@@ -1755,94 +1755,301 @@
+     fclose(file);
+ }
+ 
+-static DWORD verify_cert_revocation_with_crl_online(const CERT_CONTEXT *cert,
+-        const CRL_CONTEXT *crl, FILETIME *pTime, CERT_REVOCATION_STATUS *pRevStatus)
+-{
+-    PCRL_ENTRY entry = NULL;
++#define TICKS_PER_SECOND ((ULONGLONG)10000000)
+ 
+-    CertFindCertificateInCRL(cert, crl, 0, NULL, &entry);
+-    if (entry)
+-        return CRYPT_E_REVOKED;
+-
+-    /* Since the CRL was retrieved for the cert being checked, then it's
+-     * guaranteed to be fresh, and the cert is not revoked. */
+-    return ERROR_SUCCESS;
++static ULONGLONG filetime_ticks(const FILETIME *time)
++{
++    return ((ULONGLONG)time->dwHighDateTime << 32) | time->dwLowDateTime;
+ }
+ 
+-/* Try to retrieve a CRL from any one of the specified distribution points. */
+-static const CRL_CONTEXT *retrieve_crl_from_dist_points(const CRYPT_URL_ARRAY *array,
+-        DWORD verify_flags, DWORD timeout)
++static BOOL is_crl_current(const CRL_INFO *info)
++{
++    FILETIME time;
++    ULONGLONG now;
++
++    GetSystemTimeAsFileTime(&time);
++    now = filetime_ticks(&time);
++
++    /* Allow for a clock that is a little behind that of the issuer. A list without
++     * nextUpdate, which RFC 5280 requires, could be replayed forever. */
++    return filetime_ticks(&info->ThisUpdate) <= now + 5 * 60 * TICKS_PER_SECOND &&
++           filetime_ticks(&info->NextUpdate) > now;
++}
++
++/* Whether a certificate names this issuer and the issuer may sign revocation lists. */
++static BOOL is_crl_issuer(const CERT_CONTEXT *issuer, const CERT_CONTEXT *cert)
+ {
+-    DWORD retrieve_flags = 0;
+-    const CRL_CONTEXT *crl;
++    const CERT_INFO *info = issuer->pCertInfo;
++    CRYPT_BIT_BLOB *usage;
++    CERT_EXTENSION *ext;
++    DWORD size;
++    BOOL ret;
++
++    if (!CertCompareCertificateName(X509_ASN_ENCODING, &cert->pCertInfo->Issuer, (CERT_NAME_BLOB *)&info->Subject))
++        return FALSE;
++    if (!(ext = CertFindExtension(szOID_KEY_USAGE, info->cExtension, info->rgExtension))) return TRUE;
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BITS, ext->Value.pbData, ext->Value.cbData,
++                             CRYPT_DECODE_ALLOC_FLAG, NULL, &usage, &size))
++        return FALSE;
++    ret = usage->cbData && (usage->pbData[0] & CERT_CRL_SIGN_KEY_USAGE);
++    LocalFree(usage);
++    return ret;
++}
++
++static BOOL is_crl_signed_by(const CRL_CONTEXT *crl, const CERT_CONTEXT *issuer)
++{
++    return CertCompareCertificateName(X509_ASN_ENCODING, &crl->pCrlInfo->Issuer, &issuer->pCertInfo->Subject) &&
++           CryptVerifyCertificateSignatureEx(0, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CRL, (void *)crl,
++                                             CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, (void *)issuer, 0, NULL);
++}
++
++static BOOL have_common_name(const CERT_ALT_NAME_INFO *names1, const CERT_ALT_NAME_INFO *names2)
++{
++    DWORD i, j;
++
++    for (i = 0; i < names1->cAltEntry; i++)
++    {
++        for (j = 0; j < names2->cAltEntry; j++)
++        {
++            CERT_ALT_NAME_ENTRY *name1 = &names1->rgAltEntry[i], *name2 = &names2->rgAltEntry[j];
++
++            if (name1->dwAltNameChoice != name2->dwAltNameChoice) continue;
++            if (name1->dwAltNameChoice == CERT_ALT_NAME_URL && !wcscmp(name1->pwszURL, name2->pwszURL)) return TRUE;
++            if (name1->dwAltNameChoice == CERT_ALT_NAME_DIRECTORY_NAME &&
++                CertCompareCertificateName(X509_ASN_ENCODING, &name1->DirectoryName, &name2->DirectoryName))
++                return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static BOOL is_ca_cert(const CERT_INFO *cert)
++{
++    CERT_BASIC_CONSTRAINTS2_INFO info;
++    DWORD size = sizeof(info);
++    CERT_EXTENSION *ext;
++
++    return (ext = CertFindExtension(szOID_BASIC_CONSTRAINTS2, cert->cExtension, cert->rgExtension)) &&
++           CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, ext->Value.pbData, ext->Value.cbData,
++                               0, NULL, &info, &size) && info.fCA;
++}
++
++/* Whether a list limited to a distribution point would name the certificate, for any reason
++ * it could be revoked for (RFC 5280, 6.3.3). */
++static BOOL dist_point_covers_cert(const CRL_ISSUING_DIST_POINT *idp, const CRL_DIST_POINTS_INFO *points,
++                                   const CERT_INFO *cert)
++{
+     DWORD i;
+ 
+-    if (verify_flags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION)
+-        retrieve_flags |= CRYPT_CACHE_ONLY_RETRIEVAL;
++    if (idp->OnlySomeReasonFlags.cbData) return FALSE;
++    if (is_ca_cert(cert) ? idp->fOnlyContainsUserCerts : idp->fOnlyContainsCACerts) return FALSE;
++    if (idp->DistPointName.dwDistPointNameChoice == CRL_DIST_POINT_NO_NAME) return TRUE;
++    if (idp->DistPointName.dwDistPointNameChoice != CRL_DIST_POINT_FULL_NAME) return FALSE;
++
++    for (i = 0; points && i < points->cDistPoint; i++)
++    {
++        const CRL_DIST_POINT *point = &points->rgDistPoint[i];
++
++        if (have_common_name(&idp->DistPointName.FullName,
++                             point->DistPointName.dwDistPointNameChoice == CRL_DIST_POINT_FULL_NAME ?
++                             &point->DistPointName.FullName : &point->CRLIssuer))
++            return TRUE;
++    }
++    return FALSE;
++}
++
++/* These two have no name in wincrypt.h. */
++static const char oid_invalidity_date[] = "2.5.29.24";
++static const char oid_certificate_issuer[] = "2.5.29.29";
++
++/* An entry of an indirect list can name the issuer of the certificates from there on. */
++static BOOL get_entry_issuer(const CERT_EXTENSION *ext, const CERT_INFO *cert, BOOL *same_issuer)
++{
++    CERT_ALT_NAME_ENTRY issuer = { CERT_ALT_NAME_DIRECTORY_NAME };
++    CERT_ALT_NAME_INFO wanted = { 1, &issuer }, *names;
++    DWORD size;
++
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, ext->Value.pbData, ext->Value.cbData,
++                             CRYPT_DECODE_ALLOC_FLAG, NULL, &names, &size))
++        return FALSE;
++    issuer.DirectoryName = cert->Issuer;
++    *same_issuer = have_common_name(names, &wanted);
++    LocalFree(names);
++    return TRUE;
++}
++
++static BOOL is_removed_from_crl(const CRL_ENTRY *entry)
++{
++    CERT_EXTENSION *ext;
++    DWORD reason, size = sizeof(reason);
++
++    return (ext = CertFindExtension(szOID_CRL_REASON_CODE, entry->cExtension, entry->rgExtension)) &&
++           CryptDecodeObjectEx(X509_ASN_ENCODING, X509_CRL_REASON_CODE, ext->Value.pbData, ext->Value.cbData,
++                               0, NULL, &reason, &size) && reason == CRL_REASON_REMOVE_FROM_CRL;
++}
++
++/* What a list that the issuer of the certificate signed says about the certificate. An
++ * entry for it always counts. That there is none only means something if the list is
++ * complete and covers the certificate. A list with critical parts that are not understood
++ * must not be used at all (RFC 5280, 5.2 and 5.3). */
++static DWORD find_cert_in_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, const CRL_DIST_POINTS_INFO *points)
++{
++    const CRL_INFO *info = crl->pCrlInfo;
++    BOOL covers = TRUE, listed = FALSE, revoked = FALSE, indirect = FALSE, same_issuer = TRUE;
++    DWORD i, j;
++
++    for (i = 0; i < info->cExtension; i++)
++    {
++        const CERT_EXTENSION *ext = &info->rgExtension[i];
++
++        if (!strcmp(ext->pszObjId, szOID_ISSUING_DIST_POINT))
++        {
++            CRL_ISSUING_DIST_POINT *idp;
++            DWORD size;
++
++            if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ISSUING_DIST_POINT, ext->Value.pbData, ext->Value.cbData,
++                                     CRYPT_DECODE_ALLOC_FLAG, NULL, &idp, &size))
++            {
++                WARN("issuing distribution point not understood\n");
++                return CRYPT_E_REVOCATION_OFFLINE;
++            }
++            if (!dist_point_covers_cert(idp, points, cert->pCertInfo)) covers = FALSE;
++            indirect = idp->fIndirectCRL;
++            LocalFree(idp);
++        }
++        else if (!strcmp(ext->pszObjId, szOID_DELTA_CRL_INDICATOR)) covers = FALSE;
++        else if (ext->fCritical && strcmp(ext->pszObjId, szOID_CRL_NUMBER) &&
++                 strcmp(ext->pszObjId, szOID_AUTHORITY_KEY_IDENTIFIER2))
++        {
++            WARN("critical extension %s not supported\n", debugstr_a(ext->pszObjId));
++            return CRYPT_E_REVOCATION_OFFLINE;
++        }
++    }
++
++    for (i = 0; i < info->cCRLEntry; i++)
++    {
++        const CRL_ENTRY *entry = &info->rgCRLEntry[i];
++
++        for (j = 0; j < entry->cExtension; j++)
++        {
++            const CERT_EXTENSION *ext = &entry->rgExtension[j];
++
++            if (!strcmp(ext->pszObjId, oid_certificate_issuer))
++            {
++                if (!indirect || !get_entry_issuer(ext, cert->pCertInfo, &same_issuer))
++                    return CRYPT_E_REVOCATION_OFFLINE;
++            }
++            else if (ext->fCritical && strcmp(ext->pszObjId, szOID_CRL_REASON_CODE) &&
++                     strcmp(ext->pszObjId, oid_invalidity_date))
++            {
++                WARN("critical entry extension %s not supported\n", debugstr_a(ext->pszObjId));
++                return CRYPT_E_REVOCATION_OFFLINE;
++            }
++        }
++        if (same_issuer && CertCompareIntegerBlob((CRYPT_INTEGER_BLOB *)&entry->SerialNumber,
++                                                  &cert->pCertInfo->SerialNumber))
++        {
++            listed = TRUE;
++            if (!is_removed_from_crl(entry)) revoked = TRUE;
++        }
++    }
++
++    if (revoked) return CRYPT_E_REVOKED;
++    if (covers && !listed) return ERROR_SUCCESS;
++    TRACE("the list does not tell\n");
++    return CRYPT_E_REVOCATION_OFFLINE;
++}
++
++static DWORD verify_cert_revocation_with_crl_url(const WCHAR *url, DWORD retrieve_flags, DWORD timeout,
++        const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer, const CRL_DIST_POINTS_INFO *points,
++        FILETIME *next_update)
++{
++    DWORD error = CRYPT_E_REVOCATION_OFFLINE;
++    const CRL_CONTEXT *crl;
++
++    if (!CryptRetrieveObjectByUrlW(url, CONTEXT_OID_CRL, retrieve_flags, timeout, (void **)&crl,
++                                   NULL, NULL, NULL, NULL))
++        return GetLastError() == ERROR_TIMEOUT ? ERROR_TIMEOUT : error;
+ 
++    if (!is_crl_current(crl->pCrlInfo)) WARN("%s is out of date\n", debugstr_w(url));
++    else if (!is_crl_signed_by(crl, issuer)) WARN("%s is not signed by the issuer\n", debugstr_w(url));
++    else error = find_cert_in_crl(cert, crl, points);
++
++    if (error != CRYPT_E_REVOCATION_OFFLINE) *next_update = crl->pCrlInfo->NextUpdate;
++    CertFreeCRLContext(crl);
++    return error;
++}
++
++/* Ask the distribution points until one of them has a list that tells. */
++static DWORD verify_cert_revocation_from_dist_points(const CRYPT_URL_ARRAY *urls, const CRL_DIST_POINTS_INFO *points,
++        const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer, DWORD verify_flags, DWORD timeout, FILETIME *next_update)
++{
++    DWORD i, error;
++
++    for (i = 0; i < urls->cUrl; ++i)
++    {
++        error = verify_cert_revocation_with_crl_url(urls->rgwszUrl[i], CRYPT_CACHE_ONLY_RETRIEVAL, 0,
++                                                    cert, issuer, points, next_update);
++        if (error == ERROR_SUCCESS || error == CRYPT_E_REVOKED) return error;
++    }
++    if (verify_flags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION) return CRYPT_E_REVOCATION_OFFLINE;
++
+     /* Yes, this is a weird algorithm, but the documentation for
+      * CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT specifies this, and
+      * tests seem to bear it out for CertVerifyRevocation() as well. */
+     if (verify_flags & CERT_VERIFY_REV_ACCUMULATIVE_TIMEOUT_FLAG)
+         timeout /= 2;
+ 
+-    for (i = 0; i < array->cUrl; ++i)
++    /* The lists in the cache were of no use, so get new ones. They replace the old ones. */
++    for (i = 0; i < urls->cUrl; ++i)
+     {
+-        if (CryptRetrieveObjectByUrlW(array->rgwszUrl[i], CONTEXT_OID_CRL, retrieve_flags,
+-                timeout, (void **)&crl, NULL, NULL, NULL, NULL))
+-            return crl;
++        error = verify_cert_revocation_with_crl_url(urls->rgwszUrl[i], CRYPT_WIRE_ONLY_RETRIEVAL, timeout,
++                                                    cert, issuer, points, next_update);
++        if (error == ERROR_SUCCESS || error == CRYPT_E_REVOKED) return error;
+ 
+         /* We don't check the current time here. This may result in less
+          * accurate timeouts, but this too seems to be true of Windows. */
+-        if ((verify_flags & CERT_VERIFY_REV_ACCUMULATIVE_TIMEOUT_FLAG) && GetLastError() == ERROR_TIMEOUT)
++        if ((verify_flags & CERT_VERIFY_REV_ACCUMULATIVE_TIMEOUT_FLAG) && error == ERROR_TIMEOUT)
+             timeout /= 2;
+     }
+ 
+-    return NULL;
++    return CRYPT_E_REVOCATION_OFFLINE;
+ }
+ 
++/* Failures are reported as "offline": the chain engine takes errors it does not know for success. */
+ static DWORD verify_cert_revocation_from_dist_points_ext(const CRYPT_DATA_BLOB *value, const CERT_CONTEXT *cert,
+-        FILETIME *time, DWORD flags, const CERT_REVOCATION_PARA *params, CERT_REVOCATION_STATUS *status,
+-        FILETIME *next_update)
++        DWORD flags, const CERT_REVOCATION_PARA *params, FILETIME *next_update)
+ {
+-    DWORD url_array_size, error;
+-    CRYPT_URL_ARRAY *url_array;
+-    const CRL_CONTEXT *crl;
+-    DWORD timeout = 0;
++    DWORD size, timeout = 0, error = CRYPT_E_REVOCATION_OFFLINE;
++    CRL_DIST_POINTS_INFO *points;
++    CRYPT_URL_ARRAY *urls;
+ 
+     if (!params || !params->pIssuerCert)
+     {
+         TRACE("no issuer certificate\n");
+-        return CRYPT_E_REVOCATION_OFFLINE;
++        return error;
+     }
+-
+-    if (!CRYPT_GetUrlFromCRLDistPointsExt(value, NULL, &url_array_size, NULL, NULL))
+-        return GetLastError();
+-
+-    if (!(url_array = CryptMemAlloc(url_array_size)))
+-        return ERROR_OUTOFMEMORY;
+-
+-    if (!CRYPT_GetUrlFromCRLDistPointsExt(value, url_array, &url_array_size, NULL, NULL))
++    if (!is_crl_issuer(params->pIssuerCert, cert))
+     {
+-        CryptMemFree(url_array);
+-        return GetLastError();
++        WARN("the issuer cannot sign a list for this certificate\n");
++        return error;
+     }
+ 
+-    if (params && params->cbSize >= RTL_SIZEOF_THROUGH_FIELD(CERT_REVOCATION_PARA, dwUrlRetrievalTimeout))
++    if (params->cbSize >= RTL_SIZEOF_THROUGH_FIELD(CERT_REVOCATION_PARA, dwUrlRetrievalTimeout))
+         timeout = params->dwUrlRetrievalTimeout;
+ 
+-    if (!(crl = retrieve_crl_from_dist_points(url_array, flags, timeout)))
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_CRL_DIST_POINTS, value->pbData, value->cbData,
++                             CRYPT_DECODE_ALLOC_FLAG, NULL, &points, &size))
++        return error;
++
++    if (CRYPT_GetUrlFromCRLDistPointsExt(value, NULL, &size, NULL, NULL) && (urls = CryptMemAlloc(size)))
+     {
+-        CryptMemFree(url_array);
+-        return CRYPT_E_REVOCATION_OFFLINE;
++        if (CRYPT_GetUrlFromCRLDistPointsExt(value, urls, &size, NULL, NULL))
++            error = verify_cert_revocation_from_dist_points(urls, points, cert, params->pIssuerCert, flags,
++                                                            timeout, next_update);
++        CryptMemFree(urls);
+     }
+-
+-    error = verify_cert_revocation_with_crl_online(cert, crl, time, status);
+-
+-    *next_update = crl->pCrlInfo->NextUpdate;
+-
+-    CertFreeCRLContext(crl);
+-    CryptMemFree(url_array);
++    LocalFree(points);
+     return error;
+ }
+ 
+@@ -2015,13 +2222,6 @@
+     return !memcmp(cert->SerialNumber.pbData, id->SerialNumber.pbData, id->SerialNumber.cbData);
+ }
+ 
+-#define TICKS_PER_SECOND ((ULONGLONG)10000000)
+-
+-static ULONGLONG filetime_ticks(const FILETIME *time)
+-{
+-    return ((ULONGLONG)time->dwHighDateTime << 32) | time->dwLowDateTime;
+-}
+-
+ static BOOL is_ocsp_entry_current(const OCSP_BASIC_RESPONSE_ENTRY *entry)
+ {
+     ULONGLONG now, this_update = filetime_ticks(&entry->ThisUpdate), next_update = filetime_ticks(&entry->NextUpdate);
+@@ -2374,31 +2574,37 @@
+     return error;
+ }
+ 
+-static DWORD verify_cert_revocation_with_crl_offline(PCCERT_CONTEXT cert,
+-        const CRL_CONTEXT *crl, FILETIME *pTime, CERT_REVOCATION_STATUS *pRevStatus)
++/* Look for the certificate in the lists that the caller has. */
++static DWORD verify_cert_revocation_from_store(const CERT_CONTEXT *cert, const FILETIME *time,
++        const CERT_REVOCATION_PARA *params)
+ {
+-    PCRL_ENTRY entry = NULL;
+-    LONG valid;
++    DWORD error = CRYPT_E_NO_REVOCATION_CHECK;
++    const CRL_CONTEXT *crl = NULL;
+ 
+-    valid = CompareFileTime(pTime, &crl->pCrlInfo->ThisUpdate);
+-    if (valid <= 0)
++    if (!is_crl_issuer(params->pIssuerCert, cert))
+     {
+-        /* If this CRL is not older than the time being verified, there's no
+-         * way to know whether the certificate was revoked.
+-         */
+-        TRACE("CRL not old enough\n");
+-        return CRYPT_E_REVOCATION_OFFLINE;
++        WARN("the issuer cannot sign a list for this certificate\n");
++        return error;
+     }
+ 
+-    CertFindCertificateInCRL(cert, crl, 0, NULL, &entry);
+-    if (entry)
+-        return CRYPT_E_REVOKED;
++    while ((crl = CertFindCRLInStore(params->hCrlStore, cert->dwCertEncodingType,
++                                     CRL_FIND_ISSUED_BY_SIGNATURE_FLAG | CRL_FIND_ISSUED_BY_AKI_FLAG,
++                                     CRL_FIND_ISSUED_BY, params->pIssuerCert, crl)))
++    {
++        /* There is no guarantee that these lists are fresh, so a certificate that they do
++         * not name *might* be okay, but it's safer not to guess. */
++        error = CRYPT_E_REVOCATION_OFFLINE;
+ 
+-    /* Since the CRL was not retrieved for the cert being checked, there's no
+-     * guarantee it's fresh, so the cert *might* be okay, but it's safer not to
+-     * guess. */
+-    TRACE("certificate not found\n");
+-    return CRYPT_E_REVOCATION_OFFLINE;
++        /* A list made after the time being verified cannot tell whether the certificate
++         * was revoked by then. An old one still can. */
++        if (CompareFileTime(time, &crl->pCrlInfo->ThisUpdate) > 0 &&
++            find_cert_in_crl(cert, crl, NULL) == CRYPT_E_REVOKED)
++        {
++            CertFreeCRLContext(crl);
++            return CRYPT_E_REVOKED;
++        }
++    }
++    return error;
+ }
+ 
+ static DWORD verify_cert_revocation(const CERT_CONTEXT *cert, FILETIME *pTime,
+@@ -2426,8 +2632,7 @@
+     }
+     if ((ext = CertFindExtension(szOID_CRL_DIST_POINTS, cert->pCertInfo->cExtension, cert->pCertInfo->rgExtension)))
+     {
+-        error = verify_cert_revocation_from_dist_points_ext(&ext->Value, cert, pTime, dwFlags, pRevPara, pRevStatus,
+-                                                            &next_update);
++        error = verify_cert_revocation_from_dist_points_ext(&ext->Value, cert, dwFlags, pRevPara, &next_update);
+         TRACE("verify_cert_revocation_from_dist_points_ext() returned %08lx\n", error);
+         if (error == ERROR_SUCCESS || error == CRYPT_E_REVOKED) goto done;
+     }
+@@ -2435,60 +2640,7 @@
+     {
+         if (pRevPara && pRevPara->hCrlStore && pRevPara->pIssuerCert)
+         {
+-            PCCRL_CONTEXT crl = NULL;
+-            BOOL canSignCRLs;
+-
+-            /* If the caller told us about the issuer, make sure the issuer
+-             * can sign CRLs before looking for one.
+-             */
+-            if ((ext = CertFindExtension(szOID_KEY_USAGE,
+-             pRevPara->pIssuerCert->pCertInfo->cExtension,
+-             pRevPara->pIssuerCert->pCertInfo->rgExtension)))
+-            {
+-                CRYPT_BIT_BLOB usage;
+-                DWORD size = sizeof(usage);
+-
+-                if (!CryptDecodeObjectEx(cert->dwCertEncodingType, X509_BITS,
+-                 ext->Value.pbData, ext->Value.cbData,
+-                 CRYPT_DECODE_NOCOPY_FLAG, NULL, &usage, &size))
+-                    canSignCRLs = FALSE;
+-                else if (usage.cbData > 2)
+-                {
+-                    /* The key usage extension only defines 9 bits => no more
+-                     * than 2 bytes are needed to encode all known usages.
+-                     */
+-                    canSignCRLs = FALSE;
+-                }
+-                else
+-                {
+-                    BYTE usageBits = usage.pbData[usage.cbData - 1];
+-
+-                    canSignCRLs = usageBits & CERT_CRL_SIGN_KEY_USAGE;
+-                }
+-            }
+-            else
+-                canSignCRLs = TRUE;
+-            if (canSignCRLs)
+-            {
+-                /* If the caller was helpful enough to tell us where to find a
+-                 * CRL for the cert, look for one and check it.
+-                 */
+-                crl = CertFindCRLInStore(pRevPara->hCrlStore,
+-                 cert->dwCertEncodingType,
+-                 CRL_FIND_ISSUED_BY_SIGNATURE_FLAG |
+-                 CRL_FIND_ISSUED_BY_AKI_FLAG,
+-                 CRL_FIND_ISSUED_BY, pRevPara->pIssuerCert, NULL);
+-            }
+-            if (crl)
+-            {
+-                error = verify_cert_revocation_with_crl_offline(cert, crl, pTime, pRevStatus);
+-                CertFreeCRLContext(crl);
+-            }
+-            else
+-            {
+-                TRACE("no CRL found\n");
+-                error = CRYPT_E_NO_REVOCATION_CHECK;
+-            }
++            error = verify_cert_revocation_from_store(cert, pTime, pRevPara);
+         }
+         else
+         {

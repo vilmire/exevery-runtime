@@ -1,0 +1,625 @@
+ntdll, server: tell file filters of writes through mapped views.
+
+Data stored through a view reaches the file without any call. If a filter
+registers writes and does not skip paging I/O, the pages of a writable view
+are caught at their first write, and what was written is told as paging
+writes when it is flushed, unmapped, or the program ends. A system call does
+not fault on a caught page but fails: server replies, scatter reads, socket
+options and receives into such a view open its pages first.
+
+diff --git a/include/wine/file_filter.h b/include/wine/file_filter.h
+--- a/include/wine/file_filter.h
++++ b/include/wine/file_filter.h
+@@ -60,6 +60,12 @@ struct wine_filter_io
+ #define WINE_FILTER_SHARED 4u       /* the data is in a section, none in messages */
+ #define WINE_FILTER_DEVICE 8u       /* the file is a driver's, on no volume */
+ #define WINE_FILTER_OUTPUT 16u      /* what comes out of the operation is data */
++/* A write of what a program has written through a mapped view; the file has it
++ * already. From the program, offset is the address in the view and options
++ * says whether it waits for it. */
++#define WINE_FILTER_PAGING 32u
++/* Set in the interest mask, at a slot no operation uses, if a filter wants those. */
++#define WINE_FILTER_PAGING_INTEREST 30u
+ /* How much data a message carries: what goes into the operation, or once it
+  * is over what has come out. */
+ static inline unsigned int wine_filter_data( const struct wine_filter_io *io, int over )
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -123,7 +123,14 @@ struct file_view
+     void         *base;          /* base address */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++    size_t        paged;         /* bytes of the file in a view whose writes filters are told; else 0 */
+ };
++
++static BOOL has_paged_views;  /* set with the first tracked view, then stays */
++
++/* Not a protection of Windows': the pages of a tracked view that are writable
++ * are taken as written, so that another process can be let write to them. */
++#define PAGE_OPEN_PAGED 0x00800000
+ 
+ /* per-page protection flags */
+ #define VPROT_READ       0x01
+@@ -1687,6 +1694,7 @@ static NTSTATUS create_view( struct file_view **view_r
+     view->base    = base;
+     view->size    = size;
+     view->protect = vprot;
++    view->paged   = 0;
+     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
+     set_page_vprot( base, size, vprot );
+ 
+@@ -2013,7 +2021,7 @@ static BOOL set_vprot( struct file_view *view, void *b
+  */
+ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
+-    if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
++    if (view->paged || (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH))
+     {
+         /* each page may need different protections depending on write watch flag */
+         set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH, ~vprot & ~VPROT_WRITEWATCH );
+@@ -2046,6 +2054,14 @@ static NTSTATUS set_protection( struct file_view *view
+     unsigned int vprot;
+     NTSTATUS status;
+ 
++    if (protect == PAGE_OPEN_PAGED && view->paged)
++    {
++        char *addr;
++
++        for (addr = base; addr < (char *)base + size; addr += page_size)
++            if (get_page_vprot( addr ) & VPROT_WRITE) set_page_vprot_bits( addr, page_size, 0, VPROT_WRITEWATCH );
++        return mprotect_range( base, size, VPROT_COMMITTED, 0 ) ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
++    }
+     if ((status = get_vprot_flags( protect, &vprot, view->protect & SEC_IMAGE ))) return status;
+     if (is_view_valloc( view ))
+     {
+@@ -3747,6 +3763,17 @@ static unsigned int virtual_map_section( HANDLE handle
+     {
+         *addr_ptr = view->base;
+         *size_ptr = size;
++        /* What is written through the view reaches the file without a call. If
++         * a filter wants to be told, the first write to each page is caught.
++         * The driver host's views are the kernel's, which filters do not see. */
++        if ((vprot & VPROT_WRITE) && !(vprot & VPROT_EXEC) && (sec_flags & SEC_FILE) && !(sec_flags & SEC_RESERVE) &&
++            !kernel_host_layout && !use_kernel_writewatch && file_filter_wanted( WINE_FILTER_PAGING_INTEREST ))
++        {
++            view->paged = min( size, full_size - offset.QuadPart );
++            has_paged_views = TRUE;
++            set_page_vprot_bits( view->base, view->size, VPROT_WRITEWATCH, 0 );
++            mprotect_range( view->base, view->size, VPROT_COMMITTED, 0 );
++        }
+         VIRTUAL_DEBUG_DUMP_VIEW( view );
+     }
+     else delete_view( view );
+@@ -4846,6 +4873,15 @@ static NTSTATUS grow_thread_stack( struct thread_data 
+ }
+ 
+ 
++/* Another thread may have made the page writable while this one faulted. */
++static BOOL is_paged_view( const void *addr )
++{
++    struct file_view *view = find_view( addr, 0 );
++
++    return view && view->paged;
++}
++
++
+ /***********************************************************************
+  *           virtual_handle_fault
+  */
+@@ -4954,7 +4990,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *dat
+         /* ignore fault if page is writable now */
+         if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
+         {
+-            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
++            if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ) || is_paged_view( page ))
+                 ret = STATUS_SUCCESS;
+         }
+     }
+@@ -5042,6 +5078,22 @@ static NTSTATUS check_write_access( void *base, size_t
+ }
+ 
+ 
++/* Whether a buffer lies in a tracked view. The kernel does not fault on the
++ * caught pages of one as a program does, it fails: what has it write into such
++ * a buffer opens the pages first. */
++BOOL virtual_is_paged( const void *addr )
++{
++    sigset_t sigset;
++    BOOL ret;
++
++    if (!has_paged_views) return FALSE;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    ret = is_paged_view( addr );
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           virtual_locked_server_call
+  */
+@@ -5077,9 +5129,16 @@ ssize_t virtual_locked_read( int fd, void *addr, size_
+     BOOL has_write_watch = FALSE;
+     int err = EFAULT;
+ 
+-    ssize_t ret = read( fd, addr, size );
+-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    ssize_t ret;
+ 
++    /* a read that fails part way has taken data: do not try a tracked view first */
++    if (!virtual_is_paged( addr ))
++    {
++        ret = read( fd, addr, size );
++        if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    }
++    ret = -1;
++
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     if (!check_write_access( addr, size, &has_write_watch ))
+     {
+@@ -5128,9 +5187,16 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr 
+     BOOL has_write_watch = FALSE;
+     int err = EFAULT;
+ 
+-    ssize_t ret = recvmsg( fd, hdr, flags );
+-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    ssize_t ret;
+ 
++    for (i = 0; i < hdr->msg_iovlen; i++) if (virtual_is_paged( hdr->msg_iov[i].iov_base )) break;
++    if (i == hdr->msg_iovlen)
++    {
++        ret = recvmsg( fd, hdr, flags );
++        if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
++    }
++    ret = -1;
++
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+     for (i = 0; i < hdr->msg_iovlen; i++)
+         if (check_write_access( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, &has_write_watch ))
+@@ -5141,7 +5207,16 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr 
+         err = errno;
+     }
+     if (has_write_watch)
+-        while (i--) update_write_watches( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, 0 );
++    {
++        size_t j, left = max( 0, ret );
++
++        for (j = 0; j < i; j++)
++        {
++            size_t got = min( left, hdr->msg_iov[j].iov_len );
++            update_write_watches( hdr->msg_iov[j].iov_base, hdr->msg_iov[j].iov_len, got );
++            left -= got;
++        }
++    }
+ 
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     errno = err;
+@@ -6770,9 +6845,90 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, H
+ 
+     return virtual_map_section( handle, addr_ptr, limit_low, limit_high, 0,
+                                 offset_ptr, size_ptr, alloc_type, protect, machine );
++}
++
++
++/* One write to the filters: at most so much, as the page writer of Windows
++ * does not put a whole large file in one request either. */
++#define MAX_PAGING_WRITE 0x100000
++
++static BOOL fill_paging_write( void *addr, void *data, SIZE_T size )
++{
++    return virtual_uninterrupted_read_memory( addr, data, size ) == size;
++}
++
++/* The next run of host pages in [*pos, end) that has been written through a
++ * tracked view since it was last told. It is caught again from here on, so
++ * that a write while the filters look at it is told the next time. */
++static SIZE_T take_written_run( char **pos, char *end )
++{
++    struct file_view *view;
++    SIZE_T size = 0;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
++    {
++        char *base = view->base, *limit, *addr;
++
++        if (!view->paged) continue;
++        limit = base + view->paged;
++        if (limit > end) limit = end;
++        addr = *pos > base ? *pos : base;
++        addr = ROUND_ADDR( addr, host_page_mask );
++        while (addr < limit && (get_host_page_vprot( addr ) & VPROT_WRITEWATCH)) addr += host_page_size;
++        if (addr >= limit) continue;
++        *pos = addr;
++        while (size < MAX_PAGING_WRITE && addr + size < limit && !(get_host_page_vprot( addr + size ) & VPROT_WRITEWATCH))
++            size += host_page_size;
++        set_page_vprot_bits( addr, size, VPROT_WRITEWATCH, 0 );
++        mprotect_range( addr, size, VPROT_COMMITTED, 0 );
++        if (size > limit - addr) size = limit - addr;
++        break;
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return size;
+ }
+ 
++/* Tells the filters what has been written through mapped views in a range, as
++ * the paging writes Windows would make of it. The file has the data already, so
++ * all a filter can do is see it, or fail a flush that waits for it. No lock is
++ * held while they look: a filter may map and write files itself. */
++static NTSTATUS tell_paging_writes( char *pos, char *end, BOOL flush )
++{
++    NTSTATUS ret = STATUS_SUCCESS, status;
++    SIZE_T size;
+ 
++    if (!file_filter_wanted( WINE_FILTER_PAGING_INTEREST )) return ret;
++    while ((size = take_written_run( &pos, end )))
++    {
++        struct wine_filter_io io = { .major = WINE_FILTER_WRITE, .flags = WINE_FILTER_PAGING, .options = flush,
++                                     .length = size, .input = size, .offset = (ULONG_PTR)pos };
++        struct file_filter_call call;
++
++        /* a filter manager that has gone, or no memory, must not hold up the view */
++        if (!file_filter_begin( &call, 0, &io, NULL, fill_paging_write, pos ) && call.id)
++        {
++            status = STATUS_SUCCESS;
++            if (call.io.flags & WINE_FILTER_COMPLETED) status = call.io.status;
++            else if (flush && msync( pos, ROUND_SIZE( 0, size, host_page_mask ), MS_SYNC )) status = STATUS_NOT_MAPPED_DATA;
++            status = file_filter_finish( &call, status, status ? 0 : size );
++            file_filter_free( &call );
++            if (!ret && !NT_SUCCESS( status )) ret = status;
++        }
++        pos += ROUND_SIZE( 0, size, host_page_mask );
++    }
++    return ret;
++}
++
++
++/* The end of a program: its views go without being unmapped. */
++void virtual_tell_paging_writes(void)
++{
++    tell_paging_writes( NULL, (char *)~(UINT_PTR)0, FALSE );
++}
++
++
+ /***********************************************************************
+  *             unmap_view_of_section
+  *
+@@ -6797,6 +6953,21 @@ static NTSTATUS unmap_view_of_section( HANDLE process,
+         status = server_queue_process_apc( process, &call, &result );
+         if (status == STATUS_SUCCESS) status = result.unmap_view.status;
+         return status;
++    }
++
++    if (file_filter_wanted( WINE_FILTER_PAGING_INTEREST ))
++    {
++        char *base = NULL;
++        size_t length = 0;
++
++        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++        if ((view = find_view( addr, 0 )) && view->paged)
++        {
++            base = view->base;
++            length = view->paged;
++        }
++        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        if (base) tell_paging_writes( base, base + length, FALSE );
+     }
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+@@ -6964,6 +7135,7 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, 
+     unsigned int status = STATUS_SUCCESS;
+     sigset_t sigset;
+     void *addr = ROUND_ADDR( *addr_ptr, page_mask );
++    size_t paged = 0;
+ 
+     if (io)
+         FIXME("Currently output io values not set.\n");
+@@ -6993,6 +7165,14 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, 
+     if (!(view = find_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
+     else
+     {
++        /* the pages to tell of: those the caller's range touches, in this view */
++        if (view->paged)
++        {
++            char *limit = (char *)view->base + view->size;
++            paged = limit - (char *)addr;
++            if (*size_ptr && ROUND_SIZE( *addr_ptr, *size_ptr, page_mask ) < paged)
++                paged = ROUND_SIZE( *addr_ptr, *size_ptr, page_mask );
++        }
+         if (!*size_ptr) *size_ptr = view->size;
+         *addr_ptr = addr;
+ #ifdef MS_ASYNC
+@@ -7001,6 +7181,7 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, 
+ #endif
+     }
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!status && paged) status = tell_paging_writes( addr, (char *)addr + paged, TRUE );
+     return status;
+ }
+ 
+@@ -7136,6 +7317,23 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, c
+ }
+ 
+ 
++static unsigned int server_write_process_memory( HANDLE process, void *addr, const void *buffer, SIZE_T *size )
++{
++    unsigned int status;
++
++    SERVER_START_REQ( write_process_memory )
++    {
++        req->handle = wine_server_obj_handle( process );
++        req->addr   = wine_server_client_ptr( addr );
++        wine_server_add_data( req, buffer, *size );
++        status = wine_server_call( req );
++        *size = reply->written;
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++
+ /***********************************************************************
+  *             NtWriteVirtualMemory   (NTDLL.@)
+  *             ZwWriteVirtualMemory   (NTDLL.@)
+@@ -7143,19 +7341,25 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, 
+ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer,
+                                       SIZE_T size, SIZE_T *bytes_written )
+ {
++    SIZE_T size_asked = size;
+     unsigned int status;
+ 
+     if (virtual_check_buffer_for_read( buffer, size ))
+     {
+-        SERVER_START_REQ( write_process_memory )
++        status = server_write_process_memory( process, addr, buffer, &size );
++        /* the pages of a view whose writes filters are told refuse the first one */
++        if (status == STATUS_PARTIAL_COPY && file_filter_wanted( WINE_FILTER_PAGING_INTEREST ))
+         {
+-            req->handle     = wine_server_obj_handle( process );
+-            req->addr       = wine_server_client_ptr( addr );
+-            wine_server_add_data( req, buffer, size );
+-            status = wine_server_call( req );
+-            size = reply->written;
++            void *base = addr;
++            SIZE_T length = size_asked;
++            ULONG old;
++
++            if (!NtProtectVirtualMemory( process, &base, &length, PAGE_OPEN_PAGED, &old ))
++            {
++                size = size_asked;
++                status = server_write_process_memory( process, addr, buffer, &size );
++            }
+         }
+-        SERVER_END_REQ;
+     }
+     else
+     {
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1003,6 +1003,9 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LON
+     unsigned int ret;
+     BOOL self;
+ 
++    /* before the views go with the process */
++    if (handle == NtCurrentProcess()) virtual_tell_paging_writes();
++
+     SERVER_START_REQ( terminate_process )
+     {
+         req->handle    = wine_server_obj_handle( handle );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -813,6 +813,8 @@ extern void file_filter_share_fd(struct file_filter_ca
+ extern NTSTATUS file_filter_finish(struct file_filter_call *,NTSTATUS,ULONG_PTR);
+ extern void file_filter_free(struct file_filter_call *);
+ extern void file_filter_share_fd(struct file_filter_call *,HANDLE);
++extern void virtual_tell_paging_writes(void);
++extern BOOL virtual_is_paged( const void *addr );
+ 
+ /* the system calls below the filters */
+ extern NTSTATUS file_filter_raw_query_security(HANDLE,SECURITY_INFORMATION,PSECURITY_DESCRIPTOR,ULONG,ULONG *);
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6776,10 +6776,11 @@ static NTSTATUS file_filter_raw_read_segments( HANDLE 
+     while (length)
+     {
+         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+-            result = pread( unix_handle, (char *)segments->Buffer + pos,
+-                            min( length - pos, page_size - pos ), offset->QuadPart + total );
++            result = virtual_locked_pread( unix_handle, (char *)segments->Buffer + pos,
++                                           min( length - pos, page_size - pos ), offset->QuadPart + total );
+         else
+-            result = read( unix_handle, (char *)segments->Buffer + pos, min( length - pos, page_size - pos ) );
++            result = virtual_locked_read( unix_handle, (char *)segments->Buffer + pos,
++                                          min( length - pos, page_size - pos ) );
+ 
+         if (result == -1)
+         {
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1784,6 +1784,26 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE e
+ 
+     if (wait_handle) status = wait_async( wait_handle, options & FILE_SYNCHRONOUS_IO_ALERT );
+     return status;
++}
++
++
++/* getsockopt() into a buffer of the program's, which may be a caught page. */
++static int get_program_sockopt( int fd, int level, int option, void *buffer, socklen_t *len )
++{
++    socklen_t size = *len;
++    void *copy;
++    int ret;
++
++    if (!virtual_is_paged( buffer )) return getsockopt( fd, level, option, buffer, len );
++    if (!(copy = malloc( size ? size : 1 ))) { errno = ENOMEM; return -1; }
++    if (!(ret = getsockopt( fd, level, option, copy, len )) &&
++        virtual_uninterrupted_write_memory( buffer, copy, min( size, *len ) ))
++    {
++        errno = EFAULT;
++        ret = -1;
++    }
++    free( copy );
++    return ret;
+ }
+ 
+ 
+@@ -1798,7 +1818,7 @@ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATU
+     if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
+         return status;
+ 
+-    ret = getsockopt( fd, level, option, out_buffer, &len );
++    ret = get_program_sockopt( fd, level, option, out_buffer, &len );
+     if (needs_close) close( fd );
+     if (ret) return sock_errno_to_status( errno );
+     if (io)
+@@ -2548,7 +2568,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_
+                 return status;
+ 
+ #ifdef IP_DONTFRAG
+-            ret = getsockopt( fd, IPPROTO_IP, IP_DONTFRAG, out_buffer, &len );
++            ret = get_program_sockopt( fd, IPPROTO_IP, IP_DONTFRAG, out_buffer, &len );
+ #elif defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DONT)
+             {
+                 int value;
+@@ -2765,7 +2785,7 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_
+                 return status;
+ 
+ #ifdef IPV6_DONTFRAG
+-            ret = getsockopt( fd, IPPROTO_IPV6, IPV6_DONTFRAG, out_buffer, &len );
++            ret = get_program_sockopt( fd, IPPROTO_IPV6, IPV6_DONTFRAG, out_buffer, &len );
+ #elif defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DONT)
+             {
+                 int value;
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -305,11 +305,17 @@ unsigned int CDECL wine_server_call( void *req_ptr )
+ {
+     sigset_t old_set;
+     data_size_t max_data=((struct __server_request_info *)req_ptr)->u.req.request_header.reply_size;
++    struct __server_request_info * const req = req_ptr;
+     unsigned int ret;
+ 
+-    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+-    ret = server_call_unlocked( req_ptr );
+-    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    /* a reply read into a caught page would end the thread */
++    if (max_data && virtual_is_paged( req->reply_data )) ret = virtual_locked_server_call( req_ptr );
++    else
++    {
++        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++        ret = server_call_unlocked( req_ptr );
++        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    }
+     if(ret==STATUS_WINE_OB_PENDING)ret=finish_remote_ob_call(req_ptr,max_data);
+     return ret;
+ }
+diff --git a/server/file.h b/server/file.h
+--- a/server/file.h
++++ b/server/file.h
+@@ -322,6 +322,7 @@ extern struct object *file_filter_section_file(struct 
+ extern unsigned int file_filter_fd_state(struct fd *,unsigned int);
+ extern void file_filter_end_sharing(struct fd *);
+ extern struct object *file_filter_section_file(struct object *);
++extern struct object *get_view_file_object( struct process *, client_ptr_t, mem_size_t, file_pos_t * );
+ extern client_ptr_t file_filter_kernel_object(struct process *,struct object *);
+ 
+ extern void file_filter_cancel_irp(struct object *);
+diff --git a/server/mapping.c b/server/mapping.c
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -399,6 +399,16 @@ static struct memory_view *find_mapped_addr( struct pr
+     }
+     set_error( STATUS_NOT_MAPPED_VIEW );
+     return NULL;
++}
++
++/* The file of the section whose view has these bytes, and where in it they are. */
++struct object *get_view_file_object( struct process *process, client_ptr_t addr, mem_size_t size, file_pos_t *offset )
++{
++    struct memory_view *view = find_mapped_addr( process, addr );
++
++    if (!view || !view->file || (view->flags & SEC_IMAGE) || size > view->base + view->size - addr) return NULL;
++    *offset = view->start + (addr - view->base);
++    return grab_object( view->file );
+ }
+ 
+ /* check if an address range is valid for creating a view */
+diff --git a/server/file_filter_impl.h b/server/file_filter_impl.h
+--- a/server/file_filter_impl.h
++++ b/server/file_filter_impl.h
+@@ -320,12 +320,18 @@ DECL_HANDLER(start_file_filter)
+ {
+     const struct wine_filter_io *io=get_req_data();struct file_filter_ticket *t;struct object *obj=NULL,*root=NULL,*section=NULL;
+     unsigned int size=get_req_data_size(),options=0;
++    file_pos_t offset=0;
+     if(!file_interest||!listener)return;
+     if(size<sizeof(*io)||io->name_size>WINE_FILTER_MAX_NAME||(io->name_size&1)||io->data_size>WINE_FILTER_MAX_INLINE ||
+        io->data_size>io->length || size!=sizeof(*io)+io->name_size+io->data_size ||
+        (req->section && io->data_size) || !wine_filter_sizes_fit(io) || io->major>31 || !(WINE_FILTER_MAJORS&(1u<<io->major)))
+     {set_error(STATUS_INVALID_PARAMETER);return;}
+     if(!(file_interest&(1u<<io->major)))return;
++    /* The driver host's own views are not told: the filter that writes
++     * through one would wait for itself. */
++    if((io->flags&WINE_FILTER_PAGING) &&
++       (io->major!=WINE_FILTER_WRITE || req->handle || current->process==listener ||
++        !(file_interest&(1u<<WINE_FILTER_PAGING_INTEREST))))return;
+     /* The driver host's own image and data mappings are the kernel's, which
+      * filters do not see; they also must not wait on the host's workers. */
+     if((io->major==WINE_FILTER_SECTION||io->major==WINE_FILTER_RELEASE) && (current->process==listener||!req->handle))return;
+@@ -361,6 +367,14 @@ DECL_HANDLER(start_file_filter)
+         else clear_error();
+         /* a new name is relative to it */
+         if(req->root && io->major==WINE_FILTER_SET_INFORMATION && !(root=get_handle_obj(current->process,req->root,0,NULL)))clear_error();
++    }
++    if(io->flags&WINE_FILTER_PAGING)
++    {
++        /* the section's file, which the program may have closed */
++        struct fd *fd;
++        if(!(obj=get_view_file_object(current->process,io->offset,io->length,&offset))){clear_error();return;}
++        if(!file_on_disk(obj) || !(fd=get_obj_fd(obj))){clear_error();release_object(obj);return;}
++        options=get_fd_options(fd);release_object(fd);
+     }
+     if(req->section && !(section=get_handle_obj(current->process,req->section,SECTION_MAP_READ|SECTION_MAP_WRITE,NULL)))goto refused;
+     if(!(t=calloc(1,sizeof(*t)))){set_error(STATUS_NO_MEMORY);goto refused;}
+@@ -370,7 +384,8 @@ DECL_HANDLER(start_file_filter)
+     t->section=section;t->root=root;section=root=NULL;
+     t->io=*io;t->io.requestor_pid=t->io.requestor_tid=0;t->io.file=t->io.root=t->io.object=0;t->io.file_options=options;
+     /* what else the flags say is not for the program to tell */
+-    t->io.flags=(io->flags&WINE_FILTER_OUTPUT)|(t->section?WINE_FILTER_SHARED:0);
++    t->io.flags=(io->flags&(WINE_FILTER_OUTPUT|WINE_FILTER_PAGING))|(t->section?WINE_FILTER_SHARED:0);
++    if(io->flags&WINE_FILTER_PAGING)t->io.offset=offset;
+     /* only a file still to be opened is named by the program, others by what they were opened as */
+     if(io->major!=WINE_FILTER_CREATE)t->io.name_size=0;
+     if(!t->caller)goto failed;
+@@ -378,7 +393,7 @@ DECL_HANDLER(start_file_filter)
+     if(io->data_size && !(t->data=memdup((const char *)(io+1)+io->name_size,io->data_size)))goto failed;
+     if(obj)t->object=grab_object(obj);
+     /* what a read or write runs on, whatever becomes of the program's handle */
+-    if(obj && (io->major==WINE_FILTER_READ || io->major==WINE_FILTER_WRITE))
++    if(obj && req->handle && (io->major==WINE_FILTER_READ || io->major==WINE_FILTER_WRITE))
+     {
+         unsigned int access=get_handle_access(current->process,req->handle);
+         t->operation_handle=alloc_handle_no_access_check(current->process,obj,access,0);
+@@ -454,9 +469,13 @@ int file_filter_last_reference(struct object *obj)
+     if(!file_close_unowned(obj,WINE_FILTER_CLOSE)){obj->refcount--;return 0;}
+     obj->refcount--;return 1;
+ }
+-/* What a section keeps of its file, if a filter wants to know when it goes. */
++/* What a section keeps of its file, if a filter wants to know when it goes or
++ * what is written through it. */
+ struct object *file_filter_section_file(struct object *obj)
+-{return (file_interest&(1u<<WINE_FILTER_CLOSE)) && file_on_disk(obj)?grab_object(obj):NULL;}
++{
++    return (file_interest&((1u<<WINE_FILTER_CLOSE)|(1u<<WINE_FILTER_PAGING_INTEREST))) && file_on_disk(obj)?
++           grab_object(obj):NULL;
++}
+ /* Hands the operation over to the worker it was given to. */
+ static int file_take(struct file_filter_ticket *t,struct begin_file_filter_reply *reply)
+ {

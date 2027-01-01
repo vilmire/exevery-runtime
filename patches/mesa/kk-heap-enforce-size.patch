@@ -1,0 +1,172 @@
+kk: Hold memory allocations to the reported heap size.
+
+The driver reports one memory heap, but never refused an allocation beyond it:
+every BO is a MTLHeap of its own, and Metal goes on creating them until the
+GPU's kernel driver runs out, which can take the system down. Applications
+expect VK_ERROR_OUT_OF_DEVICE_MEMORY, and some keep allocating until they get
+it.
+
+Every BO is now charged to its heap with an atomic compare-and-swap, so
+concurrent allocations cannot overshoot together, and one that does not fit
+fails with that error. Imported memory (a MTLHeap or host pointer someone else
+allocated) is not charged. VK_EXT_memory_budget reports the size allocations
+are held to, and never a usage below what the heap has handed out.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 5562b61..2d52749 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -39,6 +39,18 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+ #endif
+ 
+    size_B = align64(size_B, minimum_alignment);
++
++   /* Every BO, the application's memory and the driver's own, is a MTLHeap
++    * carved out of the one system memory heap.
++    */
++   struct kk_memory_heap *mem_heap = &kk_device_physical(dev)->mem_heaps[0];
++   if (!kk_memory_heap_reserve(mem_heap, size_B)) {
++      result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                         "Memory heap of %" PRIu64 " bytes exhausted",
++                         mem_heap->size);
++      goto fail_reserve;
++   }
++
+    mtl_heap *handle =
+       mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS);
+    if (handle == NULL) {
+@@ -61,6 +73,7 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+ 
+    bo->mtl_handle = handle;
+    bo->size_B = size_B;
++   bo->reserved_B = size_B;
+    bo->map = map;
+    bo->gpu = mtl_buffer_get_gpu_address(map);
+    bo->cpu = mtl_get_contents(map);
+@@ -75,6 +88,8 @@ fail_alloc:
+ fail_map:
+    mtl_release(handle);
+ fail_heap:
++   kk_memory_heap_release(mem_heap, size_B);
++fail_reserve:
+    return result;
+ }
+ 
+@@ -93,6 +108,11 @@ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+    if (bo->mtl_handle)
+       mtl_release(bo->mtl_handle);
+ 
++   if (bo->reserved_B) {
++      kk_memory_heap_release(&kk_device_physical(dev)->mem_heaps[0],
++                             bo->reserved_B);
++   }
++
+    FREE(bo);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index d1590b9..df02e86 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -21,6 +21,8 @@ struct kk_bo {
+    mtl_heap *mtl_handle;
+    mtl_buffer *map;
+    uint64_t size_B;
++   /* Bytes reserved from the memory heap, 0 for imported memory */
++   uint64_t reserved_B;
+    uint64_t gpu; // GPU address
+    void *cpu;    // CPU address
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index ec55dd8..4397b0a 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -21,6 +21,7 @@
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+ #include "util/disk_cache.h"
++#include "util/u_atomic.h"
+ #include "util/mesa-blake3.h"
+ #include "git_sha1.h"
+ 
+@@ -1099,13 +1100,52 @@ kk_get_sysmem_heap_used(struct kk_physical_device *pdev)
+     * We can trivially report estimated heap usage using Metal's reported
+     * allocated size
+     */
+-   return mtl_device_current_allocated_size(pdev->mtl_dev_handle);
++   uint64_t used = mtl_device_current_allocated_size(pdev->mtl_dev_handle);
++
++   /* Metal's figure covers every resource of the device, so it should never
++    * be below what this heap has handed out, but make sure an application
++    * never sees less usage than the heap is accounting against its size.
++    */
++   return MAX2(used, p_atomic_read(&pdev->mem_heaps[0].allocated_B));
++}
++
++/* Metal does not refuse heap allocations beyond the size we report for the
++ * heap: it keeps handing out MTLHeaps until the GPU kernel driver runs out,
++ * and an application that keeps allocating, expecting
++ * VK_ERROR_OUT_OF_DEVICE_MEMORY as on any other driver, takes the system down
++ * with it (a kernel panic in IOGPUFamily). Hold allocations to the heap size.
++ */
++bool
++kk_memory_heap_reserve(struct kk_memory_heap *heap, uint64_t size_B)
++{
++   uint64_t allocated = p_atomic_read(&heap->allocated_B);
++   uint64_t prev;
++
++   do {
++      if (size_B > heap->size || allocated > heap->size - size_B)
++         return false;
++
++      prev = allocated;
++      allocated =
++         p_atomic_cmpxchg(&heap->allocated_B, prev, prev + size_B);
++   } while (allocated != prev);
++
++   return true;
++}
++
++void
++kk_memory_heap_release(struct kk_memory_heap *heap, uint64_t size_B)
++{
++   ASSERTED uint64_t prev =
++      p_atomic_add_return(&heap->allocated_B, -(int64_t)size_B) + size_B;
++   assert(prev >= size_B);
+ }
+ 
+ static uint64_t
+ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
+ {
+-   uint64_t heap_size = kk_get_sysmem_heap_size(pdev);
++   /* The size allocations are held to, see kk_memory_heap_reserve() */
++   uint64_t heap_size = pdev->mem_heaps[0].size;
+    uint64_t used = kk_get_sysmem_heap_used(pdev);
+ 
+    /* Budget is calculated using the default Mesa logic, based on available
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index 28fcdf2..37337bd 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -33,6 +33,11 @@ struct kk_memory_heap {
+    VkMemoryHeapFlags flags;
+    uint64_t (*budget)(struct kk_physical_device *pdev);
+    uint64_t (*used)(struct kk_physical_device *pdev);
++
++   /* Bytes of MTLHeap currently allocated out of this heap, accessed
++    * atomically. Allocations are refused once they would exceed size.
++    */
++   uint64_t allocated_B;
+ };
+ 
+ struct kk_device_info {
+@@ -92,6 +97,9 @@ kk_min_cbuf_alignment()
+ VK_DEFINE_HANDLE_CASTS(kk_physical_device, vk.base, VkPhysicalDevice,
+                        VK_OBJECT_TYPE_PHYSICAL_DEVICE)
+ 
++bool kk_memory_heap_reserve(struct kk_memory_heap *heap, uint64_t size_B);
++void kk_memory_heap_release(struct kk_memory_heap *heap, uint64_t size_B);
++
+ static inline struct kk_instance *
+ kk_physical_device_instance(struct kk_physical_device *pdev)
+ {

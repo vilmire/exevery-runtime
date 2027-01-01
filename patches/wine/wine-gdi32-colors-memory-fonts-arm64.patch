@@ -1,0 +1,1241 @@
+gdi32: Color spaces, ICM profiles, color adjustment, removable memory fonts
+
+Color space objects can be created, selected, read and deleted. A profile
+set with SetICMProfile() stays with its device context, UpdateICMRegKey()
+does its registry work and EnumICMProfiles() lists what is registered.
+Colors are not converted, so turning ICM on, matching and the gamut check
+fail as documented.
+
+GetColorAdjustment() reports the neutral values and SetColorAdjustment()
+accepts nothing else, SetMagicColors() no longer claims success, and RemoveFontMemResourceEx() really removes a font:
+before, it stayed usable for the life of the process.
+
+diff --git a/dlls/gdi32/enhmetafile.c b/dlls/gdi32/enhmetafile.c
+--- a/dlls/gdi32/enhmetafile.c
++++ b/dlls/gdi32/enhmetafile.c
+@@ -1767,6 +1767,14 @@ BOOL WINAPI PlayEnhMetaFileRecord(
+         if (lpCreateColorSpace->ihCS >= handles) break;
+         (handletable->objectHandle)[lpCreateColorSpace->ihCS] =
+            CreateColorSpaceA( &lpCreateColorSpace->lcs );
++        break;
++      }
++
++    case EMR_CREATECOLORSPACEW:
++      {
++        PEMRCREATECOLORSPACEW rec = (PEMRCREATECOLORSPACEW)mr;
++        if (rec->ihCS >= handles) break;
++        (handletable->objectHandle)[rec->ihCS] = CreateColorSpaceW( &rec->lcs );
+         break;
+       }
+ 
+@@ -2332,7 +2340,6 @@ BOOL WINAPI PlayEnhMetaFileRecord(
+     case EMR_SETICMPROFILEW:
+     case EMR_SETLINKEDUFI:
+     case EMR_COLORMATCHTOTARGETW:
+-    case EMR_CREATECOLORSPACEW:
+ 
+     default:
+       /* From docs: If PlayEnhMetaFileRecord doesn't recognize a
+@@ -3007,6 +3014,22 @@ UINT WINAPI GetEnhMetaFilePixelFormat( HENHMETAFILE he
+  */
+ UINT WINAPI GetEnhMetaFilePixelFormat( HENHMETAFILE hemf, UINT size, PIXELFORMATDESCRIPTOR *fmt )
+ {
+-    FIXME( "(%p,%u,%p) stub\n", hemf, size, fmt );
+-    return GDI_ERROR;
++    const ENHMETAHEADER *emh = EMF_GetEnhMetaHeader( hemf );
++
++    TRACE( "%p, %u, %p\n", hemf, size, fmt );
++
++    if (!emh)
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return GDI_ERROR;
++    }
++    /* older headers end before these fields */
++    if (emh->nSize < FIELD_OFFSET( ENHMETAHEADER, bOpenGL ) || !emh->cbPixelFormat) return 0;
++    if (emh->offPixelFormat > emh->nBytes || emh->cbPixelFormat > emh->nBytes - emh->offPixelFormat)
++    {
++        SetLastError( ERROR_INVALID_DATA );
++        return GDI_ERROR;
++    }
++    if (fmt) memcpy( fmt, (const char *)emh + emh->offPixelFormat, min( size, emh->cbPixelFormat ));
++    return emh->cbPixelFormat;
+ }
+diff --git a/dlls/gdi32/gdi32.spec b/dlls/gdi32/gdi32.spec
+--- a/dlls/gdi32/gdi32.spec
++++ b/dlls/gdi32/gdi32.spec
+@@ -33,7 +33,7 @@
+ @ stdcall BitBlt(long long long long long long long long long)
+ @ stub ByeByeGDI
+ @ stdcall CancelDC(long)
+-@ stub CheckColorsInGamut
++@ stdcall CheckColorsInGamut(long ptr ptr long)
+ @ stdcall ChoosePixelFormat(long ptr)
+ @ stdcall Chord(long long long long long long long long long)
+ # @ stub ClearBitmapAttributes
+@@ -41,8 +41,8 @@
+ @ stdcall CloseEnhMetaFile(long)
+ @ stdcall CloseFigure(long)
+ @ stdcall CloseMetaFile(long)
+-@ stub ColorCorrectPalette
+-@ stub ColorMatchToTarget
++@ stdcall ColorCorrectPalette(long long long long)
++@ stdcall ColorMatchToTarget(long long long)
+ @ stdcall CombineRgn(long long long long) NtGdiCombineRgn
+ @ stdcall CombineTransform(ptr ptr ptr)
+ # @ stub ConfigureOPMProtectedOutput
+diff --git a/dlls/gdi32/icm.c b/dlls/gdi32/icm.c
+--- a/dlls/gdi32/icm.c
++++ b/dlls/gdi32/icm.c
+@@ -23,6 +23,7 @@
+ #include "winnls.h"
+ #include "winreg.h"
+ 
++#include "wine/list.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(icm);
+@@ -30,6 +31,32 @@ static const WCHAR default_profile[] = L"c:\\windows\\
+ static const WCHAR color_path[]      = L"c:\\windows\\system32\\spool\\drivers\\color\\";
+ static const WCHAR default_profile[] = L"c:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
+ 
++static const WCHAR icm_key[]          = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM\\";
++static const WCHAR monitor_profiles[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM\\mntr";
++
++struct color_space
++{
++    LOGCOLORSPACEW log;
++};
++
++struct profile_name
++{
++    struct list entry;
++    WCHAR path[1];
++};
++
++static struct list profile_names = LIST_INIT( profile_names );
++static HCOLORSPACE default_color_space;
++
++static CRITICAL_SECTION icm_cs;
++static CRITICAL_SECTION_DEBUG icm_cs_debug =
++{
++    0, 0, &icm_cs,
++    { &icm_cs_debug.ProcessLocksList, &icm_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": icm_cs") }
++};
++static CRITICAL_SECTION icm_cs = { &icm_cs_debug, -1, 0, 0, 0, 0 };
++
+ struct enum_profiles
+ {
+     ICMENUMPROCA funcA;
+@@ -66,21 +93,46 @@ INT WINAPI EnumICMProfilesA(HDC hdc, ICMENUMPROCA func
+     return EnumICMProfilesW( hdc, enum_profiles_callbackA, (LPARAM)&ep );
+ }
+ 
++/* path of a color profile; names without a directory are in the color directory */
++static BOOL get_profile_path( const WCHAR *name, WCHAR *path )
++{
++    if (wcspbrk( name, L"\\/:" ))
++    {
++        if (wcslen( name ) >= MAX_PATH) return FALSE;
++        wcscpy( path, name );
++    }
++    else
++    {
++        if (wcslen( name ) + ARRAY_SIZE(color_path) > MAX_PATH) return FALSE;
++        wcscpy( path, color_path );
++        wcscat( path, name );
++    }
++    return TRUE;
++}
++
+ /***********************************************************************
+  *           EnumICMProfilesW    (GDI32.@)
+  */
+ INT WINAPI EnumICMProfilesW(HDC hdc, ICMENUMPROCW func, LPARAM lparam)
+ {
+-    WCHAR profile[MAX_PATH];
+-    DWORD size = ARRAYSIZE(profile);
++    WCHAR name[MAX_PATH], path[MAX_PATH];
++    DWORD i, size;
++    HKEY hkey;
++    INT ret = -1;
+ 
+     TRACE( "%p, %p, 0x%08Ix\n", hdc, func, lparam );
+ 
+-    if (!func) return -1;
+-    if (!GetICMProfileW( hdc, &size, profile )) return -1;
+-    if (!wcsicmp( profile, default_profile )) return -1;
+-    /* FIXME: support multiple profiles */
+-    return func( profile, lparam );
++    if (!func || !get_dc_attr( hdc )) return -1;
++    if (RegOpenKeyW( HKEY_LOCAL_MACHINE, monitor_profiles, &hkey )) return -1;
++    for (i = 0; ret; i++)
++    {
++        size = ARRAY_SIZE(name);
++        if (RegEnumValueW( hkey, i, name, &size, NULL, NULL, NULL, NULL )) break;
++        if (!name[0] || !get_profile_path( name, path )) continue;
++        ret = func( path, lparam );
++    }
++    RegCloseKey( hkey );
++    return ret;
+ }
+ 
+ /**********************************************************************
+@@ -94,8 +146,6 @@ INT WINAPI EnumICMProfilesW(HDC hdc, ICMENUMPROCW func
+  *    TRUE if filename is copied successfully.
+  *    FALSE if the buffer length pointed to by size is too small.
+  *
+- * FIXME
+- *    How does Windows assign these? Some registry key?
+  */
+ BOOL WINAPI GetICMProfileA(HDC hdc, LPDWORD size, LPSTR filename)
+ {
+@@ -135,7 +185,7 @@ BOOL WINAPI GetICMProfileW(HDC hdc, LPDWORD size, LPWS
+ {
+     DC_ATTR *dc_attr;
+     WCHAR fullname[MAX_PATH + ARRAY_SIZE(color_path)];
+-    DWORD len = MAX_PATH;
++    DWORD len;
+     HKEY hkey = 0;
+     BOOL ret = FALSE;
+ 
+@@ -144,14 +194,25 @@ BOOL WINAPI GetICMProfileW(HDC hdc, LPDWORD size, LPWS
+     if (!size) return FALSE;
+     if (!(dc_attr = get_dc_attr( hdc ))) return FALSE;
+ 
+-    if (!RegOpenKeyW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM\\mntr", &hkey ))
++    if (dc_attr->icm_profile)
+     {
+-        wcscpy( fullname, color_path );
+-        /* FIXME handle multiple values */
+-        if (!RegEnumValueW( hkey, 0, fullname + wcslen(fullname), &len, NULL, NULL, NULL, NULL ))
+-            goto found;
++        wcscpy( fullname, (const WCHAR *)(UINT_PTR)dc_attr->icm_profile );
++        goto found;
+     }
++    if (!RegOpenKeyW( HKEY_LOCAL_MACHINE, monitor_profiles, &hkey ))
++    {
++        WCHAR name[MAX_PATH];
+ 
++        /* the one set as default, or else the first one */
++        len = sizeof(name);
++        if (RegQueryValueExW( hkey, NULL, NULL, NULL, (BYTE *)name, &len ) || !name[0])
++        {
++            len = ARRAY_SIZE(name);
++            if (RegEnumValueW( hkey, 0, name, &len, NULL, NULL, NULL, NULL )) name[0] = 0;
++        }
++        if (name[0] && get_profile_path( name, fullname )) goto found;
++    }
++
+     wcscpy( fullname, default_profile );
+ 
+  found:
+@@ -168,78 +229,426 @@ BOOL WINAPI GetICMProfileW(HDC hdc, LPDWORD size, LPWS
+     return ret;
+ }
+ 
+-/**********************************************************************
+- *           GetLogColorSpaceA     (GDI32.@)
++/***********************************************************************
++ *           CreateColorSpaceW    (GDI32.@)
+  */
+-BOOL WINAPI GetLogColorSpaceA(HCOLORSPACE colorspace, LPLOGCOLORSPACEA buffer, DWORD size)
++HCOLORSPACE WINAPI CreateColorSpaceW( LOGCOLORSPACEW *cs )
+ {
+-    FIXME("%p %p 0x%08lx stub\n", colorspace, buffer, size);
+-    return FALSE;
+-}
++    struct color_space *obj;
++    HCOLORSPACE ret;
+ 
+-/**********************************************************************
+- *           GetLogColorSpaceW      (GDI32.@)
+- */
+-BOOL WINAPI GetLogColorSpaceW(HCOLORSPACE colorspace, LPLOGCOLORSPACEW buffer, DWORD size)
+-{
+-    FIXME("%p %p 0x%08lx stub\n", colorspace, buffer, size);
+-    return FALSE;
++    TRACE( "%p\n", cs );
++
++    if (!cs || cs->lcsSignature != LCS_SIGNATURE || cs->lcsVersion != 0x400 || cs->lcsSize != sizeof(*cs))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return 0;
++    }
++    if (!(obj = HeapAlloc( GetProcessHeap(), 0, sizeof(*obj) )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return 0;
++    }
++    obj->log = *cs;
++    obj->log.lcsFilename[MAX_PATH - 1] = 0;
++    if ((ret = NtGdiCreateClientObj( NTGDI_OBJ_COLORSPACE ))) set_gdi_client_ptr( ret, obj );
++    else HeapFree( GetProcessHeap(), 0, obj );
++    return ret;
+ }
+ 
+-/**********************************************************************
+- *           SetICMProfileA         (GDI32.@)
++/***********************************************************************
++ *           CreateColorSpaceA    (GDI32.@)
+  */
+-BOOL WINAPI SetICMProfileA(HDC hdc, LPSTR filename)
++HCOLORSPACE WINAPI CreateColorSpaceA( LOGCOLORSPACEA *cs )
+ {
+-    FIXME("%p %s stub\n", hdc, debugstr_a(filename));
++    LOGCOLORSPACEW csW;
++    char name[MAX_PATH];
+ 
+-    if (!filename)
++    if (!cs || cs->lcsSize != sizeof(*cs))
+     {
+         SetLastError( ERROR_INVALID_PARAMETER );
+-        return FALSE;
++        return 0;
+     }
+-    if (!hdc)
++    memcpy( &csW, cs, FIELD_OFFSET( LOGCOLORSPACEA, lcsFilename ));
++    csW.lcsSize = sizeof(csW);
++    lstrcpynA( name, cs->lcsFilename, sizeof(name) );
++    memset( csW.lcsFilename, 0, sizeof(csW.lcsFilename) );
++    MultiByteToWideChar( CP_ACP, 0, name, -1, csW.lcsFilename, ARRAY_SIZE(csW.lcsFilename) );
++    return CreateColorSpaceW( &csW );
++}
++
++/* the color space of a device context in which none was selected */
++static HCOLORSPACE get_default_color_space(void)
++{
++    LOGCOLORSPACEW cs =
+     {
++        .lcsSignature = LCS_SIGNATURE,
++        .lcsVersion   = 0x400,
++        .lcsSize      = sizeof(cs),
++        .lcsCSType    = LCS_sRGB,
++        .lcsIntent    = LCS_GM_IMAGES,
++    };
++
++    EnterCriticalSection( &icm_cs );
++    if (!default_color_space) default_color_space = CreateColorSpaceW( &cs );
++    LeaveCriticalSection( &icm_cs );
++    return default_color_space;
++}
++
++/***********************************************************************
++ *           DeleteColorSpace     (GDI32.@)
++ */
++BOOL WINAPI DeleteColorSpace( HCOLORSPACE cs )
++{
++    struct color_space *obj = get_gdi_client_ptr( cs, NTGDI_OBJ_COLORSPACE );
++
++    TRACE( "%p\n", cs );
++
++    if (!obj)
++    {
+         SetLastError( ERROR_INVALID_HANDLE );
+         return FALSE;
+     }
++    cs = get_full_gdi_handle( cs );
++    if (cs == default_color_space) return TRUE;  /* a stock object stays */
++    if (!NtGdiDeleteClientObj( cs )) return FALSE;
++    HeapFree( GetProcessHeap(), 0, obj );
+     return TRUE;
+ }
+ 
++/***********************************************************************
++ *           GetColorSpace    (GDI32.@)
++ */
++HCOLORSPACE WINAPI GetColorSpace( HDC hdc )
++{
++    DC_ATTR *dc_attr;
++
++    TRACE( "%p\n", hdc );
++
++    if (!(dc_attr = get_dc_attr( hdc ))) return 0;
++    if (dc_attr->color_space) return ULongToHandle( dc_attr->color_space );
++    return get_default_color_space();
++}
++
++/***********************************************************************
++ *           SetColorSpace     (GDI32.@)
++ *
++ * Drawing goes through a color space only while color management is on,
++ * and SetICMMode() refuses to turn it on.
++ */
++HCOLORSPACE WINAPI SetColorSpace( HDC hdc, HCOLORSPACE cs )
++{
++    HCOLORSPACE ret;
++    DC_ATTR *dc_attr;
++
++    TRACE( "%p %p\n", hdc, cs );
++
++    if (!(dc_attr = get_dc_attr( hdc ))) return 0;
++    if (!get_gdi_client_ptr( cs, NTGDI_OBJ_COLORSPACE ))
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return 0;
++    }
++    ret = GetColorSpace( hdc );
++    dc_attr->color_space = HandleToULong( get_full_gdi_handle( cs ));
++    return ret;
++}
++
+ /**********************************************************************
+- *           SetICMProfileW         (GDI32.@)
++ *           GetLogColorSpaceW      (GDI32.@)
+  */
+-BOOL WINAPI SetICMProfileW(HDC hdc, LPWSTR filename)
++BOOL WINAPI GetLogColorSpaceW(HCOLORSPACE colorspace, LPLOGCOLORSPACEW buffer, DWORD size)
+ {
+-    FIXME("%p %s stub\n", hdc, debugstr_w(filename));
++    struct color_space *obj = get_gdi_client_ptr( colorspace, NTGDI_OBJ_COLORSPACE );
+ 
+-    if (!filename)
++    TRACE( "%p %p 0x%08lx\n", colorspace, buffer, size );
++
++    if (!obj)
+     {
+-        SetLastError( ERROR_INVALID_PARAMETER );
++        SetLastError( ERROR_INVALID_HANDLE );
+         return FALSE;
+     }
+-    if (!hdc)
++    if (!buffer || size < sizeof(*buffer))
+     {
+-        SetLastError( ERROR_INVALID_HANDLE );
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+         return FALSE;
+     }
++    *buffer = obj->log;
+     return TRUE;
+ }
+ 
+ /**********************************************************************
+- *           UpdateICMRegKeyA       (GDI32.@)
++ *           GetLogColorSpaceA     (GDI32.@)
+  */
+-BOOL WINAPI UpdateICMRegKeyA(DWORD reserved, LPSTR cmid, LPSTR filename, UINT command)
++BOOL WINAPI GetLogColorSpaceA(HCOLORSPACE colorspace, LPLOGCOLORSPACEA buffer, DWORD size)
+ {
+-    FIXME("0x%08lx, %s, %s, 0x%08x stub\n", reserved, debugstr_a(cmid), debugstr_a(filename), command);
++    LOGCOLORSPACEW csW;
++    char name[MAX_PATH] = "";
++
++    if (!buffer || size < sizeof(*buffer))
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    if (!GetLogColorSpaceW( colorspace, &csW, sizeof(csW) )) return FALSE;
++    if (!WideCharToMultiByte( CP_ACP, 0, csW.lcsFilename, -1, name, sizeof(name), NULL, NULL )) return FALSE;
++    memcpy( buffer, &csW, FIELD_OFFSET( LOGCOLORSPACEA, lcsFilename ));
++    buffer->lcsSize = sizeof(*buffer);
++    memcpy( buffer->lcsFilename, name, sizeof(name) );
+     return TRUE;
+ }
+ 
++/* Device contexts point to these names and are copied and saved without
++ * notice, so a name stays for the life of the process. */
++static const WCHAR *keep_profile_name( const WCHAR *path )
++{
++    struct profile_name *name;
++    const WCHAR *ret = NULL;
++    SIZE_T len = wcslen( path );
++
++    EnterCriticalSection( &icm_cs );
++    LIST_FOR_EACH_ENTRY( name, &profile_names, struct profile_name, entry )
++    {
++        if (wcsicmp( name->path, path )) continue;
++        ret = name->path;
++        break;
++    }
++    if (!ret && (name = HeapAlloc( GetProcessHeap(), 0, offsetof( struct profile_name, path[len + 1] ))))
++    {
++        wcscpy( name->path, path );
++        list_add_tail( &profile_names, &name->entry );
++        ret = name->path;
++    }
++    LeaveCriticalSection( &icm_cs );
++    return ret;
++}
++
+ /**********************************************************************
++ *           SetICMProfileW         (GDI32.@)
++ */
++BOOL WINAPI SetICMProfileW(HDC hdc, LPWSTR filename)
++{
++    WCHAR path[MAX_PATH], current[MAX_PATH];
++    DWORD size = ARRAY_SIZE(current);
++    const WCHAR *name;
++    DC_ATTR *dc_attr;
++
++    TRACE( "%p %s\n", hdc, debugstr_w(filename) );
++
++    if (!filename)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!(dc_attr = get_dc_attr( hdc ))) return FALSE;
++    if (!get_profile_path( filename, path ))
++    {
++        SetLastError( ERROR_FILENAME_EXCED_RANGE );
++        return FALSE;
++    }
++    /* the default profile is only a name here */
++    if (GetICMProfileW( hdc, &size, current ) && !wcsicmp( path, current )) return TRUE;
++    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return FALSE;
++    if (!(name = keep_profile_name( path )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    dc_attr->icm_profile = (UINT_PTR)name;
++    return TRUE;
++}
++
++/**********************************************************************
++ *           SetICMProfileA         (GDI32.@)
++ */
++BOOL WINAPI SetICMProfileA(HDC hdc, LPSTR filename)
++{
++    WCHAR filenameW[MAX_PATH];
++
++    if (!filename)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!MultiByteToWideChar( CP_ACP, 0, filename, -1, filenameW, ARRAY_SIZE(filenameW) ))
++    {
++        SetLastError( ERROR_FILENAME_EXCED_RANGE );
++        return FALSE;
++    }
++    return SetICMProfileW( hdc, filenameW );
++}
++
++/**********************************************************************
++ *           ColorMatchToTarget     (GDI32.@)
++ *
++ * Needs color management, which cannot be turned on.
++ */
++BOOL WINAPI ColorMatchToTarget( HDC hdc, HDC target, DWORD action )
++{
++    TRACE( "%p %p %lu\n", hdc, target, action );
++
++    if (action < CS_ENABLE || action > CS_DELETE_TRANSFORM) SetLastError( ERROR_INVALID_PARAMETER );
++    else if (get_dc_attr( hdc ) && get_dc_attr( target )) SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++/**********************************************************************
++ *           CheckColorsInGamut     (GDI32.@)
++ */
++BOOL WINAPI CheckColorsInGamut( HDC hdc, void *triples, void *buffer, DWORD count )
++{
++    TRACE( "%p %p %p %lu\n", hdc, triples, buffer, count );
++
++    if (!triples || !buffer || !count) SetLastError( ERROR_INVALID_PARAMETER );
++    else if (get_dc_attr( hdc )) SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++/**********************************************************************
++ *           ColorCorrectPalette    (GDI32.@)
++ */
++BOOL WINAPI ColorCorrectPalette( HDC hdc, HPALETTE palette, DWORD first, DWORD count )
++{
++    TRACE( "%p %p %lu %lu\n", hdc, palette, first, count );
++
++    if (GetObjectType( palette ) != OBJ_PAL) SetLastError( ERROR_INVALID_HANDLE );
++    else if (get_dc_attr( hdc )) SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++/* registry key below ICM for the class in the header of a profile */
++static LONG get_profile_class( const WCHAR *path, WCHAR *class )
++{
++    BYTE header[128];
++    HANDLE file;
++    DWORD i, size;
++    BOOL ret;
++
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return GetLastError();
++    ret = ReadFile( file, header, sizeof(header), &size, NULL ) && size == sizeof(header);
++    CloseHandle( file );
++    if (!ret || memcmp( header + 36, "acsp", 4 )) return ERROR_INVALID_PROFILE;
++    for (i = 0; i < 4; i++)
++    {
++        if (header[12 + i] < 'a' || header[12 + i] > 'z') return ERROR_INVALID_PROFILE;
++        class[i] = header[12 + i];
++    }
++    class[4] = 0;
++    return ERROR_SUCCESS;
++}
++
++static LONG open_icm_key( const WCHAR *name, BOOL create, HKEY *hkey )
++{
++    WCHAR path[MAX_PATH];
++
++    wcscpy( path, icm_key );
++    wcscat( path, name );
++    if (create) return RegCreateKeyW( HKEY_LOCAL_MACHINE, path, hkey );
++    return RegOpenKeyW( HKEY_LOCAL_MACHINE, path, hkey );
++}
++
++static LONG update_profile_key( const WCHAR *filename, UINT command )
++{
++    static const WCHAR * const classes[] = { L"mntr", L"prtr", L"scnr" };
++    WCHAR path[MAX_PATH], class[5], current[MAX_PATH], *name = path;
++    const DWORD dir_len = ARRAY_SIZE(color_path) - 1;
++    LONG err, ret = ERROR_FILE_NOT_FOUND;
++    DWORD i, size;
++    HKEY hkey;
++
++    if (!get_profile_path( filename, path )) return ERROR_FILENAME_EXCED_RANGE;
++    /* registered by name when it is in the color directory */
++    if (!wcsnicmp( path, color_path, dir_len ) && path[dir_len] && !wcschr( path + dir_len, '\\' ))
++        name = path + dir_len;
++
++    if (command == ICM_ADDPROFILE)
++    {
++        if ((err = get_profile_class( path, class ))) return err;
++        if ((err = open_icm_key( class, TRUE, &hkey ))) return err;
++        err = RegSetValueExW( hkey, name, 0, REG_SZ, (const BYTE *)name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++        RegCloseKey( hkey );
++        return err;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(classes); i++)
++    {
++        if (open_icm_key( classes[i], FALSE, &hkey )) continue;
++        if (!RegQueryValueExW( hkey, name, NULL, NULL, NULL, NULL ))
++        {
++            if (command == ICM_SETDEFAULTPROFILE)
++                ret = RegSetValueExW( hkey, NULL, 0, REG_SZ, (const BYTE *)name,
++                                      (wcslen( name ) + 1) * sizeof(WCHAR) );
++            else if (command == ICM_DELETEPROFILE)
++            {
++                ret = RegDeleteValueW( hkey, name );
++                size = sizeof(current);
++                if (!RegQueryValueExW( hkey, NULL, NULL, NULL, (BYTE *)current, &size ) &&
++                    !wcsicmp( current, name ))
++                    RegDeleteValueW( hkey, NULL );
++            }
++            else ret = ERROR_SUCCESS;
++        }
++        RegCloseKey( hkey );
++    }
++    return ret;
++}
++
++static LONG update_matcher_key( const WCHAR *cmid, const WCHAR *filename, UINT command )
++{
++    LONG err;
++    HKEY hkey;
++
++    if (!cmid || wcslen( cmid ) != 4) return ERROR_INVALID_PARAMETER;
++    if (command == ICM_REGISTERICMATCHER && (!filename || !filename[0])) return ERROR_INVALID_PARAMETER;
++    if ((err = open_icm_key( L"ICMatchers", command == ICM_REGISTERICMATCHER, &hkey ))) return err;
++    switch (command)
++    {
++    case ICM_REGISTERICMATCHER:
++        err = RegSetValueExW( hkey, cmid, 0, REG_SZ, (const BYTE *)filename,
++                              (wcslen( filename ) + 1) * sizeof(WCHAR) );
++        break;
++    case ICM_UNREGISTERICMATCHER:
++        err = RegDeleteValueW( hkey, cmid );
++        break;
++    default:
++        err = RegQueryValueExW( hkey, cmid, NULL, NULL, NULL, NULL );
++        break;
++    }
++    RegCloseKey( hkey );
++    return err;
++}
++
++/**********************************************************************
+  *           UpdateICMRegKeyW       (GDI32.@)
+  */
+ BOOL WINAPI UpdateICMRegKeyW(DWORD reserved, LPWSTR cmid, LPWSTR filename, UINT command)
+ {
+-    FIXME("0x%08lx, %s, %s, 0x%08x stub\n", reserved, debugstr_w(cmid), debugstr_w(filename), command);
+-    return TRUE;
++    LONG err;
++
++    TRACE( "0x%08lx, %s, %s, 0x%08x\n", reserved, debugstr_w(cmid), debugstr_w(filename), command );
++
++    if (reserved || command < ICM_ADDPROFILE || command > ICM_QUERYMATCH) err = ERROR_INVALID_PARAMETER;
++    else if (command >= ICM_REGISTERICMATCHER) err = update_matcher_key( cmid, filename, command );
++    else if (!filename || !filename[0]) err = ERROR_INVALID_PARAMETER;
++    else err = update_profile_key( filename, command );
++
++    if (err) SetLastError( err );
++    return !err;
+ }
++
++/**********************************************************************
++ *           UpdateICMRegKeyA       (GDI32.@)
++ */
++BOOL WINAPI UpdateICMRegKeyA(DWORD reserved, LPSTR cmid, LPSTR filename, UINT command)
++{
++    WCHAR cmidW[MAX_PATH], filenameW[MAX_PATH];
++
++    if ((cmid && !MultiByteToWideChar( CP_ACP, 0, cmid, -1, cmidW, ARRAY_SIZE(cmidW) )) ||
++        (filename && !MultiByteToWideChar( CP_ACP, 0, filename, -1, filenameW, ARRAY_SIZE(filenameW) )))
++    {
++        SetLastError( ERROR_FILENAME_EXCED_RANGE );
++        return FALSE;
++    }
++    return UpdateICMRegKeyW( reserved, cmid ? cmidW : NULL, filename ? filenameW : NULL, command );
++}
+diff --git a/dlls/gdi32/objects.c b/dlls/gdi32/objects.c
+--- a/dlls/gdi32/objects.c
++++ b/dlls/gdi32/objects.c
+@@ -168,6 +168,7 @@ DWORD WINAPI GetObjectType( HGDIOBJ handle )
+     case NTGDI_OBJ_EXTPEN:      return OBJ_EXTPEN;
+     case NTGDI_OBJ_ENHMETADC:   return OBJ_ENHMETADC;
+     case NTGDI_OBJ_ENHMETAFILE: return OBJ_ENHMETAFILE;
++    case NTGDI_OBJ_COLORSPACE:  return OBJ_COLORSPACE;
+     default:
+         SetLastError( ERROR_INVALID_HANDLE );
+         return 0;
+@@ -204,6 +205,8 @@ BOOL WINAPI DeleteObject( HGDIOBJ obj )
+     case NTGDI_OBJ_ENHMETADC:
+     case NTGDI_OBJ_METADC:
+         return DeleteDC( obj );
++    case NTGDI_OBJ_COLORSPACE:
++        return DeleteColorSpace( obj );
+     }
+ 
+     EnterCriticalSection( &obj_map_cs );
+@@ -351,6 +354,9 @@ HGDIOBJ WINAPI SelectObject( HDC hdc, HGDIOBJ obj )
+     case NTGDI_OBJ_REGION:
+         ret = ULongToHandle(SelectClipRgn( hdc, obj ));
+         break;
++    case NTGDI_OBJ_COLORSPACE:
++        ret = SetColorSpace( hdc, obj );
++        break;
+     default:
+         return 0;
+     }
+@@ -406,6 +412,8 @@ HGDIOBJ WINAPI GetCurrentObject( HDC hdc, UINT type )
+     case OBJ_REGION:
+         /* tests show that OBJ_REGION is explicitly ignored */
+         return 0;
++    case OBJ_COLORSPACE:
++        return GetColorSpace( hdc );
+     default:
+         FIXME( "(%p,%d): unknown type.\n", hdc, type );
+         return 0;
+@@ -695,54 +703,9 @@ BOOL WINAPI MirrorRgn( HWND hwnd, HRGN hrgn )
+ BOOL WINAPI MirrorRgn( HWND hwnd, HRGN hrgn )
+ {
+     return NtUserMirrorRgn( hwnd, hrgn );
+-}
+-
+-/***********************************************************************
+- *           CreateColorSpaceA    (GDI32.@)
+- */
+-HCOLORSPACE WINAPI CreateColorSpaceA( LOGCOLORSPACEA *cs )
+-{
+-    FIXME( "stub\n" );
+-    return 0;
+ }
+ 
+ /***********************************************************************
+- *           CreateColorSpaceW    (GDI32.@)
+- */
+-HCOLORSPACE WINAPI CreateColorSpaceW( LOGCOLORSPACEW *cs )
+-{
+-    FIXME( "stub\n" );
+-    return 0;
+-}
+-
+-/***********************************************************************
+- *           DeleteColorSpace     (GDI32.@)
+- */
+-BOOL WINAPI DeleteColorSpace( HCOLORSPACE cs )
+-{
+-    FIXME( "stub\n" );
+-    return TRUE;
+-}
+-
+-/***********************************************************************
+- *           GetColorSpace    (GDI32.@)
+- */
+-HCOLORSPACE WINAPI GetColorSpace( HDC hdc )
+-{
+-    FIXME( "stub\n" );
+-    return 0;
+-}
+-
+-/***********************************************************************
+- *           SetColorSpace     (GDI32.@)
+- */
+-HCOLORSPACE WINAPI SetColorSpace( HDC hdc, HCOLORSPACE cs )
+-{
+-    FIXME( "stub\n" );
+-    return cs;
+-}
+-
+-/***********************************************************************
+  *           CreatePalette     (GDI32.@)
+  */
+ HPALETTE WINAPI CreatePalette( const LOGPALETTE *palette )
+diff --git a/dlls/gdi32/text.c b/dlls/gdi32/text.c
+--- a/dlls/gdi32/text.c
++++ b/dlls/gdi32/text.c
+@@ -2104,8 +2104,19 @@ BOOL WINAPI GetAspectRatioFilterEx( HDC hdc, SIZE *asp
+  */
+ BOOL WINAPI GetAspectRatioFilterEx( HDC hdc, SIZE *aspect_ratio )
+ {
+-  FIXME( "(%p, %p): stub\n", hdc, aspect_ratio );
+-  return FALSE;
++    DC_ATTR *dc_attr;
++
++    TRACE( "(%p, %p)\n", hdc, aspect_ratio );
++
++    if (!aspect_ratio || !(dc_attr = get_dc_attr( hdc ))) return FALSE;
++    /* 0 means that fonts are not filtered */
++    aspect_ratio->cx = aspect_ratio->cy = 0;
++    if (dc_attr->mapper_flags & ASPECT_FILTERING)
++    {
++        aspect_ratio->cx = GetDeviceCaps( hdc, ASPECTX );
++        aspect_ratio->cy = GetDeviceCaps( hdc, ASPECTY );
++    }
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/win32u/dc.c b/dlls/win32u/dc.c
+--- a/dlls/win32u/dc.c
++++ b/dlls/win32u/dc.c
+@@ -665,6 +665,8 @@ BOOL WINAPI NtGdiRestoreDC( HDC hdc, INT level )
+     dc->attr->vport_ext        = dcs->attr->vport_ext;
+     dc->attr->virtual_res      = dcs->attr->virtual_res;
+     dc->attr->virtual_size     = dcs->attr->virtual_size;
++    dc->attr->color_space      = dcs->attr->color_space;
++    dc->attr->icm_profile      = dcs->attr->icm_profile;
+ 
+     dc->breakExtra       = dcs->breakExtra;
+     dc->breakRem         = dcs->breakRem;
+@@ -1526,3 +1528,54 @@ DWORD WINAPI NtGdiSetLayout( HDC hdc, LONG wox, DWORD 
+ 
+     return old_layout;
+ }
++
++
++static const COLORADJUSTMENT default_color_adjustment =
++{
++    .caSize = sizeof(COLORADJUSTMENT),
++    .caIlluminantIndex = ILLUMINANT_DEVICE_DEFAULT,
++    .caRedGamma = 10000,
++    .caGreenGamma = 10000,
++    .caBlueGamma = 10000,
++    .caReferenceBlack = REFERENCE_BLACK_MIN,
++    .caReferenceWhite = REFERENCE_WHITE_MAX,
++};
++
++/***********************************************************************
++ *           NtGdiGetColorAdjustment    (win32u.@)
++ */
++BOOL WINAPI NtGdiGetColorAdjustment( HDC hdc, COLORADJUSTMENT *ca )
++{
++    DC *dc;
++
++    TRACE( "%p %p\n", hdc, ca );
++
++    if (!ca || !(dc = get_dc_ptr( hdc ))) return FALSE;
++    *ca = default_color_adjustment;
++    release_dc_ptr( dc );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           NtGdiSetColorAdjustment    (win32u.@)
++ *
++ * Halftone stretching does not adjust colors, so only values that leave
++ * them alone are accepted.
++ */
++BOOL WINAPI NtGdiSetColorAdjustment( HDC hdc, const COLORADJUSTMENT *ca )
++{
++    DC *dc;
++
++    TRACE( "%p %p\n", hdc, ca );
++
++    if (!ca || !(dc = get_dc_ptr( hdc ))) return FALSE;
++    release_dc_ptr( dc );
++    if (ca->caSize != sizeof(*ca) || ca->caIlluminantIndex > ILLUMINANT_MAX_INDEX)
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!memcmp( ca, &default_color_adjustment, sizeof(*ca) )) return TRUE;
++    RtlSetLastWin32Error( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -90,6 +90,7 @@ struct gdi_font_face
+     BOOL          scalable;
+     struct bitmap_font_size    size;     /* set if face is a bitmap */
+     struct gdi_font_family    *family;
++    struct gdi_font_face      *replaced; /* face that comes back when this memory font is removed */
+     struct gdi_font_enum_data *cached_enum_data;
+     struct wine_rb_entry       full_name_entry;
+ };
+@@ -1059,6 +1060,15 @@ static void release_face( struct gdi_font_face *face )
+     if (face->family)
+     {
+         if (face->flags & ADDFONT_ADD_TO_CACHE) remove_face_from_cache( face );
++        if (face->replaced)
++        {
++            list_add_before( &face->entry, &face->replaced->entry );
++            if (face_is_in_full_name_tree( face ))
++            {
++                wine_rb_replace( &face_full_name_tree, &face->full_name_entry, &face->replaced->full_name_entry );
++                memset( &face->full_name_entry, 0, sizeof(face->full_name_entry) );
++            }
++        }
+         list_remove( &face->entry );
+         release_family( face->family );
+     }
+@@ -1070,6 +1080,33 @@ static void release_face( struct gdi_font_face *face )
+     free( face );
+ }
+ 
++/* remove the faces of a memory font, also those hidden by a newer version */
++static void remove_mem_font_faces( const void *data_ptr )
++{
++    struct gdi_font_family *family, *family_next;
++    struct gdi_font_face *face, *face_next, *hidden, **ptr;
++
++    WINE_RB_FOR_EACH_ENTRY_DESTRUCTOR( family, family_next, &family_name_tree, struct gdi_font_family, name_entry )
++    {
++        family->refcount++;
++        LIST_FOR_EACH_ENTRY_SAFE( face, face_next, &family->faces, struct gdi_font_face, entry )
++        {
++            for (ptr = &face->replaced; (hidden = *ptr); )
++            {
++                if (hidden->data_ptr == data_ptr)
++                {
++                    *ptr = hidden->replaced;
++                    hidden->replaced = NULL;
++                    release_face( hidden );
++                }
++                else ptr = &hidden->replaced;
++            }
++            if (face->data_ptr == data_ptr) release_face( face );
++        }
++        release_family( family );
++    }
++}
++
+ static int remove_font( const WCHAR *file, DWORD flags )
+ {
+     struct gdi_font_family *family, *family_next;
+@@ -1143,6 +1180,20 @@ static BOOL insert_face_in_family_list( struct gdi_fon
+                       debugstr_w(face->file), cursor->refcount);
+                 return FALSE;
+             }
++            if (!face->file && !cursor->file && face->version <= cursor->version)
++            {
++                /* used once the other one is removed */
++                struct gdi_font_face **ptr = &cursor->replaced;
++
++                while (*ptr && !(*ptr)->file && (*ptr)->version >= face->version) ptr = &(*ptr)->replaced;
++                face->replaced = *ptr;
++                *ptr = face;
++                list_init( &face->entry );
++                face->family = family;
++                family->refcount++;
++                face->refcount++;
++                return FALSE;
++            }
+             if (face->version <= cursor->version)
+             {
+                 TRACE("Original font %s is newer so skipping %s\n",
+@@ -1162,7 +1213,13 @@ static BOOL insert_face_in_family_list( struct gdi_fon
+                     wine_rb_replace( &face_full_name_tree, &cursor->full_name_entry, &face->full_name_entry );
+                     memset( &cursor->full_name_entry, 0, sizeof(cursor->full_name_entry) );
+                 }
+-                release_face( cursor );
++                if (!face->file)
++                {
++                    list_remove( &cursor->entry );
++                    list_init( &cursor->entry );
++                    face->replaced = cursor;
++                }
++                else release_face( cursor );
+                 return TRUE;
+             }
+         }
+@@ -2956,6 +3013,7 @@ static BOOL fontcmp( const struct gdi_font *font, DWOR
+                      const FMAT2 *matrix, BOOL can_use_bitmap )
+ {
+     if (font->hash != hash) return TRUE;
++    if (font->removed) return TRUE;
+     if (memcmp( &font->matrix, matrix, sizeof(*matrix))) return TRUE;
+     if (memcmp( &font->lf, lf, offsetof(LOGFONTW, lfFaceName))) return TRUE;
+     if (!font->can_use_bitmap != !can_use_bitmap) return TRUE;
+@@ -3042,6 +3100,59 @@ static void release_gdi_font( struct gdi_font *font )
+     pthread_mutex_unlock( &font_lock );
+ }
+ 
++/* memory fonts */
++
++struct mem_font
++{
++    struct list entry;
++    UINT        handle;
++    BOOL        removed;   /* kept because a selected font still reads the data */
++    BYTE        data[1];
++};
++
++static struct list mem_fonts = LIST_INIT( mem_fonts );
++
++static BOOL font_uses_data( const struct gdi_font *font, const void *data )
++{
++    const struct gdi_font *child;
++
++    if (font->data_ptr == data) return TRUE;
++    LIST_FOR_EACH_ENTRY( child, &font->child_fonts, struct gdi_font, entry )
++        if (child->data_ptr == data) return TRUE;
++    return FALSE;
++}
++
++/* free the removed memory fonts that nothing reads any more */
++static void free_removed_mem_fonts(void)
++{
++    struct mem_font *mem, *mem_next;
++    struct gdi_font *font, *font_next;
++    BOOL used;
++
++    LIST_FOR_EACH_ENTRY_SAFE( mem, mem_next, &mem_fonts, struct mem_font, entry )
++    {
++        if (!mem->removed) continue;
++        used = FALSE;
++        LIST_FOR_EACH_ENTRY_SAFE( font, font_next, &gdi_font_list, struct gdi_font, entry )
++        {
++            if (!font_uses_data( font, mem->data )) continue;
++            font->removed = TRUE;
++            if (font->refcount)
++            {
++                used = TRUE;
++                continue;
++            }
++            list_remove( &font->entry );
++            list_remove( &font->unused_entry );
++            unused_font_count--;
++            free_gdi_font( font );
++        }
++        if (used) continue;
++        list_remove( &mem->entry );
++        free( mem );
++    }
++}
++
+ static void add_font_list(HKEY hkey, const struct nls_update_font_list *fl, int dpi)
+ {
+     const char *sserif = (dpi <= 108) ? fl->sserif_96 : fl->sserif_120;
+@@ -6965,9 +7076,10 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DW
+ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DWORD size, void *dv, ULONG dv_size,
+                                          DWORD *count )
+ {
+-    HANDLE ret;
++    static UINT next_handle = 0x100;
++    struct mem_font *mem;
+     DWORD num_fonts;
+-    void *copy;
++    HANDLE ret;
+ 
+     if (!ptr || !size || !count)
+     {
+@@ -6975,24 +7087,27 @@ HANDLE WINAPI NtGdiAddFontMemResourceEx( void *ptr, DW
+         return NULL;
+     }
+     if (!font_funcs) return NULL;
+-    if (!(copy = malloc( size ))) return NULL;
+-    memcpy( copy, ptr, size );
++    if (!(mem = malloc( offsetof( struct mem_font, data[size] )))) return NULL;
++    memcpy( mem->data, ptr, size );
++    mem->removed = FALSE;
+ 
+     pthread_mutex_lock( &font_lock );
+-    num_fonts = font_funcs->add_mem_font( copy, size, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE );
++    free_removed_mem_fonts();
++    if ((num_fonts = font_funcs->add_mem_font( mem->data, size, ADDFONT_ALLOW_BITMAP | ADDFONT_ADD_RESOURCE )))
++    {
++        mem->handle = next_handle;
++        next_handle += 4;
++        list_add_tail( &mem_fonts, &mem->entry );
++    }
+     pthread_mutex_unlock( &font_lock );
+ 
+     if (!num_fonts)
+     {
+-        free( copy );
++        free( mem );
+         return NULL;
+     }
++    ret = UlongToHandle( mem->handle );
+ 
+-    /* FIXME: is the handle only for use in RemoveFontMemResourceEx or should it be a true handle?
+-     * For now return something unique but quite random
+-     */
+-    ret = (HANDLE)((INT_PTR)copy ^ 0x87654321);
+-
+     __TRY
+     {
+         *count = num_fonts;
+@@ -7013,8 +7128,24 @@ BOOL WINAPI NtGdiRemoveFontMemResourceEx( HANDLE handl
+  */
+ BOOL WINAPI NtGdiRemoveFontMemResourceEx( HANDLE handle )
+ {
+-    FIXME( "(%p) stub\n", handle );
+-    return TRUE;
++    struct mem_font *mem;
++    BOOL ret = FALSE;
++
++    TRACE( "(%p)\n", handle );
++
++    pthread_mutex_lock( &font_lock );
++    LIST_FOR_EACH_ENTRY( mem, &mem_fonts, struct mem_font, entry )
++    {
++        if (mem->removed || UlongToHandle( mem->handle ) != handle) continue;
++        remove_mem_font_faces( mem->data );
++        mem->removed = TRUE;
++        free_removed_mem_fonts();
++        ret = TRUE;
++        break;
++    }
++    pthread_mutex_unlock( &font_lock );
++    if (!ret) RtlSetLastWin32Error( ERROR_INVALID_HANDLE );
++    return ret;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/win32u/gdiobj.c b/dlls/win32u/gdiobj.c
+--- a/dlls/win32u/gdiobj.c
++++ b/dlls/win32u/gdiobj.c
+@@ -1021,26 +1021,8 @@ BOOL WINAPI NtGdiFlush(void)
+ BOOL WINAPI NtGdiFlush(void)
+ {
+     return TRUE;  /* FIXME */
+-}
+-
+-
+-/*******************************************************************
+- *           NtGdiGetColorAdjustment    (win32u.@)
+- */
+-BOOL WINAPI NtGdiGetColorAdjustment( HDC hdc, COLORADJUSTMENT *ca )
+-{
+-    FIXME( "stub\n" );
+-    return FALSE;
+ }
+ 
+-/*******************************************************************
+- *           NtGdiSetColorAdjustment    (win32u.@)
+- */
+-BOOL WINAPI NtGdiSetColorAdjustment( HDC hdc, const COLORADJUSTMENT *ca )
+-{
+-    FIXME( "stub\n" );
+-    return FALSE;
+-}
+ 
+ void gdi_init(void)
+ {
+diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -289,6 +289,7 @@ struct gdi_font
+     UINT                   fake_bold : 1;
+     UINT                   scalable : 1;
+     UINT                   use_logfont_name : 1;
++    UINT                   removed : 1;  /* reads a removed memory font, not to be found again */
+     struct gdi_font       *base_font;
+     void                  *gsub_table;
+     void                  *vert_feature;
+diff --git a/dlls/win32u/palette.c b/dlls/win32u/palette.c
+--- a/dlls/win32u/palette.c
++++ b/dlls/win32u/palette.c
+@@ -617,7 +617,7 @@ BOOL WINAPI NtGdiSetMagicColors( HDC hdc, DWORD magic,
+ BOOL WINAPI NtGdiSetMagicColors( HDC hdc, DWORD magic, ULONG index )
+ {
+     FIXME( "(%p 0x%08x 0x%08x): stub\n", hdc, magic, index );
+-    return TRUE;
++    return FALSE;
+ }
+ 
+ /*********************************************************************
+diff --git a/include/ntgdi.h b/include/ntgdi.h
+--- a/include/ntgdi.h
++++ b/include/ntgdi.h
+@@ -76,6 +76,9 @@ typedef struct _GDI_HANDLE_ENTRY
+ #define NTGDI_OBJ_PEN             0x300000
+ #define NTGDI_OBJ_EXTPEN          0x500000
+ 
++/* Wine value, native has no client object for this */
++#define NTGDI_OBJ_COLORSPACE      0x690000
++
+ /* Wine extension, native uses NTGDI_OBJ_DC */
+ #define NTGDI_OBJ_MEMDC           0x410000
+ 
+@@ -204,10 +207,12 @@ typedef struct DC_ATTR
+     SIZE      virtual_res;
+     SIZE      virtual_size;
+     UINT      font_code_page;
++    UINT      color_space;         /* selected color space, 0 for the default one */
+     RECTL     emf_bounds;
+     UINT64    emf;                 /* client EMF record pointer */
+     UINT64    abort_proc;          /* AbortProc for printing */
+     UINT64    print;               /* client printer info pointer */
++    UINT64    icm_profile;         /* client pointer to the name of the output profile */
+ } DC_ATTR;
+ 
+ struct font_enum_entry
+diff --git a/include/wingdi.h b/include/wingdi.h
+--- a/include/wingdi.h
++++ b/include/wingdi.h
+@@ -161,13 +161,26 @@ typedef LONG LCSGAMUTMATCH;
+ typedef LONG LCSCSTYPE;
+ typedef LONG LCSGAMUTMATCH;
+ 
++#define LCS_SIGNATURE               0x50534f43  /* 'PSOC' */
+ #define LCS_sRGB                    0x73524742  /* 'sRGB' */
+ #define LCS_WINDOWS_COLOR_SPACE     0x57696e20  /* 'Win ' */
+ 
+ #define LCS_CALIBRATED_RGB    __MSABI_LONG(0x00000000)
+ #define LCS_DEVICE_RGB        __MSABI_LONG(0x00000001)
+ #define LCS_DEVICE_CMYK       __MSABI_LONG(0x00000002)
++
++#define ICM_ADDPROFILE          1
++#define ICM_DELETEPROFILE       2
++#define ICM_QUERYPROFILE        3
++#define ICM_SETDEFAULTPROFILE   4
++#define ICM_REGISTERICMATCHER   5
++#define ICM_UNREGISTERICMATCHER 6
++#define ICM_QUERYMATCH          7
+ 
++#define CS_ENABLE               __MSABI_LONG(0x00000001)
++#define CS_DISABLE              __MSABI_LONG(0x00000002)
++#define CS_DELETE_TRANSFORM     __MSABI_LONG(0x00000003)
++
+ #define LCS_GM_BUSINESS       __MSABI_LONG(0x00000001)
+ #define LCS_GM_GRAPHICS       __MSABI_LONG(0x00000002)
+ #define LCS_GM_IMAGES         __MSABI_LONG(0x00000004)
+@@ -3784,8 +3797,11 @@ WINGDIAPI HENHMETAFILE WINAPI CloseEnhMetaFile(HDC);
+ WINGDIAPI INT         WINAPI ChoosePixelFormat(HDC,const PIXELFORMATDESCRIPTOR*);
+ WINGDIAPI BOOL        WINAPI Chord(HDC,INT,INT,INT,INT,INT,INT,INT,INT);
+ WINGDIAPI HENHMETAFILE WINAPI CloseEnhMetaFile(HDC);
++WINGDIAPI BOOL        WINAPI CheckColorsInGamut(HDC,void*,void*,DWORD);
+ WINGDIAPI BOOL        WINAPI CloseFigure(HDC);
+ WINGDIAPI HMETAFILE   WINAPI CloseMetaFile(HDC);
++WINGDIAPI BOOL        WINAPI ColorCorrectPalette(HDC,HPALETTE,DWORD,DWORD);
++WINGDIAPI BOOL        WINAPI ColorMatchToTarget(HDC,HDC,DWORD);
+ WINGDIAPI INT         WINAPI CombineRgn(HRGN,HRGN,HRGN,INT);
+ WINGDIAPI BOOL        WINAPI CombineTransform(LPXFORM,const XFORM *,const XFORM *);
+ WINGDIAPI HENHMETAFILE WINAPI CopyEnhMetaFileA(HENHMETAFILE,LPCSTR);

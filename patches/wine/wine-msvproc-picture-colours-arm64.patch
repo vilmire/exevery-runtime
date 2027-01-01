@@ -1,0 +1,190 @@
+msvproc, colorcnv: YV12, the colour matrix and a flush in the video processor
+
+YV12 has V before U, so the planes are given in the other order, in the color
+converter too.
+
+MF_MT_YUV_MATRIX and MF_MT_VIDEO_NOMINAL_RANGE say how a picture is to be
+converted, and are used. Without a matrix a picture of more than 576 lines has
+BT.709 and a smaller one BT.601, as documented.
+
+MFT_MESSAGE_COMMAND_FLUSH drops the picture that waits. A drain keeps it, and
+the notices of begin and end need nothing.
+
+--- a/dlls/colorcnv/color_converter.c
++++ b/dlls/colorcnv/color_converter.c
+@@ -187,6 +187,14 @@ static int fill_arrays_with_format(uint8_t *planes[4],
+         memcpy(strides, new_strides, sizeof(new_strides));
+     }
+ 
++    /* FFmpeg has no name for YV12: it is YUV420P with V in front of U. */
++    if (format->guidFormat.Data1 == MAKEFOURCC('Y','V','1','2'))
++    {
++        uint8_t *plane = planes[1];
++        planes[1] = planes[2];
++        planes[2] = plane;
++    }
++
+     /* unlike the video processor, color converter doesn't care about 2D buffer pitch */
+     if (format->videoInfo.VideoFlags & MFVideoFlag_BottomUpLinearRep)
+     {
+--- a/dlls/msvproc/video_processor.c
++++ b/dlls/msvproc/video_processor.c
+@@ -34,6 +34,7 @@
+ #include <libavutil/avutil.h>
+ #include <libavutil/imgutils.h>
+ #include <libavutil/opt.h>
++#include <libavutil/pixdesc.h>
+ #include <libswscale/swscale.h>
+ 
+ #include "wine/debug.h"
+@@ -197,6 +198,14 @@ static int fill_arrays_with_format(uint8_t *planes[4],
+         memcpy(strides, new_strides, sizeof(new_strides));
+     }
+ 
++    /* FFmpeg has no name for YV12: it is YUV420P with V in front of U. */
++    if (IsEqualGUID(&format->guidFormat, &MFVideoFormat_YV12))
++    {
++        uint8_t *plane = planes[1];
++        planes[1] = planes[2];
++        planes[2] = plane;
++    }
++
+     if ((format->videoInfo.VideoFlags & MFVideoFlag_BottomUpLinearRep) && pitch <= 0)
+     {
+         planes[0] = planes[0] + strides[0] * (format->videoInfo.dwHeight - 1);
+@@ -440,6 +449,14 @@ static HRESULT video_processor_process_input(struct vi
+     return S_OK;
+ }
+ 
++static void video_processor_release_input(struct video_processor *impl)
++{
++    if (!impl->current_frame.opaque)
++        av_frame_move_ref(&impl->input_frame, &impl->current_frame);
++    else
++        av_frame_unref(&impl->current_frame);
++}
++
+ static HRESULT video_processor_process_output(struct video_processor *impl, DMO_OUTPUT_DATA_BUFFER *output)
+ {
+     HRESULT hr;
+@@ -450,10 +467,7 @@ static HRESULT video_processor_process_output(struct v
+         return MF_E_TRANSFORM_NEED_MORE_INPUT;
+ 
+     hr = video_processor_process_frame(impl, &impl->current_frame, output);
+-    if (!impl->current_frame.opaque)
+-        av_frame_move_ref(&impl->input_frame, &impl->current_frame);
+-    else
+-        av_frame_unref(&impl->current_frame);
++    video_processor_release_input(impl);
+ 
+     return hr;
+ }
+@@ -470,6 +484,18 @@ static void video_processor_cleanup(struct video_proce
+     sws_free_context(&impl->context);
+ }
+ 
++static int sws_colorspace_from_matrix(MFVideoTransferMatrix matrix)
++{
++    switch (matrix)
++    {
++    case MFVideoTransferMatrix_BT709: return SWS_CS_ITU709;
++    case MFVideoTransferMatrix_SMPTE240M: return SWS_CS_SMPTE240M;
++    case MFVideoTransferMatrix_BT2020_10:
++    case MFVideoTransferMatrix_BT2020_12: return SWS_CS_BT2020;
++    default: return SWS_CS_ITU601;
++    }
++}
++
+ static BOOL is_mf_video_area_empty(const MFVideoArea *area)
+ {
+     return !area->OffsetX.value && !area->OffsetY.value && !area->Area.cx && !area->Area.cy;
+@@ -527,6 +553,60 @@ static HRESULT create_video_format(BOOL bottom_up, IMF
+     return hr;
+ }
+ 
++static BOOL is_yuv_format(const MFVIDEOFORMAT *format)
++{
++    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(pixel_format_from_video_subtype(&format->guidFormat));
++    return desc && !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL));
++}
++
++/* A type that names no matrix has BT.709 above 576 lines and BT.601 otherwise, as documented for
++ * DXVA2_VideoTransferMatrix, to which MFVideoTransferMatrix refers. */
++static MFVideoTransferMatrix get_default_matrix(const MFVideoInfo *info)
++{
++    return info->dwHeight > 576 ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601;
++}
++
++/* The matrix and the range of the media types; without a range swscale keeps its default. */
++static int video_processor_init_colors(struct video_processor *impl)
++{
++    const MFVideoInfo *input = &impl->input_format->videoInfo, *output = &impl->output_format->videoInfo;
++    BOOL yuv_input = is_yuv_format(impl->input_format), yuv_output = is_yuv_format(impl->output_format);
++    MFVideoTransferMatrix input_matrix = input->TransferMatrix, output_matrix = output->TransferMatrix;
++    int *inv_table, *table, src_range, dst_range, brightness, contrast, saturation;
++
++    if (!yuv_input && !yuv_output)
++        return 0;
++    if (sws_getColorspaceDetails(impl->context, &inv_table, &src_range, &table, &dst_range,
++            &brightness, &contrast, &saturation) < 0)
++        return 0;
++
++    /* Between two YUV formats one that names nothing takes over what the other has. */
++    if (yuv_input && yuv_output)
++    {
++        if (!output_matrix) output_matrix = input_matrix;
++        if (!input_matrix) input_matrix = output_matrix;
++    }
++    if (!input_matrix) input_matrix = get_default_matrix(input);
++    if (!output_matrix) output_matrix = yuv_input ? input_matrix : get_default_matrix(output);
++
++    if (yuv_input)
++    {
++        inv_table = (int *)sws_getCoefficients(sws_colorspace_from_matrix(input_matrix));
++        if (input->NominalRange)
++            src_range = input->NominalRange == MFNominalRange_0_255;
++    }
++    if (yuv_output)
++    {
++        table = (int *)sws_getCoefficients(sws_colorspace_from_matrix(output_matrix));
++        if (output->NominalRange)
++            dst_range = output->NominalRange == MFNominalRange_0_255;
++        else if (yuv_input)
++            dst_range = src_range;
++    }
++    return sws_setColorspaceDetails(impl->context, inv_table, src_range, table, dst_range,
++            brightness, contrast, saturation);
++}
++
+ static HRESULT video_processor_init(struct video_processor *impl)
+ {
+     BOOL bottom_up = !impl->device_manager; /* when not D3D-enabled, the transform outputs bottom up RGB buffers */
+@@ -567,6 +647,8 @@ static HRESULT video_processor_init(struct video_proce
+ 
+     if ((ret = sws_init_context(impl->context, NULL, NULL)) < 0)
+         goto failed;
++    if ((ret = video_processor_init_colors(impl)) < 0)
++        goto failed;
+ 
+     TRACE("input %s -> output %s\n", debugstr_avframe(&impl->input_frame), debugstr_avframe(&impl->output_frame));
+     return S_OK;
+@@ -1058,6 +1140,19 @@ static HRESULT WINAPI video_processor_ProcessMessage(I
+             IUnknown_AddRef(processor->device_manager);
+             processor->output_info.dwFlags |= MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
+         }
++        return S_OK;
++
++    case MFT_MESSAGE_COMMAND_FLUSH:
++        if (processor->current_frame.width)
++            video_processor_release_input(processor);
++        return S_OK;
++
++    /* Every input gives its output at once: nothing to drain, to allocate or to free. */
++    case MFT_MESSAGE_COMMAND_DRAIN:
++    case MFT_MESSAGE_NOTIFY_BEGIN_STREAMING:
++    case MFT_MESSAGE_NOTIFY_END_STREAMING:
++    case MFT_MESSAGE_NOTIFY_END_OF_STREAM:
++    case MFT_MESSAGE_NOTIFY_START_OF_STREAM:
+         return S_OK;
+ 
+     default:

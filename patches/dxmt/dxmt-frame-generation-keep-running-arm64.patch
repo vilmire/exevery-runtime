@@ -1,0 +1,221 @@
+Keep inserting frames while another model size is prepared.
+
+A model that cannot keep up is replaced by a smaller one, and automatic mode
+changes the multiplier with the frame rate. The running sessions were ended
+first, and starting new ones can take seconds, during which nothing was
+inserted.
+
+The replacement is now built beside the worker and swapped in when it is ready.
+Its cost is not counted meanwhile. Only a new picture size starts from nothing.
+
+--- a/src/winemetal/unix/frame_generation.c
++++ b/src/winemetal/unix/frame_generation.c
+@@ -350,7 +350,8 @@
+   int fail_w, fail_h, fail_m;
+   MTLPixelFormat fail_format;
+   MTLPixelFormat want_format;
+-  unsigned attempt;
++  atomic_uint attempt;
++  unsigned setup; /* guarded by lock: the newest pool build; older results are dropped */
+   atomic_bool disabled;         /* the model cannot run here at all */
+   atomic_int pending;    /* rendered frames waiting for the worker */
+   atomic_bool direct_present;
+@@ -438,12 +439,14 @@
+ /* Builds a pool for w x h. Runs on the worker, so it waits for the frames
+    already handed over; the session start can take seconds the first time a
+    size is seen (the model is compiled), and until the pool is published the
+-   game presents the normal way. */
++   game presents the normal way. With `running` it replaces a pool that still
++   works and runs beside the worker, which keeps inserting frames with it. */
+ static DXMTFGPool *
+-fg_build_pool(DXMTFGLayer *st, int w, int h, MTLPixelFormat format,
+-              struct exevery_fg_request request) API_AVAILABLE(macos(26.0)) {
+-  if (!fg_build_pipelines(st, format))
++fg_build_pool(DXMTFGLayer *st, DXMTFGPool *running, int w, int h, MTLPixelFormat format,
++              struct exevery_fg_request request) API_AVAILABLE(macos(26.0)) {
++  if (!running && !fg_build_pipelines(st, format))
+     return nil;
++  struct exevery_fg_pipelines pipelines = running ? running->pipelines : st->pipelines;
+   for (;; st->attempt++) {
+     DXMTFGPool *p = [[DXMTFGPool alloc] init];
+     if (!p)
+@@ -516,8 +519,8 @@
+       [p release];
+       return nil;
+     }
+-    p->pipelines = (struct exevery_fg_pipelines){[st->pipelines.convert retain],
+-        [st->pipelines.compose retain], [st->pipelines.sampler retain]};
++    p->pipelines = (struct exevery_fg_pipelines){[pipelines.convert retain],
++        [pipelines.compose retain], [pipelines.sampler retain]};
+     p->free_slots = dispatch_semaphore_create(FG_SLOTS);
+     p->owner = st;
+     fg_log("frame interpolation ready");
+@@ -525,47 +528,80 @@
+   }
+ }
+ 
++/* Worker only: lets go of the previous frame before its pool goes. */
+ static void
+-fg_set_pool(DXMTFGLayer *st, DXMTFGPool *p) {
+-  pthread_mutex_lock(&st->lock);
+-  DXMTFGPool *old = st->pool;
+-  st->pool = [p retain];
+-  st->setting_up = false;
++fg_drop_previous(DXMTFGLayer *st) {
++  if (st->last_cb) {
++    [st->last_cb waitUntilCompleted];
++    [st->last_cb release];
++    st->last_cb = nil;
++  }
++  fg_free_slot(st->prev_pool, st->prev_slot);
++  [st->prev_pool release];
++  st->prev_pool = nil;
++  st->prev_slot = -1;
++  st->prev_done = 0;
++}
++
++/* Worker only. `running` is the pool this one replaces, or nil. */
++static void
++fg_publish_pool(DXMTFGLayer *st, DXMTFGPool *running, DXMTFGPool *p, unsigned setup, int w, int h,
++                MTLPixelFormat format, struct exevery_fg_request request) {
++  DXMTFGPool *old = nil;
++  pthread_mutex_lock(&st->lock);
++  bool newest = st->setup == setup;
++  if (newest) {
++    st->setting_up = false;
++    if (!p) {
++      st->fail_w = w;
++      st->fail_h = h;
++      st->fail_m = request.multiplier;
++      st->fail_format = format;
++    }
++  }
++  /* A replacement that failed leaves the running pool in place. */
++  bool take = newest && (running ? p && st->pool == running : true);
++  if (take) {
++    old = st->pool;
++    st->pool = [p retain];
++  }
+   pthread_mutex_unlock(&st->lock);
++  if (take && running)
++    fg_drop_previous(st);
+   [old release];
+ }
+ 
++/* Called with the lock held. */
+ static void
+-fg_start_setup(DXMTFGLayer *st, int w, int h, MTLPixelFormat format,
++fg_start_setup(DXMTFGLayer *st, DXMTFGPool *running, int w, int h, MTLPixelFormat format,
+                struct exevery_fg_request request) API_AVAILABLE(macos(26.0)) {
+   st->setting_up = true;
+   st->want_w = w;
+   st->want_h = h;
+   st->want_format = format;
+   st->want_request = request;
++  unsigned setup = ++st->setup;
+   [st retain];
++  if (running) {
++    [running retain];
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++      @autoreleasepool {
++        DXMTFGPool *p = fg_build_pool(st, running, w, h, format, request);
++        dispatch_async(st->worker, ^{
++          fg_publish_pool(st, running, p, setup, w, h, format, request);
++          [p release];
++          [running release];
++          [st release];
++        });
++      }
++    });
++    return;
++  }
+   dispatch_async(st->worker, ^{
+     /* Every frame of the old pool was taken before this block ran. */
+-    if (st->last_cb) {
+-      [st->last_cb waitUntilCompleted];
+-      [st->last_cb release];
+-      st->last_cb = nil;
+-    }
+-    fg_free_slot(st->prev_pool, st->prev_slot);
+-    [st->prev_pool release];
+-    st->prev_pool = nil;
+-    st->prev_slot = -1;
+-    st->prev_done = 0;
+-    DXMTFGPool *p = fg_build_pool(st, w, h, format, request);
+-    if (!p) {
+-      pthread_mutex_lock(&st->lock);
+-      st->fail_w = w;
+-      st->fail_h = h;
+-      st->fail_m = request.multiplier;
+-      st->fail_format = format;
+-      pthread_mutex_unlock(&st->lock);
+-    }
+-    fg_set_pool(st, p);
++    fg_drop_previous(st);
++    DXMTFGPool *p = fg_build_pool(st, nil, w, h, format, request);
++    fg_publish_pool(st, nil, p, setup, w, h, format, request);
+     [p release];
+     [st release];
+   });
+@@ -701,20 +737,26 @@
+     }
+     struct exevery_fg_request request = atomic_load_explicit(&st->pool_request, memory_order_acquire);
+     DXMTFGPool *p = st->pool;
+-    if (!p || p->width != w || p->height != h || p->format != format || !fg_same_request(p->request, request)) {
+-      if (!st->setting_up && st->fail_w == w && st->fail_h == h && st->fail_format == format &&
+-          st->fail_m == (int)request.multiplier) {
++    bool failed = !st->setting_up && st->fail_w == w && st->fail_h == h && st->fail_format == format &&
++                  st->fail_m == (int)request.multiplier;
++    bool wanted = st->setting_up && st->want_w == w && st->want_h == h && st->want_format == format &&
++                  fg_same_request(st->want_request, request);
++    if (!p || p->width != w || p->height != h || p->format != format) {
++      if (failed) {
+         pthread_mutex_unlock(&st->lock);
+         atomic_store(&fg_state, DXMT_FG_FAILED);
+         return nil;
+       }
+       atomic_store(&fg_state, DXMT_FG_STARTING);
+-      if (!st->setting_up || st->want_w != w || st->want_h != h || st->want_format != format ||
+-          !fg_same_request(st->want_request, request))
+-        fg_start_setup(st, w, h, format, request);
++      if (!wanted)
++        fg_start_setup(st, nil, w, h, format, request);
+       pthread_mutex_unlock(&st->lock);
+       return nil;
+     }
++    /* Another model size or multiplier for the same picture: starting it can
++       take seconds, so the pool that runs stays until it is ready. */
++    if (!fg_same_request(p->request, request) && !wanted && !failed)
++      fg_start_setup(st, p, w, h, format, request);
+     [p retain];
+     pthread_mutex_unlock(&st->lock);
+     /* The game waits here when the worker is behind, as it would in a real
+@@ -994,8 +1036,17 @@
+ fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after, double called) {
+   pthread_mutex_lock(&st->lock);
+   bool current = st->pool == p;
++  bool replaced = !current && st->pool && st->pool->width == p->width && st->pool->height == p->height &&
++                  st->pool->format == p->format && !atomic_load(&st->direct_present);
++  bool replacing = st->setting_up;
+   pthread_mutex_unlock(&st->lock);
+   if (!current) {
++    /* Rendered into the pool that was just replaced: still shown. */
++    if (replaced) {
++      fg_present_real(st, p, slot, 0, called);
++      if (st->last_cb)
++        [st->last_cb waitUntilCompleted];
++    }
+     fg_free_slot(p, slot);
+     return;
+   }
+@@ -1038,7 +1089,9 @@
+         st->t_interp_sum += cost;
+         st->t_gpu_sum += gpu;
+         st->t_n++;
+-        fg_report_activity(fg_render_api->fg_account(st->policy, cost, t1));
++        /* A smaller model is already on its way: this one's cost is known. */
++        if (!replacing)
++          fg_report_activity(fg_render_api->fg_account(st->policy, cost, t1));
+         double step = decision.present_interval;
+         double earliest = t1 + decision.display_interval;
+         double base = st->chain_at;

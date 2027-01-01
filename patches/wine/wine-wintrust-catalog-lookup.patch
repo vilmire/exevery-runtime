@@ -1,0 +1,466 @@
+wintrust: Handle catalog registration, repeat hashing and independent searches.
+
+Compute flat-file digests from the start of the file and keep the caller's
+position. Report the required buffer size even for an initially large
+length. Decode an existing catalog before adding it under a supplied or
+generated name. Keep the search cursor on the returned catalog context so
+a second enumeration cannot reset the first.
+
+The member digest and catalog signature algorithms are independent. V2
+CTLs can contain a secondary binary digest without an indirect data
+attribute. Only return matches for actual members of existing catalogs.
+No trust policy changes and no preinstalled catalogs.
+
+--- a/dlls/wintrust/crypt.c
++++ b/dlls/wintrust/crypt.c
+@@ -87,7 +87,6 @@
+ {
+     DWORD magic;
+     WCHAR path[MAX_PATH];
+-    HANDLE find;
+     ALG_ID alg;
+     const WCHAR *providerName;
+     DWORD providerType;
+@@ -97,17 +96,26 @@
+ {
+     DWORD magic;
+     WCHAR file[MAX_PATH];
++    struct catadmin *owner;
++    HANDLE find; /* enumeration belongs to the result, not to the whole subsystem */
+ };
+ 
+-static HCATINFO create_catinfo(const WCHAR *filename)
++static struct catinfo *create_catinfo(struct catadmin *owner, const WCHAR *filename, HANDLE find)
+ {
+     struct catinfo *ci;
+ 
++    if (lstrlenW(filename) >= MAX_PATH)
++    {
++        SetLastError(ERROR_FILENAME_EXCED_RANGE);
++        return NULL;
++    }
+     if (!(ci = malloc(sizeof(*ci))))
+     {
+         SetLastError(ERROR_OUTOFMEMORY);
+-        return INVALID_HANDLE_VALUE;
+-    }
++        return NULL;
++    }
++    ci->owner = owner;
++    ci->find = find;
+     lstrcpyW(ci->file, filename);
+     ci->magic = CATINFO_MAGIC;
+     return ci;
+@@ -225,7 +233,6 @@
+     CreateDirectoryW(ca->path, NULL);
+ 
+     ca->magic = CATADMIN_MAGIC;
+-    ca->find = INVALID_HANDLE_VALUE;
+ 
+     *catAdmin = ca;
+     return TRUE;
+@@ -237,56 +244,65 @@
+ HCATINFO WINAPI CryptCATAdminAddCatalog(HCATADMIN catAdmin, PWSTR catalogFile,
+                                         PWSTR selectBaseName, DWORD flags)
+ {
+-    static const WCHAR slashW[] = {'\\',0};
+     struct catadmin *ca = catAdmin;
++    WCHAR target[MAX_PATH], generated[32];
+     struct catinfo *ci;
+-    WCHAR *target;
+-    DWORD len;
+-
+-    TRACE("%p %s %s %ld\n", catAdmin, debugstr_w(catalogFile),
+-          debugstr_w(selectBaseName), flags);
++    struct cryptcat *cat;
++    DWORD random[2], error;
++    BOOL valid;
++
++    TRACE("%p %s %s %ld\n", catAdmin, debugstr_w(catalogFile), debugstr_w(selectBaseName), flags);
++
++    if (!ca || ca->magic != CATADMIN_MAGIC || !catalogFile || flags ||
++        (selectBaseName && (!*selectBaseName || wcspbrk(selectBaseName, L"\\/:") ||
++         !wcscmp(selectBaseName, L".") || !wcscmp(selectBaseName, L".."))))
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return NULL;
++    }
++
++    /* An empty store from CryptCATOpen is not an existing catalog. Check
++     * the decoded CTL before copying. Registration does not grant trust. */
++    cat = CryptCATOpen(catalogFile, CRYPTCAT_OPEN_EXISTING, 0, 0, 0);
++    if (cat == INVALID_HANDLE_VALUE) return NULL;
++    valid = cat->inner && cat->inner->SubjectUsage.cUsageIdentifier == 1 &&
++            !strcmp(cat->inner->SubjectUsage.rgpszUsageIdentifier[0], szOID_CATALOG_LIST);
++    CryptCATClose(cat);
++    if (!valid)
++    {
++        SetLastError(ERROR_BAD_FORMAT);
++        return NULL;
++    }
+ 
+     if (!selectBaseName)
+     {
+-        FIXME("NULL basename not handled\n");
+-        SetLastError(ERROR_INVALID_PARAMETER);
++        if (!RtlGenRandom(random, sizeof(random)))
++        {
++            SetLastError(ERROR_GEN_FAILURE);
++            return NULL;
++        }
++        swprintf(generated, ARRAY_SIZE(generated), L"%08lx%08lx.cat", random[0], random[1]);
++        selectBaseName = generated;
++    }
++    if (lstrlenW(ca->path) + lstrlenW(selectBaseName) + 2 > MAX_PATH)
++    {
++        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+         return NULL;
+     }
+-    if (!ca || ca->magic != CATADMIN_MAGIC || !catalogFile || flags)
+-    {
+-        SetLastError(ERROR_INVALID_PARAMETER);
++    swprintf(target, ARRAY_SIZE(target), L"%s\\%s", ca->path, selectBaseName);
++    if (!(ci = create_catinfo(ca, target, INVALID_HANDLE_VALUE))) return NULL;
++    if (!CopyFileW(catalogFile, target, selectBaseName == generated))
++    {
++        error = GetLastError();
++        free(ci);
++        SetLastError(error);
+         return NULL;
+     }
+-
+-    len = lstrlenW(ca->path) + lstrlenW(selectBaseName) + 2;
+-    if (!(target = malloc(len * sizeof(WCHAR))))
+-    {
+-        SetLastError(ERROR_OUTOFMEMORY);
+-        return NULL;
+-    }
+-    lstrcpyW(target, ca->path);
+-    lstrcatW(target, slashW);
+-    lstrcatW(target, selectBaseName);
+-
+-    if (!CopyFileW(catalogFile, target, FALSE))
+-    {
+-        free(target);
+-        return NULL;
+-    }
+     SetFileAttributesW(target, FILE_ATTRIBUTE_SYSTEM);
+-
+-    if (!(ci = malloc(sizeof(*ci))))
+-    {
+-        free(target);
+-        SetLastError(ERROR_OUTOFMEMORY);
+-        return NULL;
+-    }
+-    ci->magic = CATINFO_MAGIC;
+-    lstrcpyW(ci->file, target);
+-
+-    free(target);
+     return ci;
+ }
++
++static BOOL flat_image_hash(HANDLE file, HCRYPTHASH hash);
+ 
+ static BOOL pe_image_hash( HANDLE file, HCRYPTHASH hash )
+ {
+@@ -372,7 +388,7 @@
+     DWORD providerType = PROV_RSA_FULL;
+     DWORD hashLength;
+ 
+-    if (!hFile || !pcbHash || dwFlags)
++    if (!hFile || hFile == INVALID_HANDLE_VALUE || !pcbHash || dwFlags)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+@@ -398,7 +414,7 @@
+             return FALSE;
+     }
+ 
+-    if (*pcbHash < hashLength)
++    if (!pbHash || *pcbHash < hashLength)
+     {
+         *pcbHash = hashLength;
+         SetLastError(ERROR_INSUFFICIENT_BUFFER);
+@@ -406,45 +422,39 @@
+     }
+ 
+     *pcbHash = hashLength;
+-    if (pbHash)
+     {
+         HCRYPTPROV prov;
+         HCRYPTHASH hash;
+-        DWORD bytes_read;
+-        BYTE *buffer;
+-
+-        if (!(buffer = malloc(4096)))
+-        {
+-            SetLastError(ERROR_OUTOFMEMORY);
++        LARGE_INTEGER zero = {0}, position;
++
++        if (!CryptAcquireContextW(&prov, NULL, providerName, providerType, CRYPT_VERIFYCONTEXT))
+             return FALSE;
+-        }
+-        ret = CryptAcquireContextW(&prov, NULL, providerName, providerType, CRYPT_VERIFYCONTEXT);
+-        if (!ret)
+-        {
+-            free(buffer);
+-            return FALSE;
+-        }
+-        ret = CryptCreateHash(prov, alg, 0, 0, &hash);
+-        if (!ret)
+-        {
+-            free(buffer);
++        if (!CryptCreateHash(prov, alg, 0, 0, &hash))
++        {
+             CryptReleaseContext(prov, 0);
+             return FALSE;
+         }
+-
+         if (!(ret = pe_image_hash(hFile, hash)))
+         {
+-            while ((ret = ReadFile(hFile, buffer, 4096, &bytes_read, NULL)) && bytes_read)
++            /* A failed PE probe may already have hashed part of the header.
++             * Start a fresh flat hash at byte zero even on a reused handle. */
++            CryptDestroyHash(hash);
++            if (!CryptCreateHash(prov, alg, 0, 0, &hash))
+             {
+-                CryptHashData(hash, buffer, bytes_read, 0);
++                CryptReleaseContext(prov, 0);
++                return FALSE;
+             }
++            if (SetFilePointerEx(hFile, zero, &position, FILE_CURRENT))
++            {
++                ret = flat_image_hash(hFile, hash);
++                if (!SetFilePointerEx(hFile, position, NULL, FILE_BEGIN)) ret = FALSE;
++            }
+         }
+         if (ret) ret = CryptGetHashParam(hash, HP_HASHVAL, pbHash, pcbHash, 0);
+-
+-        free(buffer);
+         CryptDestroyHash(hash);
+         CryptReleaseContext(prov, 0);
+     }
++    if (ret) SetLastError(ERROR_SUCCESS);
+     return ret;
+ }
+ 
+@@ -489,6 +499,41 @@
+     return catadmin_calc_hash_from_filehandle(catAdmin, hFile, pcbHash, pbHash, dwFlags);
+ }
+ 
++/* V2 catalogs index members by their binary CTL subject identifiers.
++ * An entry can be a secondary digest with no SPC_INDIRECT_DATA attribute.
++ * This is membership lookup only. Trust verification is a separate operation. */
++static BOOL catalog_has_hash(struct cryptcat *cat, const BYTE *hash, DWORD size)
++{
++    const CTL_INFO *ctl = cat->inner;
++    CRYPTCATMEMBER *member = NULL;
++    DWORD i;
++
++    if (!ctl) return FALSE;
++    if (ctl->SubjectAlgorithm.pszObjId &&
++        !strcmp(ctl->SubjectAlgorithm.pszObjId, "1.3.6.1.4.1.311.12.1.3")) /* szOID_CATALOG_LIST_MEMBER_V2 */
++    {
++        if (ctl->SubjectUsage.cUsageIdentifier != 1 ||
++            strcmp(ctl->SubjectUsage.rgpszUsageIdentifier[0], szOID_CATALOG_LIST)) return FALSE;
++        for (i = 0; i < ctl->cCTLEntry; ++i)
++        {
++            const CRYPT_DATA_BLOB *id = &ctl->rgCTLEntry[i].SubjectIdentifier;
++            if (id->cbData == size && !memcmp(id->pbData, hash, size)) return TRUE;
++        }
++        return FALSE;
++    }
++
++    /* Older catalogs use a reference tag, which need not be the digest. */
++    while ((member = CryptCATEnumerateMember(cat, member)))
++    {
++        const CRYPT_HASH_BLOB *digest = &member->pIndirectData->Digest;
++        if (digest->cbData != size || memcmp(digest->pbData, hash, size)) continue;
++        free(member->pIndirectData);
++        free(member->pwszReferenceTag);
++        free(member);
++        return TRUE;
++    }
++    return FALSE;
++}
+ 
+ /***********************************************************************
+  *             CryptCATAdminEnumCatalogFromHash (WINTRUST.@)
+@@ -497,117 +542,69 @@
+                                                  DWORD cbHash, DWORD dwFlags,
+                                                  HCATINFO* phPrevCatInfo )
+ {
+-    static const WCHAR slashW[] = {'\\',0};
+-    static const WCHAR globW[]  = {'\\','*','.','c','a','t',0};
+-
+     struct catadmin *ca = hCatAdmin;
++    struct catinfo *prev = phPrevCatInfo ? *phPrevCatInfo : NULL, *info = NULL;
+     WIN32_FIND_DATAW data;
+-    HCATINFO prev = NULL;
++    WCHAR path[MAX_PATH];
+     HCRYPTPROV prov;
+-    DWORD size;
+-    BOOL ret;
++    HANDLE find, hcat;
++    BOOL more, found;
++    DWORD error;
+ 
+     TRACE("%p %p %ld %lx %p\n", hCatAdmin, pbHash, cbHash, dwFlags, phPrevCatInfo);
+ 
+-    if (!ca || ca->magic != CATADMIN_MAGIC || !pbHash || cbHash != 20 || dwFlags)
++    if (!ca || ca->magic != CATADMIN_MAGIC || !pbHash || cbHash != (ca->alg == CALG_SHA_256 ? 32 : 20) ||
++        dwFlags || (prev && (prev->magic != CATINFO_MAGIC || prev->owner != ca || prev->find == INVALID_HANDLE_VALUE)))
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return NULL;
+     }
+-    if (phPrevCatInfo) prev = *phPrevCatInfo;
+-
+-    ret = CryptAcquireContextW(&prov, NULL, MS_DEF_PROV_W, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT);
+-    if (!ret) return NULL;
+-
+-    if (!prev)
+-    {
+-        WCHAR *path;
+-
+-        size = lstrlenW(ca->path) * sizeof(WCHAR) + sizeof(globW);
+-        if (!(path = malloc(size)))
++
++    /* Catalog signatures may use SHA-256 even for a SHA-1 member lookup. */
++    if (!CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return NULL;
++    if (prev)
++    {
++        find = prev->find;
++        prev->find = INVALID_HANDLE_VALUE;
++        CryptCATAdminReleaseCatalogContext(ca, prev, 0);
++        more = FindNextFileW(find, &data);
++    }
++    else
++    {
++        if (lstrlenW(ca->path) + 7 > MAX_PATH)
+         {
+             CryptReleaseContext(prov, 0);
+-            SetLastError(ERROR_OUTOFMEMORY);
++            SetLastError(ERROR_FILENAME_EXCED_RANGE);
+             return NULL;
+         }
+-        lstrcpyW(path, ca->path);
+-        lstrcatW(path, globW);
+-
+-        FindClose(ca->find);
+-        ca->find = FindFirstFileW(path, &data);
+-
+-        free(path);
+-        if (ca->find == INVALID_HANDLE_VALUE)
+-        {
+-            CryptReleaseContext(prov, 0);
+-            return NULL;
+-        }
+-    }
+-    else if (!FindNextFileW(ca->find, &data))
+-    {
+-        CryptCATAdminReleaseCatalogContext(hCatAdmin, prev, 0);
+-        CryptReleaseContext(prov, 0);
+-        return NULL;
+-    }
+-
+-    while (1)
+-    {
+-        WCHAR *filename;
+-        CRYPTCATMEMBER *member = NULL;
+-        struct catinfo *ci;
+-        HANDLE hcat;
+-
+-        size = (lstrlenW(ca->path) + lstrlenW(data.cFileName) + 2) * sizeof(WCHAR);
+-        if (!(filename = malloc(size)))
+-        {
+-            SetLastError(ERROR_OUTOFMEMORY);
+-            return NULL;
+-        }
+-        lstrcpyW(filename, ca->path);
+-        lstrcatW(filename, slashW);
+-        lstrcatW(filename, data.cFileName);
+-
+-        hcat = CryptCATOpen(filename, CRYPTCAT_OPEN_EXISTING, prov, 0, 0);
++        swprintf(path, ARRAY_SIZE(path), L"%s\\*.cat", ca->path);
++        find = FindFirstFileW(path, &data);
++        more = find != INVALID_HANDLE_VALUE;
++    }
++
++    for (; more; more = FindNextFileW(find, &data))
++    {
++        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++        if (lstrlenW(ca->path) + lstrlenW(data.cFileName) + 2 > MAX_PATH) continue;
++        swprintf(path, ARRAY_SIZE(path), L"%s\\%s", ca->path, data.cFileName);
++        hcat = CryptCATOpen(path, CRYPTCAT_OPEN_EXISTING, prov, 0, 0);
+         if (hcat == INVALID_HANDLE_VALUE)
+         {
+-            WARN("couldn't open %s (%lu)\n", debugstr_w(filename), GetLastError());
++            WARN("couldn't open %s (%lu)\n", debugstr_w(path), GetLastError());
+             continue;
+         }
+-        while ((member = CryptCATEnumerateMember(hcat, member)))
+-        {
+-            if (member->pIndirectData->Digest.cbData != cbHash)
+-            {
+-                WARN("amount of hash bytes differs: %lu/%lu\n", member->pIndirectData->Digest.cbData, cbHash);
+-                continue;
+-            }
+-            if (!memcmp(member->pIndirectData->Digest.pbData, pbHash, cbHash))
+-            {
+-                TRACE("file %s matches\n", debugstr_w(data.cFileName));
+-
+-                CryptCATClose(hcat);
+-                CryptReleaseContext(prov, 0);
+-                if (!phPrevCatInfo)
+-                {
+-                    FindClose(ca->find);
+-                    ca->find = INVALID_HANDLE_VALUE;
+-                }
+-                ci = create_catinfo(filename);
+-                free(filename);
+-                return ci;
+-            }
+-        }
++        found = catalog_has_hash(hcat, pbHash, cbHash);
+         CryptCATClose(hcat);
+-        free(filename);
+-
+-        if (!FindNextFileW(ca->find, &data))
+-        {
+-            FindClose(ca->find);
+-            ca->find = INVALID_HANDLE_VALUE;
+-            CryptReleaseContext(prov, 0);
+-            return NULL;
+-        }
+-    }
+-    return NULL;
++        if (!found) continue;
++        info = create_catinfo(ca, path, find);
++        break;
++    }
++
++    error = info ? ERROR_SUCCESS : GetLastError();
++    if (!info && find != INVALID_HANDLE_VALUE) FindClose(find);
++    CryptReleaseContext(prov, 0);
++    SetLastError(error);
++    return info;
+ }
+ 
+ /***********************************************************************
+@@ -640,6 +637,7 @@
+         return FALSE;
+     }
+     /* Ensure compiler doesn't optimize out the assignment with 0. */
++    if (ci->find != INVALID_HANDLE_VALUE) FindClose(ci->find);
+     SecureZeroMemory(&ci->magic, sizeof(ci->magic));
+     free(ci);
+     return TRUE;
+@@ -670,7 +668,6 @@
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
+-    if (ca->find != INVALID_HANDLE_VALUE) FindClose(ca->find);
+     /* Ensure compiler doesn't optimize out the assignment with 0. */
+     SecureZeroMemory(&ca->magic, sizeof(ca->magic));
+     free(ca);

@@ -1,0 +1,687 @@
+Raise the processor exceptions that x86 raises where FEX raised none or another.
+
+Each follows Intel's manual, and the code that Windows gives the exception:
+
+- DIV, IDIV and AAM raise #DE for a divisor of zero and for a quotient that does
+  not fit (c0000094, c0000095). FEX went on with a result, so a program that
+  counts on the exception never got it. JIT code runs a BRK of its own there,
+  and the frontends turn it into the guest's exception.
+- INT n of a gate that user mode cannot use, an instruction of more than 15
+  bytes and an access to an address that is not canonical raise #GP, which
+  Windows reports as an access violation at address -1. The first two were
+  illegal instructions, the last a page fault with the address.
+- INT 4 is the overflow trap.
+- BOUND in 32-bit code did not exist.
+- LGDT was a failed fetch and not a privileged instruction.
+- MOV CS left RIP at the start of the block.
+
+MOVAPS and the like still accept a misaligned address: a check at each access
+would slow down all code that uses them.
+
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -994,6 +994,8 @@
+             } else if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::INVALID_INST ||
+                        Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::BAD_RELOCATION) {
+               Thread->OpDispatcher->InvalidOp(DecodedInfo);
++            } else if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::TOO_LONG_INST) {
++              Thread->OpDispatcher->TooLongOp(DecodedInfo);
+             } else if (Block.BlockStatus == Frontend::Decoder::DecodedBlockStatus::UNIMPLEMENTED_INST) {
+               Thread->OpDispatcher->UnimplementedOp(DecodedInfo);
+             } else {
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -916,6 +916,12 @@
+       return NormalOp(LocalInfo, Op, options);
+     }
+   } else if (Info->Type == FEXCore::X86Tables::TYPE_GROUP_EVEX) {
++    if (!BlockInfo.Is64BitMode && (PeekByte(0).value_or(0xC0) >> 6) != 0b11) {
++      // With an operand in memory this is BOUND in 32-bit code.
++      static constexpr FEXCore::X86Tables::X86InstInfo BoundInfo {
++        "BOUND", FEXCore::X86Tables::TYPE_INST, FEXCore::X86Tables::InstFlags::FLAGS_MODRM, 0, {.OpDispatch = &IR::OpDispatchBuilder::BOUNDOp}};
++      return NormalOp(&BoundInfo, Op);
++    }
+     FEXCORE_TELEMETRY_SET(TYPE_USES_EVEX_OPS, 1);
+     // EVEX unsupported
+     return DecodedBlockStatus::INVALID_INST;
+@@ -937,7 +943,7 @@
+ 
+   for (;;) {
+     if (InstructionSize >= MAX_INST_SIZE) {
+-      return DecodedBlockStatus::INVALID_INST;
++      return DecodedBlockStatus::TOO_LONG_INST;
+     }
+     uint8_t Op = ReadByte();
+     switch (Op) {
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -28,6 +28,7 @@
+   enum class DecodedBlockStatus {
+     SUCCESS,
+     INVALID_INST,
++    TOO_LONG_INST,
+     NOEXEC_INST,
+     PARTIAL_DECODE_INST,
+     BAD_RELOCATION,
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "CodeEmitter/Emitter.h"
+ #include "FEXCore/IR/IR.h"
++#include <FEXCore/Core/DivideTrap.h>
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/JIT/JITClass.h"
+ #include "Interface/Core/JIT/Relocations.h"
+@@ -1016,8 +1017,22 @@
+ 
+   // q = ((uint64_t)q1 << 32) | q0;
+   orr(EmitSize, Quotient, Remainder, Quotient, ARMEmitter::ShiftType::LSL, 32);
++}
++
++// The frontends turn this instruction into the guest's divide error at the instruction being run, see DivideTrap.h.
++void Arm64JITCore::EmitDivideTrap(uint32_t Trap) {
++  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux) {
++    dc32(Trap);
++  }
+ }
+ 
++void Arm64JITCore::EmitDivideByZeroCheck(ARMEmitter::Size Size, ARMEmitter::Register Divisor) {
++  ARMEmitter::ForwardLabel NotZero {};
++  (void)cbnz(Size, Divisor, &NotZero);
++  EmitDivideTrap(DivideTrap::ByZero);
++  (void)Bind(&NotZero);
++}
++
+ DEF_OP(Div) {
+   auto Op = IROp->C<IR::IROp_Div>();
+   const auto OpSize = IROp->Size;
+@@ -1044,8 +1059,39 @@
+       Divisor = TMP2;
+     }
+ 
+-    sdiv(EmitSize, Quotient, Lower, Divisor);
+-    msub(EmitSize, Remainder, Quotient, Divisor, Lower);
++    if (OpSize >= IR::OpSize::i32Bit) {
++      // The register allocation pass dropped an upper half that was the sign of the lower one, and possibly the instruction that
++      // wrote it: the guest has to find it in RDX if the division faults. The one quotient that does not fit is the smallest / -1.
++      ARMEmitter::ForwardLabel NotZero {};
++      ARMEmitter::ForwardLabel Fits {};
++      const auto SignBit = IR::OpSizeAsBits(OpSize) - 1;
++      (void)cbnz(EmitSize, Divisor, &NotZero);
++      asr(EmitSize, Remainder, Lower, SignBit);
++      EmitDivideTrap(DivideTrap::ByZero);
++      (void)Bind(&NotZero);
++
++      add(EmitSize, TMP1, Divisor, 1);
++      (void)cbnz(EmitSize, TMP1, &Fits);
++      eor(EmitSize, TMP1, Lower, 1ULL << SignBit);
++      (void)cbnz(EmitSize, TMP1, &Fits);
++      asr(EmitSize, Remainder, Lower, SignBit);
++      EmitDivideTrap(DivideTrap::Overflow);
++      (void)Bind(&Fits);
++    } else {
++      EmitDivideByZeroCheck(EmitSize, Divisor);
++    }
++    sdiv(EmitSize, TMP3, Lower, Divisor);
++    if (OpSize == IR::OpSize::i16Bit) {
++      // Only the 8-bit division comes here with 16-bit sources. Its quotient has to fit in AL.
++      ARMEmitter::ForwardLabel Fits {};
++      sxtb(EmitSize, TMP4, TMP3);
++      sub(EmitSize, TMP4, TMP4, TMP3);
++      (void)cbz(EmitSize, TMP4, &Fits);
++      EmitDivideTrap(DivideTrap::Overflow);
++      (void)Bind(&Fits);
++    }
++    msub(EmitSize, Remainder, TMP3, Divisor, Lower);
++    mov(EmitSize, Quotient, TMP3);
+     return;
+   }
+ 
+@@ -1059,8 +1105,17 @@
+     uxth(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 16, 16);
+     sxth(EmitSize, TMP2, Divisor);
+-    sdiv(EmitSize, Quotient, TMP1, TMP2);
+-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
++    EmitDivideByZeroCheck(EmitSize, TMP2);
++    // 0x80000000 / -1 gives 0x80000000 here, which is refused like any other quotient that does not fit.
++    sdiv(EmitSize, TMP3, TMP1, TMP2);
++    ARMEmitter::ForwardLabel Fits {};
++    sxth(EmitSize, TMP4, TMP3);
++    sub(EmitSize, TMP4, TMP4, TMP3);
++    (void)cbz(EmitSize, TMP4, &Fits);
++    EmitDivideTrap(DivideTrap::Overflow);
++    (void)Bind(&Fits);
++    msub(EmitSize, Remainder, TMP3, TMP2, TMP1);
++    mov(EmitSize, Quotient, TMP3);
+     break;
+   }
+   case IR::OpSize::i32Bit: {
+@@ -1068,14 +1123,24 @@
+     mov(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 32, 32);
+     sxtw(TMP2, Divisor.W());
+-    sdiv(EmitSize, Quotient, TMP1, TMP2);
+-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
++    EmitDivideByZeroCheck(EmitSize, TMP2);
++    sdiv(EmitSize, TMP3, TMP1, TMP2);
++    ARMEmitter::ForwardLabel Fits {};
++    sxtw(TMP4, TMP3.W());
++    sub(EmitSize, TMP4, TMP4, TMP3);
++    (void)cbz(EmitSize, TMP4, &Fits);
++    EmitDivideTrap(DivideTrap::Overflow);
++    (void)Bind(&Fits);
++    msub(EmitSize, Remainder, TMP3, TMP2, TMP1);
++    mov(EmitSize, Quotient, TMP3);
+     break;
+   }
+   case IR::OpSize::i64Bit: {
+     ARMEmitter::ForwardLabel Only64Bit {};
+     ARMEmitter::ForwardLabel LongDIVRet {};
+ 
++    EmitDivideByZeroCheck(EmitSize, Divisor);
++
+     // Check if the upper bits match the top bit of the lower 64-bits
+     // Sign extend the top bit of lower bits
+     sbfx(EmitSize, TMP1, Lower, 63, 1);
+@@ -1083,9 +1148,6 @@
+ 
+     // If the sign bit matches then the result is zero
+     (void)cbz(EmitSize, TMP1, &Only64Bit);
+-    // The x86 instruction raises #DE when the divisor is zero which we don't do.
+-    // TODO: #DE
+-    (void)cbz(EmitSize, Divisor, &Only64Bit);
+ 
+     // Long divide
+     // EmitDivllu() is the unsigned case, so we need to "cast" to unsigned first,
+@@ -1111,7 +1173,31 @@
+       // Absolute value of the divisor.
+       cmp(EmitSize, Divisor, 0);
+       cneg(EmitSize, AbsDivisor, Divisor, ARMEmitter::Condition::CC_LT);
++
++      // The absolute quotient has to be below 2^63, or equal to it when the result is negative.
++      {
++        ARMEmitter::ForwardLabel Overflow {};
++        ARMEmitter::ForwardLabel Fits {};
++        cmp(EmitSize, AbsUpper, AbsDivisor);
++        (void)b(ARMEmitter::Condition::CC_HS, &Overflow);
++        // Dividend / 2^63 is below the divisor exactly when the quotient is below 2^63.
++        extr(EmitSize, TMP1, AbsUpper, AbsLower, 63);
++        cmp(EmitSize, TMP1, AbsDivisor);
++        (void)b(ARMEmitter::Condition::CC_LO, &Fits);
++        (void)b(ARMEmitter::Condition::CC_NE, &Overflow);
++        eor(EmitSize, TMP1, Upper, Divisor);
++        (void)tbz(TMP1, 63, &Overflow);
++        ubfx(EmitSize, TMP1, AbsLower, 0, 63);
++        cmp(EmitSize, TMP1, AbsDivisor);
++        (void)b(ARMEmitter::Condition::CC_LO, &Fits);
+ 
++        (void)Bind(&Overflow);
++        ldr(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
++        msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++        EmitDivideTrap(DivideTrap::Overflow);
++        (void)Bind(&Fits);
++      }
++
+       // Now do the unsigned divide.
+       EmitDivllu(Quotient, Remainder, AbsUpper, AbsLower, AbsDivisor);
+ 
+@@ -1133,6 +1219,15 @@
+     (void)Bind(&Only64Bit);
+     // 64-Bit only
+     {
++      // The one quotient that does not fit is -2^63 / -1.
++      ARMEmitter::ForwardLabel Fits {};
++      add(EmitSize, TMP1, Divisor, 1);
++      (void)cbnz(EmitSize, TMP1, &Fits);
++      eor(EmitSize, TMP1, Lower, 1ULL << 63);
++      (void)cbnz(EmitSize, TMP1, &Fits);
++      EmitDivideTrap(DivideTrap::Overflow);
++      (void)Bind(&Fits);
++
+       sdiv(EmitSize, Quotient, Lower, Divisor);
+       msub(EmitSize, Remainder, Quotient, Divisor, Lower);
+     }
+@@ -1157,8 +1252,27 @@
+   // So you can have up to a 128bit divide from x86-64=
+   if (Op->Upper.IsInvalid()) {
+     const auto EmitSize = ConvertSize(IROp);
+-    udiv(EmitSize, Quotient, Lower, Divisor);
+-    msub(EmitSize, Remainder, Quotient, Divisor, Lower);
++    if (OpSize == IR::OpSize::i32Bit || (OpSize == IR::OpSize::i64Bit && CTX->Config.Is64BitMode())) {
++      // As in Div: the allocation pass dropped an upper half of zero. AAM is the other one here, only in 32-bit code.
++      ARMEmitter::ForwardLabel NotZero {};
++      (void)cbnz(EmitSize, Divisor, &NotZero);
++      mov(EmitSize, Remainder, ARMEmitter::Reg::zr);
++      EmitDivideTrap(DivideTrap::ByZero);
++      (void)Bind(&NotZero);
++    } else {
++      EmitDivideByZeroCheck(EmitSize, Divisor);
++    }
++    udiv(EmitSize, TMP3, Lower, Divisor);
++    if (OpSize == IR::OpSize::i16Bit) {
++      // Only the 8-bit division comes here with a 16-bit dividend. Its quotient has to fit in AL.
++      ARMEmitter::ForwardLabel Fits {};
++      lsr(EmitSize, TMP4, TMP3, 8);
++      (void)cbz(EmitSize, TMP4, &Fits);
++      EmitDivideTrap(DivideTrap::Overflow);
++      (void)Bind(&Fits);
++    }
++    msub(EmitSize, Remainder, TMP3, Divisor, Lower);
++    mov(EmitSize, Quotient, TMP3);
+     return;
+   }
+ 
+@@ -1169,8 +1283,15 @@
+   case IR::OpSize::i16Bit: {
+     uxth(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 16, 16);
+-    udiv(EmitSize, Quotient, TMP1, Divisor);
+-    msub(EmitSize, Remainder, Quotient, Divisor, TMP1);
++    EmitDivideByZeroCheck(EmitSize, Divisor);
++    udiv(EmitSize, TMP3, TMP1, Divisor);
++    ARMEmitter::ForwardLabel Fits {};
++    lsr(EmitSize, TMP4, TMP3, 16);
++    (void)cbz(EmitSize, TMP4, &Fits);
++    EmitDivideTrap(DivideTrap::Overflow);
++    (void)Bind(&Fits);
++    msub(EmitSize, Remainder, TMP3, Divisor, TMP1);
++    mov(EmitSize, Quotient, TMP3);
+     break;
+   }
+   case IR::OpSize::i32Bit: {
+@@ -1181,25 +1302,38 @@
+     // TODO: 32-bit operation should be guaranteed not to leave garbage in the upper bits.
+     mov(EmitSize, TMP1, Lower);
+     bfi(EmitSize, TMP1, Upper, 32, 32);
+-    udiv(EmitSize, Quotient, TMP1, TMP2);
+-    msub(EmitSize, Remainder, Quotient, TMP2, TMP1);
++    EmitDivideByZeroCheck(EmitSize, TMP2);
++    udiv(EmitSize, TMP3, TMP1, TMP2);
++    ARMEmitter::ForwardLabel Fits {};
++    lsr(EmitSize, TMP4, TMP3, 32);
++    (void)cbz(EmitSize, TMP4, &Fits);
++    EmitDivideTrap(DivideTrap::Overflow);
++    (void)Bind(&Fits);
++    msub(EmitSize, Remainder, TMP3, TMP2, TMP1);
++    mov(EmitSize, Quotient, TMP3);
+     break;
+   }
+   case IR::OpSize::i64Bit: {
+     ARMEmitter::ForwardLabel Only64Bit {};
+     ARMEmitter::ForwardLabel LongDIVRet {};
++
++    EmitDivideByZeroCheck(EmitSize, Divisor);
+ 
+     // Check the upper bits for zero
+     // If the upper bits are zero then we can do a 64-bit divide
+     (void)cbz(EmitSize, Upper, &Only64Bit);
+-    // The x86 instruction raises #DE when the divisor is zero which we don't do.
+-    // TODO: #DE
+-    (void)cbz(EmitSize, Divisor, &Only64Bit);
+ 
+     // Long divide
+     {
+       mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+       str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[X86State::RFLAG_NZCV_LOC]));
++
++      ARMEmitter::ForwardLabel Fits {};
++      cmp(EmitSize, Upper, Divisor);
++      (void)b(ARMEmitter::Condition::CC_LO, &Fits);
++      msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++      EmitDivideTrap(DivideTrap::Overflow);
++      (void)Bind(&Fits);
+ 
+       EmitDivllu(Quotient, Remainder, Upper, Lower, Divisor);
+ 
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -712,6 +712,8 @@
+ 
+   void EmitTFCheck();
+ 
++  void EmitDivideTrap(uint32_t Trap);
++  void EmitDivideByZeroCheck(ARMEmitter::Size Size, ARMEmitter::Register Divisor);
+   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
+                   ARMEmitter::Register Divisor);
+ 
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/SecondaryGroupTables.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/SecondaryGroupTables.h
+@@ -31,6 +31,10 @@
+   {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_66, 1), 1, &OpDispatchBuilder::SIDTOp},
+   {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_F2, 1), 1, &OpDispatchBuilder::SIDTOp},
+ 
++  {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_NONE, 2), 1, &OpDispatchBuilder::PermissionRestrictedOp},
++  {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_F3, 2), 1, &OpDispatchBuilder::PermissionRestrictedOp},
++  {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_66, 2), 1, &OpDispatchBuilder::PermissionRestrictedOp},
++  {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_F2, 2), 1, &OpDispatchBuilder::PermissionRestrictedOp},
+   {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_NONE, 3), 1, &OpDispatchBuilder::PermissionRestrictedOp},
+   {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_F3, 3), 1, &OpDispatchBuilder::PermissionRestrictedOp},
+   {OPD(FEXCore::X86Tables::TYPE_GROUP_7, PF_66, 3), 1, &OpDispatchBuilder::PermissionRestrictedOp},
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -491,7 +491,7 @@
+ 
+   // An invalid selector raises #GP with RSP and the segment register unchanged, so check it before the pop. The
+   // check ends the block, so the value is loaded again after it.
+-  RaiseGPIf(Op, SegmentLoadFaults(_LoadMemGPR(SrcSize, LoadGPRRegister(X86State::REG_RSP), SrcSize), SegmentReg));
++  RaiseFaultIf(Op, SegmentLoadFaults(_LoadMemGPR(SrcSize, LoadGPRRegister(X86State::REG_RSP), SrcSize), SegmentReg));
+ 
+   Ref OldSP = LoadGPRRegister(X86State::REG_RSP);
+   Ref NewSegment = _LoadMemGPR(SrcSize, OldSP, SrcSize);
+@@ -1346,7 +1346,7 @@
+     if (SegmentReg) {
+       // An invalid selector raises #GP before the segment register changes. The check ends the block, so the source
+       // is loaded again after it.
+-      RaiseGPIf(Op, SegmentLoadFaults(LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags), SegmentReg));
++      RaiseFaultIf(Op, SegmentLoadFaults(LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags), SegmentReg));
+     }
+ 
+     Ref Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], OpSize::i16Bit, Op->Flags);
+@@ -1364,14 +1364,9 @@
+       break;
+     case FEXCore::X86State::REG_RCX: // CS
+     case FEXCore::X86State::REG_R9:  // CS
+-      // CPL3 can't write to this
+-      Break(FEXCore::IR::BreakDefinition {
+-        .ErrorRegister = 0,
+-        .Signal = SIGILL,
+-        .TrapNumber = 0,
+-        .si_code = 0,
+-      });
+-      break;
++      // Loading CS this way is not an instruction.
++      InvalidOp(Op);
++      return;
+     case FEXCore::X86State::REG_RDX: // SS
+     case FEXCore::X86State::REG_R10: // SS
+       // Like POP SS, MOV SS holds off the single step exception until after the next instruction.
+@@ -3956,7 +3951,8 @@
+     Src1 = _Sbfe(OpSize::i64Bit, 16, 0, Src1);
+     Divisor = _Sbfe(OpSize::i64Bit, 8, 0, Divisor);
+ 
+-    _Div(OpSize::i64Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
++    // 16-bit without an upper half tells the JIT that the quotient has to fit in AL, as in DIVOp.
++    _Div(OpSize::i16Bit, Src1, Invalid(), Divisor, Quotient, Remainder);
+ 
+     // AX[15:0] = concat<URem[7:0]:UDiv[7:0]>
+     auto ResultAX = _Bfi(GPRSize, 8, 8, Quotient, Remainder);
+@@ -4461,7 +4457,7 @@
+   return Fault;
+ }
+ 
+-void OpDispatchBuilder::RaiseGPIf(OpcodeArgs, Ref Fault) {
++void OpDispatchBuilder::RaiseFaultIf(OpcodeArgs, Ref Fault, uint8_t TrapNumber) {
+   auto CondJump_ = CondJump(Fault, CondClass::EQ);
+   auto FaultBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
+   SetFalseJumpTarget(CondJump_, FaultBlock);
+@@ -4472,7 +4468,7 @@
+   Break(FEXCore::IR::BreakDefinition {
+     .ErrorRegister = 0,
+     .Signal = Core::FAULT_SIGSEGV,
+-    .TrapNumber = X86State::X86_TRAPNO_GP,
++    .TrapNumber = TrapNumber,
+     .si_code = 0x80,
+   });
+ 
+@@ -5474,9 +5470,37 @@
+                 .Signal = SIGILL,
+                 .TrapNumber = 0,
+                 .si_code = 0,
++              });
++}
++
++// Longer than the 15 bytes an instruction can have, which raises #GP. The error code tells it from the #GP of a
++// privileged instruction, see HandleGuestException.
++void OpDispatchBuilder::TooLongOp(OpcodeArgs) {
++  BreakOp(Op, FEXCore::IR::BreakDefinition {
++                .ErrorRegister = Core::FAULT_GP_NOT_PRIVILEGED,
++                .Signal = Core::FAULT_SIGSEGV,
++                .TrapNumber = X86State::X86_TRAPNO_GP,
++                .si_code = 0x80,
+               });
+ }
+ 
++void OpDispatchBuilder::BOUNDOp(OpcodeArgs) {
++  const auto Size = OpSizeFromSrc(Op);
++  const auto Bytes = IR::OpSizeToSize(Size);
++  const auto Bits = static_cast<uint8_t>(IR::OpSizeAsBits(Size));
++
++  Ref Index = _Sbfe(OpSize::i64Bit, Bits, 0, LoadSourceGPR(Op, Op->Dest, Op->Flags));
++  Ref Bounds = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.LoadData = false});
++  Ref Lower = _LoadMemGPRAutoTSO(Size, Bounds, OpSize::i8Bit);
++  Ref Upper = _LoadMemGPRAutoTSO(Size, Add(OpSize::i32Bit, Bounds, Bytes), OpSize::i8Bit);
++  Lower = _Sbfe(OpSize::i64Bit, Bits, 0, Lower);
++  Upper = _Sbfe(OpSize::i64Bit, Bits, 0, Upper);
++
++  Ref Outside = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::SLT, Index, Lower, Constant(1), Constant(0));
++  Outside = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::SGT, Index, Upper, Constant(1), Outside);
++  RaiseFaultIf(Op, Outside, X86State::X86_TRAPNO_BR);
++}
++
+ void OpDispatchBuilder::NoExecOrPartialOp(OpcodeArgs) {
+   // Partial decoded or fully no-exec instruction.
+   // Get the RIP inside the instruction where it failed to decode.
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -264,6 +264,11 @@
+         return true;
+       }
+ 
++      if (TableInfo->Flags & X86Tables::InstFlags::FLAGS_DEBUG_RAISES) {
++        // Raises an exception of its own in the middle of a block, such as #DE.
++        return true;
++      }
++
+       if (TableInfo->Flags & (X86Tables::InstFlags::FLAGS_SETS_RIP | X86Tables::InstFlags::FLAGS_BLOCK_END)) {
+         // Cooperative suspend interrupts can be triggered at any back-edge, the RIP must be reconstructed correctly in such cases
+         return true;
+@@ -1168,6 +1173,8 @@
+   // End of AVX 256-bit implementation
+ 
+   void InvalidOp(OpcodeArgs);
++  void TooLongOp(OpcodeArgs);
++  void BOUNDOp(OpcodeArgs);
+   void NoExecOrPartialOp(OpcodeArgs);
+ 
+   void SetPackedRFLAG(bool Lower8, Ref Src);
+@@ -2956,7 +2963,7 @@
+   // Non-zero when loading the selector into the segment register raises #GP.
+   Ref SegmentLoadFaults(Ref Selector, uint32_t SegmentReg);
+   // Raises #GP(0) at this instruction when Fault is non-zero, and continues in a new block otherwise.
+-  void RaiseGPIf(FEXCore::X86Tables::DecodedOp Op, Ref Fault);
++  void RaiseFaultIf(FEXCore::X86Tables::DecodedOp Op, Ref Fault, uint8_t TrapNumber = X86State::X86_TRAPNO_GP);
+ };
+ 
+ constexpr inline void InstallToTable(auto& FinalTable, const auto& LocalTable) {
+--- a/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
+@@ -159,7 +159,7 @@
+   },
+   // ENTRY_D4
+   {
+-    {"AAM",    TYPE_INST, GenFlagsSameSize(SIZE_8BIT), 1, { .OpDispatch = &IR::OpDispatchBuilder::AAMOp } },
++    {"AAM",    TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_DEBUG_RAISES, 1, { .OpDispatch = &IR::OpDispatchBuilder::AAMOp } },
+     {"", TYPE_INVALID, FLAGS_NONE, 0, { .OpDispatch = nullptr } },
+   },
+   // ENTRY_D5
+--- a/FEXCore/Source/Interface/Core/X86Tables/PrimaryGroupTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/PrimaryGroupTables.cpp
+@@ -165,8 +165,8 @@
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF6), 3), 1, X86InstInfo{"NEG",  TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SUPPORTS_LOCK,                                      0}},
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF6), 4), 1, X86InstInfo{"MUL",  TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST,                                      0}},
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF6), 5), 1, X86InstInfo{"IMUL", TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST,                                      0}},
+-    {OPD(TYPE_GROUP_3, OpToIndex(0xF6), 6), 1, X86InstInfo{"DIV",  TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST,                                      0}},
+-    {OPD(TYPE_GROUP_3, OpToIndex(0xF6), 7), 1, X86InstInfo{"IDIV", TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST,                                      0}},
++    {OPD(TYPE_GROUP_3, OpToIndex(0xF6), 6), 1, X86InstInfo{"DIV",  TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_DEBUG_RAISES,                                      0}},
++    {OPD(TYPE_GROUP_3, OpToIndex(0xF6), 7), 1, X86InstInfo{"IDIV", TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_DEBUG_RAISES,                                      0}},
+ 
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 0), 1, X86InstInfo{"TEST", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SRC_SEXT64BIT | FLAGS_DISPLACE_SIZE_DIV_2 | FLAGS_LITERAL_PATCHABLE,                          4}},
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 1), 1, X86InstInfo{"TEST", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SRC_SEXT64BIT | FLAGS_DISPLACE_SIZE_DIV_2,                          4}},
+@@ -174,8 +174,8 @@
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 3), 1, X86InstInfo{"NEG",  TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SUPPORTS_LOCK,                                                      0}},
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 4), 1, X86InstInfo{"MUL",  TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST,                                                      0}},
+     {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 5), 1, X86InstInfo{"IMUL", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST,                                                      0}},
+-    {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 6), 1, X86InstInfo{"DIV",  TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST,                                                      0}},
+-    {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 7), 1, X86InstInfo{"IDIV", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST,                                                      0}},
++    {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 6), 1, X86InstInfo{"DIV",  TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_DEBUG_RAISES,                                                      0}},
++    {OPD(TYPE_GROUP_3, OpToIndex(0xF7), 7), 1, X86InstInfo{"IDIV", TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_DEBUG_RAISES,                                                      0}},
+ 
+     // GROUP 4
+     {OPD(TYPE_GROUP_4, OpToIndex(0xFE), 0), 1, X86InstInfo{"INC",   TYPE_INST, GenFlagsSameSize(SIZE_8BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST | FLAGS_SUPPORTS_LOCK,                                     0}},
+--- a/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
++++ b/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
+@@ -413,6 +413,8 @@
+   constexpr InstFlagType FLAGS_SUPPORTS_LOCK = (1ULL << 31);
+   constexpr InstFlagType FLAGS_LITERAL_PATCHABLE = (1ULL << 32);
+   constexpr InstFlagType FLAGS_NO_PREFIX_ORDER = (1ULL << 33);
++  // Can raise an exception without a memory access, so its RIP has to be known
++  constexpr InstFlagType FLAGS_DEBUG_RAISES = (1ULL << 34);
+ 
+   // Flags [57..34]: Undefined
+   // Flags [60..58]: Dst size
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -598,7 +598,7 @@
+       return false;
+     }
+     // StoreStackMem becomes a store below.
+-    if (IsMemoryAccess(IROp->Op) || IROp->Op == OP_STORESTACKMEM || IROp->Op == OP_BREAK) {
++    if (IsMemoryAccess(IROp->Op) || IROp->Op == OP_STORESTACKMEM || IROp->Op == OP_BREAK || IROp->Op == OP_DIV || IROp->Op == OP_UDIV) {
+       return true;
+     }
+   }
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Core/DivideTrap.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++
++// The instructions JIT code runs where the guest's DIV, IDIV or AAM raises #DE. The host reports them as an illegal
++// instruction at an address in the JIT, and the frontends make the guest's exception of it: Windows has one code for a
++// divisor of zero and one for a quotient that does not fit.
++namespace FEXCore::DivideTrap {
++constexpr uint32_t ByZero = 0xD43BC000;   // brk #0xDE00
++constexpr uint32_t Overflow = 0xD43BC020; // brk #0xDE01
++} // namespace FEXCore::DivideTrap
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -20,6 +20,9 @@
+     FAULT_SIGILL = 4,
+ #endif
+   };
++
++  // The error code of a #GP that no privileged instruction raised, other than those of the INT instruction.
++  constexpr uint32_t FAULT_GP_NOT_PRIVILEGED = 0b100;
+ } // namespace Core
+ 
+ struct SignalDelegatorConfig {
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1243,6 +1243,10 @@
+     CPUArea.Area->InSimulation = 0;
+     *CPUArea.Area->SuspendDoorbell = 0;
+     return true;
++  }
++
++  if (IsJIT) {
++    FEX::Windows::ApplyDivideTrap(*Exception, NativeContext->Pc);
+   }
+ 
+   if (IsEmulatorStackAddress(CPUArea, reinterpret_cast<uint64_t>(__builtin_frame_address(0)))) {
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -5,6 +5,7 @@
+ #include <windef.h>
+ #include <winternl.h>
+ 
++#include <FEXCore/Core/DivideTrap.h>
+ #include <FEXCore/Core/Context.h>
+ #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+ #include <FEXCore/Utils/LogManager.h>
+@@ -115,6 +116,20 @@
+   return true;
+ }
+ 
++// Makes the guest's divide error of the one that JIT code raised at Pc.
++static inline void ApplyDivideTrap(EXCEPTION_RECORD& Rec, uint64_t Pc) {
++  if (Rec.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
++    return;
++  }
++  switch (*reinterpret_cast<const uint32_t*>(Pc)) {
++  case FEXCore::DivideTrap::ByZero: Rec.ExceptionCode = EXCEPTION_INT_DIVIDE_BY_ZERO; break;
++  case FEXCore::DivideTrap::Overflow: Rec.ExceptionCode = EXCEPTION_INT_OVERFLOW; break;
++  default: return;
++  }
++  Rec.ExceptionFlags = 0;
++  Rec.NumberParameters = 0;
++}
++
+ // Whether an access violation can be one of FEX's own faults. The call-ret stack, the lookup cache, the JIT guard page and
+ // trapped pages only take data accesses, as guest code is compiled and never run in place. An execute fault is a failed
+ // guest fetch that FEX raised, or on ARM64EC a native jump into memory that can't run. Handling either as one of these
+@@ -130,6 +145,14 @@
+   Dst.ExceptionAddress = reinterpret_cast<void*>(Rip);
+ 
+   if (!Fault.FaultToTopAndGeneratedException) {
++    if constexpr (sizeof(TReg) == 8) {
++      // X86 raises #GP and not a page fault for an address whose upper 17 bits differ, so Windows has no address to tell.
++      const auto Address = static_cast<int64_t>(Dst.NumberParameters >= 2 ? Dst.ExceptionInformation[1] : 0);
++      if (IsDataAccessViolation(Dst) && (Address << 16 >> 16) != Address) {
++        Dst.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
++        Dst.ExceptionInformation[1] = ~TReg {0};
++      }
++    }
+     return Dst;
+   }
+   Fault.FaultToTopAndGeneratedException = false;
+@@ -171,6 +194,11 @@
+           Dst.ExceptionInformation[0] = Cx;
+           FirstChance = FALSE;
+           return Dst;
++        case 4:
++          Rip += 2;
++          Dst.ExceptionAddress = reinterpret_cast<void*>(Rip);
++          Dst.ExceptionCode = EXCEPTION_INT_OVERFLOW;
++          return Dst;
+         case 0x2c: Dst.ExceptionCode = STATUS_ASSERTION_FAILURE; return Dst;
+         case 0x2d:
+           Rip += 3;
+@@ -180,11 +208,13 @@
+           Dst.ExceptionInformation[0] = Rax;
+           // Note that ExceptionAddress doesn't equal the reported context RIP here, this discrepancy expected and not having it can trigger anti-debug logic.
+           return Dst;
+-        default: LogMan::Msg::EFmt("Unknown interrupt: 0x{:X}", Fault.err_code >> 3); break;
++        default: break; // The kernel keeps the other gates for itself, which is the #GP below
+         }
+-      } else if (IsSegmentLoad<TReg>(ThreadCreationMutex, Rip)) {
++      }
++      if (Fault.err_code != 0 || IsSegmentLoad<TReg>(ThreadCreationMutex, Rip)) {
+         // As on Windows, a #GP that is not from a privileged instruction, here from the segment checks of a segment
+-        // register load, is an access violation at an unknown address.
++        // register load, an instruction of more than 15 bytes or an INT of a gate that user mode can't use, is an access
++        // violation at an unknown address.
+         Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+         Dst.NumberParameters = 2;
+         Dst.ExceptionInformation[0] = 0;
+@@ -195,6 +225,7 @@
+         return Dst;
+       }
+       break;
++    case FEXCore::X86State::X86_TRAPNO_BR: Dst.ExceptionCode = EXCEPTION_ARRAY_BOUNDS_EXCEEDED; return Dst;
+     case FEXCore::X86State::X86_TRAPNO_OF: Dst.ExceptionCode = EXCEPTION_INT_OVERFLOW; return Dst;
+     case FEXCore::X86State::X86_TRAPNO_PF:
+       // A page-fault raised by an explicit break in JIT code is always an execute fault
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1397,6 +1397,7 @@
+     LogMan::Msg::DFmt("Resumed from suspend");
+     return true;
+   }
++  FEX::Windows::ApplyDivideTrap(*Exception, Context->Pc);
+ 
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSIGBUSCount, 1);
+   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Context::HandleUnalignedAccess(Context)) {

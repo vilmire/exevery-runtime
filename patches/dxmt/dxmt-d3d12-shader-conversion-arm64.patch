@@ -1,0 +1,903 @@
+Corrections to shader conversion.
+
+- DXIL integer division by zero returns all ones; f32tof16 clamps a finite
+  overflow to the largest half.
+- Shader outputs that are never written read as zero.
+- SV_CullDistance is emulated with clip distances.
+- Derivatives of entry values are computed before control flow.
+- An atomic on a null UAV counter does nothing and returns 0.
+- A pipeline whose shader resources the root signature does not bind fails.
+- An index into an array of static samplers reads the first.
+- EnumerateMetaCommands refuses a null count.
+- A render target the pixel shader does not write stays in the pipeline with a
+  write mask of zero and keeps its contents.
+- OPTIONS19 is answered, with point sampling that never rounds up.
+
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index ffa2596..fbd0154 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include "transforms/lower_16bit_texread.hpp"
+ #include "transforms/simdgroup_implicit_membarrier.hpp"
++#include "transforms/hoist_derivatives.hpp"
+ 
+ using namespace llvm;
+ 
+@@ -145,6 +146,7 @@ runOptimizationPasses(llvm::Module &M) {
+ 
+     GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
+     GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
++    GlobalCleanupPM.addPass(air::HoistDerivativesPass());
+ 
+     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
+   }
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index 29c9874..2ab6baa 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -167,9 +167,11 @@ public:
+     if (DescriptorOffset == ~0u) {
+       if (~StaticSamplerArgumentIndex == 0)
+         return {};
++      /* Static samplers are not a descriptor array: an index into an
++         unbounded array over them reads the first one, as native drivers do. */
+       auto [SamplerH, CubeSampler, Metadata] = GetSamplerDescriptor(
+-          Builder, Builder.builder.GetInsertBlock()->getParent()->getArg(StaticSamplerArgumentIndex), Index,
+-          Sampler.range.lower_bound, Sampler.arg_index
++          Builder, Builder.builder.GetInsertBlock()->getParent()->getArg(StaticSamplerArgumentIndex),
++          Builder.getInt(Sampler.range.lower_bound), Sampler.range.lower_bound, Sampler.arg_index
+       );
+       return SamplerDescriptor{SamplerH, CubeSampler, Metadata};
+     }
+@@ -405,7 +407,8 @@ setup_binding_rootsig(
+     if (range_rootsig.NumDescriptors == ~0u)
+       return true;
+     if (range.size == ~0u)
+-      return true;
++      /* An unbounded array needs only its first register inside the range. */
++      return range.lower_bound - range_rootsig.BaseShaderRegister < range_rootsig.NumDescriptors;
+     if (range.lower_bound + range.size <= range_rootsig.BaseShaderRegister + range_rootsig.NumDescriptors)
+       return true;
+     return false;
+@@ -562,6 +565,25 @@ setup_binding_rootsig(
+     }
+   }
+ 
++  /* Every resource the shader declares must be bound by the root signature,
++     whole: D3D12 fails the pipeline otherwise, and an array that runs past
++     its range (even into an adjacent one) is not bound. */
++  auto all_bound = [&]() -> bool {
++    for (auto &[_, info] : shader_info->srvMap)
++      if (!binding_map->SRVs.contains(info.range.range_id))
++        return false;
++    for (auto &[_, info] : shader_info->uavMap)
++      if (!binding_map->UAVs.contains(info.range.range_id))
++        return false;
++    for (auto &[_, info] : shader_info->cbufferMap)
++      if (!binding_map->ConstantBuffers.contains(info.range.range_id))
++        return false;
++    for (auto &[_, info] : shader_info->samplerMap)
++      if (!binding_map->Samplers.contains(info.range.range_id))
++        return false;
++    return true;
++  };
++
+   auto [type, metadata] = builder.Build(module.getContext(), module.getDataLayout());
+ 
+   binding_map->RootSignatureArgumentIndex = func_signature.DefineInput(air::ArgumentBindingIndirectBuffer{
+@@ -575,7 +597,7 @@ setup_binding_rootsig(
+   });
+ 
+   if (root_sig.NumStaticSamplers == 0)
+-    return binding_map;
++    return all_bound() ? std::move(binding_map) : nullptr;
+ 
+   for (unsigned i = 0; i < root_sig.NumStaticSamplers; i++) {
+     auto &State = root_sig.pStaticSamplers[i];
+@@ -587,6 +609,10 @@ setup_binding_rootsig(
+         continue;
+       if (!check_visibility(State.ShaderVisibility))
+         break;
++      /* D3D12 refuses a sized sampler array over static samplers; only a
++         single sampler or an unbounded array may bind to them. */
++      if (sampler.range.size != 1 && sampler.range.size != ~0u)
++        continue;
+       auto range_id = sampler.range.range_id;
+       binding_map->Samplers[range_id] = {sampler, ~0u};
+       binding_map->Samplers[range_id].first.arg_index = i;
+@@ -604,7 +630,7 @@ setup_binding_rootsig(
+       .raster_order_group = {},
+   });
+ 
+-  return binding_map;
++  return all_bound() ? std::move(binding_map) : nullptr;
+ }
+ 
+ } // namespace dxmt::dxbc
+\ No newline at end of file
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 1e6f3eb..15f374c 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -145,6 +145,37 @@ void setup_tgsm(
+   }
+ }
+ 
++void emit_metal_clip_distances(
++    const SM50ShaderInternal *shader, llvm::IRBuilder<> &builder,
++    const std::function<llvm::Value *(const ScalarInfo &)> &load,
++    const std::function<void(uint32_t, llvm::Value *)> &store
++) {
++  uint32_t index = 0;
++  for (auto &scalar : shader->clip_distance_scalars) {
++    if (auto value = load(scalar))
++      store(index, value);
++    index++;
++  }
++  /* D3D discards a primitive when one of its cull distances is negative at
++     every vertex. As a clip distance, a negative cull distance becomes -1 and
++     any other (zero, positive or NaN) a huge positive value: a primitive whose
++     vertices are all negative is clipped away entirely, and one with a vertex
++     at 2^64 keeps everything but a sliver of width 2^-64 of a barycentric
++     coordinate, far below a sample. */
++  for (auto &scalar : shader->cull_distance_scalars) {
++    if (auto value = load(scalar)) {
++      auto negative = builder.CreateFCmpOLT(value, llvm::ConstantFP::get(value->getType(), 0.0));
++      store(
++          index, builder.CreateSelect(
++                     negative, llvm::ConstantFP::get(value->getType(), -1.0),
++                     llvm::ConstantFP::get(value->getType(), 0x1p64)
++                 )
++      );
++    }
++    index++;
++  }
++}
++
+ void setup_temp_register(
+   const ShaderInfo *shader_info, io_binding_map &resource_map,
+   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+@@ -402,6 +433,8 @@ llvm::Error convert_dxbc_pixel_shader(
+                                    rootsig->bytecode_length
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
++  if (!binding_map)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+ 
+   auto [function, function_metadata] =
+     func_signature.CreateFunction(name, context, module, 0, false);
+@@ -431,6 +464,12 @@ llvm::Error convert_dxbc_pixel_shader(
+   resource_map.output.ptr_int4 =
+     builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
+     );
++  // An output a path never writes reads as zero, not as whatever the
++  // optimizer folds an undefined value into.
++  builder.CreateStore(
++    llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
++    resource_map.output.ptr_int4
++  );
+   resource_map.output.ptr_float4 = builder.CreateBitCast(
+     resource_map.output.ptr_int4,
+     llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
+@@ -525,6 +564,8 @@ llvm::Error convert_dxbc_compute_shader(
+                                    rootsig->bytecode_length
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
++  if (!binding_map)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+   setup_tgsm(shader_info, resource_map, types, module);
+ 
+   auto [function, function_metadata] =
+@@ -688,9 +729,9 @@ llvm::Error convert_dxbc_vertex_shader(
+     func_signature.DefineInput(air::InputBaseInstance{});
+ 
+   uint32_t clip_distance_out_idx = ~0u;
+-  if (pShaderInternal->clip_distance_scalars.size()) {
++  if (metal_clip_distance_count(pShaderInternal)) {
+     clip_distance_out_idx = func_signature.DefineOutput(
+-      air::OutputClipDistance{pShaderInternal->clip_distance_scalars.size()}
++      air::OutputClipDistance{metal_clip_distance_count(pShaderInternal)}
+     );
+   };
+ 
+@@ -699,6 +740,8 @@ llvm::Error convert_dxbc_vertex_shader(
+                                    rootsig->bytecode_length
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
++  if (!binding_map)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+ 
+   uint32_t rta_idx_out = ~0u;
+   if (gs_passthrough && gs_passthrough->Data.RenderTargetArrayIndexReg != 255) {
+@@ -751,6 +794,12 @@ llvm::Error convert_dxbc_vertex_shader(
+   resource_map.output.ptr_int4 =
+     builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_output_register)
+     );
++  // An output a path never writes reads as zero, not as whatever the
++  // optimizer folds an undefined value into.
++  builder.CreateStore(
++    llvm::ConstantAggregateZero::get(llvm::ArrayType::get(types._int4, max_output_register)),
++    resource_map.output.ptr_int4
++  );
+   resource_map.output.ptr_float4 = builder.CreateBitCast(
+     resource_map.output.ptr_int4,
+     llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo()
+@@ -799,24 +848,27 @@ llvm::Error convert_dxbc_vertex_shader(
+   }
+   auto value = epilogue_result.get();
+ 
+-  if (pShaderInternal->clip_distance_scalars.size()) {
++  if (metal_clip_distance_count(pShaderInternal)) {
+     auto clip_distance_ty = llvm::ArrayType::get(
+-      types._float, pShaderInternal->clip_distance_scalars.size()
++      types._float, metal_clip_distance_count(pShaderInternal)
+     );
+     pvalue clip_distance_array = llvm::ConstantAggregateZero::get(clip_distance_ty);
+-    unsigned clip_distance_idx = 0;
+-    for (auto &scalar : pShaderInternal->clip_distance_scalars) {
+-      auto src_ptr = builder.CreateGEP(
+-        resource_map.output.ptr_float4->getType()
+-          ->getNonOpaquePointerElementType(),
+-        resource_map.output.ptr_float4,
+-        {builder.getInt32(0), builder.getInt32(scalar.reg),
+-         builder.getInt32(scalar.component)}
+-      );
+-      clip_distance_array = builder.CreateInsertValue(
+-        clip_distance_array, builder.CreateLoad(types._float, src_ptr), {clip_distance_idx++}
+-      );
+-    }
++    emit_metal_clip_distances(
++      pShaderInternal, builder,
++      [&](const ScalarInfo &scalar) -> llvm::Value * {
++        auto src_ptr = builder.CreateGEP(
++          resource_map.output.ptr_float4->getType()
++            ->getNonOpaquePointerElementType(),
++          resource_map.output.ptr_float4,
++          {builder.getInt32(0), builder.getInt32(scalar.reg),
++           builder.getInt32(scalar.component)}
++        );
++        return builder.CreateLoad(types._float, src_ptr);
++      },
++      [&](uint32_t index, llvm::Value *distance) {
++        clip_distance_array = builder.CreateInsertValue(clip_distance_array, distance, {index});
++      }
++    );
+     value = builder.CreateInsertValue(
+       value, clip_distance_array, {clip_distance_out_idx}
+     );
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 117b18e..220fec9 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -468,6 +468,23 @@ llvm::Error convert_dxbc_tesselator_domain_shader(
+     llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+ );
+ 
++/* Metal has clip distances but no cull distances. The clip distances a stage
++   hands to Metal are its SV_ClipDistance scalars followed by one per
++   SV_CullDistance scalar (see emit_metal_clip_distances). */
++inline size_t
++metal_clip_distance_count(const SM50ShaderInternal *shader) {
++  return shader->clip_distance_scalars.size() + shader->cull_distance_scalars.size();
++}
++
++/* Computes the clip distances described above. `load` returns a scalar's
++   value, or nullptr to leave that clip distance unwritten; `store` receives
++   (index, value). */
++void emit_metal_clip_distances(
++    const SM50ShaderInternal *shader, llvm::IRBuilder<> &builder,
++    const std::function<llvm::Value *(const ScalarInfo &)> &load,
++    const std::function<void(uint32_t, llvm::Value *)> &store
++);
++
+ template <SM50_SHADER_COMPILATION_ARGUMENT_TYPE data_e, typename data_t>
+ bool
+ args_get_data(const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data, data_t **out) {
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index 2fb3fe0..245d622 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -158,6 +158,8 @@ convert_dxbc_geometry_shader(
+                                    rootsig->bytecode_length
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
++  if (!binding_map)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+ 
+   auto gs_output_topology = pShaderInternal->gs_output_topology;
+   int32_t max_vertex_out = pShaderInternal->gs_max_vertex_output;
+@@ -181,9 +183,9 @@ convert_dxbc_geometry_shader(
+   auto mesh_idx = func_signature.DefineInput(air::InputMesh{(uint32_t)max_vertex_out, (uint32_t)max_vertex_out, topology});
+   uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
+ 
+-  if (pShaderInternal->clip_distance_scalars.size() > 0) {
++  if (metal_clip_distance_count(pShaderInternal) > 0) {
+     func_signature.DefineMeshVertexOutput(
+-        air::OutputClipDistance{.count = pShaderInternal->clip_distance_scalars.size()}
++        air::OutputClipDistance{.count = metal_clip_distance_count(pShaderInternal)}
+     );
+   }
+ 
+@@ -225,15 +227,21 @@ convert_dxbc_geometry_shader(
+   resource_map.mesh = mesh_ptr;
+ 
+   auto emit_clip_distances = [&](llvm::Value *vertex) {
+-    for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
+-      if (x.value().reg >= max_output_register)
+-        continue;
+-      auto src_ptr = builder.CreateGEP(
+-          llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
+-          {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
+-      );
+-      air.CreateSetMeshClipDistance(vertex, builder.getInt32(x.index()), builder.CreateLoad(types._float, src_ptr));
+-    }
++    emit_metal_clip_distances(
++        pShaderInternal, builder,
++        [&](const ScalarInfo &scalar) -> llvm::Value * {
++          if (scalar.reg >= max_output_register)
++            return nullptr;
++          auto src_ptr = builder.CreateGEP(
++              llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
++              {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
++          );
++          return builder.CreateLoad(types._float, src_ptr);
++        },
++        [&](uint32_t index, llvm::Value *distance) {
++          air.CreateSetMeshClipDistance(vertex, builder.getInt32(index), distance);
++        }
++    );
+   };
+ 
+   IOHelper io(air, function, types, resource_map);
+@@ -627,6 +635,8 @@ convert_dxbc_vertex_for_geometry_shader(
+                                    rootsig->bytecode_length
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
++  if (!binding_map)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+ 
+   uint32_t payload_idx = func_signature.DefineInput(air::InputPayload{.size = 16256});
+   // (warp_size, 1, 1)
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index 47a0cc6..61512f3 100644
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -248,11 +248,15 @@ convert_dxbc_vertex_hull_shader(
+                                    &vertex_shader_info, func_signature, module, SM50_BINDING_INDEX_CONSTANT_BUFFER2,
+                                    SM50_BINDING_INDEX_ARGUMENT_TABLE2
+                                );
++  if (!binding_map)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+   auto binding_map_hs = rootsig ? setup_binding_rootsig(
+                                       &hull_shader_info, func_signature, module, D3D11_SB_HULL_SHADER,
+                                       rootsig->bytecode, rootsig->bytecode_length
+                                   )
+                                 : setup_binding_table2(&hull_shader_info, func_signature, module);
++  if (!binding_map_hs)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+ 
+   uint32_t threads_per_patch = next_pow2(pHullStage->hull_maximum_threads_per_patch);
+   uint32_t patch_per_group = next_pow2(32 / threads_per_patch);
+@@ -875,6 +879,8 @@ convert_dxbc_tesselator_domain_shader(
+                                    rootsig->bytecode_length
+                                )
+                              : setup_binding_table2(shader_info, func_signature, module);
++  if (!binding_map)
++    return llvm::make_error<UnsupportedFeature>("shader resources are not bound by the root signature");
+ 
+   uint32_t rta_idx_out = ~0u;
+   if (gs_passthrough && gs_passthrough->Data.RenderTargetArrayIndexReg != 255) {
+@@ -947,9 +953,9 @@ convert_dxbc_tesselator_domain_shader(
+     func_signature.DefineMeshVertexOutput(air::OutputPointSize {});
+   }
+ 
+-  if (pShaderInternal->clip_distance_scalars.size() > 0) {
++  if (metal_clip_distance_count(pShaderInternal) > 0) {
+     func_signature.DefineMeshVertexOutput(
+-        air::OutputClipDistance{.count = pShaderInternal->clip_distance_scalars.size()}
++        air::OutputClipDistance{.count = metal_clip_distance_count(pShaderInternal)}
+     );
+   }
+ 
+@@ -1096,17 +1102,21 @@ convert_dxbc_tesselator_domain_shader(
+     h(gs_out_ctx, io);
+   }
+ 
+-  for (auto x : llvm::enumerate(pShaderInternal->clip_distance_scalars)) {
+-    if (x.value().reg >= max_output_register)
+-      continue;
+-    auto src_ptr = builder.CreateGEP(
+-        llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
+-        {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
+-    );
+-    air.CreateSetMeshClipDistance(
+-        vertex_id, builder.getInt32(x.index()), builder.CreateLoad(types._float, src_ptr)
+-    );
+-  }
++  emit_metal_clip_distances(
++      pShaderInternal, builder,
++      [&](const ScalarInfo &scalar) -> llvm::Value * {
++        if (scalar.reg >= max_output_register)
++          return nullptr;
++        auto src_ptr = builder.CreateGEP(
++            llvm::ArrayType::get(types._float4, max_output_register), resource_map.output.ptr_float4,
++            {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
++        );
++        return builder.CreateLoad(types._float, src_ptr);
++      },
++      [&](uint32_t index, llvm::Value *distance) {
++        air.CreateSetMeshClipDistance(vertex_id, builder.getInt32(index), distance);
++      }
++  );
+ 
+   if (rta_idx_out != ~0u) {
+     auto src_ptr = builder.CreateGEP(
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 6133d85..d18e9d4 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -22,6 +22,7 @@ airconv_src = files([
+  'nt/dxil_converter_base.cpp',
+  'transforms/lower_16bit_texread.cpp',
+  'transforms/simdgroup_implicit_membarrier.cpp',
++ 'transforms/hoist_derivatives.cpp',
+ ])
+ 
+ airconv_cli_src = files(['airconv_cli.cpp'])
+diff --git a/src/airconv/nt/air_builder.cpp b/src/airconv/nt/air_builder.cpp
+index b254a5d..be139be 100644
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -1147,8 +1147,12 @@ AIRBuilder::CreateDerivative(Value *Val, bool YAxis) {
+     return nullptr; // TODO
+   }
+   auto &Context = getContext();
++  // A derivative reads the other lanes of the quad: like the other quad and
++  // SIMD-group operations it is convergent, so no pass (ours or Metal's) may
++  // move it into control flow that fewer lanes of the quad reach.
+   auto Attrs = AttributeList::get(
+-      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
++      Context, {{~0U, Attribute::get(Context, Attribute::AttrKind::Convergent)},
++                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
+                 {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)}}
+   );
+ 
+@@ -1579,6 +1583,22 @@ AIRBuilder::CreateConvertToHalf(Value *Val, Signedness SrcSign) {
+   return builder.CreateCall(Fn, {Val});
+ }
+ 
++Value *
++AIRBuilder::CreateConvertToHalfClampFinite(Value *Val) {
++  Type *TyFloat = Val->getType();
++  Type *TyInt = TyFloat->getWithNewType(builder.getInt32Ty());
++  auto *Bits = builder.CreateBitCast(Val, TyInt);
++  auto *Magnitude = builder.CreateAnd(Bits, ConstantInt::get(TyInt, 0x7fffffff));
++  // 0x477fe000 = 65504.0, the largest finite half; 0x7f800000 = infinity.
++  auto *Overflow = builder.CreateAnd(
++      builder.CreateICmpUGT(Magnitude, ConstantInt::get(TyInt, 0x477fe000)),
++      builder.CreateICmpULT(Magnitude, ConstantInt::get(TyInt, 0x7f800000))
++  );
++  auto *Clamped =
++      builder.CreateOr(builder.CreateAnd(Bits, ConstantInt::get(TyInt, 0x80000000)), ConstantInt::get(TyInt, 0x477fe000));
++  return CreateConvertToHalf(builder.CreateBitCast(builder.CreateSelect(Overflow, Clamped, Bits), TyFloat));
++}
++
+ Value *
+ AIRBuilder::CreateConvertToSigned(Value *Val) {
+   auto &Context = getContext();
+@@ -2128,6 +2148,35 @@ AIRBuilder::CreateIntBinOp(IntBinOp Op, Value *LHS, Value *RHS, bool Signed) {
+   return builder.CreateCall(Fn, {LHS, RHS});
+ }
+ 
++Value *
++AIRBuilder::CreateCounterAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
++  if (!isa<PointerType>(Ptr->getType()))
++    return CreateAtomicRMW(Op, Ptr, Val);
++  auto *Current = builder.GetInsertBlock();
++  auto *Function = Current->getParent();
++  BasicBlock *Done;
++  if (builder.GetInsertPoint() != Current->end()) {
++    Done = Current->splitBasicBlock(builder.GetInsertPoint(), "counter_done");
++    Current->getTerminator()->eraseFromParent();
++  } else {
++    Done = BasicBlock::Create(getContext(), "counter_done", Function);
++  }
++  auto *Update = BasicBlock::Create(getContext(), "counter_update", Function, Done);
++
++  builder.SetInsertPoint(Current);
++  builder.CreateCondBr(builder.CreateIsNull(Ptr), Done, Update);
++
++  builder.SetInsertPoint(Update);
++  auto *Old = CreateAtomicRMW(Op, Ptr, Val);
++  builder.CreateBr(Done);
++
++  builder.SetInsertPoint(Done, Done->begin());
++  auto *Result = builder.CreatePHI(Val->getType(), 2);
++  Result->addIncoming(ConstantInt::get(Val->getType(), 0), Current);
++  Result->addIncoming(Old, Update);
++  return Result;
++}
++
+ Value *
+ AIRBuilder::CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val) {
+   std::string FnName = "air.atomic.";
+diff --git a/src/airconv/nt/air_builder.hpp b/src/airconv/nt/air_builder.hpp
+index 4a9804b..f3d8d69 100644
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -341,6 +341,10 @@ public:
+ 
+   Value *CreateConvertToFloat(Value *Val, Signedness SrcSign = Signedness::Signed);
+   Value *CreateConvertToHalf(Value *Val, Signedness SrcSign = Signedness::Signed);
++  /* f32tof16 (DXBC) and LegacyF32ToF16 (DXIL): a finite float beyond the
++     half range converts to the largest finite half of the same sign, not to
++     infinity; infinities and NaNs convert as usual. */
++  Value *CreateConvertToHalfClampFinite(Value *Val);
+   Value *CreateConvertToSigned(Value *Val);
+   Value *CreateConvertToUnsigned(Value *Val);
+ 
+@@ -444,6 +448,10 @@ public:
+   Value *CreateIntBinOp(IntBinOp Op, Value *LHS, Value *RHS, bool Signed = false);
+ 
+   Value *CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val);
++  /* An atomic on a UAV counter, which may be null (a UAV created without a
++     counter resource): then nothing is touched and the result is 0. Splits
++     the current block. */
++  Value *CreateCounterAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val);
+ 
+   llvm::Value *SanitizePosition(llvm::Value *Pos);
+ 
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 0182e86..83c0028 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -1107,7 +1107,7 @@ Converter::operator()(const InstConvert &convert) {
+     Value = air.CreateConvertToFloat(Value);
+     break;
+   case ConversionOp::FloatToHalf:
+-    Value = air.CreateConvertToHalf(Value);
++    Value = air.CreateConvertToHalfClampFinite(Value);
+     break;
+   case ConversionOp::FloatToSigned:
+     Value = air.CreateConvertToSigned(Value);
+@@ -2613,7 +2613,7 @@ Converter::operator()(const InstAtomicImmIncrement &atomic) {
+   if (!Ctr)
+     return;
+ 
+-  auto Value = air.CreateAtomicRMW(AtomicRMWInst::Add, Ctr->Pointer, ir.getInt32(1));
++  auto Value = air.CreateCounterAtomicRMW(AtomicRMWInst::Add, Ctr->Pointer, ir.getInt32(1));
+   StoreOperand(atomic.dst, Value);
+ }
+ void
+@@ -2625,7 +2625,7 @@ Converter::operator()(const InstAtomicImmDecrement &atomic) {
+   if (!Ctr)
+     return;
+ 
+-  auto Value = air.CreateAtomicRMW(AtomicRMWInst::Sub, Ctr->Pointer, ir.getInt32(1));
++  auto Value = air.CreateCounterAtomicRMW(AtomicRMWInst::Sub, Ctr->Pointer, ir.getInt32(1));
+   // imm_atomic_consume returns new value
+   StoreOperand(atomic.dst, ir.CreateSub(Value, ir.getInt32(1)));
+ }
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 45244dc..00754dd 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -263,9 +263,11 @@ Converter::MapConstant(llvm::Constant *Constant) {
+   } else if (llvm::isa<llvm::ConstantPointerNull>(Constant)) {
+     Mapped = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(MapType(Constant->getType())));
+   } else if (llvm::isa<llvm::UndefValue>(Constant)) {
+-    Mapped = llvm::UndefValue::get(MapType(Constant->getType()));
+-  } else if (llvm::isa<llvm::PoisonValue>(Constant)) {
+-    Mapped = llvm::PoisonValue::get(MapType(Constant->getType()));
++    // DXIL's undef is an unwritten value (an output a path never stores, an
++    // uninitialized local), not a licence to pick any value: drivers and
++    // vkd3d-proton read it as zero, and the optimizer would otherwise fold
++    // phi(undef, x) into x.
++    Mapped = llvm::Constant::getNullValue(MapType(Constant->getType()));
+   } else if (llvm::isa<llvm::ConstantAggregateZero>(Constant)) {
+     Mapped = llvm::ConstantAggregateZero::get(MapType(Constant->getType()));
+   } else if (auto *Global = llvm::dyn_cast<llvm::GlobalVariable>(Constant)) {
+@@ -425,18 +427,37 @@ Converter::TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *Return
+   return llvm::Error::success();
+ }
+ 
++// D3D defines integer division by zero: the quotient and the remainder are
++// both all ones (0xffffffff), signed or not. In LLVM it is undefined
++// behaviour, so divide by a safe divisor and select the D3D result.
++static llvm::Value *
++CreateD3DIntDivRem(llvm::IRBuilder<> &ir, llvm::Instruction::BinaryOps Opcode, llvm::Value *LHS, llvm::Value *RHS) {
++  auto *Type = RHS->getType();
++  auto *IsZero = ir.CreateIsNull(RHS);
++  auto *SafeRHS = ir.CreateSelect(IsZero, llvm::ConstantInt::get(Type, 1), RHS);
++  return ir.CreateSelect(IsZero, llvm::Constant::getAllOnesValue(Type), ir.CreateBinOp(Opcode, LHS, SafeRHS));
++}
++
+ llvm::Expected<llvm::Value *>
+ Converter::TranslateInstruction(llvm::Instruction *Inst) {
+   auto operand = [&](unsigned index) { return Get(Inst->getOperand(index)); };
+ 
+   switch (Inst->getOpcode()) {
+-  case llvm::Instruction::Add:
+-  case llvm::Instruction::Sub:
+-  case llvm::Instruction::Mul:
+   case llvm::Instruction::UDiv:
+   case llvm::Instruction::SDiv:
+   case llvm::Instruction::URem:
+-  case llvm::Instruction::SRem:
++  case llvm::Instruction::SRem: {
++    auto LHS = operand(0);
++    if (!LHS)
++      return LHS.takeError();
++    auto RHS = operand(1);
++    if (!RHS)
++      return RHS.takeError();
++    return CreateD3DIntDivRem(ir, (llvm::Instruction::BinaryOps)Inst->getOpcode(), *LHS, *RHS);
++  }
++  case llvm::Instruction::Add:
++  case llvm::Instruction::Sub:
++  case llvm::Instruction::Mul:
+   case llvm::Instruction::Shl:
+   case llvm::Instruction::LShr:
+   case llvm::Instruction::AShr:
+@@ -1426,7 +1447,7 @@ Converter::EmitBufferUpdateCounter(CallInst &Call) {
+     return unsupported("dxil: no counter descriptor for resource");
+   if (auto Increment = llvm::dyn_cast<llvm::ConstantInt>(Call.getArgOperand(2))) {
+     auto Amount = Increment->getSExtValue();
+-    auto *OldValue = air.CreateAtomicRMW(AtomicRMWInst::Add, Descriptor->Pointer, ir.getInt32(Amount));
++    auto *OldValue = air.CreateCounterAtomicRMW(AtomicRMWInst::Add, Descriptor->Pointer, ir.getInt32(Amount));
+     if (!OldValue)
+       return unsupported("dxil: buffer counter update failed");
+     if (Amount < 0)
+@@ -1659,7 +1680,7 @@ Converter::EmitLegacyF32ToF16(CallInst &Call) {
+   if (!Float)
+     return Float.takeError();
+ 
+-  return ir.CreateZExt(ir.CreateBitCast(air.CreateConvertToHalf(*Float), ir.getInt16Ty()), ir.getInt32Ty());
++  return ir.CreateZExt(ir.CreateBitCast(air.CreateConvertToHalfClampFinite(*Float), ir.getInt16Ty()), ir.getInt32Ty());
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -1761,7 +1782,7 @@ Converter::EmitLoadInput(const CallInst &Call) {
+ 
+   SmallVector<Value *> RegIdxs;
+   RegIdxs.push_back(ir.getInt32(0));
+-  if (!isa<UndefValue>(*GSVertex))
++  if (!isa<UndefValue>(Call.getArgOperand(4)))
+     RegIdxs.push_back(*GSVertex);
+   RegIdxs.push_back(ir.CreateAdd(*Row, ir.getInt32(signature.start_row)));
+   RegIdxs.push_back(ir.getInt32(Lane));
+@@ -2709,8 +2730,11 @@ Converter::EmitBinaryWithTwoOutputs(const CallInst &Call, uint32_t OpId) {
+   switch (OpId) {
+   case kOpUDiv: {
+     return ir.CreateInsertValue(
+-        ir.CreateInsertValue(llvm::PoisonValue::get(MapType(Call.getType())), ir.CreateUDiv(*LHS, *RHS), {0ull}),
+-        ir.CreateURem(*LHS, *RHS), {1ull}
++        ir.CreateInsertValue(
++            llvm::PoisonValue::get(MapType(Call.getType())),
++            CreateD3DIntDivRem(ir, llvm::Instruction::UDiv, *LHS, *RHS), {0ull}
++        ),
++        CreateD3DIntDivRem(ir, llvm::Instruction::URem, *LHS, *RHS), {1ull}
+     );
+   }
+   case kOpUMul: {
+diff --git a/src/airconv/transforms/hoist_derivatives.cpp b/src/airconv/transforms/hoist_derivatives.cpp
+new file mode 100644
+index 0000000..31f2575
+--- /dev/null
++++ b/src/airconv/transforms/hoist_derivatives.cpp
+@@ -0,0 +1,96 @@
++#include "hoist_derivatives.hpp"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/ValueTracking.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Module.h"
++
++namespace llvm::air {
++
++static bool
++isDerivative(const CallInst &Call) {
++  auto *Callee = Call.getCalledFunction();
++  if (!Callee)
++    return false;
++  auto Name = Callee->getName();
++  return Name.startswith("air.dfdx.") || Name.startswith("air.dfdy.");
++}
++
++/* Whether V can be made available at the end of the entry block by moving
++   (at most Depth levels of) side-effect-free instructions there. Collects the
++   instructions to move, operands first. */
++static bool
++collectHoistable(Value *V, BasicBlock &Entry, SmallVectorImpl<Instruction *> &ToMove, unsigned Depth) {
++  if (isa<Constant>(V) || isa<Argument>(V))
++    return true;
++  auto *I = dyn_cast<Instruction>(V);
++  if (!I)
++    return false;
++  if (I->getParent() == &Entry || is_contained(ToMove, I))
++    return true;
++  if (Depth == 0 || isa<PHINode>(I) || !isSafeToSpeculativelyExecute(I) || I->mayReadOrWriteMemory())
++    return false;
++  for (auto &Op : I->operands()) {
++    if (!collectHoistable(Op.get(), Entry, ToMove, Depth - 1))
++      return false;
++  }
++  ToMove.push_back(I);
++  return true;
++}
++
++PreservedAnalyses
++HoistDerivativesPass::run(Function &F, FunctionAnalysisManager &AM) {
++  if (F.isDeclaration() || !F.getParent()->getNamedMetadata("air.fragment"))
++    return PreservedAnalyses::all();
++
++  BasicBlock &Entry = F.getEntryBlock();
++  SmallVector<CallInst *, 8> Derivatives;
++  for (auto &BB : F) {
++    if (&BB == &Entry)
++      continue;
++    for (auto &I : BB) {
++      if (auto *Call = dyn_cast<CallInst>(&I); Call && isDerivative(*Call))
++        Derivatives.push_back(Call);
++    }
++  }
++
++  /* Metal's compiler sinks a derivative into the block that uses it again,
++     convergent or not. A volatile round trip through private memory pins it
++     where it is: the store has to happen at entry, so the derivative has to
++     be computed there. */
++  auto Pin = [&](CallInst *Call) {
++    IRBuilder<> B(&*Entry.getFirstInsertionPt());
++    auto *Slot = B.CreateAlloca(Call->getType());
++    B.SetInsertPoint(Entry.getTerminator());
++    B.CreateStore(Call, Slot, /*isVolatile=*/true);
++    SmallVector<Use *, 4> Uses;
++    for (auto &U : Call->uses())
++      Uses.push_back(&U);
++    for (auto *U : Uses) {
++      auto *User = cast<Instruction>(U->getUser());
++      if (User->getParent() == &Entry)
++        continue;
++      Instruction *InsertBefore = User;
++      if (auto *Phi = dyn_cast<PHINode>(User))
++        InsertBefore = Phi->getIncomingBlock(*U)->getTerminator();
++      IRBuilder<> UB(InsertBefore);
++      U->set(UB.CreateLoad(Call->getType(), Slot, /*isVolatile=*/true));
++    }
++  };
++
++  bool Changed = false;
++  for (auto *Call : Derivatives) {
++    SmallVector<Instruction *, 8> ToMove;
++    if (!collectHoistable(Call->getArgOperand(0), Entry, ToMove, 8))
++      continue;
++    ToMove.push_back(Call);
++    for (auto *I : ToMove)
++      I->moveBefore(Entry.getTerminator());
++    Pin(Call);
++    Changed = true;
++  }
++
++  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
++}
++
++} // namespace llvm::air
+diff --git a/src/airconv/transforms/hoist_derivatives.hpp b/src/airconv/transforms/hoist_derivatives.hpp
+new file mode 100644
+index 0000000..f955e5e
+--- /dev/null
++++ b/src/airconv/transforms/hoist_derivatives.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include "llvm/IR/PassManager.h"
++#include "llvm/Pass.h"
++
++/**
++ * Moves screen-space derivatives (air.dfdx/air.dfdy) of values the fragment
++ * function already has at entry -- its inputs, constants and pure arithmetic
++ * on them -- into the entry block.
++ *
++ * D3D computes such a derivative from the whole 2x2 quad even when it sits
++ * in control flow some lanes of the quad have left (an early return, a
++ * discard), because the hardware keeps those lanes alive as helpers.
++ * Metal gives no such guarantee: a lane that returned no longer contributes,
++ * and the derivative reads garbage. At entry every lane of the quad is still
++ * active, and the value is the same wherever it is computed.
++ */
++
++namespace llvm::air {
++class HoistDerivativesPass : public PassInfoMixin<HoistDerivativesPass> {
++public:
++  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
++};
++} // namespace llvm::air
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 270da8a..db46eff 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -31,6 +31,21 @@
+ 
+ namespace dxmt {
+ 
++/* D3D12_FEATURE_D3D12_OPTIONS19, which the mingw-w64 headers lack. */
++constexpr D3D12_FEATURE kFeatureOptions19 = D3D12_FEATURE(48);
++struct FeatureDataOptions19 {
++  BOOL MismatchingOutputDimensionsSupported;
++  UINT SupportedSampleCountsWithNoOutputs;
++  BOOL PointSamplingAddressesNeverRoundUp;
++  BOOL RasterizerDesc2Supported;
++  BOOL NarrowQuadrilateralLinesSupported;
++  BOOL AnisoFilterWithPointMipSupported;
++  UINT MaxSamplerDescriptorHeapSize;
++  UINT MaxSamplerDescriptorHeapSizeWithStaticSamplers;
++  UINT MaxViewDescriptorHeapSize;
++  BOOL ComputeOnlyCustomHeapSupported;
++};
++
+ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
+ 
+ HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
+@@ -319,6 +334,24 @@ public:
+       out->DynamicDepthBiasSupported = FALSE; // TODO(d3d12): ID3D12GraphicsCommandList9::RSSetDepthBias
+       return S_OK;
+     }
++    case kFeatureOptions19: {
++      if (DataSize != sizeof(FeatureDataOptions19))
++        return E_INVALIDARG;
++      auto *out = reinterpret_cast<FeatureDataOptions19 *>(pFeatureData);
++      out->MismatchingOutputDimensionsSupported = FALSE;
++      out->SupportedSampleCountsWithNoOutputs = 1;
++      /* Apple GPUs truncate a point-sampled texel address instead of
++         rounding it to 8 fractional bits first. */
++      out->PointSamplingAddressesNeverRoundUp = TRUE;
++      out->RasterizerDesc2Supported = FALSE;
++      out->NarrowQuadrilateralLinesSupported = FALSE;
++      out->AnisoFilterWithPointMipSupported = FALSE;
++      out->MaxSamplerDescriptorHeapSize = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
++      out->MaxSamplerDescriptorHeapSizeWithStaticSamplers = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
++      out->MaxViewDescriptorHeapSize = D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
++      out->ComputeOnlyCustomHeapSupported = FALSE;
++      return S_OK;
++    }
+     case D3D12_FEATURE_D3D12_OPTIONS2: {
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS2))
+         return E_INVALIDARG;
+@@ -1272,6 +1305,8 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE
+   EnumerateMetaCommands(UINT *pCount, D3D12_META_COMMAND_DESC *pDescs) {
++    if (!pCount)
++      return E_INVALIDARG;
+     *pCount = 0;
+     return S_OK;
+   }
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 2985e35..c097b2a 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -569,8 +569,6 @@ public:
+     for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
+       if (pDesc->RTVFormats[i] == DXGI_FORMAT_UNKNOWN)
+         continue;
+-      if (!(ref_ps.PixelShader.ValidRenderTargets & (1 << i)))
+-        continue;
+       if (i >= 2 && dual_source_blending)
+         break;
+       auto Format = pDesc->RTVFormats[i];
+@@ -594,6 +592,14 @@ public:
+       if (rt.pixel_format == WMTPixelFormatRGB9E5Float)
+         rt.write_mask = (rt.write_mask & ~WMTColorWriteMaskAlpha) ? WMTColorWriteMaskAll : 0;
+ 
++      /* A render target the pixel shader does not write keeps its contents.
++         It stays in the pipeline with the format of the render pass's
++         attachment, which Metal requires, but nothing is written to it. */
++      if (!(ref_ps.PixelShader.ValidRenderTargets & (1 << i))) {
++        rt.write_mask = 0;
++        continue;
++      }
++
+       if (renderTarget.BlendEnable && !any_bit_set(format_capability & FormatCapability::Blend)) {
+         // Blending an integer render target fails only if the pixel shader writes it.
+         if (ps_output_mask_ & (1u << i)) {

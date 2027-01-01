@@ -1,0 +1,240 @@
+server: Name a process's image at creation and pass more to drivers.
+
+A process has its image name before its creation is reported to drivers, as on
+Windows. A device control request carries the access granted to the handle it
+was made with, and a driver can refer to a section object.
+
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 255320a..5a32158 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -810,7 +810,7 @@ union irp_params
+         enum irp_type    type;
+         ioctl_code_t     code;
+         data_size_t      out_size;
+-        int              __pad;
++        unsigned int     access;
+         client_ptr_t     file;
+     } ioctl;
+     struct
+diff --git a/server/device.c b/server/device.c
+index d911b8c..f7bd990 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -659,6 +659,8 @@ static void device_file_flush( struct fd *fd, struct async *async )
+     queue_irp( file, &params, async );
+ }
+ 
++extern unsigned int ioctl_handle_access;
++
+ static void device_file_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ {
+     struct device_file *file = get_fd_user( fd );
+@@ -667,6 +669,7 @@ static void device_file_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
+     memset( &params, 0, sizeof(params) );
+     params.ioctl.type = IRP_CALL_IOCTL;
+     params.ioctl.code = code;
++    params.ioctl.access = ioctl_handle_access;
+     queue_irp( file, &params, async );
+ }
+ 
+diff --git a/server/fd.c b/server/fd.c
+index 5991f92..c4aae32 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3174,6 +3174,10 @@ DECL_HANDLER(write)
+     release_object( fd );
+ }
+ 
++/* the access granted to the handle of the ioctl being queued, for a device
++ * file to pass to its driver as Windows' I/O manager does */
++unsigned int ioctl_handle_access;
++
+ /* perform an ioctl on a file */
+ DECL_HANDLER(ioctl)
+ {
+@@ -3185,8 +3189,10 @@ DECL_HANDLER(ioctl)
+ 
+     if ((async = create_request_async( fd, &req->async, 0 )))
+     {
++        ioctl_handle_access = get_handle_access( current->process, req->async.handle );
+         if (fd->fd_ops->ioctl) fd->fd_ops->ioctl( fd, req->code, async );
+         else set_error( STATUS_OBJECT_TYPE_MISMATCH );
++        ioctl_handle_access = 0;
+         reply->wait = async_handoff( async, NULL, 0 );
+         reply->options = fd->options;
+         release_object( async );
+diff --git a/server/mapping.c b/server/mapping.c
+index 66e686e..be7b6b8 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -135,6 +135,7 @@ struct mapping
+     void                *ver_res;    /* version resource (for PE image mapping) */
+     data_size_t          exp_len;    /* length of export name (for PE image mapping) */
+     data_size_t          ver_len;    /* length of version resource (for PE image mapping) */
++    struct list          kernel_object; /* list of kernel object pointers: a driver's section object */
+ };
+ 
+ struct mapping_init_data
+@@ -149,6 +150,7 @@ static void mapping_dump( struct object *obj, int verbose );
+ static bool mapping_init( struct object *obj, const void *init_data );
+ static struct fd *mapping_get_fd( struct object *obj );
+ static void mapping_destroy( struct object *obj );
++static struct list *mapping_get_kernel_obj_list( struct object *obj );
+ static enum server_fd_type mapping_get_fd_type( struct fd *fd );
+ 
+ static const struct object_ops mapping_ops =
+@@ -158,6 +160,7 @@ static const struct object_ops mapping_ops =
+     .dump    = mapping_dump,
+     .init    = mapping_init,
+     .get_fd  = mapping_get_fd,
++    .get_kernel_obj_list = mapping_get_kernel_obj_list,
+     .destroy = mapping_destroy,
+ };
+ 
+@@ -1072,6 +1075,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
+     int unix_fd;
+     struct stat st;
+ 
++    list_init( &mapping->kernel_object );
+     mapping->size        = data->size;
+     mapping->flags       = data->flags;
+     mapping->fd          = NULL;
+@@ -1245,6 +1249,13 @@ static struct fd *mapping_get_fd( struct object *obj )
+     return (struct fd *)grab_object( mapping->fd );
+ }
+ 
++/* a driver host's section object for this mapping (a section, to drivers) */
++static struct list *mapping_get_kernel_obj_list( struct object *obj )
++{
++    struct mapping *mapping = (struct mapping *)obj;
++    return &mapping->kernel_object;
++}
++
+ static void mapping_destroy( struct object *obj )
+ {
+     struct mapping *mapping = (struct mapping *)obj;
+diff --git a/server/process.c b/server/process.c
+index 50927c7..fb2e974 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1143,6 +1143,48 @@ int set_process_debug_flag( struct process *process, int flag )
+     return write_process_memory( process, process->peb + 2, 1, &data, NULL );
+ }
+ 
++/* Windows names a process's image as it creates it, so a process creation
++ * callback or a query made before the process has mapped its exe already
++ * sees it. Take it from the image path the creator passed, in the \??\ form
++ * the main exe's view gives; that view confirms it once mapped. */
++static void set_initial_image( struct process *process, const struct startup_info_data *data )
++{
++    static const WCHAR prefix[] = {'\\','?','?','\\'};
++    static const WCHAR unc[] = {'U','N','C'};
++    const WCHAR *path;
++    data_size_t len, size;
++    WCHAR *image;
++
++    if (process->image || !data || !data->imagepath_len) return;
++    path = (const WCHAR *)((const char *)(data + 1) + data->curdir_len + data->dllpath_len);
++    len = data->imagepath_len / sizeof(WCHAR);
++
++    if (len >= 4 && path[0] == '\\' && path[1] == '?' && path[2] == '?' && path[3] == '\\')
++    {
++        process->image = memdup( path, len * sizeof(WCHAR) );
++        size = len * sizeof(WCHAR);
++    }
++    else if (len >= 3 && path[1] == ':' && path[2] == '\\')
++    {
++        size = sizeof(prefix) + len * sizeof(WCHAR);
++        if (!(image = mem_alloc( size ))) return;
++        memcpy( image, prefix, sizeof(prefix) );
++        memcpy( image + ARRAY_SIZE(prefix), path, len * sizeof(WCHAR) );
++        process->image = image;
++    }
++    else if (len >= 2 && path[0] == '\\' && path[1] == '\\')
++    {
++        size = sizeof(prefix) + sizeof(unc) + (len - 1) * sizeof(WCHAR);
++        if (!(image = mem_alloc( size ))) return;
++        memcpy( image, prefix, sizeof(prefix) );
++        memcpy( image + ARRAY_SIZE(prefix), unc, sizeof(unc) );
++        memcpy( image + ARRAY_SIZE(prefix) + ARRAY_SIZE(unc), path + 1, (len - 1) * sizeof(WCHAR) );
++        process->image = image;
++    }
++    else return;
++    if (process->image) process->imagelen = size;
++}
++
+ /* create a new process */
+ DECL_HANDLER(new_process)
+ {
+@@ -1324,6 +1366,7 @@ DECL_HANDLER(new_process)
+ 
+     process->machine = req->machine;
+     process->startup_info = (struct startup_info *)grab_object( info );
++    set_initial_image( process, info->data );
+ 
+     job = parent->job;
+     while (job)
+@@ -2088,19 +2131,24 @@ static void put_thread_infos( struct process *process, char *buffer, unsigned in
+     }
+ }
+ 
+-/* Get a list of processes and threads currently running. The driver hosts
+- * appear as one process, System (PID 4), holding all of their threads, as
+- * Windows lists the kernel's threads under System. */
++/* Get a list of processes and threads currently running. As on Windows, the
++ * list starts with the System Idle Process (PID 0, no image, one idle thread
++ * per processor), and the driver hosts appear as one process, System
++ * (PID 4), holding all of their threads, as Windows lists the kernel's
++ * threads under System. */
+ DECL_HANDLER(list_processes)
+ {
+     struct process *process, *system = NULL, *other;
+-    unsigned int pos = 0, system_threads = 0;
++    unsigned int pos = 0, system_threads = 0, i;
++    long cpus = sysconf( _SC_NPROCESSORS_ONLN );
++    unsigned int idle_threads = cpus > 0 ? cpus : 1;
++    struct process_info *idle;
+     char *buffer;
+ 
+-    reply->process_count = 0;
+-    reply->total_thread_count = 0;
++    reply->process_count = 1;
++    reply->total_thread_count = idle_threads;
+     reply->total_name_len = 0;
+-    reply->info_size = 0;
++    reply->info_size = ((sizeof(struct process_info) + 7) & ~7) + idle_threads * sizeof(struct thread_info);
+ 
+     LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+     {
+@@ -2138,6 +2186,17 @@ DECL_HANDLER(list_processes)
+     if (!(buffer = set_reply_data_size( reply->info_size ))) return;
+ 
+     memset( buffer, 0, reply->info_size );
++    idle = (struct process_info *)buffer;
++    idle->thread_count = idle_threads;
++    idle->unix_pid = -1;
++    pos = (sizeof(*idle) + 7) & ~7;
++    for (i = 0; i < idle_threads; i++)
++    {
++        struct thread_info *thread_info = (struct thread_info *)(buffer + pos);
++        thread_info->unix_tid = -1;
++        pos += sizeof(*thread_info);
++    }
++
+     LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+     {
+         struct process_info *process_info;
+diff --git a/server/protocol.def b/server/protocol.def
+index 4cb0fad..db9f28e 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -826,7 +826,7 @@ union irp_params
+         enum irp_type    type;      /* IRP_CALL_IOCTL */
+         ioctl_code_t     code;      /* ioctl code */
+         data_size_t      out_size;  /* needed output size */
+-        int              __pad;
++        unsigned int     access;    /* access granted to the handle the request came through */
+         client_ptr_t     file;      /* opaque ptr for the file object */
+     } ioctl;
+     struct

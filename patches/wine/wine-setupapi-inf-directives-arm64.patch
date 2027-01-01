@@ -1,0 +1,1248 @@
+setupapi: Carry out the remaining INF directives
+
+Old entries of UpdateInis, UpdateIniFields, Ini2Reg, BitReg, CopyINF and the
+resources of a LogConfig section were ignored, as were most attributes of
+ProfileItems and the dependencies and security of services. InstallHinfSection
+restarts the computer when its mode asks for that.
+
+Needs wine-setupapi-inf-files-arm64.patch and the patches for cfgmgr32.
+
+diff --git a/dlls/setupapi/Makefile.in b/dlls/setupapi/Makefile.in
+--- a/dlls/setupapi/Makefile.in
++++ b/dlls/setupapi/Makefile.in
+@@ -8,6 +8,7 @@ SOURCES = \
+ 	classicon.c \
+ 	devinst.c \
+ 	dialog.c \
++	directives.c \
+ 	dirid.c \
+ 	diskspace.c \
+ 	fakedll.c \
+diff --git a/dlls/setupapi/directives.c b/dlls/setupapi/directives.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/setupapi/directives.c
+@@ -0,0 +1,688 @@
++/*
++ * INF directives for INI files, registry bits and device resources
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "winuser.h"
++#include "sddl.h"
++#include "objbase.h"
++#include "cfgmgr32.h"
++#include "setupapi.h"
++#include "setupapi_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(setupapi);
++
++static WCHAR *get_field( INFCONTEXT *context, DWORD index )
++{
++    WCHAR *str;
++    DWORD size;
++
++    if (!SetupGetStringFieldW( context, index, NULL, 0, &size )) return NULL;
++    if (!(str = malloc( size * sizeof(WCHAR) ))) return NULL;
++    if (SetupGetStringFieldW( context, index, str, size, NULL ) && *str) return str;
++    free( str );
++    return NULL;
++}
++
++static DWORD get_flags( INFCONTEXT *context, DWORD index )
++{
++    INT flags;
++    return SetupGetIntField( context, index, &flags ) ? flags : 0;
++}
++
++/* all lines of a section, each with its null; without them when the section does not exist */
++static WCHAR *read_ini_section( const WCHAR *file, const WCHAR *section )
++{
++    DWORD size = 4096, len;
++    WCHAR *buffer = NULL, *new;
++
++    for (;;)
++    {
++        if (!(new = realloc( buffer, size * sizeof(WCHAR) )))
++        {
++            free( buffer );
++            return NULL;
++        }
++        buffer = new;
++        buffer[0] = buffer[1] = 0;
++        len = GetPrivateProfileSectionW( section, buffer, size, file );
++        if (len < size - 2) return buffer;
++        size *= 2;
++    }
++}
++
++static size_t key_length( const WCHAR *entry )
++{
++    const WCHAR *end = wcschr( entry, '=' );
++    size_t len = end ? end - entry : wcslen( entry );
++
++    while (len && entry[len - 1] == ' ') len--;
++    return len;
++}
++
++static BOOL match_wildcard( const WCHAR *pattern, const WCHAR *str )
++{
++    for (; *pattern; pattern++, str++)
++    {
++        if (*pattern == '*')
++        {
++            while (*pattern == '*') pattern++;
++            if (!*pattern) return TRUE;
++            for (; *str; str++) if (match_wildcard( pattern, str )) return TRUE;
++            return FALSE;
++        }
++        if (towupper( *pattern ) != towupper( *str )) return FALSE;
++    }
++    return !*str;
++}
++
++/* a part of a line that need not end with a null */
++static BOOL match_part( const WCHAR *pattern, const WCHAR *str, size_t len )
++{
++    WCHAR *copy;
++    BOOL ret;
++
++    if (!(copy = malloc( (len + 1) * sizeof(WCHAR) ))) return FALSE;
++    memcpy( copy, str, len * sizeof(WCHAR) );
++    copy[len] = 0;
++    ret = match_wildcard( pattern, copy );
++    free( copy );
++    return ret;
++}
++
++static const WCHAR *get_value( const WCHAR *entry )
++{
++    if (!(entry = wcschr( entry, '=' ))) return L"";
++    for (entry++; *entry == ' '; entry++) /* nothing */;
++    return entry;
++}
++
++static BOOL match_entry( const WCHAR *pattern, const WCHAR *entry, BOOL compare_value )
++{
++    size_t len = key_length( pattern );
++    WCHAR *key;
++    BOOL ret;
++
++    if (!(key = malloc( (len + 1) * sizeof(WCHAR) ))) return FALSE;
++    memcpy( key, pattern, len * sizeof(WCHAR) );
++    key[len] = 0;
++    ret = match_part( key, entry, key_length( entry ) );
++    free( key );
++    if (ret && compare_value) ret = match_wildcard( get_value( pattern ), get_value( entry ) );
++    return ret;
++}
++
++/***********************************************************************
++ *            update_ini_line
++ *
++ * A line of an UpdateInis section: file, section, old entry, new entry, flags
++ */
++void update_ini_line( INFCONTEXT *context )
++{
++    WCHAR *file = get_field( context, 1 ), *section = get_field( context, 2 ), *divider;
++    WCHAR *old = get_field( context, 3 ), *new = get_field( context, 4 ), *lines, *out = NULL, *p, *dst;
++    DWORD flags = get_flags( context, 5 );
++    size_t size;
++    BOOL found = FALSE, placed = FALSE;
++
++    TRACE( "%s %s: %s -> %s, flags %#lx\n", debugstr_w(file), debugstr_w(section), debugstr_w(old), debugstr_w(new), flags );
++
++    if (!file || !section || (!old && !new)) goto done;
++    if (!old)
++    {
++        if ((divider = wcschr( new, '=' ))) *divider++ = 0;
++        WritePrivateProfileStringW( section, new, divider ? divider : L"", file );
++        goto done;
++    }
++
++    if (!(lines = read_ini_section( file, section ))) goto done;
++    for (p = lines; *p; p += wcslen( p ) + 1)
++        if (match_entry( old, p, flags & 1 )) found = TRUE;
++    /* with the second flag nothing is done unless there was an old entry */
++    if (found || (new && !(flags & 2)))
++    {
++        size = p - lines + 2 + (new ? wcslen( new ) + 1 : 0);
++        if ((out = malloc( size * sizeof(WCHAR) )))
++        {
++            dst = out;
++            for (p = lines; *p; p += wcslen( p ) + 1)
++            {
++                BOOL is_old = match_entry( old, p, flags & 1 );
++                /* an entry with the new key makes room as well in that case */
++                BOOL is_new = new && (flags & 2) && key_length( p ) == key_length( new ) && !wcsnicmp( p, new, key_length( new ) );
++
++                if (!is_old && !is_new)
++                {
++                    wcscpy( dst, p );
++                    dst += wcslen( dst ) + 1;
++                }
++                else if (new && !placed)
++                {
++                    wcscpy( dst, new );
++                    dst += wcslen( dst ) + 1;
++                    placed = TRUE;
++                }
++            }
++            if (new && !placed)
++            {
++                wcscpy( dst, new );
++                dst += wcslen( dst ) + 1;
++            }
++            *dst++ = 0;
++            if (dst - out == 1) WritePrivateProfileStringW( section, NULL, NULL, file );
++            else WritePrivateProfileSectionW( section, out, file );
++        }
++    }
++    free( lines );
++done:
++    free( out );
++    free( file );
++    free( section );
++    free( old );
++    free( new );
++}
++
++/***********************************************************************
++ *            update_ini_fields_line
++ *
++ * A line of an UpdateIniFields section: file, section, key, old field, new field, flags
++ */
++void update_ini_fields_line( INFCONTEXT *context )
++{
++    WCHAR *file = get_field( context, 1 ), *section = get_field( context, 2 ), *key = get_field( context, 3 );
++    WCHAR *old = get_field( context, 4 ), *new = get_field( context, 5 ), *value = NULL, *out = NULL, *p, *dst;
++    DWORD flags = get_flags( context, 6 ), size = 1024;
++
++    TRACE( "%s %s %s: %s -> %s, flags %#lx\n", debugstr_w(file), debugstr_w(section), debugstr_w(key),
++           debugstr_w(old), debugstr_w(new), flags );
++
++    if (!file || !section || !key || (!old && !new)) goto done;
++    for (;; size *= 2)
++    {
++        free( value );
++        if (!(value = malloc( size * sizeof(WCHAR) ))) goto done;
++        if (GetPrivateProfileStringW( section, key, L"", value, size, file ) < size - 1) break;
++    }
++    /* what follows is a remark */
++    if ((p = wcschr( value, ';' ))) *p = 0;
++
++    /* every field may become the new one, and one may be added */
++    size = wcslen( value ) + 2;
++    if (new) size += (wcslen( new ) + 1) * size;
++    if (!(out = malloc( size * sizeof(WCHAR) ))) goto done;
++
++    dst = out;
++    for (p = value; *p;)
++    {
++        size_t len = wcscspn( p, L" \t," );
++        BOOL match = FALSE;
++
++        if (!len)
++        {
++            *dst++ = *p++;
++            continue;
++        }
++        if (old) match = (flags & 1) ? match_part( old, p, len ) : (wcslen( old ) == len && !wcsnicmp( old, p, len ));
++        if (!match)
++        {
++            memcpy( dst, p, len * sizeof(WCHAR) );
++            dst += len;
++        }
++        else if (new)
++        {
++            wcscpy( dst, new );
++            dst += wcslen( dst );
++        }
++        else while (p[len] && wcschr( L" \t,", p[len] )) len++;  /* the separator goes with it */
++        p += len;
++    }
++    while (dst > out && wcschr( L" \t,", dst[-1] )) dst--;
++    *dst = 0;
++    if (!old)
++    {
++        if (dst > out) *dst++ = (flags & 2) ? ',' : ' ';
++        wcscpy( dst, new );
++    }
++    WritePrivateProfileStringW( section, key, out, file );
++
++done:
++    free( file );
++    free( section );
++    free( key );
++    free( old );
++    free( new );
++    free( value );
++    free( out );
++}
++
++/***********************************************************************
++ *            ini2reg_line
++ *
++ * A line of an Ini2Reg section: file, section, key, registry root, registry key, flags
++ */
++void ini2reg_line( INFCONTEXT *context, HKEY def_root )
++{
++    WCHAR *file = get_field( context, 1 ), *section = get_field( context, 2 ), *key = get_field( context, 3 );
++    WCHAR *root_name = get_field( context, 4 ), *subkey = get_field( context, 5 ), *lines = NULL, *p;
++    HKEY root, hkey;
++
++    TRACE( "%s %s %s -> %s %s\n", debugstr_w(file), debugstr_w(section), debugstr_w(key), debugstr_w(root_name), debugstr_w(subkey) );
++
++    if (!file || !section || !root_name || !(root = get_root_key( root_name, def_root ))) goto done;
++    if (!(lines = read_ini_section( file, section ))) goto done;
++    if (RegCreateKeyExW( root, subkey, 0, NULL, 0, KEY_SET_VALUE, NULL, &hkey, NULL )) goto done;
++    for (p = lines; *p; p += wcslen( p ) + 1)
++    {
++        WCHAR *end = p + wcslen( p ), *divider = wcschr( p, '=' );
++        const WCHAR *value = get_value( p );
++        size_t len = key_length( p );
++
++        if (*p == ';' || !divider || !len) continue;
++        p[len] = 0;
++        if (!key || !wcsicmp( key, p ))
++            RegSetValueExW( hkey, p, 0, REG_SZ, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++        p = end;
++    }
++    RegCloseKey( hkey );
++done:
++    free( file );
++    free( section );
++    free( key );
++    free( root_name );
++    free( subkey );
++    free( lines );
++}
++
++/***********************************************************************
++ *            bitreg_line
++ *
++ * A line of a BitReg section: registry root, key, value, flags, mask, number of the byte
++ */
++void bitreg_line( INFCONTEXT *context, HKEY def_root )
++{
++    WCHAR *root_name = get_field( context, 1 ), *subkey = get_field( context, 2 ), *name = get_field( context, 3 );
++    DWORD flags = get_flags( context, 4 ), type, size = 0;
++    INT mask, index;
++    HKEY root, hkey;
++    BYTE *data;
++
++    TRACE( "%s %s %s, flags %#lx\n", debugstr_w(root_name), debugstr_w(subkey), debugstr_w(name), flags );
++
++    if (!root_name || !(root = get_root_key( root_name, def_root ))) goto done;
++    if (!SetupGetIntField( context, 5, &mask ) || !SetupGetIntField( context, 6, &index ) || index < 0) goto done;
++    if (RegOpenKeyExW( root, subkey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE | ((flags & FLG_BITREG_32BITKEY) ? KEY_WOW64_32KEY : 0), &hkey ))
++        goto done;
++    /* only a value that is there has bits to change */
++    if (!RegQueryValueExW( hkey, name, NULL, &type, NULL, &size ) && (type == REG_BINARY || type == REG_DWORD)
++        && index < size && (data = malloc( size )))
++    {
++        if (!RegQueryValueExW( hkey, name, NULL, &type, data, &size ))
++        {
++            if (flags & FLG_BITREG_SETBITS) data[index] |= mask;
++            else data[index] &= ~mask;
++            RegSetValueExW( hkey, name, 0, type, data, size );
++        }
++        free( data );
++    }
++    RegCloseKey( hkey );
++done:
++    free( root_name );
++    free( subkey );
++    free( name );
++}
++
++/* "3F8-3FF" or "8@300-3FF%FFF8", all hexadecimal, and what stands in brackets behind it */
++static BOOL parse_range( WCHAR *str, DWORD *size, DWORDLONG *min, DWORDLONG *max, DWORDLONG *align, WCHAR **attributes )
++{
++    WCHAR *p;
++
++    *attributes = NULL;
++    *align = ~(DWORDLONG)0;
++    if ((p = wcschr( str, '(' )))
++    {
++        *p++ = 0;
++        *attributes = p;
++        if ((p = wcschr( p, ')' ))) *p = 0;
++    }
++    if ((p = wcschr( str, '%' )))
++    {
++        /* the high bits need not be written */
++        DWORDLONG mask = _wcstoui64( p + 1, NULL, 16 );
++        *p = 0;
++        for (DWORDLONG bit = mask; bit; bit >>= 1) *align &= ~bit;
++        *align |= mask;
++    }
++    *size = 0;
++    if ((p = wcschr( str, '@' )))
++    {
++        *size = wcstoul( str, NULL, 16 );
++        str = p + 1;
++        if (!*size) return FALSE;
++    }
++    if (!(p = wcschr( str, '-' ))) return FALSE;
++    *min = _wcstoui64( str, NULL, 16 );
++    *max = _wcstoui64( p + 1, NULL, 16 );
++    if (*max < *min) return FALSE;
++    if (!*size) *size = *max - *min + 1;
++    return TRUE;
++}
++
++static void add_io( LOG_CONF conf, INFCONTEXT *context )
++{
++    UINT count = SetupGetFieldCount( context ), used = 0;
++    WCHAR *str, *attributes, *p;
++    IO_RESOURCE *res;
++
++    if (!count || !(res = calloc( 1, offsetof( IO_RESOURCE, IO_Data[count] ) ))) return;
++    for (UINT i = 1; i <= count; i++)
++    {
++        IO_RANGE *range = &res->IO_Data[used];
++        DWORDLONG min, max, align;
++        DWORD size;
++
++        if (!(str = get_field( context, i ))) continue;
++        if (parse_range( str, &size, &min, &max, &align, &attributes ))
++        {
++            range->IOR_nPorts = size;
++            range->IOR_Min = min;
++            range->IOR_Max = max;
++            range->IOR_Align = align;
++            range->IOR_RangeFlags = fIOD_IO | fIOD_10_BIT_DECODE;
++            if (attributes)
++            {
++                /* decoded bits, distance of the next alias, kind */
++                DWORD bits = wcstoul( attributes, NULL, 16 );
++                if (bits == 0xfff) range->IOR_RangeFlags = fIOD_IO | fIOD_12_BIT_DECODE;
++                else if (bits > 0xfff) range->IOR_RangeFlags = fIOD_IO | fIOD_16_BIT_DECODE;
++                if ((p = wcschr( attributes, ':' )))
++                {
++                    range->IOR_Alias = _wcstoui64( p + 1, NULL, 16 );
++                    if ((p = wcschr( p + 1, ':' )) && towupper( p[1] ) == 'M') range->IOR_RangeFlags &= ~fIOD_IO;
++                }
++            }
++            used++;
++        }
++        free( str );
++    }
++    if (used)
++    {
++        res->IO_Header.IOD_Count = used;
++        res->IO_Header.IOD_Type = sizeof(IO_RANGE);
++        res->IO_Header.IOD_DesFlags = res->IO_Data[0].IOR_RangeFlags;
++        CM_Add_Res_Des( NULL, conf, ResType_IO, res, offsetof( IO_RESOURCE, IO_Data[used] ), 0 );
++    }
++    free( res );
++}
++
++static void add_mem( LOG_CONF conf, INFCONTEXT *context )
++{
++    UINT count = SetupGetFieldCount( context ), used = 0;
++    WCHAR *str, *attributes;
++    MEM_RESOURCE *res;
++
++    if (!count || !(res = calloc( 1, offsetof( MEM_RESOURCE, MEM_Data[count] ) ))) return;
++    for (UINT i = 1; i <= count; i++)
++    {
++        MEM_RANGE *range = &res->MEM_Data[used];
++        DWORDLONG min, max, align;
++        DWORD size;
++
++        if (!(str = get_field( context, i ))) continue;
++        if (parse_range( str, &size, &min, &max, &align, &attributes ))
++        {
++            range->MR_nBytes = size;
++            range->MR_Min = min;
++            range->MR_Max = max;
++            range->MR_Align = align;
++            range->MR_Flags = fMD_RAM | fMD_32;
++            for (; attributes && *attributes; attributes++) switch (towupper( *attributes ))
++            {
++            case 'M': range->MR_Flags |= fMD_RAM; break;
++            case 'R': range->MR_Flags &= ~fMD_RAM; break;
++            case 'C': range->MR_Flags |= fMD_CombinedWriteAllowed; break;
++            case 'H': range->MR_Flags |= fMD_Cacheable; break;
++            case 'F': range->MR_Flags |= fMD_PrefetchAllowed; break;
++            case 'D': range->MR_Flags |= fMD_32; break;
++            case 'W': range->MR_Flags |= fMD_ReadDisallowed; break;
++            }
++            used++;
++        }
++        free( str );
++    }
++    if (used)
++    {
++        res->MEM_Header.MD_Count = used;
++        res->MEM_Header.MD_Type = sizeof(MEM_RANGE);
++        res->MEM_Header.MD_Flags = res->MEM_Data[0].MR_Flags;
++        CM_Add_Res_Des( NULL, conf, ResType_Mem, res, offsetof( MEM_RESOURCE, MEM_Data[used] ), 0 );
++    }
++    free( res );
++}
++
++/* decimal numbers, the first one with attributes before a colon */
++static void add_irq( LOG_CONF conf, INFCONTEXT *context )
++{
++    UINT count = SetupGetFieldCount( context ), used = 0;
++    DWORD flags = fIRQD_Edge;
++    IRQ_RESOURCE *res;
++    WCHAR *str, *num;
++
++    if (!count || !(res = calloc( 1, offsetof( IRQ_RESOURCE, IRQ_Data[count] ) ))) return;
++    for (UINT i = 1; i <= count; i++)
++    {
++        if (!(str = get_field( context, i ))) continue;
++        if (i == 1 && (num = wcschr( str, ':' )))
++        {
++            for (WCHAR *p = str; p < num; p++)
++            {
++                if (towupper( *p ) == 'S') flags |= fIRQD_Share;
++                if (towupper( *p ) == 'L') flags &= ~fIRQD_Edge;
++            }
++            num++;
++        }
++        else num = str;
++        if (iswdigit( *num ))
++        {
++            res->IRQ_Data[used].IRQR_Min = res->IRQ_Data[used].IRQR_Max = wcstoul( num, NULL, 10 );
++            res->IRQ_Data[used++].IRQR_Flags = flags;
++        }
++        free( str );
++    }
++    if (used)
++    {
++        res->IRQ_Header.IRQD_Count = used;
++        res->IRQ_Header.IRQD_Type = sizeof(IRQ_RANGE);
++        res->IRQ_Header.IRQD_Flags = flags;
++        CM_Add_Res_Des( NULL, conf, ResType_IRQ, res, offsetof( IRQ_RESOURCE, IRQ_Data[used] ), 0 );
++    }
++    free( res );
++}
++
++static void add_dma( LOG_CONF conf, INFCONTEXT *context )
++{
++    UINT count = SetupGetFieldCount( context ), used = 0;
++    DWORD flags = fDD_BYTE;
++    DMA_RESOURCE *res;
++    WCHAR *str, *num;
++
++    if (!count || !(res = calloc( 1, offsetof( DMA_RESOURCE, DMA_Data[count] ) ))) return;
++    for (UINT i = 1; i <= count; i++)
++    {
++        if (!(str = get_field( context, i ))) continue;
++        if (i == 1 && (num = wcsrchr( str, ':' )))
++        {
++            for (WCHAR *p = str; p < num; p++) switch (towupper( *p ))
++            {
++            case 'W': flags |= fDD_WORD; break;
++            case 'D': flags |= fDD_DWORD; break;
++            case 'N': flags |= fDD_BYTE_AND_WORD; break;
++            case 'M': flags |= fDD_BusMaster; break;
++            case 'A': flags |= fDD_TypeA; break;
++            case 'B': flags |= fDD_TypeB; break;
++            case 'F': flags |= fDD_TypeF; break;
++            }
++            num++;
++        }
++        else num = str;
++        if (iswdigit( *num ))
++        {
++            res->DMA_Data[used].DR_Min = res->DMA_Data[used].DR_Max = wcstoul( num, NULL, 10 );
++            res->DMA_Data[used++].DR_Flags = flags;
++        }
++        free( str );
++    }
++    if (used)
++    {
++        res->DMA_Header.DD_Count = used;
++        res->DMA_Header.DD_Type = sizeof(DMA_RANGE);
++        res->DMA_Header.DD_Flags = flags;
++        CM_Add_Res_Des( NULL, conf, ResType_DMA, res, offsetof( DMA_RESOURCE, DMA_Data[used] ), 0 );
++    }
++    free( res );
++}
++
++/***********************************************************************
++ *            add_log_conf
++ *
++ * Give a device the resources that a section lists.
++ */
++void add_log_conf( HINF hinf, const WCHAR *section, DEVINST node )
++{
++    static const struct { const WCHAR *name; PRIORITY value; } priorities[] =
++    {
++        { L"HARDWIRED", LCPRI_HARDWIRED }, { L"DESIRED", LCPRI_DESIRED }, { L"NORMAL", LCPRI_NORMAL },
++        { L"SUBOPTIMAL", LCPRI_SUBOPTIMAL }, { L"DISABLED", LCPRI_DISABLED }, { L"RESTART", LCPRI_RESTART },
++        { L"REBOOT", LCPRI_REBOOT }, { L"POWEROFF", LCPRI_POWEROFF }, { L"HARDRECONFIG", LCPRI_HARDRECONFIG },
++    };
++    static const struct { const WCHAR *name; void (*add)( LOG_CONF conf, INFCONTEXT *context ); } resources[] =
++    {
++        { L"IOConfig", add_io }, { L"MemConfig", add_mem }, { L"IRQConfig", add_irq }, { L"DMAConfig", add_dma },
++    };
++    PRIORITY priority = LCPRI_NORMAL;
++    ULONG type = BASIC_LOG_CONF;
++    INFCONTEXT context;
++    CONFIGRET ret;
++    LOG_CONF conf;
++    WCHAR str[32];
++
++    TRACE( "%s for %#lx\n", debugstr_w(section), node );
++
++    if (SetupFindFirstLineW( hinf, section, L"ConfigPriority", &context ))
++    {
++        if (SetupGetStringFieldW( &context, 1, str, ARRAY_SIZE(str), NULL ))
++            for (UINT i = 0; i < ARRAY_SIZE(priorities); i++) if (!wcsicmp( str, priorities[i].name )) priority = priorities[i].value;
++        if (SetupGetStringFieldW( &context, 2, str, ARRAY_SIZE(str), NULL ) && !wcsicmp( str, L"FORCED" )) type = FORCED_LOG_CONF;
++    }
++    if ((ret = CM_Add_Empty_Log_Conf( &conf, node, priority, type | PRIORITY_EQUAL_LAST )))
++    {
++        WARN( "no configuration for device %#lx, error %#lx\n", node, ret );
++        return;
++    }
++    for (UINT i = 0; i < ARRAY_SIZE(resources); i++)
++    {
++        if (!SetupFindFirstLineW( hinf, section, resources[i].name, &context )) continue;
++        do resources[i].add( conf, &context );
++        while (SetupFindNextMatchLineW( &context, resources[i].name, &context ));
++    }
++    CM_Free_Log_Conf_Handle( conf );
++}
++
++/***********************************************************************
++ *            SetupConfigureWmiFromInfSectionW   (SETUPAPI.@)
++ *
++ * Who may use the WMI classes of a driver: "WMIInterface = {class},[flags,]section".
++ */
++BOOL WINAPI SetupConfigureWmiFromInfSectionW( HINF hinf, const WCHAR *section, DWORD flags )
++{
++    WCHAR guid[64], name[MAX_INF_STRING_LENGTH], *sddl;
++    INFCONTEXT line, security;
++    PSECURITY_DESCRIPTOR sd;
++    DWORD size, count;
++    BOOL ret = TRUE;
++    LSTATUS err;
++    HKEY key;
++    GUID id;
++
++    TRACE( "%p, %s, %#lx\n", hinf, debugstr_w(section), flags );
++
++    if (flags & ~SCWMI_CLOBBER_SECURITY)
++    {
++        SetLastError( ERROR_INVALID_FLAGS );
++        return FALSE;
++    }
++    if (!section || SetupGetLineCountW( hinf, section ) == -1)
++    {
++        SetLastError( section ? ERROR_SECTION_NOT_FOUND : ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!SetupFindFirstLineW( hinf, section, L"WMIInterface", &line )) return TRUE;
++    if ((err = RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\WMI\\Security", 0, NULL, 0,
++                                KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, NULL )))
++    {
++        SetLastError( err );
++        return FALSE;
++    }
++    do
++    {
++        count = SetupGetFieldCount( &line );
++        if (count < 2 || !SetupGetStringFieldW( &line, 1, guid, ARRAY_SIZE(guid), NULL ) || CLSIDFromString( guid, &id ) ||
++            !SetupGetStringFieldW( &line, count >= 3 ? 3 : 2, name, ARRAY_SIZE(name), NULL ))
++        {
++            SetLastError( ERROR_INVALID_DATA );
++            ret = FALSE;
++            break;
++        }
++        if (!SetupFindFirstLineW( hinf, name, L"Security", &security )) continue;
++        if (!SetupGetStringFieldW( &security, 1, NULL, 0, &size ) || !(sddl = malloc( size * sizeof(WCHAR) ))) continue;
++        SetupGetStringFieldW( &security, 1, sddl, size, NULL );
++        ret = ConvertStringSecurityDescriptorToSecurityDescriptorW( sddl, SDDL_REVISION_1, &sd, NULL );
++        free( sddl );
++        if (!ret) break;
++
++        /* the name of the value is the class without braces */
++        guid[wcslen( guid ) - 1] = 0;
++        if ((flags & SCWMI_CLOBBER_SECURITY) || RegQueryValueExW( key, guid + 1, NULL, NULL, NULL, NULL ))
++            err = RegSetValueExW( key, guid + 1, 0, REG_BINARY, sd, GetSecurityDescriptorLength( sd ) );
++        LocalFree( sd );
++        if (err)
++        {
++            SetLastError( err );
++            ret = FALSE;
++        }
++    } while (ret && SetupFindNextMatchLineW( &line, L"WMIInterface", &line ));
++    RegCloseKey( key );
++    return ret;
++}
++
++/***********************************************************************
++ *            SetupConfigureWmiFromInfSectionA   (SETUPAPI.@)
++ */
++BOOL WINAPI SetupConfigureWmiFromInfSectionA( HINF hinf, const char *section, DWORD flags )
++{
++    WCHAR *sectionW = strdupAtoW( section );
++    BOOL ret = SetupConfigureWmiFromInfSectionW( hinf, sectionW, flags );
++    free( sectionW );
++    return ret;
++}
+diff --git a/dlls/setupapi/install.c b/dlls/setupapi/install.c
+--- a/dlls/setupapi/install.c
++++ b/dlls/setupapi/install.c
+@@ -32,6 +32,8 @@
+ #include "winuser.h"
+ #include "winnls.h"
+ #include "winsvc.h"
++#include "sddl.h"
++#include "cfgmgr32.h"
+ #include "shlobj.h"
+ #include "shlwapi.h"
+ #include "objidl.h"
+@@ -220,7 +222,7 @@ static BOOL rename_files_callback( HINF hinf, PCWSTR f
+  *
+  * Retrieve the registry root key from its name.
+  */
+-static HKEY get_root_key( const WCHAR *name, HKEY def_root )
++HKEY get_root_key( const WCHAR *name, HKEY def_root )
+ {
+     if (!wcsicmp( name, L"HKCR" )) return HKEY_CLASSES_ROOT;
+     if (!wcsicmp( name, L"HKCU" )) return HKEY_CURRENT_USER;
+@@ -822,92 +824,105 @@ static BOOL update_ini_callback( HINF hinf, PCWSTR fie
+ static BOOL update_ini_callback( HINF hinf, PCWSTR field, void *arg )
+ {
+     INFCONTEXT context;
+-
+     BOOL ok = SetupFindFirstLineW( hinf, field, NULL, &context );
+-
+-    for (; ok; ok = SetupFindNextLine( &context, &context ))
+-    {
+-        WCHAR buffer[MAX_INF_STRING_LENGTH];
+-        WCHAR  filename[MAX_INF_STRING_LENGTH];
+-        WCHAR  section[MAX_INF_STRING_LENGTH];
+-        WCHAR  entry[MAX_INF_STRING_LENGTH];
+-        WCHAR  string[MAX_INF_STRING_LENGTH];
+-        LPWSTR divider;
+-
+-        if (!SetupGetStringFieldW( &context, 1, filename, ARRAY_SIZE( filename ), NULL ))
+-            continue;
+-
+-        if (!SetupGetStringFieldW( &context, 2, section, ARRAY_SIZE( section ), NULL ))
+-            continue;
+ 
+-        if (!SetupGetStringFieldW( &context, 4, buffer, ARRAY_SIZE( buffer ), NULL ))
+-            continue;
+-
+-        divider = wcschr(buffer,'=');
+-        if (divider)
+-        {
+-            *divider = 0;
+-            lstrcpyW(entry,buffer);
+-            divider++;
+-            lstrcpyW(string,divider);
+-        }
+-        else
+-        {
+-            lstrcpyW(entry,buffer);
+-            string[0]=0;
+-        }
+-
+-        TRACE("Writing %s = %s in %s of file %s\n",debugstr_w(entry),
+-               debugstr_w(string),debugstr_w(section),debugstr_w(filename));
+-        WritePrivateProfileStringW(section,entry,string,filename);
+-
+-    }
++    for (; ok; ok = SetupFindNextLine( &context, &context )) update_ini_line( &context );
+     return TRUE;
+ }
+ 
+ static BOOL update_ini_fields_callback( HINF hinf, PCWSTR field, void *arg )
+ {
+-    FIXME( "should update ini fields %s\n", debugstr_w(field) );
++    INFCONTEXT context;
++    BOOL ok = SetupFindFirstLineW( hinf, field, NULL, &context );
++
++    for (; ok; ok = SetupFindNextLine( &context, &context )) update_ini_fields_line( &context );
+     return TRUE;
+ }
+ 
+ static BOOL ini2reg_callback( HINF hinf, PCWSTR field, void *arg )
+ {
+-    FIXME( "should do ini2reg %s\n", debugstr_w(field) );
++    INFCONTEXT context;
++    BOOL ok = SetupFindFirstLineW( hinf, field, NULL, &context );
++
++    for (; ok; ok = SetupFindNextLine( &context, &context )) ini2reg_line( &context, *(HKEY *)arg );
+     return TRUE;
+ }
+ 
+ static BOOL logconf_callback( HINF hinf, PCWSTR field, void *arg )
+ {
+-    FIXME( "should do logconf %s\n", debugstr_w(field) );
++    SP_DEVINFO_DATA *device = arg;
++
++    /* resources belong to a device */
++    if (device) add_log_conf( hinf, field, device->DevInst );
+     return TRUE;
+ }
+ 
+ static BOOL bitreg_callback( HINF hinf, PCWSTR field, void *arg )
+ {
+-    FIXME( "should do bitreg %s\n", debugstr_w(field) );
++    INFCONTEXT context;
++    BOOL ok = SetupFindFirstLineW( hinf, field, NULL, &context );
++
++    for (; ok; ok = SetupFindNextLine( &context, &context )) bitreg_line( &context, *(HKEY *)arg );
+     return TRUE;
+ }
+ 
++/* the path that three fields of a line make: number of a directory, directory in it, file */
++static WCHAR *get_item_path( INFCONTEXT *context )
++{
++    WCHAR *path, *new;
++    DWORD size;
++    size_t len;
++
++    if (!(path = PARSER_get_dest_dir( context ))) return NULL;
++    if (!SetupGetStringFieldW( context, 3, NULL, 0, &size ) || size < 2) return path;
++    if (!(new = realloc( path, (wcslen( path ) + size + 1) * sizeof(WCHAR) )))
++    {
++        free( path );
++        return NULL;
++    }
++    len = wcslen( new );
++    if (len && new[len - 1] != '\\') new[len++] = '\\';
++    SetupGetStringFieldW( context, 3, new + len, size, NULL );
++    return new;
++}
++
++/* a group and the links in it, but nothing else that somebody put there */
++static void remove_group( const WCHAR *dir )
++{
++    WCHAR path[MAX_PATH];
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++
++    if (swprintf( path, ARRAY_SIZE(path), L"%s\\*.lnk", dir ) < 0) return;
++    if ((find = FindFirstFileW( path, &data )) != INVALID_HANDLE_VALUE)
++    {
++        do if (swprintf( path, ARRAY_SIZE(path), L"%s\\%s", dir, data.cFileName ) > 0) DeleteFileW( path );
++        while (FindNextFileW( find, &data ));
++        FindClose( find );
++    }
++    RemoveDirectoryW( dir );
++}
++
+ static BOOL profile_items_callback( HINF hinf, PCWSTR field, void *arg )
+ {
+     WCHAR lnkpath[MAX_PATH];
+     LPWSTR cmdline=NULL, lnkpath_end;
+     DWORD name_size;
+     INFCONTEXT name_context, context;
+-    int attrs=0;
++    int attrs = 0, csidl = CSIDL_COMMON_PROGRAMS;
+ 
+     TRACE( "(%s)\n", debugstr_w(field) );
+ 
+     if (SetupFindFirstLineW( hinf, field, L"Name", &name_context ))
+     {
+         SetupGetIntField( &name_context, 2, &attrs );
+-        if (attrs & ~FLG_PROFITEM_GROUP) FIXME( "unhandled attributes: %x\n", attrs );
+     }
+     else return TRUE;
+ 
+     /* calculate filename */
+-    SHGetFolderPathW( NULL, CSIDL_COMMON_PROGRAMS, NULL, SHGFP_TYPE_CURRENT, lnkpath );
++    if (attrs & FLG_PROFITEM_CURRENTUSER) csidl = CSIDL_PROGRAMS;
++    if ((attrs & FLG_PROFITEM_CSIDL) && !SetupGetIntField( &name_context, 3, &csidl )) return TRUE;
++    if (SHGetFolderPathW( NULL, csidl | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, lnkpath )) return TRUE;
+     lnkpath_end = lnkpath + lstrlenW(lnkpath);
+     if (lnkpath_end[-1] != '\\') *lnkpath_end++ = '\\';
+ 
+@@ -927,6 +942,17 @@ static BOOL profile_items_callback( HINF hinf, PCWSTR 
+ 
+     lnkpath_end += name_size - 1;
+ 
++    if (attrs & FLG_PROFITEM_DELETE)
++    {
++        if (attrs & FLG_PROFITEM_GROUP) remove_group( lnkpath );
++        else if (lnkpath + MAX_PATH >= lnkpath_end + 5)
++        {
++            lstrcpyW( lnkpath_end, L".lnk" );
++            DeleteFileW( lnkpath );
++        }
++        return TRUE;
++    }
++
+     if (attrs & FLG_PROFITEM_GROUP)
+     {
+         SHPathPrepareForWriteW( NULL, NULL, lnkpath, SHPPFW_DIRCREATE );
+@@ -936,6 +962,8 @@ static BOOL profile_items_callback( HINF hinf, PCWSTR 
+         IShellLinkW* shelllink=NULL;
+         IPersistFile* persistfile=NULL;
+         HRESULT initresult=E_FAIL;
++        INT icon = 0, hotkey = 0;
++        WCHAR *path;
+ 
+         if (lnkpath+MAX_PATH < lnkpath_end + 5) return TRUE;
+         lstrcpyW( lnkpath_end, L".lnk" );
+@@ -945,37 +973,8 @@ static BOOL profile_items_callback( HINF hinf, PCWSTR 
+         /* calculate command line */
+         if (SetupFindFirstLineW( hinf, field, L"CmdLine", &context ))
+         {
+-            unsigned int dir_len=0;
+-            DWORD subdir_size=0, filename_size=0;
+-            int dirid=0;
+-            LPCWSTR dir;
+-            LPWSTR cmdline_end;
+-
+-            SetupGetIntField( &context, 1, &dirid );
+-            dir = DIRID_get_string( dirid );
+-
+-            if (dir) dir_len = lstrlenW(dir);
+-
+-            SetupGetStringFieldW( &context, 2, NULL, 0, &subdir_size );
+-            SetupGetStringFieldW( &context, 3, NULL, 0, &filename_size );
+-
+-            if (dir_len && filename_size)
+-            {
+-                cmdline = cmdline_end = malloc( sizeof(WCHAR) * (dir_len + subdir_size + filename_size + 1) );
+-
+-                lstrcpyW( cmdline_end, dir );
+-                cmdline_end += dir_len;
+-                if (cmdline_end[-1] != '\\') *cmdline_end++ = '\\';
+-
+-                if (subdir_size)
+-                {
+-                    SetupGetStringFieldW( &context, 2, cmdline_end, subdir_size, NULL );
+-                    cmdline_end += subdir_size-1;
+-                    if (cmdline_end[-1] != '\\') *cmdline_end++ = '\\';
+-                }
+-                SetupGetStringFieldW( &context, 3, cmdline_end, filename_size, NULL );
+-                TRACE( "cmdline: %s\n", debugstr_w(cmdline));
+-            }
++            cmdline = get_item_path( &context );
++            TRACE( "cmdline: %s\n", debugstr_w(cmdline) );
+         }
+ 
+         if (!cmdline) return TRUE;
+@@ -987,6 +986,25 @@ static BOOL profile_items_callback( HINF hinf, PCWSTR 
+             goto done;
+ 
+         IShellLinkW_SetPath( shelllink, cmdline );
++        if (SetupFindFirstLineW( hinf, field, L"WorkingDir", &context ) && (path = PARSER_get_dest_dir( &context )))
++        {
++            IShellLinkW_SetWorkingDirectory( shelllink, path );
++            free( path );
++        }
++        if (SetupFindFirstLineW( hinf, field, L"IconIndex", &context )) SetupGetIntField( &context, 1, &icon );
++        if (SetupFindFirstLineW( hinf, field, L"IconPath", &context ) && (path = get_item_path( &context )))
++        {
++            IShellLinkW_SetIconLocation( shelllink, path, icon );
++            free( path );
++        }
++        else if (icon) IShellLinkW_SetIconLocation( shelllink, cmdline, icon );
++        if (SetupFindFirstLineW( hinf, field, L"HotKey", &context ) && SetupGetIntField( &context, 1, &hotkey ))
++            IShellLinkW_SetHotkey( shelllink, hotkey );
++        if ((path = dup_section_line_field( hinf, field, L"InfoTip", 1 )))
++        {
++            IShellLinkW_SetDescription( shelllink, path );
++            free( path );
++        }
+         SHPathPrepareForWriteW( NULL, NULL, lnkpath, SHPPFW_DIRCREATE|SHPPFW_IGNOREFILENAME );
+         if (SUCCEEDED(IShellLinkW_QueryInterface( shelllink, &IID_IPersistFile, (LPVOID*)&persistfile)))
+         {
+@@ -1006,7 +1024,14 @@ static BOOL copy_inf_callback( HINF hinf, PCWSTR field
+ 
+ static BOOL copy_inf_callback( HINF hinf, PCWSTR field, void *arg )
+ {
+-    FIXME( "should do copy inf %s\n", debugstr_w(field) );
++    WCHAR path[MAX_PATH], *p;
++    const WCHAR *inf = PARSER_get_inf_filename( hinf );
++
++    /* the others are next to this one */
++    if (!(p = wcsrchr( inf, '\\' )) || swprintf( path, ARRAY_SIZE(path), L"%.*s\\%s", (int)(p - inf), inf, field ) < 0) return TRUE;
++    TRACE( "installing %s\n", debugstr_w(path) );
++    if (!SetupCopyOEMInfW( path, NULL, SPOST_NONE, 0, NULL, 0, NULL, NULL ))
++        WARN( "failed to install %s, error %lu\n", debugstr_w(path), GetLastError() );
+     return TRUE;
+ }
+ 
+@@ -1172,12 +1197,12 @@ BOOL WINAPI SetupInstallFromInfSectionW( HWND owner, H
+     }
+     if (flags & SPINST_INI2REG)
+     {
+-        if (!iterate_section_fields( hinf, section, L"Ini2Reg", ini2reg_callback, NULL ))
++        if (!iterate_section_fields( hinf, section, L"Ini2Reg", ini2reg_callback, &key_root ))
+             return FALSE;
+     }
+     if (flags & SPINST_LOGCONFIG)
+     {
+-        if (!iterate_section_fields( hinf, section, L"LogConf", logconf_callback, NULL ))
++        if (!iterate_section_fields( hinf, section, L"LogConf", logconf_callback, devinfo_data ))
+             return FALSE;
+     }
+     if (flags & SPINST_REGSVR)
+@@ -1238,7 +1263,7 @@ BOOL WINAPI SetupInstallFromInfSectionW( HWND owner, H
+     }
+     if (flags & SPINST_BITREG)
+     {
+-        if (!iterate_section_fields( hinf, section, L"BitReg", bitreg_callback, NULL ))
++        if (!iterate_section_fields( hinf, section, L"BitReg", bitreg_callback, &key_root ))
+             return FALSE;
+     }
+     if (flags & SPINST_PROFILEITEMS)
+@@ -1257,6 +1282,13 @@ BOOL WINAPI SetupInstallFromInfSectionW( HWND owner, H
+ }
+ 
+ 
++static void restart_system(void)
++{
++    EnablePrivilege( L"SeShutdownPrivilege", TRUE );
++    if (!ExitWindowsEx( EWX_REBOOT, SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_INSTALLATION ))
++        WARN( "could not restart, error %lu\n", GetLastError() );
++}
++
+ /***********************************************************************
+  *		InstallHinfSectionW  (SETUPAPI.@)
+  *
+@@ -1286,13 +1318,15 @@ void WINAPI InstallHinfSectionW( HWND hwnd, HINSTANCE 
+ 
+     hinf = SetupOpenInfFileW( path, NULL, INF_STYLE_WIN4, NULL );
+     if (hinf == INVALID_HANDLE_VALUE) return;
++    setup_reboot_needed = FALSE;
+ 
+     SetupDiGetActualSectionToInstallW( hinf, section, section, ARRAY_SIZE(section), NULL, NULL );
+     TRACE( "using section %s\n", debugstr_w(section) );
+ 
+     iterate_section_fields( hinf, section, L"Include", include_callback, NULL );
+ 
+-    info.callback_context = SetupInitDefaultQueueCallback( hwnd );
++    /* it also sets up the system, when nobody can answer a question yet */
++    info.callback_context = init_quiet_queue_callback( hwnd );
+     install_section_callback( hinf, section, &info );
+     iterate_section_fields( hinf, section, L"Needs", install_section_callback, &info );
+     SetupTermDefaultQueueCallback( info.callback_context );
+@@ -1300,10 +1334,21 @@ void WINAPI InstallHinfSectionW( HWND hwnd, HINSTANCE 
+     SetupInstallServicesFromInfSectionW( hinf, section, 0 );
+     SetupCloseInfFile( hinf );
+ 
+-    /* FIXME: should check the mode and maybe reboot */
+-    /* there isn't much point in doing that since we */
+-    /* don't yet handle deferred file copies anyway. */
+-    if (mode & 7) TRACE( "should consider reboot, mode %u\n", mode );
++    switch (mode & 7)
++    {
++    case 1:  /* always, without a question */
++        restart_system();
++        break;
++    case 2:  /* always ask */
++        SetupPromptReboot( NULL, hwnd, FALSE );
++        break;
++    case 3:  /* when it is needed, without a question */
++        if (setup_reboot_needed) restart_system();
++        break;
++    case 4:  /* when it is needed, ask */
++        if (setup_reboot_needed) SetupPromptReboot( NULL, hwnd, FALSE );
++        break;
++    }
+ }
+ 
+ 
+@@ -1318,7 +1363,40 @@ void WINAPI InstallHinfSectionA( HWND hwnd, HINSTANCE 
+     {
+         InstallHinfSectionW( hwnd, handle, cmdlineW.Buffer, show );
+         RtlFreeUnicodeString( &cmdlineW );
++    }
++}
++
++
++/* the names of the services and groups, each with its null and with one more at the end */
++static WCHAR *get_dependencies( HINF hinf, const WCHAR *section )
++{
++    INFCONTEXT context;
++    WCHAR *ret;
++    DWORD size;
++
++    if (!SetupFindFirstLineW( hinf, section, L"Dependencies", &context )) return NULL;
++    if (!SetupGetMultiSzFieldW( &context, 1, NULL, 0, &size ) || size < 2) return NULL;
++    if ((ret = malloc( size * sizeof(WCHAR) ))) SetupGetMultiSzFieldW( &context, 1, ret, size, NULL );
++    return ret;
++}
++
++static void set_service_security( SC_HANDLE scm, const WCHAR *name, const WCHAR *str )
++{
++    SC_HANDLE service;
++    PSECURITY_DESCRIPTOR sd;
++
++    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( str, SDDL_REVISION_1, &sd, NULL ))
++    {
++        WARN( "invalid security %s of %s\n", debugstr_w(str), debugstr_w(name) );
++        return;
+     }
++    if ((service = OpenServiceW( scm, name, WRITE_DAC )))
++    {
++        if (!SetServiceObjectSecurity( service, DACL_SECURITY_INFORMATION, sd ))
++            WARN( "could not set the security of %s, error %lu\n", debugstr_w(name), GetLastError() );
++        CloseServiceHandle( service );
++    }
++    LocalFree( sd );
+ }
+ 
+ 
+@@ -1333,7 +1411,7 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, con
+     SC_HANDLE service;
+     INFCONTEXT context;
+     SERVICE_DESCRIPTIONW descr;
+-    WCHAR *display_name, *start_name, *load_order, *binary_path;
++    WCHAR *display_name, *start_name, *load_order, *binary_path, *dependencies, *security;
+     INT service_type = 0, start_type = 0, error_control = 0;
+     DWORD size;
+     HKEY hkey;
+@@ -1371,8 +1449,8 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, con
+     load_order = dup_section_line_field( hinf, section, L"LoadOrderGroup", 1 );
+     descr.lpDescription = dup_section_line_field( hinf, section, L"Description", 1 );
+ 
+-    /* FIXME: Dependencies field */
+-    /* FIXME: Security field */
++    dependencies = get_dependencies( hinf, section );
++    security = dup_section_line_field( hinf, section, L"Security", 1 );
+ 
+     TRACE( "service %s display %s type %x start %x error %x binary %s order %s startname %s flags %lx\n",
+            debugstr_w(name), debugstr_w(display_name), service_type, start_type, error_control,
+@@ -1380,7 +1458,7 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, con
+ 
+     service = CreateServiceW( scm, name, display_name, SERVICE_ALL_ACCESS,
+                               service_type, start_type, error_control, binary_path,
+-                              load_order, NULL, NULL, start_name, NULL );
++                              load_order, NULL, dependencies, start_name, NULL );
+     if (service)
+     {
+         if (descr.lpDescription) ChangeServiceConfig2W( service, SERVICE_CONFIG_DESCRIPTION, &descr );
+@@ -1392,7 +1470,8 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, con
+         if (!service) goto done;
+ 
+         if (flags & (SPSVCINST_NOCLOBBER_DISPLAYNAME | SPSVCINST_NOCLOBBER_STARTTYPE |
+-                     SPSVCINST_NOCLOBBER_ERRORCONTROL | SPSVCINST_NOCLOBBER_LOADORDERGROUP))
++                     SPSVCINST_NOCLOBBER_ERRORCONTROL | SPSVCINST_NOCLOBBER_LOADORDERGROUP |
++                     SPSVCINST_NOCLOBBER_DEPENDENCIES))
+         {
+             QUERY_SERVICE_CONFIGW *config = NULL;
+ 
+@@ -1413,6 +1492,11 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, con
+                     free( load_order );
+                     load_order = wcsdup( config->lpLoadOrderGroup );
+                 }
++                if (flags & SPSVCINST_NOCLOBBER_DEPENDENCIES)
++                {
++                    free( dependencies );
++                    dependencies = NULL;
++                }
+             }
+             free( config );
+         }
+@@ -1421,12 +1505,14 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, con
+                debugstr_w(binary_path), debugstr_w(load_order), debugstr_w(start_name) );
+ 
+         ChangeServiceConfigW( service, service_type, start_type, error_control, binary_path,
+-                              load_order, NULL, NULL, start_name, NULL, display_name );
++                              load_order, NULL, dependencies, start_name, NULL, display_name );
+ 
+         if (!(flags & SPSVCINST_NOCLOBBER_DESCRIPTION))
+             ChangeServiceConfig2W( service, SERVICE_CONFIG_DESCRIPTION, &descr );
+     }
+ 
++    if (security) set_service_security( scm, name, security );
++
+     /* execute the AddReg, DelReg and BitReg entries */
+ 
+     info.default_root = 0;
+@@ -1441,9 +1527,9 @@ static BOOL add_service( SC_HANDLE scm, HINF hinf, con
+         iterate_section_fields( hinf, section, L"DelReg", registry_callback, &info );
+         info.delete = FALSE;
+         iterate_section_fields( hinf, section, L"AddReg", registry_callback, &info );
++        iterate_section_fields( hinf, section, L"BitReg", bitreg_callback, &info.default_root );
+         RegCloseKey( info.default_root );
+     }
+-    iterate_section_fields( hinf, section, L"BitReg", bitreg_callback, NULL );
+ 
+     if (flags & SPSVCINST_STARTSERVICE) StartServiceW( service, 0, NULL );
+     CloseServiceHandle( service );
+@@ -1454,6 +1540,8 @@ done:
+     free( display_name );
+     free( start_name );
+     free( load_order );
++    free( dependencies );
++    free( security );
+     free( descr.lpDescription );
+     return service != 0;
+ }
+@@ -1651,22 +1739,11 @@ BOOL WINAPI SetupGetInfFileListW(PCWSTR dir, DWORD sty
+     if (style & ~( INF_STYLE_OLDNT | INF_STYLE_WIN4 |
+                    INF_STYLE_CACHE_ENABLE | INF_STYLE_CACHE_DISABLE ))
+     {
+-        FIXME( "unknown inf_style(s) 0x%lx\n",
+-               style & ~( INF_STYLE_OLDNT | INF_STYLE_WIN4 |
+-                         INF_STYLE_CACHE_ENABLE | INF_STYLE_CACHE_DISABLE ));
+-        if( outsize ) *outsize = 1;
+-        return TRUE;
+-    }
+-    if ((style & ( INF_STYLE_OLDNT | INF_STYLE_WIN4 )) == INF_STYLE_NONE)
+-    {
+-        FIXME( "inf_style INF_STYLE_NONE not handled\n" );
++        WARN( "unknown styles %#lx\n", style );
+         if( outsize ) *outsize = 1;
+         return TRUE;
+     }
+-    if (style & ( INF_STYLE_CACHE_ENABLE | INF_STYLE_CACHE_DISABLE ))
+-        FIXME("ignored inf_style(s) %s %s\n",
+-              ( style & INF_STYLE_CACHE_ENABLE  ) ? "INF_STYLE_CACHE_ENABLE"  : "",
+-              ( style & INF_STYLE_CACHE_DISABLE ) ? "INF_STYLE_CACHE_DISABLE" : "");
++    /* the flags of the cache only matter for the speed, and there is none; INF_STYLE_NONE lists what is no INF file */
+     if( dir )
+     {
+         DWORD att;
+@@ -1744,6 +1821,7 @@ BOOL WINAPI SetupGetInfFileListW(PCWSTR dir, DWORD sty
+         if( INF_STYLE_WIN4 & style )
+             valid = valid || !wcsicmp( L"$Chicago$", signature ) ||
+                     !wcsicmp( L"$WINDOWS NT$", signature );
++        if (!(style & (INF_STYLE_OLDNT | INF_STYLE_WIN4))) valid = !signature[0];
+         if( valid )
+         {
+             size += 1 + lstrlenW( finddata.cFileName );
+diff --git a/dlls/setupapi/setupapi.spec b/dlls/setupapi/setupapi.spec
+--- a/dlls/setupapi/setupapi.spec
++++ b/dlls/setupapi/setupapi.spec
+@@ -294,6 +294,8 @@
+ @ stdcall SetupCommitFileQueue(long long ptr ptr) SetupCommitFileQueueW
+ @ stdcall SetupCommitFileQueueA(long long ptr ptr)
+ @ stdcall SetupCommitFileQueueW(long long ptr ptr)
++@ stdcall SetupConfigureWmiFromInfSectionA(ptr str long)
++@ stdcall SetupConfigureWmiFromInfSectionW(ptr wstr long)
+ @ stdcall SetupCopyErrorA(long str str str str str long long str long ptr)
+ @ stdcall SetupCopyErrorW(long wstr wstr wstr wstr wstr long long wstr long ptr)
+ @ stdcall SetupCopyOEMInfA(str str long long ptr long ptr ptr)

@@ -1,0 +1,1074 @@
+wbemprox: events for instances that are created, change or are deleted
+
+Queries of __InstanceCreationEvent, __InstanceModificationEvent,
+__InstanceDeletionEvent and __InstanceOperationEvent with WITHIN and
+"TargetInstance ISA" work for every class with a key, by comparing its
+instances at the asked interval. Launchers and security programs wait for
+processes and services this way.
+
+--- a/dlls/wbemprox/Makefile.in
++++ b/dlls/wbemprox/Makefile.in
+@@ -5,6 +5,7 @@
+ 	builtin.c \
+ 	class.c \
+ 	event.c \
++	instance_event.c \
+ 	main.c \
+ 	process.c \
+ 	qualifier.c \
+--- a/dlls/wbemprox/event.c
++++ b/dlls/wbemprox/event.c
+@@ -59,10 +59,11 @@
+ 
+ struct event
+ {
+-    struct list    entry;
+-    struct process process;
+-    LONGLONG       time;
+-    BOOL           ended;
++    struct list       entry;
++    IWbemClassObject *object;       /* of an event for an instance */
++    struct process    process;
++    LONGLONG          time;
++    BOOL              ended;
+ };
+ 
+ /* shared by the enumerator and the thread that looks for changes */
+@@ -79,6 +80,8 @@
+     struct list        events;
+     UINT               count;
+     struct process_list known;
++    struct instance_query *instances;
++    DWORD              interval;
+ };
+ 
+ struct event_enum
+@@ -163,6 +166,43 @@
+     return FALSE;
+ }
+ 
++static void free_event( struct event *event )
++{
++    if (event->object) IWbemClassObject_Release( event->object );
++    free( event->process.name );
++    free( event );
++}
++
++static void add_event( struct subscription *sub, struct event *event )
++{
++    BOOL added;
++
++    EnterCriticalSection( &sub->cs );
++    if ((added = sub->count < MAX_QUEUED))
++    {
++        list_add_tail( &sub->events, &event->entry );
++        sub->count++;
++        SetEvent( sub->available );
++    }
++    LeaveCriticalSection( &sub->cs );
++
++    if (!added)
++    {
++        WARN( "queue is full, event lost\n" );
++        free_event( event );
++    }
++}
++
++static void queue_object( void *context, IWbemClassObject *object )
++{
++    struct event *event;
++
++    if (!(event = calloc( 1, sizeof(*event) ))) return;
++    event->object = object;
++    IWbemClassObject_AddRef( object );
++    add_event( context, event );
++}
++
+ static void queue_event( struct subscription *sub, const struct process *process, BOOL ended )
+ {
+     struct event *event;
+@@ -178,23 +218,7 @@
+     }
+     GetSystemTimeAsFileTime( &now );
+     event->time = ended ? ((LONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime) : process->created;
+-
+-    EnterCriticalSection( &sub->cs );
+-    if (sub->count < MAX_QUEUED)
+-    {
+-        list_add_tail( &sub->events, &event->entry );
+-        sub->count++;
+-        SetEvent( sub->available );
+-        event = NULL;
+-    }
+-    LeaveCriticalSection( &sub->cs );
+-
+-    if (event)
+-    {
+-        WARN( "queue is full, event of %s lost\n", debugstr_w(event->process.name) );
+-        free( event->process.name );
+-        free( event );
+-    }
++    add_event( sub, event );
+ }
+ 
+ static struct event *dequeue_event( struct subscription *sub )
+@@ -219,12 +243,9 @@
+     struct event *event;
+ 
+     if (InterlockedDecrement( &sub->refs )) return;
+-    while ((event = dequeue_event( sub )))
+-    {
+-        free( event->process.name );
+-        free( event );
+-    }
++    while ((event = dequeue_event( sub ))) free_event( event );
+     free_process_list( &sub->known );
++    free_instance_query( sub->instances );
+     if (sub->stop) CloseHandle( sub->stop );
+     if (sub->available) CloseHandle( sub->available );
+     sub->cs.DebugInfo->Spare[0] = 0;
+@@ -241,8 +262,14 @@
+     UINT i;
+ 
+     SetThreadDescription( GetCurrentThread(), L"wine_wbemprox_process_events" );
+-    while (WaitForSingleObject( sub->stop, LOOK_INTERVAL ) == WAIT_TIMEOUT)
++    if (sub->instances) CoInitializeEx( NULL, COINIT_MULTITHREADED );  /* some classes are filled with COM */
++    while (WaitForSingleObject( sub->stop, sub->interval ) == WAIT_TIMEOUT)
+     {
++        if (sub->instances)
++        {
++            look_at_instances( sub->instances, queue_object, sub );
++            continue;
++        }
+         if (!get_process_list( &now )) continue;
+         if (sub->ends)
+             for (i = 0; i < sub->known.count; i++)
+@@ -253,6 +280,7 @@
+         free_process_list( &sub->known );
+         sub->known = now;
+     }
++    if (sub->instances) CoUninitialize();
+     release_subscription( sub );
+     GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (const WCHAR *)look_thread, &module );
+@@ -389,9 +417,14 @@
+             if (WaitForSingleObject( sub->available, wait ) == WAIT_TIMEOUT) return WBEM_S_TIMEDOUT;
+             continue;
+         }
+-        hr = create_event_object( sub, event, &objects[*returned] );
+-        free( event->process.name );
+-        free( event );
++        if (event->object)
++        {
++            objects[*returned] = event->object;
++            event->object = NULL;
++            hr = S_OK;
++        }
++        else hr = create_event_object( sub, event, &objects[*returned] );
++        free_event( event );
+         if (hr == S_OK) (*returned)++;
+         else if (FAILED( hr ))
+         {
+@@ -457,11 +490,21 @@
+     if (!(sub->query = wcsdup( str ))) goto failed;
+     if (!(sub->stop = CreateEventW( NULL, TRUE, FALSE, NULL ))) goto failed;
+     if (!(sub->available = CreateEventW( NULL, TRUE, FALSE, NULL ))) goto failed;
+-    if ((hr = create_event_object( sub, NULL, NULL )) != S_OK) goto failed;
++    if (is_instance_event_query( str ))
++    {
++        if ((hr = create_instance_query( ns, str, &sub->instances, &sub->interval )) != S_OK) goto failed;
++        sub->interval = max( sub->interval, LOOK_INTERVAL );
++    }
++    else
++    {
++        if ((hr = create_event_object( sub, NULL, NULL )) != S_OK) goto failed;
++        sub->interval = LOOK_INTERVAL;
+ 
+-    /* what runs already is no event */
+-    hr = WBEM_E_FAILED;
+-    if (!get_process_list( &sub->known )) goto failed;
++        /* what runs already is no event */
++        hr = WBEM_E_FAILED;
++        if (!get_process_list( &sub->known )) goto failed;
++    }
++    hr = E_OUTOFMEMORY;
+ 
+     GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)look_thread, &module );
+     sub->refs++;
+--- /dev/null
++++ b/dlls/wbemprox/instance_event.c
+@@ -0,0 +1,844 @@
++/*
++ * Events for instances that are created, change or are deleted
++ *
++ * Copyright 2026 The Exevery contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "wbemcli.h"
++
++#include "wine/debug.h"
++#include "wbemprox_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wbemprox);
++
++#define EVENT_CREATION     1
++#define EVENT_MODIFICATION 2
++#define EVENT_DELETION     4
++
++static const struct
++{
++    const WCHAR *name;
++    UINT         events;
++}
++event_classes[] =
++{
++    { L"__InstanceCreationEvent",     EVENT_CREATION },
++    { L"__InstanceModificationEvent", EVENT_MODIFICATION },
++    { L"__InstanceDeletionEvent",     EVENT_DELETION },
++    { L"__InstanceOperationEvent",    EVENT_CREATION | EVENT_MODIFICATION | EVENT_DELETION },
++};
++
++/* all instances of a class at one time */
++struct snapshot
++{
++    struct query         *query;
++    const struct expr    *cond;
++    IEnumWbemClassObject *iter;
++};
++
++struct instance_query
++{
++    enum wbm_namespace ns;
++    UINT               events;
++    WCHAR             *query;    /* the condition, asked of the class itself */
++    BOOL               filtered; /* the class is too large to look at all of it */
++    struct snapshot    known;
++};
++
++/* the event as an object */
++
++static const WCHAR * const event_props[] =
++{
++    L"PreviousInstance",
++    L"SECURITY_DESCRIPTOR",
++    L"TargetInstance",
++    L"TIME_CREATED"
++};
++
++struct event_object
++{
++    IWbemClassObject  IWbemClassObject_iface;
++    LONG              refs;
++    UINT              type;
++    ULONGLONG         time;
++    IWbemClassObject *target;
++    IWbemClassObject *previous;
++    UINT              index;
++};
++
++static inline struct event_object *impl_from_IWbemClassObject( IWbemClassObject *iface )
++{
++    return CONTAINING_RECORD( iface, struct event_object, IWbemClassObject_iface );
++}
++
++static const WCHAR *get_event_class( UINT type )
++{
++    UINT i;
++    for (i = 0; i < ARRAY_SIZE(event_classes); i++) if (event_classes[i].events == type) return event_classes[i].name;
++    return NULL;
++}
++
++/* only a modification has a previous instance */
++static BOOL has_prop( const struct event_object *event, UINT index )
++{
++    return index || event->type == EVENT_MODIFICATION;
++}
++
++static HRESULT WINAPI event_object_QueryInterface( IWbemClassObject *iface, REFIID riid, void **obj )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( riid ), obj );
++
++    if (IsEqualGUID( riid, &IID_IWbemClassObject ) || IsEqualGUID( riid, &IID_IUnknown ))
++    {
++        *obj = iface;
++        IWbemClassObject_AddRef( iface );
++        return S_OK;
++    }
++    if (IsEqualGUID( riid, &IID_IClientSecurity ))
++    {
++        *obj = &client_security;
++        return S_OK;
++    }
++    TRACE( "no interface %s\n", debugstr_guid( riid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI event_object_AddRef( IWbemClassObject *iface )
++{
++    return InterlockedIncrement( &impl_from_IWbemClassObject( iface )->refs );
++}
++
++static ULONG WINAPI event_object_Release( IWbemClassObject *iface )
++{
++    struct event_object *event = impl_from_IWbemClassObject( iface );
++    LONG refs = InterlockedDecrement( &event->refs );
++
++    if (!refs)
++    {
++        if (event->target) IWbemClassObject_Release( event->target );
++        if (event->previous) IWbemClassObject_Release( event->previous );
++        free( event );
++    }
++    return refs;
++}
++
++static HRESULT WINAPI event_object_GetQualifierSet( IWbemClassObject *iface, IWbemQualifierSet **set )
++{
++    FIXME( "%p, %p\n", iface, set );
++    return E_NOTIMPL;
++}
++
++static void set_object( VARIANT *value, IWbemClassObject *obj )
++{
++    V_VT( value ) = obj ? VT_UNKNOWN : VT_NULL;
++    V_UNKNOWN( value ) = (IUnknown *)obj;
++    if (obj) IWbemClassObject_AddRef( obj );
++}
++
++static HRESULT WINAPI event_object_Get( IWbemClassObject *iface, const WCHAR *name, LONG flags, VARIANT *value,
++                                        CIMTYPE *type, LONG *flavor )
++{
++    struct event_object *event = impl_from_IWbemClassObject( iface );
++    CIMTYPE cimtype = CIM_STRING;
++    UINT i;
++
++    TRACE( "%p, %s, %#lx, %p, %p, %p\n", iface, debugstr_w(name), flags, value, type, flavor );
++
++    if (!name || flags) return WBEM_E_INVALID_PARAMETER;
++
++    if (name[0] == '_' && name[1] == '_')
++    {
++        const WCHAR *str = NULL;
++        BOOL number = FALSE;
++        LONG val = 0;
++
++        if (!wcsicmp( name, L"__CLASS" ) || !wcsicmp( name, L"__RELPATH" )) str = get_event_class( event->type );
++        else if (!wcsicmp( name, L"__SUPERCLASS" )) str = L"__InstanceOperationEvent";
++        else if (!wcsicmp( name, L"__DYNASTY" )) str = L"__SystemClass";
++        else if (!wcsicmp( name, L"__GENUS" ))
++        {
++            number = TRUE;
++            val = WBEM_GENUS_INSTANCE;
++        }
++        else if (!wcsicmp( name, L"__PROPERTY_COUNT" ))
++        {
++            number = TRUE;
++            for (i = 0; i < ARRAY_SIZE(event_props); i++) if (has_prop( event, i )) val++;
++        }
++        else
++        {
++            for (i = 0; i < system_prop_count; i++) if (!wcsicmp( name, system_props[i] )) break;
++            if (i == system_prop_count) return WBEM_E_NOT_FOUND;
++        }
++        if (type) *type = number ? CIM_SINT32 : CIM_STRING;
++        if (flavor) *flavor = WBEM_FLAVOR_ORIGIN_SYSTEM;
++        if (!value) return S_OK;
++        if (number)
++        {
++            V_VT( value ) = VT_I4;
++            V_I4( value ) = val;
++        }
++        else if (str)
++        {
++            if (!(V_BSTR( value ) = SysAllocString( str ))) return E_OUTOFMEMORY;
++            V_VT( value ) = VT_BSTR;
++        }
++        else V_VT( value ) = VT_NULL;
++        return S_OK;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(event_props); i++)
++        if (has_prop( event, i ) && !wcsicmp( name, event_props[i] )) break;
++
++    switch (i)
++    {
++    case 0:
++        if (value) set_object( value, event->previous );
++        cimtype = CIM_OBJECT;
++        break;
++    case 1:
++        if (value) V_VT( value ) = VT_NULL;
++        cimtype = CIM_UINT8 | CIM_FLAG_ARRAY;
++        break;
++    case 2:
++        if (value) set_object( value, event->target );
++        cimtype = CIM_OBJECT;
++        break;
++    case 3:
++        if (value)
++        {
++            WCHAR number[21];
++            wsprintfW( number, L"%I64u", event->time );
++            if (!(V_BSTR( value ) = SysAllocString( number ))) return E_OUTOFMEMORY;
++            V_VT( value ) = VT_BSTR;
++        }
++        cimtype = CIM_UINT64;
++        break;
++    default:
++        return WBEM_E_NOT_FOUND;
++    }
++    if (type) *type = cimtype;
++    if (flavor) *flavor = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI event_object_Put( IWbemClassObject *iface, const WCHAR *name, LONG flags, VARIANT *value,
++                                        CIMTYPE type )
++{
++    FIXME( "%p, %s, %#lx, %p, %#lx\n", iface, debugstr_w(name), flags, value, type );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_Delete( IWbemClassObject *iface, const WCHAR *name )
++{
++    FIXME( "%p, %s\n", iface, debugstr_w(name) );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_GetNames( IWbemClassObject *iface, const WCHAR *qualifier, LONG flags,
++                                             VARIANT *value, SAFEARRAY **names )
++{
++    struct event_object *event = impl_from_IWbemClassObject( iface );
++    LONG origin = flags & WBEM_MASK_CONDITION_ORIGIN, count = 0;
++    const WCHAR *list[32];
++    SAFEARRAY *sa;
++    LONG i;
++
++    TRACE( "%p, %s, %#lx, %p, %p\n", iface, debugstr_w(qualifier), flags, value, names );
++
++    if (!names) return WBEM_E_INVALID_PARAMETER;
++    *names = NULL;
++    if (qualifier || value || (flags & ~WBEM_MASK_CONDITION_ORIGIN))
++    {
++        FIXME( "qualifiers and flags %#lx not supported\n", flags );
++        return E_NOTIMPL;
++    }
++
++    if (origin != WBEM_FLAG_NONSYSTEM_ONLY)
++        for (i = 0; i < system_prop_count && count < ARRAY_SIZE(list); i++) list[count++] = system_props[i];
++    if (origin != WBEM_FLAG_SYSTEM_ONLY)
++        for (i = 0; i < ARRAY_SIZE(event_props) && count < ARRAY_SIZE(list); i++)
++            if (has_prop( event, i )) list[count++] = event_props[i];
++
++    if (!(sa = SafeArrayCreateVector( VT_BSTR, 0, count ))) return E_OUTOFMEMORY;
++    for (i = 0; i < count; i++)
++    {
++        BSTR str = SysAllocString( list[i] );
++        HRESULT hr = str ? SafeArrayPutElement( sa, &i, str ) : E_OUTOFMEMORY;
++
++        SysFreeString( str );
++        if (hr != S_OK)
++        {
++            SafeArrayDestroy( sa );
++            return hr;
++        }
++    }
++    *names = sa;
++    return S_OK;
++}
++
++static HRESULT WINAPI event_object_BeginEnumeration( IWbemClassObject *iface, LONG flags )
++{
++    struct event_object *event = impl_from_IWbemClassObject( iface );
++
++    TRACE( "%p, %#lx\n", iface, flags );
++
++    event->index = (flags & WBEM_FLAG_NONSYSTEM_ONLY) ? system_prop_count : 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI event_object_Next( IWbemClassObject *iface, LONG flags, BSTR *name, VARIANT *value,
++                                         CIMTYPE *type, LONG *flavor )
++{
++    struct event_object *event = impl_from_IWbemClassObject( iface );
++    const WCHAR *prop;
++    BSTR str = NULL;
++    HRESULT hr;
++
++    TRACE( "%p, %#lx, %p, %p, %p, %p\n", iface, flags, name, value, type, flavor );
++
++    if (flags) return WBEM_E_INVALID_PARAMETER;
++
++    if (event->index >= system_prop_count && !has_prop( event, event->index - system_prop_count )) event->index++;
++    if (event->index >= system_prop_count + ARRAY_SIZE(event_props)) return WBEM_S_NO_MORE_DATA;
++    if (event->index < system_prop_count) prop = system_props[event->index];
++    else prop = event_props[event->index - system_prop_count];
++
++    if (name && !(str = SysAllocString( prop ))) return E_OUTOFMEMORY;
++    if ((hr = IWbemClassObject_Get( iface, prop, 0, value, type, flavor )) != S_OK)
++    {
++        SysFreeString( str );
++        return hr;
++    }
++    if (name) *name = str;
++    event->index++;
++    return S_OK;
++}
++
++static HRESULT WINAPI event_object_EndEnumeration( IWbemClassObject *iface )
++{
++    TRACE( "%p\n", iface );
++    impl_from_IWbemClassObject( iface )->index = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI event_object_GetPropertyQualifierSet( IWbemClassObject *iface, const WCHAR *prop,
++                                                            IWbemQualifierSet **set )
++{
++    FIXME( "%p, %s, %p\n", iface, debugstr_w(prop), set );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_Clone( IWbemClassObject *iface, IWbemClassObject **copy )
++{
++    FIXME( "%p, %p\n", iface, copy );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_GetObjectText( IWbemClassObject *iface, LONG flags, BSTR *text )
++{
++    FIXME( "%p, %#lx, %p\n", iface, flags, text );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_SpawnDerivedClass( IWbemClassObject *iface, LONG flags, IWbemClassObject **class )
++{
++    FIXME( "%p, %#lx, %p\n", iface, flags, class );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_SpawnInstance( IWbemClassObject *iface, LONG flags, IWbemClassObject **instance )
++{
++    FIXME( "%p, %#lx, %p\n", iface, flags, instance );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_CompareTo( IWbemClassObject *iface, LONG flags, IWbemClassObject *other )
++{
++    FIXME( "%p, %#lx, %p\n", iface, flags, other );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_GetPropertyOrigin( IWbemClassObject *iface, const WCHAR *name, BSTR *class )
++{
++    FIXME( "%p, %s, %p\n", iface, debugstr_w(name), class );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI event_object_InheritsFrom( IWbemClassObject *iface, const WCHAR *ancestor )
++{
++    static const WCHAR * const ancestors[] =
++        { L"__InstanceOperationEvent", L"__Event", L"__IndicationRelated", L"__SystemClass" };
++    UINT i;
++
++    TRACE( "%p, %s\n", iface, debugstr_w(ancestor) );
++
++    if (!ancestor) return WBEM_E_INVALID_PARAMETER;
++    if (!wcsicmp( ancestor, get_event_class( impl_from_IWbemClassObject( iface )->type ) )) return S_OK;
++    for (i = 0; i < ARRAY_SIZE(ancestors); i++) if (!wcsicmp( ancestor, ancestors[i] )) return S_OK;
++    return S_FALSE;
++}
++
++static HRESULT WINAPI event_object_GetMethod( IWbemClassObject *iface, const WCHAR *name, LONG flags,
++                                              IWbemClassObject **in, IWbemClassObject **out )
++{
++    TRACE( "%p, %s\n", iface, debugstr_w(name) );
++    return WBEM_E_NOT_FOUND;  /* an event has no methods */
++}
++
++static HRESULT WINAPI event_object_PutMethod( IWbemClassObject *iface, const WCHAR *name, LONG flags,
++                                              IWbemClassObject *in, IWbemClassObject *out )
++{
++    TRACE( "%p, %s\n", iface, debugstr_w(name) );
++    return WBEM_E_ILLEGAL_OPERATION;  /* only possible on a class */
++}
++
++static HRESULT WINAPI event_object_DeleteMethod( IWbemClassObject *iface, const WCHAR *name )
++{
++    TRACE( "%p, %s\n", iface, debugstr_w(name) );
++    return WBEM_E_ILLEGAL_OPERATION;
++}
++
++static HRESULT WINAPI event_object_BeginMethodEnumeration( IWbemClassObject *iface, LONG flags )
++{
++    TRACE( "%p, %#lx\n", iface, flags );
++    return S_OK;
++}
++
++static HRESULT WINAPI event_object_NextMethod( IWbemClassObject *iface, LONG flags, BSTR *name,
++                                               IWbemClassObject **in, IWbemClassObject **out )
++{
++    TRACE( "%p, %#lx\n", iface, flags );
++    return WBEM_S_NO_MORE_DATA;
++}
++
++static HRESULT WINAPI event_object_EndMethodEnumeration( IWbemClassObject *iface )
++{
++    TRACE( "%p\n", iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI event_object_GetMethodQualifierSet( IWbemClassObject *iface, const WCHAR *method,
++                                                          IWbemQualifierSet **set )
++{
++    TRACE( "%p, %s\n", iface, debugstr_w(method) );
++    return WBEM_E_NOT_FOUND;
++}
++
++static HRESULT WINAPI event_object_GetMethodOrigin( IWbemClassObject *iface, const WCHAR *method, BSTR *class )
++{
++    TRACE( "%p, %s\n", iface, debugstr_w(method) );
++    return WBEM_E_NOT_FOUND;
++}
++
++static const IWbemClassObjectVtbl event_object_vtbl =
++{
++    event_object_QueryInterface,
++    event_object_AddRef,
++    event_object_Release,
++    event_object_GetQualifierSet,
++    event_object_Get,
++    event_object_Put,
++    event_object_Delete,
++    event_object_GetNames,
++    event_object_BeginEnumeration,
++    event_object_Next,
++    event_object_EndEnumeration,
++    event_object_GetPropertyQualifierSet,
++    event_object_Clone,
++    event_object_GetObjectText,
++    event_object_SpawnDerivedClass,
++    event_object_SpawnInstance,
++    event_object_CompareTo,
++    event_object_GetPropertyOrigin,
++    event_object_InheritsFrom,
++    event_object_GetMethod,
++    event_object_PutMethod,
++    event_object_DeleteMethod,
++    event_object_BeginMethodEnumeration,
++    event_object_NextMethod,
++    event_object_EndMethodEnumeration,
++    event_object_GetMethodQualifierSet,
++    event_object_GetMethodOrigin
++};
++
++/* the query */
++
++static const WCHAR *skip_space( const WCHAR *str )
++{
++    while (iswspace( *str )) str++;
++    return str;
++}
++
++static BOOL is_word_char( WCHAR c )
++{
++    return iswalnum( c ) || c == '_';
++}
++
++static const WCHAR *skip_word( const WCHAR *str )
++{
++    while (is_word_char( *str )) str++;
++    return str;
++}
++
++static BOOL is_word( const WCHAR *str, const WCHAR *end, const WCHAR *word )
++{
++    return end - str == wcslen( word ) && !wcsnicmp( str, word, end - str );
++}
++
++/* finds the class of the events after FROM */
++static const WCHAR *find_event_class( const WCHAR *str, UINT *events )
++{
++    const WCHAR *end;
++    UINT i;
++
++    str = skip_space( str );
++    end = skip_word( str );
++    if (!is_word( str, end, L"SELECT" )) return NULL;
++    for (;;)
++    {
++        for (str = end; *str && !is_word_char( *str ); str++) ;
++        if (!*str) return NULL;
++        end = skip_word( str );
++        if (is_word( str, end, L"FROM" )) break;
++    }
++    str = skip_space( end );
++    end = skip_word( str );
++    for (i = 0; i < ARRAY_SIZE(event_classes); i++)
++    {
++        if (!is_word( str, end, event_classes[i].name )) continue;
++        *events = event_classes[i].events;
++        return end;
++    }
++    return NULL;
++}
++
++BOOL is_instance_event_query( const WCHAR *str )
++{
++    UINT events;
++    return find_event_class( str, &events ) != NULL;
++}
++
++/* Makes a query of the watched class from the condition on the event: the
++ * properties of TargetInstance are those of the class, and ISA names it. */
++static HRESULT translate_condition( enum wbm_namespace ns, const WCHAR *str, WCHAR **ret )
++{
++    static const WCHAR select[] = L"SELECT * FROM %s WHERE %s";
++    WCHAR *cond, *dst, *class = NULL, *key = NULL;
++    HRESULT hr = WBEM_E_INVALID_QUERY;
++    const WCHAR *end;
++    size_t len;
++
++    *ret = NULL;
++    if (!(cond = malloc( (wcslen( str ) + 300) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    dst = cond;
++    while (*str)
++    {
++        if (*str == '\'' || *str == '"')
++        {
++            WCHAR quote = *str;
++            for (end = str + 1; *end && *end != quote; end++) if (*end == '\\' && end[1]) end++;
++            if (!*end) goto done;
++            end++;
++        }
++        else if (!is_word_char( *str )) end = str + 1;
++        else
++        {
++            end = skip_word( str );
++            if (is_word( str, end, L"PreviousInstance" ))
++            {
++                FIXME( "condition on the previous instance not supported\n" );
++                hr = WBEM_E_NOT_SUPPORTED;
++                goto done;
++            }
++            if (is_word( str, end, L"TargetInstance" ))
++            {
++                str = skip_space( end );
++                if (*str == '.')
++                {
++                    str = skip_space( str + 1 );
++                    continue;
++                }
++                end = skip_word( str );
++                if (!is_word( str, end, L"ISA" )) goto done;
++                str = skip_space( end );
++                if (*str != '\'' && *str != '"') goto done;
++                if (!(end = wcschr( str + 1, *str ))) goto done;
++                if (class)
++                {
++                    FIXME( "more than one class not supported\n" );
++                    hr = WBEM_E_NOT_SUPPORTED;
++                    goto done;
++                }
++                len = end - str - 1;
++                if (!(class = malloc( (len + 1) * sizeof(WCHAR) )))
++                {
++                    hr = E_OUTOFMEMORY;
++                    goto done;
++                }
++                memcpy( class, str + 1, len * sizeof(WCHAR) );
++                class[len] = 0;
++                /* without a key an instance cannot be found again */
++                if (!(key = get_first_key_property( ns, class )) || wcslen( key ) > 256)
++                {
++                    FIXME( "no instances of %s to look for\n", debugstr_w(class) );
++                    hr = WBEM_E_INVALID_CLASS;
++                    goto done;
++                }
++                dst += swprintf( dst, 300, L"%s IS NOT NULL", key );
++                str = end + 1;
++                continue;
++            }
++        }
++        while (str < end) *dst++ = *str++;
++    }
++    *dst = 0;
++    if (!class)
++    {
++        FIXME( "events of all classes not supported\n" );
++        hr = WBEM_E_NOT_SUPPORTED;
++        goto done;
++    }
++    len = ARRAY_SIZE(select) + wcslen( class ) + wcslen( cond );
++    if ((*ret = malloc( len * sizeof(WCHAR) )))
++    {
++        swprintf( *ret, len, select, class, cond );
++        hr = S_OK;
++    }
++    else hr = E_OUTOFMEMORY;
++
++done:
++    free( cond );
++    free( class );
++    free( key );
++    return hr;
++}
++
++static void free_snapshot( struct snapshot *snapshot )
++{
++    if (snapshot->iter) IEnumWbemClassObject_Release( snapshot->iter );
++    if (snapshot->query) release_query( snapshot->query );
++    memset( snapshot, 0, sizeof(*snapshot) );
++}
++
++static HRESULT take_snapshot( const struct instance_query *instances, struct snapshot *snapshot )
++{
++    struct view *view;
++    HRESULT hr;
++
++    memset( snapshot, 0, sizeof(*snapshot) );
++    if (!(snapshot->query = create_query( instances->ns ))) return E_OUTOFMEMORY;
++    snapshot->query->view = NULL;
++    hr = parse_query( instances->ns, instances->query, &snapshot->query->view, &snapshot->query->mem );
++    if (hr == S_OK)
++    {
++        view = snapshot->query->view;
++        if (!view->table_count) hr = WBEM_E_INVALID_CLASS;
++        else
++        {
++            /* The condition is for the events, not for the instances: one that
++             * only now meets it is not new. */
++            snapshot->cond = view->cond;
++            if (!instances->filtered) view->cond = NULL;
++            hr = execute_view( view );
++        }
++    }
++    if (hr == S_OK) hr = EnumWbemClassObject_create( snapshot->query, (void **)&snapshot->iter );
++    if (hr != S_OK) free_snapshot( snapshot );
++    return hr;
++}
++
++static BOOL is_string( UINT type )
++{
++    type &= COL_TYPE_MASK;
++    return type == CIM_STRING || type == CIM_DATETIME || type == CIM_REFERENCE;
++}
++
++static BOOL is_same_value( const struct table *table, UINT row, const struct table *other, UINT other_row, UINT column )
++{
++    LONGLONG val, other_val;
++
++    if (get_value( table, row, column, &val ) != S_OK) return TRUE;
++    if (get_value( other, other_row, column, &other_val ) != S_OK) return TRUE;
++    if (val == other_val) return TRUE;
++    if (!is_string( table->columns[column].type ) || !val || !other_val) return FALSE;
++    return !wcscmp( (const WCHAR *)(INT_PTR)val, (const WCHAR *)(INT_PTR)other_val );
++}
++
++/* finds the same instance, by its key, in another snapshot */
++static BOOL find_instance( const struct snapshot *snapshot, UINT index, const struct snapshot *other, UINT *ret )
++{
++    const struct view *view = snapshot->query->view, *other_view = other->query->view;
++    const struct table *table = view->table[0], *other_table = other_view->table[0];
++    UINT i, j, column;
++
++    for (i = 0; i < other_view->result_count; i++)
++    {
++        /* most often it is where it was */
++        j = (index + i) % other_view->result_count;
++        for (column = 0; column < table->num_cols; column++)
++        {
++            if (!(table->columns[column].type & COL_FLAG_KEY)) continue;
++            if (!is_same_value( table, view->result[index], other_table, other_view->result[j], column )) break;
++        }
++        if (column < table->num_cols) continue;
++        *ret = j;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL is_changed( const struct snapshot *snapshot, UINT index, const struct snapshot *other, UINT other_index )
++{
++    const struct view *view = snapshot->query->view, *other_view = other->query->view;
++    const struct table *table = view->table[0];
++    UINT column;
++
++    for (column = 0; column < table->num_cols; column++)
++    {
++        if (is_method( table, column ) || (table->columns[column].type & CIM_FLAG_ARRAY)) continue;
++        if (!is_same_value( table, view->result[index], other_view->table[0], other_view->result[other_index], column ))
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL is_wanted( const struct snapshot *snapshot, UINT index )
++{
++    const struct view *view = snapshot->query->view;
++    LONGLONG val;
++    UINT type;
++
++    return eval_cond( view->table[0], view->result[index], snapshot->cond, &val, &type ) == S_OK && val;
++}
++
++static HRESULT get_instance( const struct snapshot *snapshot, UINT index, IWbemClassObject **ret )
++{
++    return create_class_object( snapshot->query->ns, snapshot->query->view->table[0]->name, snapshot->iter,
++                                index, NULL, ret );
++}
++
++static void send_event( UINT type, const struct snapshot *snapshot, UINT index, const struct snapshot *previous,
++                        UINT previous_index, instance_event_callback callback, void *context )
++{
++    struct event_object *event;
++    FILETIME now;
++
++    if (!is_wanted( snapshot, index )) return;
++    if (!(event = calloc( 1, sizeof(*event) ))) return;
++    event->IWbemClassObject_iface.lpVtbl = &event_object_vtbl;
++    event->refs = 1;
++    event->type = type;
++    GetSystemTimeAsFileTime( &now );
++    event->time = (ULONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime;
++
++    if (get_instance( snapshot, index, &event->target ) == S_OK &&
++        (!previous || get_instance( previous, previous_index, &event->previous ) == S_OK))
++        callback( context, &event->IWbemClassObject_iface );
++    IWbemClassObject_Release( &event->IWbemClassObject_iface );
++}
++
++/* compares the instances with those of the last look */
++void look_at_instances( struct instance_query *instances, instance_event_callback callback, void *context )
++{
++    struct snapshot now, *known = &instances->known;
++    UINT i, j;
++
++    if (take_snapshot( instances, &now ) != S_OK) return;
++
++    if (instances->events & EVENT_DELETION)
++        for (i = 0; i < known->query->view->result_count; i++)
++            if (!find_instance( known, i, &now, &j ))
++                send_event( EVENT_DELETION, known, i, NULL, 0, callback, context );
++
++    if (instances->events & (EVENT_CREATION | EVENT_MODIFICATION))
++        for (i = 0; i < now.query->view->result_count; i++)
++        {
++            if (!find_instance( &now, i, known, &j ))
++            {
++                if (instances->events & EVENT_CREATION)
++                    send_event( EVENT_CREATION, &now, i, NULL, 0, callback, context );
++            }
++            else if ((instances->events & EVENT_MODIFICATION) && is_changed( &now, i, known, j ))
++                send_event( EVENT_MODIFICATION, &now, i, known, j, callback, context );
++        }
++
++    free_snapshot( known );
++    *known = now;
++}
++
++void free_instance_query( struct instance_query *instances )
++{
++    if (!instances) return;
++    free_snapshot( &instances->known );
++    free( instances->query );
++    free( instances );
++}
++
++HRESULT create_instance_query( enum wbm_namespace ns, const WCHAR *str, struct instance_query **ret, DWORD *interval )
++{
++    struct instance_query *instances;
++    const WCHAR *end, *name;
++    WCHAR *num_end;
++    double seconds;
++    HRESULT hr;
++
++    if (!(instances = calloc( 1, sizeof(*instances) ))) return E_OUTOFMEMORY;
++    instances->ns = ns;
++
++    str = skip_space( find_event_class( str, &instances->events ) );
++    end = skip_word( str );
++    if (!is_word( str, end, L"WITHIN" ))
++    {
++        /* no provider tells of changes, they have to be looked for */
++        hr = WBEMESS_E_REGISTRATION_TOO_PRECISE;
++        goto failed;
++    }
++    seconds = wcstod( end, &num_end );
++    str = skip_space( num_end );
++    end = skip_word( str );
++    if (num_end == skip_space( num_end ) || !(seconds > 0) || !is_word( str, end, L"WHERE" ))
++    {
++        hr = WBEM_E_INVALID_QUERY;
++        goto failed;
++    }
++    *interval = min( seconds, 24 * 60 * 60 ) * 1000;
++
++    if ((hr = translate_condition( ns, end, &instances->query )) != S_OK) goto failed;
++    TRACE( "looking for %s every %lu ms\n", debugstr_w(instances->query), *interval );
++
++    name = instances->query + ARRAY_SIZE( L"SELECT * FROM " ) - 1;
++    end = skip_word( name );
++    instances->filtered = is_word( name, end, L"CIM_DataFile" ) || is_word( name, end, L"Win32_Directory" );
++
++    /* what exists already is no event */
++    if ((hr = take_snapshot( instances, &instances->known )) != S_OK) goto failed;
++    *ret = instances;
++    return S_OK;
++
++failed:
++    free_instance_query( instances );
++    return hr;
++}
+--- a/dlls/wbemprox/wbemprox_private.h
++++ b/dlls/wbemprox/wbemprox_private.h
+@@ -254,6 +254,14 @@
+                             struct record *, IWbemClassObject **);
+ HRESULT EnumWbemClassObject_create(struct query *, LPVOID *);
+ HRESULT exec_notification_query( enum wbm_namespace, const WCHAR *, IEnumWbemClassObject ** );
++
++struct instance_query;
++typedef void (*instance_event_callback)( void *, IWbemClassObject * );
++BOOL is_instance_event_query( const WCHAR * );
++HRESULT create_instance_query( enum wbm_namespace, const WCHAR *, struct instance_query **, DWORD * );
++void look_at_instances( struct instance_query *, instance_event_callback, void * );
++void free_instance_query( struct instance_query * );
++
+ HRESULT WbemQualifierSet_create(enum wbm_namespace, const WCHAR *, const WCHAR *, LPVOID *);
+ 
+ HRESULT process_get_owner(IWbemClassObject *obj, IWbemContext *context, IWbemClassObject *in, IWbemClassObject **out);
+--- a/include/wbemcli.idl
++++ b/include/wbemcli.idl
+@@ -173,7 +173,9 @@
+     WBEM_E_ENCRYPTED_CONNECTION_REQUIRED    = 0x80041087,
+     WBEM_E_PROVIDER_TIMED_OUT               = 0x80041088,
+     WBEM_E_NO_KEY                           = 0x80041089,
+-    WBEM_E_PROVIDER_DISABLED                = 0x8004108a
++    WBEM_E_PROVIDER_DISABLED                = 0x8004108a,
++    WBEMESS_E_REGISTRATION_TOO_BROAD        = 0x80042001,
++    WBEMESS_E_REGISTRATION_TOO_PRECISE      = 0x80042002
+ } WBEMSTATUS;
+ 
+ typedef [v1_enum] enum tag_WBEM_STATUS_TYPE

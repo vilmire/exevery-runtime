@@ -1,0 +1,543 @@
+cryptnet: check who signed an OCSP response
+
+The signature of an OCSP response was not really checked. With SHA-256 the hash
+could not be made with the provider that was opened, and the function left with
+no error, so a response signed by any key was accepted. With SHA-1 the signature
+was passed in the wrong byte order.
+
+A response now counts only if the issuer of the certificate signed it, or a
+certificate in the response that the issuer signed, that has the OCSP signing
+usage and is valid now. The responder id, the certificate id, thisUpdate and
+nextUpdate must fit too (RFC 6960, 3.2 and 4.2.2.2). Any other response counts as
+none. Results kept by earlier versions are not used any more.
+
+crypt32: CryptVerifyCertificateSignatureEx takes OCSP responses. ECDSA with SHA-1
+and SHA-512 and the curve P-521 are known, and ECDSA signatures whose numbers
+start with zeros are padded to the length of the curve. A response is decoded
+when it gives a reason for a revocation, says that a certificate is unknown or
+has several entries; the data of one entry was written over the next.
+
+License: LGPL-2.1-or-later
+
+--- a/dlls/crypt32/cert.c	2026-12-31 05:18:14
++++ b/dlls/crypt32/cert.c	2026-12-31 05:23:24
+@@ -2762,6 +2762,11 @@
+         alg_handle = BCRYPT_ECDSA_P384_ALG_HANDLE;
+         blob_magic = BCRYPT_ECDSA_PUBLIC_P384_MAGIC;
+     }
++    else if (!strcmp(*ecc_curve, szOID_ECC_CURVE_P521))
++    {
++        alg_handle = BCRYPT_ECDSA_P521_ALG_HANDLE;
++        blob_magic = BCRYPT_ECDSA_PUBLIC_P521_MAGIC;
++    }
+     else
+     {
+         FIXME("Unsupported ecc curve type: %s\n", *ecc_curve);
+@@ -2889,7 +2894,12 @@
+         SetLastError(ERROR_INVALID_DATA);
+         return FALSE;
+     }
+-    r_size = s_size = max( r_size, s_size );
++    r_size = max( r_size, s_size );
++    /* The encoding drops leading zeros, but both numbers must have the length of the curve. */
++    if (r_size <= 32) r_size = 32;
++    else if (r_size <= 48) r_size = 48;
++    else if (r_size <= 66) r_size = 66;
++    s_size = r_size;
+ 
+     *sig_len = r_size + s_size;
+     if (!(*sig_value = CryptMemAlloc(*sig_len)))
+@@ -3004,6 +3014,23 @@
+         return CRYPT_VerifySignature(hCryptProv, dwCertEncodingType, pubKeyInfo, signedCert, info);
+ }
+ 
++static CERT_SIGNED_CONTENT_INFO *CRYPT_SignedContentFromOCSPResponse(const OCSP_BASIC_SIGNED_RESPONSE_INFO *response)
++{
++    const CRYPT_BIT_BLOB *signature = &response->SignatureInfo.Signature;
++    CERT_SIGNED_CONTENT_INFO *content;
++    DWORD i;
++
++    if (!(content = LocalAlloc(0, sizeof(*content) + signature->cbData))) return NULL;
++    content->ToBeSigned = response->ToBeSigned;
++    content->SignatureAlgorithm = response->SignatureInfo.SignatureAlgorithm;
++    content->Signature = *signature;
++    content->Signature.pbData = (BYTE *)(content + 1);
++    /* Signatures are little-endian in CERT_SIGNED_CONTENT_INFO, but not in OCSP_SIGNATURE_INFO. */
++    for (i = 0; i < signature->cbData; i++)
++        content->Signature.pbData[i] = signature->pbData[signature->cbData - i - 1];
++    return content;
++}
++
+ BOOL WINAPI CryptVerifyCertificateSignatureEx(HCRYPTPROV_LEGACY hCryptProv,
+  DWORD dwCertEncodingType, DWORD dwSubjectType, void *pvSubject,
+  DWORD dwIssuerType, void *pvIssuer, DWORD dwFlags, void *pvReserved)
+@@ -3041,6 +3068,8 @@
+         subjectBlob.cbData = context->cbCrlEncoded;
+         break;
+     }
++    case CRYPT_VERIFY_CERT_SIGN_SUBJECT_OCSP_BASIC_SIGNED_RESPONSE:
++        break;
+     default:
+         SetLastError(E_INVALIDARG);
+         ret = FALSE;
+@@ -3051,10 +3080,13 @@
+         PCERT_SIGNED_CONTENT_INFO signedCert = NULL;
+         DWORD size = 0;
+ 
+-        ret = CryptDecodeObjectEx(dwCertEncodingType, X509_CERT,
+-         subjectBlob.pbData, subjectBlob.cbData,
+-         CRYPT_DECODE_ALLOC_FLAG | CRYPT_DECODE_NOCOPY_FLAG, NULL,
+-         &signedCert, &size);
++        if (dwSubjectType == CRYPT_VERIFY_CERT_SIGN_SUBJECT_OCSP_BASIC_SIGNED_RESPONSE)
++            ret = (signedCert = CRYPT_SignedContentFromOCSPResponse(pvSubject)) != NULL;
++        else
++            ret = CryptDecodeObjectEx(dwCertEncodingType, X509_CERT,
++             subjectBlob.pbData, subjectBlob.cbData,
++             CRYPT_DECODE_ALLOC_FLAG | CRYPT_DECODE_NOCOPY_FLAG, NULL,
++             &signedCert, &size);
+         if (ret)
+         {
+             switch (dwIssuerType)
+--- a/dlls/crypt32/decode.c	2026-12-31 05:18:14
++++ b/dlls/crypt32/decode.c	2026-12-31 05:23:24
+@@ -6472,6 +6472,36 @@
+     return ret;
+ }
+ 
++/* The optional reason of a revocation: [0] EXPLICIT CRLReason */
++static BOOL CRYPT_AsnDecodeRevocationReason(const BYTE *pbEncoded, DWORD cbEncoded, DWORD *reason)
++{
++    DWORD dataLen, decoded, size = sizeof(*reason);
++    BYTE lenBytes;
++
++    *reason = CRL_REASON_UNSPECIFIED;
++    if (!cbEncoded) return TRUE;
++
++    if (pbEncoded[0] != (ASN_CONTEXT | ASN_CONSTRUCTOR))
++    {
++        SetLastError(CRYPT_E_ASN1_CORRUPT);
++        return FALSE;
++    }
++    if (!CRYPT_GetLen(pbEncoded, cbEncoded, &dataLen)) return FALSE;
++    lenBytes = GET_LEN_BYTES(pbEncoded[1]);
++    if (dataLen < 3 || dataLen != cbEncoded - 1 - lenBytes || pbEncoded[1 + lenBytes] != ASN_ENUMERATED)
++    {
++        SetLastError(CRYPT_E_ASN1_CORRUPT);
++        return FALSE;
++    }
++    if (!CRYPT_AsnDecodeIntInternal(pbEncoded + 1 + lenBytes, dataLen, 0, reason, &size, &decoded)) return FALSE;
++    if (decoded != dataLen)
++    {
++        SetLastError(CRYPT_E_ASN1_CORRUPT);
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ static BOOL CRYPT_AsnDecodeCertStatus(const BYTE *pbEncoded,
+  DWORD cbEncoded, DWORD dwFlags, void *pvStructInfo, DWORD *pcbStructInfo,
+  DWORD *pcbDecoded)
+@@ -6489,7 +6519,8 @@
+ 
+     switch (status)
+     {
+-    case 0:
++    case 0: /* good */
++    case 2: /* unknown */
+         if (tag != ASN_CONTEXT)
+         {
+             WARN("Unexpected tag %02x\n", tag);
+@@ -6511,7 +6542,7 @@
+         }
+         if (pvStructInfo)
+         {
+-            *(DWORD *)pvStructInfo = 0;
++            *(DWORD *)pvStructInfo = status;
+             *(OCSP_BASIC_REVOKED_INFO **)((char *)pvStructInfo
+                 + FIELD_OFFSET(OCSP_BASIC_RESPONSE_ENTRY, pRevokedInfo)
+                 - FIELD_OFFSET(OCSP_BASIC_RESPONSE_ENTRY, dwCertStatus)) = NULL;
+@@ -6533,7 +6564,7 @@
+         if ((ret = CRYPT_GetLen(pbEncoded, cbEncoded, &dataLen)))
+         {
+             BYTE lenBytes = GET_LEN_BYTES(pbEncoded[1]);
+-            DWORD bytesDecoded, size;
++            DWORD bytesDecoded, size, reason;
+             FILETIME date;
+ 
+             if (dataLen)
+@@ -6541,7 +6572,15 @@
+                 size = sizeof(date);
+                 ret = CRYPT_AsnDecodeGeneralizedTime(pbEncoded + 1 + lenBytes, cbEncoded - 1 - lenBytes,
+                  dwFlags, &date, &size, &bytesDecoded);
++                if (ret && bytesDecoded > dataLen)
++                {
++                    SetLastError(CRYPT_E_ASN1_CORRUPT);
++                    ret = FALSE;
++                }
+                 if (ret)
++                    ret = CRYPT_AsnDecodeRevocationReason(pbEncoded + 1 + lenBytes + bytesDecoded,
++                     dataLen - bytesDecoded, &reason);
++                if (ret)
+                 {
+                     OCSP_BASIC_REVOKED_INFO *info;
+ 
+@@ -6561,9 +6600,10 @@
+                             + FIELD_OFFSET(OCSP_BASIC_RESPONSE_ENTRY, pRevokedInfo)
+                             - FIELD_OFFSET(OCSP_BASIC_RESPONSE_ENTRY, dwCertStatus));
+                         info->RevocationDate = date;
++                        info->dwCrlReasonCode = reason;
+                     }
+                     *pcbStructInfo = bytesNeeded;
+-                    *pcbDecoded = 1 + lenBytes + bytesDecoded;
++                    *pcbDecoded = 1 + lenBytes + dataLen;
+                 }
+             }
+         }
+@@ -6607,10 +6647,11 @@
+        CRYPT_AsnDecodeCertExtensions, FINALMEMBERSIZE(OCSP_BASIC_RESPONSE_ENTRY, cExtension),
+        TRUE, TRUE, offsetof(OCSP_BASIC_RESPONSE_ENTRY, rgExtension), 0 },
+     };
++    OCSP_BASIC_RESPONSE_ENTRY *entry = pvStructInfo;
+ 
+     return CRYPT_AsnDecodeSequence(items, ARRAY_SIZE(items),
+      pbEncoded, cbEncoded, dwFlags, NULL, pvStructInfo,
+-     pcbStructInfo, pcbDecoded, NULL);
++     pcbStructInfo, pcbDecoded, entry ? entry->CertId.HashAlgorithm.pszObjId : NULL);
+ }
+ 
+ static BOOL CRYPT_AsnDecodeOCSPBasicResponseEntriesArray(const BYTE *pbEncoded,
+@@ -6621,7 +6662,7 @@
+      offsetof(OCSP_BASIC_RESPONSE_INFO, cResponseEntry), offsetof(OCSP_BASIC_RESPONSE_INFO, rgResponseEntry),
+      MEMBERSIZE(OCSP_BASIC_RESPONSE_INFO, cResponseEntry, cExtension),
+      CRYPT_AsnDecodeOCSPBasicResponseEntry, sizeof(OCSP_BASIC_RESPONSE_ENTRY),
+-     FALSE, 0 };
++     TRUE, offsetof(OCSP_BASIC_RESPONSE_ENTRY, CertId.HashAlgorithm.pszObjId) };
+ 
+     return CRYPT_AsnDecodeArray(&arrayDesc, pbEncoded, cbEncoded,
+      dwFlags, NULL, pvStructInfo, pcbStructInfo, pcbDecoded);
+--- a/dlls/crypt32/oid.c	2026-12-31 05:18:14
++++ b/dlls/crypt32/oid.c	2026-12-31 05:23:24
+@@ -1310,10 +1310,14 @@
+  { 4, szOID_OIWSEC_shaDSA,             CALG_SHA1,     L"shaDSA", &dssSignBlob },
+  { 4, szOID_OIWSEC_dsaSHA1,            CALG_SHA1,     L"dsaSHA1", &dssSignBlob },
+  { 4, szOID_INFOSEC_mosaicUpdatedSig,  CALG_SHA1,     L"mosaicUpdatedSig", &mosaicSignBlob },
++ { 4, szOID_ECDSA_SHA1,                CALG_OID_INFO_CNG_ONLY, L"sha1ECDSA", &ecdsaSignBlob,
++   BCRYPT_SHA1_ALGORITHM, CRYPT_OID_INFO_ECC_PARAMETERS_ALGORITHM },
+  { 4, szOID_ECDSA_SHA256,              CALG_OID_INFO_CNG_ONLY, L"sha256ECDSA", &ecdsaSignBlob,
+    BCRYPT_SHA256_ALGORITHM, CRYPT_OID_INFO_ECC_PARAMETERS_ALGORITHM },
+  { 4, szOID_ECDSA_SHA384,              CALG_OID_INFO_CNG_ONLY, L"sha384ECDSA", &ecdsaSignBlob,
+    BCRYPT_SHA384_ALGORITHM, CRYPT_OID_INFO_ECC_PARAMETERS_ALGORITHM },
++ { 4, szOID_ECDSA_SHA512,              CALG_OID_INFO_CNG_ONLY, L"sha512ECDSA", &ecdsaSignBlob,
++   BCRYPT_SHA512_ALGORITHM, CRYPT_OID_INFO_ECC_PARAMETERS_ALGORITHM },
+ 
+  { 5, szOID_COMMON_NAME,              0, L"CN", NULL },
+  { 5, szOID_LOCALITY_NAME,            0, L"L", NULL },
+--- a/dlls/cryptnet/cryptnet_main.c	2026-12-31 05:18:14
++++ b/dlls/cryptnet/cryptnet_main.c	2026-12-31 05:23:24
+@@ -1628,7 +1628,8 @@
+  * contents do not.
+  */
+ 
+-static const char revocation_cache_signature[] = "Wine cached revocation";
++/* The number changes when entries of earlier versions must not be used any more. */
++static const char revocation_cache_signature[] = "Wine cached revocation 2";
+ 
+ #define CACHED_CERT_HASH_SIZE 20
+ 
+@@ -1701,7 +1702,7 @@
+     if ((len = fread(buffer, 1, sizeof(buffer), file)) != sizeof(buffer)
+             || memcmp(buffer, revocation_cache_signature, len))
+     {
+-        ERR("Invalid cache signature.\n");
++        WARN("Not a cache entry of this version.\n");
+         fclose(file);
+         return FALSE;
+     }
+@@ -2014,80 +2015,179 @@
+     return !memcmp(cert->SerialNumber.pbData, id->SerialNumber.pbData, id->SerialNumber.cbData);
+ }
+ 
+-static DWORD check_ocsp_response_info(const CERT_INFO *cert, const CERT_INFO *issuer,
+-                                      const CRYPT_OBJID_BLOB *blob, DWORD *status, FILETIME *next_update)
++#define TICKS_PER_SECOND ((ULONGLONG)10000000)
++
++static ULONGLONG filetime_ticks(const FILETIME *time)
+ {
+-    OCSP_BASIC_RESPONSE_INFO *info;
+-    DWORD size, i;
++    return ((ULONGLONG)time->dwHighDateTime << 32) | time->dwLowDateTime;
++}
+ 
+-    memset(next_update, 0, sizeof(*next_update));
+-    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, OCSP_BASIC_RESPONSE, blob->pbData, blob->cbData,
+-                             CRYPT_DECODE_ALLOC_FLAG, NULL, &info, &size)) return GetLastError();
++static BOOL is_ocsp_entry_current(const OCSP_BASIC_RESPONSE_ENTRY *entry)
++{
++    ULONGLONG now, this_update = filetime_ticks(&entry->ThisUpdate), next_update = filetime_ticks(&entry->NextUpdate);
++    FILETIME time;
+ 
+-    FIXME("check responder id\n");
++    GetSystemTimeAsFileTime(&time);
++    now = filetime_ticks(&time);
++
++    /* Responders sign on demand, so allow for a clock that is a little behind theirs. */
++    if (this_update > now + 5 * 60 * TICKS_PER_SECOND) return FALSE;
++    if (next_update) return next_update > now;
++    /* Newer information is always available, so an old response has been replayed. */
++    return this_update + 24 * 60 * 60 * TICKS_PER_SECOND > now;
++}
++
++static DWORD check_ocsp_response_info(const CERT_INFO *cert, const CERT_INFO *issuer,
++                                      const OCSP_BASIC_RESPONSE_INFO *info, FILETIME *next_update)
++{
++    DWORD i, status = CRYPT_E_REVOCATION_OFFLINE;
++
+     for (i = 0; i < info->cResponseEntry; i++)
+     {
+-        OCSP_BASIC_RESPONSE_ENTRY *entry = &info->rgResponseEntry[i];
+-        if (match_cert_id(&entry->CertId, cert, issuer))
++        const OCSP_BASIC_RESPONSE_ENTRY *entry = &info->rgResponseEntry[i];
++
++        if (!match_cert_id(&entry->CertId, cert, issuer)) continue;
++        if (!is_ocsp_entry_current(entry))
+         {
+-            *status = map_ocsp_status(entry->dwCertStatus);
+-            *next_update = entry->NextUpdate;
++            WARN("response is out of date\n");
++            continue;
+         }
++        status = map_ocsp_status(entry->dwCertStatus);
++        *next_update = entry->NextUpdate;
++        if (status) break;
+     }
++    return status;
++}
+ 
+-    LocalFree(info);
+-    return ERROR_SUCCESS;
++static BOOL match_responder_id(const OCSP_BASIC_RESPONSE_INFO *info, const CERT_INFO *cert)
++{
++    BYTE hash[20];
++    DWORD hash_len = sizeof(hash);
++
++    switch (info->dwResponderIdChoice)
++    {
++    case OCSP_BASIC_BY_NAME_RESPONDER_ID:
++        return CertCompareCertificateName(X509_ASN_ENCODING, (CERT_NAME_BLOB *)&info->ByNameResponderId,
++                                          (CERT_NAME_BLOB *)&cert->Subject);
++    case OCSP_BASIC_BY_KEY_RESPONDER_ID:
++        sha1_hash(cert->SubjectPublicKeyInfo.PublicKey.pbData, cert->SubjectPublicKeyInfo.PublicKey.cbData,
++                  hash, &hash_len);
++        return info->ByKeyResponderId.cbData == hash_len && !memcmp(info->ByKeyResponderId.pbData, hash, hash_len);
++    default:
++        return FALSE;
++    }
+ }
+ 
+-static DWORD verify_signed_ocsp_response_info(const CERT_INFO *cert, const CERT_INFO *issuer,
+-                                              const CRYPT_OBJID_BLOB *blob, FILETIME *next_update)
++static BOOL is_ocsp_signature_algorithm(const char *oid)
+ {
+-    OCSP_BASIC_SIGNED_RESPONSE_INFO *info;
+-    DWORD size, error, status = CRYPT_E_REVOCATION_OFFLINE;
+-    CRYPT_ALGORITHM_IDENTIFIER *alg;
+-    CRYPT_BIT_BLOB *sig;
+-    HCRYPTPROV prov = 0;
+-    HCRYPTHASH hash = 0;
+-    HCRYPTKEY key = 0;
+-    DWORD algid;
++    static const char * const supported[] =
++    {
++        szOID_RSA_SHA1RSA, szOID_RSA_SHA256RSA, szOID_RSA_SHA384RSA, szOID_RSA_SHA512RSA,
++        szOID_ECDSA_SHA1, szOID_ECDSA_SHA256, szOID_ECDSA_SHA384, szOID_ECDSA_SHA512,
++    };
++    DWORD i;
+ 
+-    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, OCSP_BASIC_SIGNED_RESPONSE, blob->pbData, blob->cbData,
+-                             CRYPT_DECODE_ALLOC_FLAG, NULL, &info, &size)) return GetLastError();
++    for (i = 0; oid && i < ARRAY_SIZE(supported); i++)
++        if (!strcmp(oid, supported[i])) return TRUE;
++    WARN("signature algorithm %s not supported\n", debugstr_a(oid));
++    return FALSE;
++}
+ 
+-    if ((error = check_ocsp_response_info(cert, issuer, &info->ToBeSigned, &status, next_update))) goto done;
++static BOOL has_ocsp_signing_usage(const CERT_INFO *cert)
++{
++    CERT_ENHKEY_USAGE *usage;
++    CERT_EXTENSION *ext;
++    BOOL ret = FALSE;
++    DWORD size, i;
+ 
+-    alg = &info->SignatureInfo.SignatureAlgorithm;
+-    if (!alg->pszObjId || !(algid = CertOIDToAlgId(alg->pszObjId)))
++    if (!(ext = CertFindExtension(szOID_ENHANCED_KEY_USAGE, cert->cExtension, cert->rgExtension))) return FALSE;
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, ext->Value.pbData, ext->Value.cbData,
++                             CRYPT_DECODE_ALLOC_FLAG, NULL, &usage, &size)) return FALSE;
++
++    for (i = 0; !ret && i < usage->cUsageIdentifier; i++)
++        ret = !strcmp(usage->rgpszUsageIdentifier[i], szOID_PKIX_KP_OCSP_SIGNING);
++
++    LocalFree(usage);
++    return ret;
++}
++
++/* The issuer of a certificate may let another key answer for it. It says so in a
++ * certificate that it has signed itself (RFC 6960, 4.2.2.2). */
++static BOOL is_delegated_ocsp_signer(const CERT_CONTEXT *signer, const CERT_INFO *issuer)
++{
++    CERT_INFO *info = signer->pCertInfo;
++
++    return CertCompareCertificateName(X509_ASN_ENCODING, &info->Issuer, (CERT_NAME_BLOB *)&issuer->Subject) &&
++           has_ocsp_signing_usage(info) &&
++           !CertVerifyTimeValidity(NULL, info) &&
++           is_ocsp_signature_algorithm(info->SignatureAlgorithm.pszObjId) &&
++           CryptVerifyCertificateSignatureEx(0, X509_ASN_ENCODING,
++                                             CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, (void *)signer,
++                                             CRYPT_VERIFY_CERT_SIGN_ISSUER_PUBKEY,
++                                             (void *)&issuer->SubjectPublicKeyInfo, 0, NULL);
++}
++
++static BOOL is_ocsp_response_signed_by(const OCSP_BASIC_SIGNED_RESPONSE_INFO *info, const CERT_INFO *signer)
++{
++    return CryptVerifyCertificateSignatureEx(0, X509_ASN_ENCODING,
++                                             CRYPT_VERIFY_CERT_SIGN_SUBJECT_OCSP_BASIC_SIGNED_RESPONSE, (void *)info,
++                                             CRYPT_VERIFY_CERT_SIGN_ISSUER_PUBKEY,
++                                             (void *)&signer->SubjectPublicKeyInfo, 0, NULL);
++}
++
++static BOOL is_ocsp_response_authentic(const OCSP_BASIC_SIGNED_RESPONSE_INFO *info,
++                                       const OCSP_BASIC_RESPONSE_INFO *response, const CERT_INFO *issuer)
++{
++    BOOL ret = FALSE;
++    DWORD i;
++
++    if (!is_ocsp_signature_algorithm(info->SignatureInfo.SignatureAlgorithm.pszObjId)) return FALSE;
++
++    if (match_responder_id(response, issuer) && is_ocsp_response_signed_by(info, issuer)) return TRUE;
++
++    for (i = 0; !ret && i < info->SignatureInfo.cCertEncoded; i++)
+     {
+-        FIXME("unhandled signature algorithm %s\n", debugstr_a(alg->pszObjId));
+-        error = CRYPT_E_NO_REVOCATION_CHECK;
+-        goto done;
++        const CRYPT_DER_BLOB *blob = &info->SignatureInfo.rgCertEncoded[i];
++        const CERT_CONTEXT *signer = CertCreateCertificateContext(X509_ASN_ENCODING, blob->pbData, blob->cbData);
++
++        if (!signer) continue;
++        ret = match_responder_id(response, signer->pCertInfo) && is_delegated_ocsp_signer(signer, issuer) &&
++              is_ocsp_response_signed_by(info, signer->pCertInfo);
++        CertFreeCertificateContext(signer);
+     }
++    return ret;
++}
+ 
+-    if (!CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) goto done;
+-    if (!CryptCreateHash(prov, algid, 0, 0, &hash)) goto done;
+-    if (!CryptHashData(hash, info->ToBeSigned.pbData, info->ToBeSigned.cbData, 0)) goto done;
++/* A response that cannot be trusted says nothing, neither that the certificate is good nor that it is revoked. */
++static DWORD verify_signed_ocsp_response_info(const CERT_INFO *cert, const CERT_INFO *issuer,
++                                              const CRYPT_OBJID_BLOB *blob, FILETIME *next_update)
++{
++    OCSP_BASIC_SIGNED_RESPONSE_INFO *info;
++    OCSP_BASIC_RESPONSE_INFO *response;
++    DWORD size, status = CRYPT_E_REVOCATION_OFFLINE;
+ 
+-    sig = &info->SignatureInfo.Signature;
+-    if (!CryptImportPublicKeyInfoEx(prov, X509_ASN_ENCODING, (CERT_PUBLIC_KEY_INFO *)&issuer->SubjectPublicKeyInfo,
+-                                    0, 0, NULL, &key))
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, OCSP_BASIC_SIGNED_RESPONSE, blob->pbData, blob->cbData,
++                             CRYPT_DECODE_ALLOC_FLAG, NULL, &info, &size))
+     {
+-        error = GetLastError();
+-        TRACE("failed to import public key %#lx\n", error);
++        WARN("failed to decode signed response %#lx\n", GetLastError());
++        return CRYPT_E_REVOCATION_OFFLINE;
+     }
+-    else if (!CryptVerifySignatureW(hash, sig->pbData, sig->cbData, key, NULL, 0))
++
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, OCSP_BASIC_RESPONSE, info->ToBeSigned.pbData, info->ToBeSigned.cbData,
++                             CRYPT_DECODE_ALLOC_FLAG, NULL, &response, &size))
+     {
+-        error = GetLastError();
+-        TRACE("failed to verify signature %#lx\n", error);
++        WARN("failed to decode response %#lx\n", GetLastError());
++        LocalFree(info);
++        return CRYPT_E_REVOCATION_OFFLINE;
+     }
+-    else error = ERROR_SUCCESS;
+ 
+-done:
+-    CryptDestroyKey(key);
+-    CryptDestroyHash(hash);
+-    CryptReleaseContext(prov, 0);
++    if (is_ocsp_response_authentic(info, response, issuer))
++        status = check_ocsp_response_info(cert, issuer, response, next_update);
++    else
++        WARN("response is not signed by the issuer or a signer it has authorized\n");
++
++    LocalFree(response);
+     LocalFree(info);
+-    if (error) return error;
+     return status;
+ }
+ 
+@@ -2095,10 +2195,10 @@
+                                   DWORD encoded_size, FILETIME *next_update)
+ {
+     OCSP_RESPONSE_INFO *info;
+-    DWORD size, error = CRYPT_E_NO_REVOCATION_CHECK;
++    DWORD size, error = CRYPT_E_REVOCATION_OFFLINE;
+ 
+     if (!CryptDecodeObjectEx(X509_ASN_ENCODING, OCSP_RESPONSE, encoded, encoded_size, CRYPT_DECODE_ALLOC_FLAG, NULL,
+-                             &info, &size)) return GetLastError();
++                             &info, &size)) return CRYPT_E_REVOCATION_OFFLINE;
+ 
+     switch (info->dwStatus)
+     {
+@@ -2168,17 +2268,9 @@
+         goto done;
+     }
+ 
+-    if (!(ses = InternetOpenW(L"CryptoAPI", 0, NULL, NULL, 0)))
+-    {
+-        ret = GetLastError();
+-        goto done;
+-    }
++    if (!(ses = InternetOpenW(L"CryptoAPI", 0, NULL, NULL, 0))) goto done;
+     comp.lpszHostName[comp.dwHostNameLength] = 0;
+-    if (!(con = InternetConnectW(ses, comp.lpszHostName, comp.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0)))
+-    {
+-        ret = GetLastError();
+-        goto done;
+-    }
++    if (!(con = InternetConnectW(ses, comp.lpszHostName, comp.nPort, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0))) goto done;
+     comp.lpszHostName[comp.dwHostNameLength] = '/';
+     if (!(req = HttpOpenRequestW(con, NULL, comp.lpszUrlPath, NULL, NULL, NULL, flags, 0)) ||
+         !HttpSendRequestW(req, NULL, 0, NULL, 0)) goto done;
+--- a/include/wincrypt.h	2026-12-31 05:18:14
++++ b/include/wincrypt.h	2026-12-31 05:23:24
+@@ -2934,6 +2934,7 @@
+ #define szOID_X957_SHA1DSA                  "1.2.840.10040.4.3"
+ #define szOID_ECC_PUBLIC_KEY                "1.2.840.10045.2.1"
+ #define szOID_ECC_CURVE_P256                "1.2.840.10045.3.1.7"
++#define szOID_ECDSA_SHA1                    "1.2.840.10045.4.1"
+ #define szOID_ECDSA_SPECIFIED               "1.2.840.10045.4.3"
+ #define szOID_ECDSA_SHA256                  "1.2.840.10045.4.3.2"
+ #define szOID_ECDSA_SHA384                  "1.2.840.10045.4.3.3"
+@@ -3174,6 +3175,7 @@
+ #define szOID_PKIX_KP_IPSEC_TUNNEL           "1.3.6.1.5.5.7.3.6"
+ #define szOID_PKIX_KP_IPSEC_USER             "1.3.6.1.5.5.7.3.7"
+ #define szOID_PKIX_KP_TIMESTAMP_SIGNING      "1.3.6.1.5.5.7.3.8"
++#define szOID_PKIX_KP_OCSP_SIGNING           "1.3.6.1.5.5.7.3.9"
+ #define szOID_PKIX_NO_SIGNATURE              "1.3.6.1.5.5.7.6.2"
+ #define szOID_CMC                            "1.3.6.1.5.5.7.7"
+ #define szOID_CMC_STATUS_INFO                "1.3.6.1.5.5.7.7.1"
+@@ -3345,6 +3347,7 @@
+ #define CRYPT_VERIFY_CERT_SIGN_SUBJECT_BLOB 1
+ #define CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT 2
+ #define CRYPT_VERIFY_CERT_SIGN_SUBJECT_CRL  3
++#define CRYPT_VERIFY_CERT_SIGN_SUBJECT_OCSP_BASIC_SIGNED_RESPONSE 4
+ 
+ /* issuer types for CryptVerifyCertificateSignatureEx */
+ #define CRYPT_VERIFY_CERT_SIGN_ISSUER_PUBKEY 1

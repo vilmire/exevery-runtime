@@ -1,0 +1,803 @@
+Give a 16-bit back buffer 16-bit pixels.
+
+Every back buffer was drawn in BGRA8, and a 16-bit one reported as X8R8G8B8. A
+program that asked for R5G6B5 writes 2 bytes a pixel through LockRect or
+CopyRects, and Direct3D 8 refuses a copy between two formats.
+
+R5G6B5, A1R5G5B5 and X1R5G5B5 back buffers now have a texture of that layout
+(Metal's B5G6R5 and BGR5A1), so GetDesc, LockRect, GetDC, CopyRects,
+StretchRect and GetRenderTargetData see 16-bit pixels without a conversion.
+GetFrontBufferData still gives 32 bits, as Windows does, MetalFX is given a
+BGRA8 copy, and a 16-bit full-screen device reports an R5G6B5 display. X1R5G5B5
+is a render target too. D3DRS_DITHERENABLE is not implemented.
+
+The back buffer's format crosses between the two halves, so d3d9.dll,
+mtld3d.dll and mtld3d.so go together.
+
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 79b0025..c5cedbf 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -953,9 +953,10 @@ scaler's output usage, and a render pass in the same command buffer carries it
+ onto the drawable. In SDR the intermediate has the drawable's format and a
+ nearest-texel pass (`encode_exact_copy`) copies it. In HDR it has the back
+ buffer's format, and the BT.2446 pass tone-maps it onto the `RGBA16Float`
+-drawable (`upscale::encode_then`). The back buffer is always `BGRA8Unorm`, the
+-SDR drawable's format, so the two presents of one geometry build the same
+-scaler key and share one entry and its intermediate.
++drawable (`upscale::encode_then`). The scaler's source is always `BGRA8Unorm`,
++the SDR drawable's format (a 16-bit back buffer is copied into a scratch of it
++first), so the two presents of one geometry build the same scaler key and
++share one entry and its intermediate.
+ Only the entry a lookup lands on keeps its intermediate: the lookup moves
+ every other entry's output to the eviction list, so a queue holds one
+ drawable-sized intermediate however many geometries a resize walked through.
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index 86fa37d..103b242 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -567,11 +567,13 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
+   fails, warned once. They are single-sampled; a multisampled swap chain
+   refuses them, as `CheckDeviceMultiSampleType` does. A standalone
+   depth-stencil surface in either format is refused, as before. No knob.
+-- `CreateDevice` and `Reset` accept any back-buffer format and present a
+-  BGRA8 back buffer for every one but A8R8G8B8 and X8R8G8B8, which
+-  `GetDesc` then reports as X8R8G8B8, where D3D9 refuses a format outside
+-  its back-buffer set and keeps a 16-bit one. `CheckDeviceType` offers that
+-  set only. No knob.
++- `CreateDevice` and `Reset` accept any back-buffer format and give an
++  X8R8G8B8 back buffer for every one outside A8R8G8B8, X8R8G8B8, R5G6B5,
++  A1R5G5B5 and X1R5G5B5, where D3D9 refuses a format outside its back-buffer
++  set and has A2R10G10B10 in fullscreen. A 16-bit back buffer is rendered in
++  16 bits and `D3DRS_DITHERENABLE` does not dither it, so its gradients band
++  where a driver's dither hides it. `CheckDeviceType` offers that set only.
++  No knob.
+ - On a scaled desktop the adapter mode list leaves out every size larger
+   than the panel on either axis but keeps the desktop's own, which is larger
+   and stays the adapter display mode, where a driver lists no mode above
+diff --git a/unix/shared/src/params.rs b/unix/shared/src/params.rs
+index 9365d63..8b89218 100644
+--- a/unix/shared/src/params.rs
++++ b/unix/shared/src/params.rs
+@@ -533,13 +533,13 @@ pub struct CreateBackbufferParams {
+     /// `LockRect` read; the multisampled one is the colour attachment every
+     /// pass renders into and resolves from.
+     pub sample_count: u32, // in
+-    // allow: FFI struct padding; pub for cross-crate field-init.
+-    pub pad0: u32,
++    /// `Bgra8Unorm`, or the packed layout of a 16-bit back buffer.
++    pub pixel_format: PixelFormat, // in
+     pub texture_handle: MetalHandle<MTLTextureKind>, // out
+     /// Eagerly-created sRGB twin view of `texture_handle`.
+     ///
+-    /// The back buffer is `Bgra8Unorm`, which has an sRGB counterpart, so
+-    /// this is never NULL on success. The render pass attaches it in place
++    /// NULL for a 16-bit back buffer, whose format has no sRGB counterpart;
++    /// never for `Bgra8Unorm`. The render pass attaches it in place
+     /// of the base texture under `D3DRS_SRGBWRITEENABLE`, which is what
+     /// gives the encode its D3D9 position, after the blender. Destroyed
+     /// with the base texture.
+diff --git a/unix/unix/src/encoder/ops.rs b/unix/unix/src/encoder/ops.rs
+index 1126f13..caeaef9 100644
+--- a/unix/unix/src/encoder/ops.rs
++++ b/unix/unix/src/encoder/ops.rs
+@@ -1046,7 +1046,7 @@ fn bind_color(enc: &mut FrameEncoder, operand: u16, payload: &[u8]) -> Result<()
+                 r.msaa_srgb,
+                 byte(r.sample_count)?,
+                 TargetExtent::whole(scale, (r.width, r.height)),
+-                PixelFormat::Bgra8Unorm,
++                pixel_format(r.format)?,
+                 true,
+                 0,
+                 0,
+diff --git a/unix/unix/src/handlers.rs b/unix/unix/src/handlers.rs
+index e88bc1b..1bb18a2 100644
+--- a/unix/unix/src/handlers.rs
++++ b/unix/unix/src/handlers.rs
+@@ -569,14 +569,18 @@ pub extern "C" fn create_backbuffer_handler(args: *mut c_void) -> i32 {
+         return STATUS_UNSUCCESSFUL;
+     };
+ 
+-    let Some((handle, srgb_handle)) =
+-        metal::create_backbuffer(params.device_handle, params.width, params.height)
+-    else {
++    let Some((handle, srgb_handle)) = metal::create_backbuffer(
++        params.device_handle,
++        params.width,
++        params.height,
++        params.pixel_format,
++    ) else {
+         error!(
+             target: LOG_TARGET,
+-            "failed to create {}x{} backbuffer (samples={}) device={:#x} queue={:#x}",
++            "failed to create {}x{} {:?} backbuffer (samples={}) device={:#x} queue={:#x}",
+             params.width,
+             params.height,
++            params.pixel_format,
+             params.sample_count,
+             params.device_handle.raw(),
+             record.queue().raw(),
+@@ -587,7 +591,7 @@ pub extern "C" fn create_backbuffer_handler(args: *mut c_void) -> i32 {
+         params.device_handle,
+         params.width,
+         params.height,
+-        mtld3d_shared::mtl::PixelFormat::Bgra8Unorm,
++        params.pixel_format,
+         params.sample_count,
+         "mtld3d-backbuffer-msaa",
+     );
+diff --git a/unix/unix/src/metal/command.rs b/unix/unix/src/metal/command.rs
+index 7beee05..dde2044 100644
+--- a/unix/unix/src/metal/command.rs
++++ b/unix/unix/src/metal/command.rs
+@@ -1509,10 +1509,17 @@ fn encode_hdr_present_upscaled(
+     peak: f32,
+     gamma_layer: usize,
+ ) -> bool {
++    // The ramp rides the tone-map pass here, so the copy a 16-bit source
++    // takes carries none.
++    let copy = if scaler_reads(src.pixelFormat()) {
++        None
++    } else {
++        encode_bgra8_copy(cmd_buf, upscale, src, 0)
++    };
+     encode_hdr_present_upscaled_with(
+         cmd_buf,
+         upscale,
+-        src,
++        copy.as_deref().unwrap_or(src),
+         drawable,
+         peak,
+         gamma_layer,
+@@ -1529,7 +1536,7 @@ fn encode_hdr_present_upscaled(
+ /// that source: the present shader writes a ramped copy of the render
+ /// grid into a `BGRA8` scratch and the scaler enlarges that. Without a ramp
+ /// there is nothing to insert and the scaler reads the game's own texture, the
+-/// route this had before.
++/// route this had before, unless that is a 16-bit one ([`scaler_reads`]).
+ ///
+ /// `false` when the scratch, the ramped copy or the scaler is unavailable; the
+ /// caller then falls back to the shader stretch, which writes every drawable
+@@ -1552,18 +1559,44 @@ fn encode_sdr_upscaled(
+             MTLFXSpatialScalerColorProcessingMode::Perceptual,
+         )
+     };
+-    if gamma_layer == 0 {
++    if gamma_layer == 0 && scaler_reads(src.pixelFormat()) {
+         return scale(src);
+     }
++    encode_bgra8_copy(cmd_buf, upscale, src, gamma_layer).is_some_and(|copy| scale(&copy))
++}
++
++/// Whether the `MetalFX` scaler is given a back buffer of `format` as it is.
++///
++/// The packed 16-bit back buffers go through a `BGRA8` copy: the scaler takes
++/// a handful of formats, and its output would be in the source's own on the
++/// HDR route, 5 or 6 bits a channel for the enlarged picture.
++fn scaler_reads(format: MTLPixelFormat) -> bool {
++    !matches!(
++        format,
++        MTLPixelFormat::B5G6R5Unorm | MTLPixelFormat::BGR5A1Unorm
++    )
++}
++
++/// `src` copied into a `BGRA8` scratch of its size, through the guest's ramp if one is set.
++///
++/// `None` when the scratch or the copy pass is unavailable.
++fn encode_bgra8_copy(
++    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
++    upscale: &UpscaleCache,
++    src: &ProtocolObject<dyn MTLTexture>,
++    gamma_layer: usize,
++) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+     let width = u32::try_from(src.width()).unwrap_or(u32::MAX);
+     let height = u32::try_from(src.height()).unwrap_or(u32::MAX);
+-    let Some(scratch) =
+-        super::upscale::scratch_target(&device, upscale, width, height, PixelFormat::Bgra8Unorm)
+-    else {
+-        return false;
+-    };
++    let scratch = super::upscale::scratch_target(
++        &cmd_buf.device(),
++        upscale,
++        width,
++        height,
++        PixelFormat::Bgra8Unorm,
++    )?;
+     encode_present_copy(cmd_buf, src, &PresentTarget::whole(&scratch), gamma_layer)
+-        && scale(&scratch)
++        .then_some(scratch)
+ }
+ 
+ /// [`encode_hdr_present_upscaled`] with `tone_map` as the pass from the scaler's output.
+diff --git a/unix/unix/src/metal/texture.rs b/unix/unix/src/metal/texture.rs
+index 33b1f9d..af9ecba 100644
+--- a/unix/unix/src/metal/texture.rs
++++ b/unix/unix/src/metal/texture.rs
+@@ -48,7 +48,10 @@ fn mint<T: objc2::Message>(texture: Retained<T>) -> u64 {
+     raw
+ }
+ 
+-/// Creates a persistent `BGRA8Unorm` render target texture for use as a backbuffer.
++/// Creates a persistent render target texture for use as a backbuffer.
++///
++/// `pixel_format` is `Bgra8Unorm`, or the packed 16-bit layout of a 16-bit
++/// back buffer, which has no sRGB twin (0 in its place).
+ ///
+ /// The caller passes the result to [`clear_new_color_textures`] before the
+ /// handle reaches the PE side: the back buffer is presentable before the
+@@ -58,6 +61,7 @@ pub fn create_backbuffer(
+     device_handle: MetalHandle<MTLDeviceKind>,
+     width: u32,
+     height: u32,
++    pixel_format: PixelFormat,
+ ) -> Option<(MetalHandle<MTLTextureKind>, u64)> {
+     // A degenerate backbuffer size, e.g. resolved from the off-screen monitor
+     // geometry the conformance suite probes, fails CreateBackbuffer
+@@ -69,16 +73,10 @@ pub fn create_backbuffer(
+         log::error!(target: crate::LOG_TARGET, "create_backbuffer: null device handle");
+         return None;
+     };
+-    let texture = create_color_texture(
+-        &device,
+-        width,
+-        height,
+-        PixelFormat::Bgra8Unorm,
+-        "mtld3d-backbuffer",
+-    )?;
++    let texture = create_color_texture(&device, width, height, pixel_format, "mtld3d-backbuffer")?;
+     let srgb_handle = srgb_twin_view(
+         &texture,
+-        PixelFormat::Bgra8Unorm,
++        pixel_format,
+         1,
+         1,
+         IDENTITY_SWIZZLE,
+diff --git a/windows/core/src/back_buffer_ring.rs b/windows/core/src/back_buffer_ring.rs
+index 3b4fa08..3982ad6 100644
+--- a/windows/core/src/back_buffer_ring.rs
++++ b/windows/core/src/back_buffer_ring.rs
+@@ -10,15 +10,17 @@
+ 
+ use std::collections::VecDeque;
+ 
+-use mtld3d_shared::{MetalHandle, mtl_handle::MTLTextureKind};
++use mtld3d_shared::{MetalHandle, mtl::PixelFormat, mtl_handle::MTLTextureKind};
+ 
+ /// The textures behind one buffer of the implicit swap chain.
+ ///
+-/// `Copy` at 32 bytes: a back-buffer surface copies its buffer's textures out
++/// `Copy` at 40 bytes: a back-buffer surface copies its buffer's textures out
+ /// of the device on every call (`SurfaceInner::device_back_buffer`), so it
+ /// holds no borrow of the device across the call.
+ #[derive(Clone, Copy)]
+ pub struct BackBufferTextures {
++    /// The Metal format `color` and `msaa` were made in.
++    pub format: PixelFormat,
+     /// The single-sample texture `Present`, `StretchRect` and `LockRect` read.
+     pub color: MetalHandle<MTLTextureKind>,
+     /// sRGB twin view of `color`, attached under `D3DRS_SRGBWRITEENABLE`.
+@@ -34,6 +36,7 @@ pub struct BackBufferTextures {
+ impl BackBufferTextures {
+     /// A buffer with no textures, for a device whose back buffer is not made yet or was detached.
+     pub const NULL: Self = Self {
++        format: PixelFormat::Bgra8Unorm,
+         color: MetalHandle::NULL,
+         srgb: MetalHandle::NULL,
+         msaa: MetalHandle::NULL,
+diff --git a/windows/core/src/display_mode.rs b/windows/core/src/display_mode.rs
+index e67d892..8a07393 100644
+--- a/windows/core/src/display_mode.rs
++++ b/windows/core/src/display_mode.rs
+@@ -8,7 +8,10 @@
+ 
+ use core::{cmp::Reverse, fmt};
+ 
+-use mtld3d_types::{D3DDISPLAYMODE, D3DFMT_X8R8G8B8, D3DPRESENT_PARAMETERS};
++use mtld3d_types::{
++    D3DDISPLAYMODE, D3DFMT_A1R5G5B5, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_X8R8G8B8,
++    D3DPRESENT_PARAMETERS,
++};
+ 
+ #[cfg(test)]
+ mod tests;
+@@ -654,6 +657,9 @@ pub const fn effective_refresh(hz: u32, fallback: u32) -> u32 {
+ /// mode. The refresh rate is the requested one, or `desktop_hz` for a
+ /// request of 0 or 1, which Win32 reads as "any" ([`effective_refresh`]): a
+ /// reported rate of 1 would pace a divided presentation interval at 1 fps.
++/// The format is the display's own for the back buffer's depth, which a game
++/// asks `CheckDeviceFormat` with: `R5G6B5` in 16 bits, the one 16-bit display
++/// format there is, `X8R8G8B8` otherwise. The Mac's display stays as it is.
+ #[must_use]
+ pub const fn fullscreen_display_mode(
+     pp: &D3DPRESENT_PARAMETERS,
+@@ -663,7 +669,10 @@ pub const fn fullscreen_display_mode(
+         width: pp.back_buffer_width,
+         height: pp.back_buffer_height,
+         refresh_rate: effective_refresh(pp.full_screen_refresh_rate_in_hz, desktop_hz),
+-        format: D3DFMT_X8R8G8B8,
++        format: match pp.back_buffer_format {
++            D3DFMT_R5G6B5 | D3DFMT_A1R5G5B5 | D3DFMT_X1R5G5B5 => D3DFMT_R5G6B5,
++            _ => D3DFMT_X8R8G8B8,
++        },
+     }
+ }
+ 
+diff --git a/windows/core/src/encoder_data.rs b/windows/core/src/encoder_data.rs
+index cb38397..26416ac 100644
+--- a/windows/core/src/encoder_data.rs
++++ b/windows/core/src/encoder_data.rs
+@@ -86,6 +86,8 @@ pub enum RtBinding {
+         /// sRGB twin view of that companion, NULL whenever the companion is.
+         msaa_srgb: MetalHandle<MTLTextureKind>,
+         sample_count: u8,
++        /// The back buffer's own format, `Bgra8Unorm` or a packed 16-bit one.
++        format: mtld3d_shared::mtl::PixelFormat,
+         width: u32,
+         height: u32,
+     },
+@@ -94,8 +96,7 @@ pub enum RtBinding {
+     /// `parent_texture` is null (so it is not texture-backed) but it
+     /// carries its own persistent `metal_color_handle` distinct from the
+     /// backbuffer, plus its own format and dimensions. Bound directly,
+-    /// unlike `Backbuffer`, the format is the surface's actual format, not
+-    /// the hard-wired backbuffer `Bgra8Unorm`.
++    /// in the surface's own format.
+     StandaloneColor {
+         handle: MetalHandle<MTLTextureKind>,
+         /// sRGB twin view of `handle`, or null when the format has none.
+diff --git a/windows/core/src/encoder_packet/record_controls.rs b/windows/core/src/encoder_packet/record_controls.rs
+index 4848782..e69d97e 100644
+--- a/windows/core/src/encoder_packet/record_controls.rs
++++ b/windows/core/src/encoder_packet/record_controls.rs
+@@ -379,6 +379,7 @@ capture_control!(BindColorOp, BindColor, v, recorder, scratch, tag, {
+             msaa,
+             msaa_srgb,
+             sample_count,
++            format,
+             width,
+             height,
+         } => capture_fixed!(
+@@ -394,7 +395,9 @@ capture_control!(BindColorOp, BindColor, v, recorder, scratch, tag, {
+                 height: *height,
+                 slot: u32::from(v.slot),
+                 scale: v.scale.to_wire(),
+-                sample_count: u32::from(*sample_count)
++                sample_count: u32::from(*sample_count),
++                format: *format as u32,
++                reserved: 0
+             }
+         ),
+         RtBinding::StandaloneColor {
+diff --git a/windows/core/src/encoder_records.rs b/windows/core/src/encoder_records.rs
+index ca1cbe0..5a7efbf 100644
+--- a/windows/core/src/encoder_records.rs
++++ b/windows/core/src/encoder_records.rs
+@@ -146,7 +146,9 @@ record!(BindColorBackbufferRecord {
+     height: u32,
+     slot: u32,
+     scale: RenderScaleWire,
+-    sample_count: u32
++    sample_count: u32,
++    format: u32,
++    reserved: u32
+ });
+ record!(BindColorStandaloneRecord {
+     handle: u64,
+diff --git a/windows/core/src/format.rs b/windows/core/src/format.rs
+index 8487e35..0bbcf36 100644
+--- a/windows/core/src/format.rs
++++ b/windows/core/src/format.rs
+@@ -22,21 +22,35 @@ use mtld3d_types::{
+ use super::LOG_TARGET;
+ use crate::render_scale::RenderScale;
+ 
+-/// The D3D9 surface format of the fixed BGRA8 backbuffer storage.
++/// The D3D9 surface format a back buffer requested in `requested` has.
+ ///
+-/// A8 and X8 share the byte layout but keep distinct alpha semantics. Other
+-/// requests use the opaque BGRA8 fallback, which device creation and Reset
+-/// warn about. Reporting their requested format would give CPU readback the
+-/// wrong pixel size for the storage that was actually allocated.
++/// The five formats D3D9 presents from in a window, the 16-bit ones in their
++/// own packed storage, so that a lock, a copy and a device context see the
++/// pixels the application asked for. Other requests use the opaque BGRA8
++/// fallback, which device creation and Reset warn about. Reporting their
++/// requested format would give CPU readback the wrong pixel size for the
++/// storage that was actually allocated.
+ #[must_use]
+ pub const fn backbuffer_surface_format(requested: u32) -> u32 {
+-    if requested == D3DFMT_A8R8G8B8 {
+-        D3DFMT_A8R8G8B8
++    if is_back_buffer_format(requested, true) {
++        requested
+     } else {
+         D3DFMT_X8R8G8B8
+     }
+ }
+ 
++/// The Metal format of the texture behind a back buffer requested in `requested`.
++///
++/// The storage of [`backbuffer_surface_format`]'s answer.
++#[must_use]
++pub const fn backbuffer_pixel_format(requested: u32) -> PixelFormat {
++    match backbuffer_surface_format(requested) {
++        D3DFMT_R5G6B5 => PixelFormat::B5G6R5Unorm,
++        D3DFMT_A1R5G5B5 | D3DFMT_X1R5G5B5 => PixelFormat::Bgr5A1Unorm,
++        _ => PixelFormat::Bgra8Unorm,
++    }
++}
++
+ // Usage bits `usage_allowed_for_rtype` weighs. The named D3D9 usage flags
+ // outside this set are the ones the runtime strips before it validates:
+ // `D3DUSAGE_WRITEONLY` is a lock hint rather than a capability question, and
+@@ -500,14 +514,14 @@ pub const fn is_back_buffer_format(d3d_format: u32, windowed: bool) -> bool {
+ 
+ /// Colour formats the Metal backend renders into.
+ ///
+-/// `A4R4G4B4` and `X1R5G5B5` are excluded: their mapping
+-/// carries a sampler swizzle (a channel-order correction and an alpha force
+-/// respectively), and a swizzle only affects reads, so render writes would
++/// `A4R4G4B4` is excluded: its mapping carries a sampler swizzle that corrects
++/// the channel order, and a swizzle only affects reads, so render writes would
+ /// land in the wrong bits. `R8G8B8` is excluded for the same reason its
+ /// texels are widened on upload: it has no Metal counterpart at all.
+ /// `A8B8G8R8` and `X8B8G8R8` back `Rgba8Unorm`, and a render-target handle is
+ /// always handed out unswizzled, so the alpha force `X8B8G8R8` carries on the
+-/// sampling side does not exclude it. `L8` carries a swizzle too (RRR1), but a
++/// sampling side does not exclude it, nor `X1R5G5B5`, which carries the same
++/// over `BGR5A1Unorm`. `L8` carries a swizzle too (RRR1), but a
+ /// render write lands in `R8Unorm`'s red, which is the channel the swizzle
+ /// replicates on reads. `R5G6B5` and `A1R5G5B5` map bit-for-bit to the native
+ /// `B5G6R5Unorm` / `BGR5A1Unorm` Metal formats. The float family is
+@@ -535,6 +549,7 @@ pub const fn is_render_target_format(d3d_format: u32) -> bool {
+             | D3DFMT_X8B8G8R8
+             | D3DFMT_R5G6B5
+             | D3DFMT_A1R5G5B5
++            | D3DFMT_X1R5G5B5
+             | D3DFMT_L8
+             | D3DFMT_G16R16
+             | D3DFMT_A16B16G16R16
+@@ -785,9 +800,8 @@ const fn lookup_d3d_format(d3d_format: u32) -> Option<FormatMapping> {
+         D3DFMT_X1R5G5B5 => Some(FormatMapping {
+             // The A1R5G5B5 bit layout with the top bit "don't care": same
+             // Metal BGR5A1Unorm, with the alpha output forced to 1 the way
+-            // X8R8G8B8 forces its X byte. The swizzle is sampling-only, so
+-            // X1R5G5B5 is not a render-target format (see
+-            // `is_render_target_format`).
++            // X8R8G8B8 forces its X byte. The swizzle is sampling-only, and a
++            // render-target handle is handed out without it.
+             metal_pixel_format: PixelFormat::Bgr5A1Unorm,
+             bytes_per_pixel: 2,
+             block_width: 1,
+diff --git a/windows/core/src/readback.rs b/windows/core/src/readback.rs
+index abc79b5..6b4b0c8 100644
+--- a/windows/core/src/readback.rs
++++ b/windows/core/src/readback.rs
+@@ -8,8 +8,8 @@
+ //! `windows/d3d9`; the geometry decision is here.
+ 
+ use mtld3d_types::{
+-    D3DFMT_A1R5G5B5, D3DFMT_A8B8G8R8, D3DFMT_A8R8G8B8, D3DFMT_X1R5G5B5, D3DFMT_X8B8G8R8,
+-    D3DFMT_X8R8G8B8,
++    D3DFMT_A1R5G5B5, D3DFMT_A8B8G8R8, D3DFMT_A8R8G8B8, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5,
++    D3DFMT_X8B8G8R8, D3DFMT_X8R8G8B8,
+ };
+ 
+ /// The colour image a read-back copies out of.
+@@ -134,5 +134,14 @@ pub const fn formats_match(src: u32, dst: u32) -> bool {
+         )
+ }
+ 
++/// Whether `GetFrontBufferData` widens a back buffer of `src` into a surface of `dst`.
++///
++/// It hands a front buffer out as `A8R8G8B8` whatever the display's format,
++/// so a 16-bit one is converted, unlike a `GetRenderTargetData` copy.
++#[must_use]
++pub const fn converts_front_buffer(src: u32, dst: u32) -> bool {
++    dst == D3DFMT_A8R8G8B8 && matches!(src, D3DFMT_R5G6B5 | D3DFMT_A1R5G5B5 | D3DFMT_X1R5G5B5)
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/windows/d3d9/src/device.rs b/windows/d3d9/src/device.rs
+index a6c076c..7bb7230 100644
+--- a/windows/d3d9/src/device.rs
++++ b/windows/d3d9/src/device.rs
+@@ -1124,6 +1124,11 @@ impl DeviceInner {
+                 self.present_params.back_buffer_format,
+             ),
+         };
++        if mtld3d_core::readback::converts_front_buffer(source.format, dst_desc.format)
++            && (source.width, source.height) == (dst_desc.width, dst_desc.height)
++        {
++            return self.convert_front_buffer(&source, &dst_desc, dst_surf);
++        }
+         if reject_readback("GetFrontBufferData", &source, &dst_desc).is_some() {
+             return D3DERR_INVALIDCALL;
+         }
+@@ -1141,6 +1146,88 @@ impl DeviceInner {
+         queue_readback(self, &read, TextureId::from_raw(0), dst_surf)
+     }
+ 
++    /// Read a 16-bit front buffer into an `A8R8G8B8` surface, and wait for it.
++    ///
++    /// D3D9 hands every front buffer out in 32 bits, whatever the display's
++    /// format. The pixels are read back in their own format into a page of
++    /// their own and widened into the destination on the CPU; a screenshot of
++    /// a 16-bit game is rare enough to wait for.
++    fn convert_front_buffer(
++        &mut self,
++        source: &ReadbackSource,
++        dst: &SystemMemoryDst,
++        dst_surf: &Direct3DSurface9,
++    ) -> i32 {
++        if let Err(hr) = self.flush_current_frame_blocking() {
++            return hr;
++        }
++        let bpp = map_d3d_format(source.format).map_or(0, |m| m.bytes_per_pixel());
++        let pitch = linear_row_pitch(source.width, bpp);
++        let bytes = (pitch as usize).saturating_mul(source.height as usize);
++        let needed = u64::from(dst.bytes_per_row) * u64::from(dst.height);
++        if bytes == 0 || dst.len < needed {
++            return D3DERR_INVALIDCALL;
++        }
++        let mut page = PageBox::new_zeroed_in(crate::platform::lock_pages(), bytes);
++        let front = self
++            .back_buffers
++            .front()
++            .map_or_else(|| self.backbuffer_handle(), |front| front.color);
++        let read = SystemMemReadback {
++            tex_handle: front,
++            dst_ptr: page.as_mut_ptr() as u64,
++            dst_len: page.len() as u64,
++            level: 0,
++            slice: 0,
++            width: source.width,
++            height: source.height,
++            bytes_per_row: pitch,
++            full_width: source.width,
++            full_height: source.height,
++        };
++        let hr = blit_handle_to_systemmem(self, &read);
++        if hr != D3D_OK {
++            return hr;
++        }
++        // The destination takes it as a read-back that has landed: its first
++        // exposure and its dirty marks are those of any other.
++        dst_surf.queue_readback(QueuedReadback {
++            seq: 0,
++            outcome: Arc::new(AtomicU32::new(1)),
++        });
++        let (Ok(address), Ok(len)) = (usize::try_from(dst.ptr), usize::try_from(dst.len)) else {
++            return D3DERR_INVALIDCALL;
++        };
++        // SAFETY: `system_memory_blit_dst` named the live backing of
++        // `dst_surf` with its length; the caller holds the API lock and a
++        // reference on the surface, and nothing else borrows the backing.
++        let out = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, len) };
++        let converted = mtld3d_core::pixel_convert::convert_region(
++            out,
++            dst.format,
++            page.as_slice(),
++            source.format,
++            &mtld3d_core::pixel_convert::ConvertRegion {
++                src_x: 0,
++                src_y: 0,
++                dst_x: 0,
++                dst_y: 0,
++                width: source.width,
++                height: source.height,
++                src_pitch: pitch as usize,
++                dst_pitch: dst.bytes_per_row as usize,
++                src_slice_pitch: bytes,
++                dst_slice_pitch: len,
++                depth: 1,
++            },
++        );
++        if converted {
++            D3D_OK
++        } else {
++            D3DERR_INVALIDCALL
++        }
++    }
++
+     /// Whether `tex` is bound at a pixel stage or a vertex texture slot.
+     pub fn binds_texture(&self, tex: *const crate::texture::Direct3DTexture9) -> bool {
+         (0..STAGE_COUNT).any(|stage| core::ptr::eq(self.stage_bindings().texture(stage), tex))
+@@ -1955,7 +2042,7 @@ impl DeviceInner {
+             // place rather than at every producer of a frame stamp.
+             backbuffer_width: self.backbuffer_width,
+             backbuffer_height: self.backbuffer_height,
+-            backbuffer_format: mtld3d_shared::mtl::PixelFormat::Bgra8Unorm,
++            backbuffer_format: self.back_buffer_textures(0).format,
+             render_scale: self.render_scale,
+             backbuffer_contents: BackbufferContents::from_swap_effect(
+                 self.present_params.swap_effect,
+@@ -2137,6 +2224,7 @@ impl DeviceInner {
+                 msaa: textures.msaa,
+                 msaa_srgb: textures.msaa_srgb,
+                 sample_count: self.backbuffer_sample_count,
++                format: textures.format,
+                 width: self.backbuffer_width,
+                 height: self.backbuffer_height,
+             };
+@@ -2147,7 +2235,7 @@ impl DeviceInner {
+             msaa: textures.msaa,
+             msaa_srgb: textures.msaa_srgb,
+             sample_count: self.backbuffer_sample_count,
+-            format: mtld3d_shared::mtl::PixelFormat::Bgra8Unorm,
++            format: textures.format,
+             has_alpha: map_d3d_format(mtld3d_core::format::backbuffer_surface_format(
+                 self.present_params.back_buffer_format,
+             ))
+@@ -4137,6 +4225,7 @@ impl DeviceInner {
+             record_handle: self.record_handle,
+             extent: self.render_scale.size((new_width, new_height)),
+             sample_count: u32::from(self.backbuffer_sample_count),
++            format: self.present_params.back_buffer_format,
+             buffers: mtld3d_core::present::swap_chain_buffers(&self.present_params),
+         };
+         match create_back_buffers(&request) {
+@@ -6246,8 +6335,8 @@ extern "system" fn device_create_additional_swap_chain(
+     }
+     pp.back_buffer_count = pp.back_buffer_count.max(1);
+     // The chain's back buffer is a colour target of its own, in the storage
+-    // the implicit one uses: it reports A8R8G8B8 when asked for that and
+-    // X8R8G8B8 for every other format, warned as `CreateDevice` warns.
++    // the implicit one uses: it reports a D3D9 back-buffer format as itself
++    // and X8R8G8B8 for every other, warned as `CreateDevice` warns.
+     crate::direct3d9::warn_unsupported_backbuffer_format(pp.back_buffer_format);
+     let format = mtld3d_core::format::backbuffer_surface_format(pp.back_buffer_format);
+     let multi_sample = match resolve_surface_multi_sample(
+@@ -7197,6 +7286,8 @@ pub struct BackBufferRequest {
+     pub extent: (u32, u32),
+     /// Samples per pixel of the multisampled companions; 1 makes none.
+     pub sample_count: u32,
++    /// The D3D9 format asked for (`format::backbuffer_pixel_format` picks the texture's).
++    pub format: u32,
+     /// How many buffers: `present::swap_chain_buffers` of the present parameters.
+     pub buffers: u32,
+ }
+@@ -7210,6 +7301,7 @@ pub fn create_back_buffers(
+     request: &BackBufferRequest,
+ ) -> Result<BackBufferRing<BackBufferTextures>, i32> {
+     let mut buffers = VecDeque::with_capacity(usize::try_from(request.buffers).unwrap_or(0));
++    let pixel_format = mtld3d_core::format::backbuffer_pixel_format(request.format);
+     for _ in 0..request.buffers {
+         let mut params = mtld3d_shared::CreateBackbufferParams {
+             device_handle: request.device_handle,
+@@ -7217,7 +7309,7 @@ pub fn create_back_buffers(
+             width: request.extent.0,
+             height: request.extent.1,
+             sample_count: request.sample_count,
+-            pad0: 0,
++            pixel_format,
+             texture_handle: MetalHandle::NULL,
+             srgb_texture_handle: MetalHandle::NULL,
+             msaa_texture_handle: MetalHandle::NULL,
+@@ -7233,6 +7325,7 @@ pub fn create_back_buffers(
+             });
+         }
+         buffers.push_back(BackBufferTextures {
++            format: pixel_format,
+             color: params.texture_handle,
+             srgb: params.srgb_texture_handle,
+             msaa: params.msaa_texture_handle,
+@@ -7310,6 +7403,7 @@ fn reset_recreate_resources(
+             .render_scale
+             .size((pp.back_buffer_width, pp.back_buffer_height)),
+         sample_count: u32::from(dev.backbuffer_sample_count),
++        format: pp.back_buffer_format,
+         buffers: mtld3d_core::present::swap_chain_buffers(pp),
+     };
+     match create_back_buffers(&request) {
+diff --git a/windows/d3d9/src/direct3d9.rs b/windows/d3d9/src/direct3d9.rs
+index 0a02c51..18541a8 100644
+--- a/windows/d3d9/src/direct3d9.rs
++++ b/windows/d3d9/src/direct3d9.rs
+@@ -1115,7 +1115,7 @@ extern "system" fn d3d9_check_device_type(
+     // the render-target answer. Only a D3D9 back-buffer format is offered at
+     // all, so a title probing for its back buffer lands on one even where the
+     // device would render into a wider format. `CreateDevice` and `Reset`
+-    // stay lenient and substitute the BGRA8 layer format for any format they
++    // stay lenient and substitute X8R8G8B8 for any other format they
+     // are handed (`warn_unsupported_backbuffer_format`).
+     let presentable = mtld3d_core::format::is_back_buffer_format(effective_bb, windowed != 0)
+         && mtld3d_core::format::is_render_target_format(effective_bb)
+@@ -2006,6 +2006,7 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
+         record_handle: cq_params.record_handle,
+         extent: (render_width, render_height),
+         sample_count: u32::from(sample_count),
++        format: pp.back_buffer_format,
+         buffers: mtld3d_core::present::swap_chain_buffers(&pp),
+     };
+     let back_buffers = match create_back_buffers(&request) {
+@@ -2102,7 +2103,7 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
+             // derives the rasterized extent from the two.
+             backbuffer_width: pp.back_buffer_width,
+             backbuffer_height: pp.back_buffer_height,
+-            backbuffer_format: mtld3d_shared::mtl::PixelFormat::Bgra8Unorm,
++            backbuffer_format: back_buffer_zero.format,
+             render_scale,
+             backbuffer_contents: BackbufferContents::from_swap_effect(pp.swap_effect),
+             depth_texture: depth_handle,
+@@ -2306,26 +2307,19 @@ fn spawn_native_encoder(
+     )
+ }
+ 
+-/// `CAMetalLayer.pixelFormat` and the backbuffer are hardcoded to `BGRA8Unorm` on the unix side.
++/// Warn once about a back-buffer format that is substituted with `X8R8G8B8`.
+ ///
+-/// That matches `D3DFMT_A8R8G8B8` / `D3DFMT_X8R8G8B8` byte-for-byte, which is
+-/// all `WoW` requests. `CheckDeviceType` advertises the 16-bit back-buffer
+-/// formats the device renders into too (it answers with the `StretchRect`
+-/// conversion predicate, as the runtime requires), and offers no format
+-/// outside the D3D9 back-buffer set. Any other request, a 16-bit one or a
+-/// format no query offers, is substituted by decision rather than plumbed or
+-/// refused: a real 16-bit backbuffer would need a conversion pass on every
+-/// present, and a float one would need the whole present path to carry a
+-/// format (a second drawable format, a present pipeline per format, and
+-/// format-derived read-back pitches), while refusing would end a title that
++/// The D3D9 back-buffer formats keep their own storage, the 16-bit ones
++/// included, and the present pass draws any of them onto the layer. Any other
++/// request, a float or a 10-bit format no query offers, is substituted by
++/// decision rather than plumbed or refused: refusing would end a title that
+ /// creates its device without probing. Games that render HDR internally do it
+ /// in their own off-screen float targets and tone-map into an 8-bit
+-/// backbuffer, so nothing has needed it. Warn once so a game that asked shows
+-/// up.
++/// backbuffer, so nothing has needed it.
+ pub fn warn_unsupported_backbuffer_format(format: u32) {
+-    if !matches!(format, D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8) {
++    if !mtld3d_core::format::is_back_buffer_format(format, true) {
+         mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
+-            "back_buffer_format {format:#x} requested but layer/backbuffer is hardcoded BGRA8Unorm, substituting"
++            "back_buffer_format {format:#x} requested, no back-buffer format; substituting X8R8G8B8"
+         );
+     }
+ }
+diff --git a/windows/d3d9/src/surface.rs b/windows/d3d9/src/surface.rs
+index 3660ca7..1ac4b99 100644
+--- a/windows/d3d9/src/surface.rs
++++ b/windows/d3d9/src/surface.rs
+@@ -3153,7 +3153,7 @@ fn backbuffer_read_into_lock(
+         // the game expects and `bytes_per_row` above stays logical.
+         source_width: full_w,
+         source_height: full_h,
+-        // BGRA8 back buffer: a block row is a pixel row.
++        // An uncompressed back buffer: a block row is a pixel row.
+         block_height: 1,
+     };
+     let status = unix_call(&mut params);
+@@ -3235,7 +3235,7 @@ fn readback_full_backbuffer(inner: &mut SurfaceInner) -> Option<(u32, u32, u32)>
+         // this seeds is the size `GetDC` promised.
+         source_width: w,
+         source_height: h,
+-        // BGRA8 back buffer: a block row is a pixel row.
++        // An uncompressed back buffer: a block row is a pixel row.
+         block_height: 1,
+     };
+     let status = unix_call(&mut params);
+@@ -3283,9 +3283,9 @@ fn backbuffer_page_upload(inner: &mut SurfaceInner) {
+     // SAFETY: `device_inner` is non-null (checked above) and points to the live
+     // owning device, which outlives its child surfaces.
+     let scale = unsafe { (*inner.device_inner).scale_for_created_target(width, height, true) };
+-    let needed = (width as usize)
+-        .saturating_mul(height as usize)
+-        .saturating_mul(bpp as usize);
++    // The pitch the page was read back at and handed out with.
++    let src_stride = mtld3d_core::format::linear_row_pitch(width, bpp);
++    let needed = (src_stride as usize).saturating_mul(height as usize);
+     let Some(page) = inner.readback.as_ref() else {
+         mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
+             "back-buffer write-back: the snapshot page is gone; nothing is written back");
+@@ -3306,8 +3306,6 @@ fn backbuffer_page_upload(inner: &mut SurfaceInner) {
+     }
+     // SAFETY: the captured token moves directly into this frame's upload operation.
+     let bytes = unsafe { device_inner.capture_frame_bytes(&page.as_slice()[..needed]) };
+-    // The snapshot page is tightly packed, so a row is exactly `width` pixels.
+-    let src_stride = width * bpp;
+     if scale.is_identity() {
+         device_inner.push_control(crate::device::UploadColorOp {
+             color_handle,

@@ -1,0 +1,838 @@
+ntoskrnl, server: Run dispatch routines in the requester's process context.
+
+On Windows a top-level driver's dispatch routine runs in the thread that sent
+the request, and code after KeStackAttachProcess in the attached process. Memory
+calls on NtCurrentProcess() now act on that process, and what they allocate or
+map is shared with the driver host at the same address.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 7e31196..19c7822 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -6163,14 +6163,466 @@ void * WINAPI PsGetProcessSectionBaseAddress(PEPROCESS process)
+     return image_base;
+ }
+ 
+-void WINAPI KeStackAttachProcess(KPROCESS *process, KAPC_STATE *apc_state)
++/* Process context.
++ *
++ * On Windows, a top-level driver's dispatch routine runs in the context of
++ * the thread that sent the request, and code between KeStackAttachProcess
++ * and KeUnstackDetachProcess runs in the attached process. In both,
++ * NtCurrentProcess() is that process, and its user memory is what a pointer
++ * reaches. Here drivers run in the driver host. The process whose context a
++ * thread runs in is the attached process if any, otherwise the process of
++ * the thread KeGetCurrentThread() names (the requester during dispatch).
++ *
++ * Memory calls on NtCurrentProcess() made in another process's context act
++ * on that process. What they allocate or map there is aliased at the same
++ * address in the driver host, sharing the pages, so the driver reaches it
++ * through the pointer it was given. Memory the process already had is not
++ * aliased: the host keeps its own memory at those addresses. */
++
++static DWORD attach_tls = TLS_OUT_OF_INDEXES;
++static INIT_ONCE attach_once = INIT_ONCE_STATIC_INIT;
++
++static BOOL CALLBACK init_attach_tls( INIT_ONCE *once, void *param, void **context )
++{
++    return (attach_tls = TlsAlloc()) != TLS_OUT_OF_INDEXES;
++}
++
++static PEPROCESS attached_process(void)
++{
++    DWORD error;
++    PEPROCESS process;
++
++    if (attach_tls == TLS_OUT_OF_INDEXES) return NULL;
++    error = GetLastError();
++    process = TlsGetValue( attach_tls );
++    SetLastError( error );
++    return process;
++}
++
++/* The process whose context the current thread runs in, or NULL for the
++ * driver host (the system process). */
++static PEPROCESS context_process(void)
++{
++    PEPROCESS process = attached_process();
++    struct _KTHREAD *thread;
++
++    if (!process && (thread = NtCurrentTeb()->Instrumentation[1])) process = thread->process;
++    if (process == PsInitialSystemProcess) return NULL;
++    return process;
++}
++
++static void set_attached_process( PEPROCESS process )
++{
++    DWORD error = GetLastError();
++
++    if (!InitOnceExecuteOnce( &attach_once, init_attach_tls, NULL, NULL ))
++    {
++        ERR( "no TLS slot for attached processes\n" );
++        return;
++    }
++    TlsSetValue( attach_tls, process );
++    SetLastError( error );
++}
++
++void WINAPI KeStackAttachProcess( KPROCESS *process, KAPC_STATE *apc_state )
+ {
+-    FIXME("process %p, apc_state %p stub.\n", process, apc_state);
++    TRACE( "process %p, apc_state %p.\n", process, apc_state );
++    /* the saved context goes where Windows keeps it: in the caller's state */
++    apc_state->Process = (KPROCESS *)attached_process();
++    set_attached_process( (PEPROCESS)process );
+ }
+ 
+-void WINAPI KeUnstackDetachProcess(KAPC_STATE *apc_state)
++void WINAPI KeUnstackDetachProcess( KAPC_STATE *apc_state )
+ {
+-    FIXME("apc_state %p stub.\n", apc_state);
++    TRACE( "apc_state %p.\n", apc_state );
++    set_attached_process( (PEPROCESS)apc_state->Process );
++}
++
++/***********************************************************************
++ *           KeAttachProcess   (NTOSKRNL.EXE.@)
++ */
++void WINAPI KeAttachProcess( KPROCESS *process )
++{
++    TRACE( "process %p.\n", process );
++    set_attached_process( (PEPROCESS)process );
++}
++
++/***********************************************************************
++ *           KeDetachProcess   (NTOSKRNL.EXE.@)
++ */
++void WINAPI KeDetachProcess(void)
++{
++    TRACE( "\n" );
++    set_attached_process( NULL );
++}
++
++/* Ranges of a context process aliased in the driver host. */
++struct context_alias
++{
++    struct list entry;
++    HANDLE      pid;
++    char       *base;
++    SIZE_T      size;
++};
++
++static struct list context_aliases = LIST_INIT( context_aliases );
++static CRITICAL_SECTION context_alias_cs;
++static CRITICAL_SECTION_DEBUG context_alias_cs_debug =
++{
++    0, 0, &context_alias_cs,
++    { &context_alias_cs_debug.ProcessLocksList, &context_alias_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": context_alias_cs") }
++};
++static CRITICAL_SECTION context_alias_cs = { &context_alias_cs_debug, -1, 0, 0, 0, 0 };
++
++/* Addresses no Wine process allocates from on its own, used when the
++ * address a context process picked is taken in the driver host. */
++#define ATTACH_WINDOW_START ((ULONG_PTR)0x7d0000000000)
++#define ATTACH_WINDOW_END   ((ULONG_PTR)0x7e0000000000)
++
++/* The kernel's own handle to a process; no handle callback runs for it. */
++static HANDLE context_handle( PEPROCESS process )
++{
++    HANDLE handle = 0;
++
++    SERVER_START_REQ( get_kernel_object_handle )
++    {
++        req->manager  = wine_server_obj_handle( get_device_manager() );
++        req->user_ptr = wine_server_client_ptr( process );
++        req->access   = PROCESS_ALL_ACCESS;
++        req->ob_local = 1;
++        if (wine_server_call( req )) handle = 0;
++        else handle = wine_server_ptr_handle( reply->handle );
++    }
++    SERVER_END_REQ;
++    return handle;
++}
++
++static NTSTATUS server_alias( HANDLE process, const void *base, SIZE_T size )
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ( alias_process_memory )
++    {
++        req->handle = wine_server_obj_handle( process );
++        req->addr   = wine_server_client_ptr( base );
++        req->size   = size;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/* Alias a new range of the process at the same address in the driver host.
++ * host_reserved: the host range is already reserved by the caller. */
++static NTSTATUS alias_new_range( HANDLE handle, PEPROCESS process, void *base, SIZE_T size, BOOL host_reserved )
++{
++    struct context_alias *alias;
++    void *host_base = base;
++    SIZE_T host_size = size;
++    NTSTATUS status;
++
++    if (!(alias = malloc( sizeof(*alias) ))) return STATUS_NO_MEMORY;
++    if (!host_reserved &&
++        ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &host_base, 0, &host_size, MEM_RESERVE, PAGE_NOACCESS ))
++         || host_base != base))
++    {
++        if (!status) NtFreeVirtualMemory( NtCurrentProcess(), &host_base, &host_size, MEM_RELEASE );
++        free( alias );
++        return STATUS_CONFLICTING_ADDRESSES;
++    }
++    if ((status = server_alias( handle, base, size )))
++    {
++        host_size = 0;
++        NtFreeVirtualMemory( NtCurrentProcess(), &host_base, &host_size, MEM_RELEASE );
++        free( alias );
++        return status;
++    }
++    alias->pid  = PsGetProcessId( process );
++    alias->base = base;
++    alias->size = size;
++    EnterCriticalSection( &context_alias_cs );
++    list_add_tail( &context_aliases, &alias->entry );
++    LeaveCriticalSection( &context_alias_cs );
++    TRACE( "aliased %p-%p of process %p\n", base, (char *)base + size, alias->pid );
++    return STATUS_SUCCESS;
++}
++
++static struct context_alias *find_alias( PEPROCESS process, const void *addr )
++{
++    struct context_alias *alias;
++    HANDLE pid = PsGetProcessId( process );
++
++    LIST_FOR_EACH_ENTRY( alias, &context_aliases, struct context_alias, entry )
++        if (alias->pid == pid && (const char *)addr >= alias->base && (const char *)addr < alias->base + alias->size)
++            return alias;
++    return NULL;
++}
++
++/* The pages or protections of an aliased range changed in the process; map
++ * them again so the host sees what the process sees. */
++static void refresh_alias( HANDLE handle, PEPROCESS process, const void *addr )
++{
++    struct context_alias *alias;
++
++    EnterCriticalSection( &context_alias_cs );
++    if ((alias = find_alias( process, addr )) && server_alias( handle, alias->base, alias->size ))
++        WARN( "could not refresh alias %p\n", alias->base );
++    LeaveCriticalSection( &context_alias_cs );
++}
++
++static void release_alias( PEPROCESS process, const void *addr )
++{
++    struct context_alias *alias;
++    void *base;
++    SIZE_T size = 0;
++
++    EnterCriticalSection( &context_alias_cs );
++    if ((alias = find_alias( process, addr ))) list_remove( &alias->entry );
++    LeaveCriticalSection( &context_alias_cs );
++    if (!alias) return;
++    base = alias->base;
++    NtFreeVirtualMemory( NtCurrentProcess(), &base, &size, MEM_RELEASE );
++    free( alias );
++}
++
++/* A range in the attach window that is free in the driver host, reserved
++ * there for the caller. */
++static NTSTATUS reserve_window_range( void **base, SIZE_T size )
++{
++    MEM_ADDRESS_REQUIREMENTS req = {0};
++    MEM_EXTENDED_PARAMETER param = {0};
++
++    *base = NULL;
++    req.LowestStartingAddress = (void *)ATTACH_WINDOW_START;
++    req.HighestEndingAddress = (void *)(ATTACH_WINDOW_END - 1);
++    param.Type = MemExtendedParameterAddressRequirements;
++    param.Pointer = &req;
++    return NtAllocateVirtualMemoryEx( NtCurrentProcess(), base, &size, MEM_RESERVE, PAGE_NOACCESS, &param, 1 );
++}
++
++static NTSTATUS context_allocate( PEPROCESS process, void **addr, ULONG_PTR zero_bits, SIZE_T *size,
++                                  ULONG type, ULONG protect )
++{
++    HANDLE handle = context_handle( process );
++    void *base = *addr, *window;
++    SIZE_T alloc_size = *size, release_size;
++    NTSTATUS status;
++
++    if (!handle) return STATUS_INVALID_HANDLE;
++    status = NtAllocateVirtualMemory( handle, &base, zero_bits, &alloc_size, type, protect );
++    if (status) goto done;
++
++    if (!(type & MEM_RESERVE))
++    {
++        /* committing part of a range reserved earlier */
++        refresh_alias( handle, process, base );
++        goto done;
++    }
++
++    /* A new range, at the address the process's allocator chose or the
++     * caller named, as on Windows. If that address is taken in the driver
++     * host and the caller did not name it, place it in the attach window. */
++    if (!alias_new_range( handle, process, base, alloc_size, FALSE )) goto done;
++    release_size = 0;
++    NtFreeVirtualMemory( handle, &base, &release_size, MEM_RELEASE );
++    if (*addr || zero_bits || (status = reserve_window_range( &window, alloc_size )))
++    {
++        WARN( "no address both processes have free for %#Ix bytes\n", alloc_size );
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++    base = window;
++    if ((status = NtAllocateVirtualMemory( handle, &base, 0, &alloc_size, type, protect )) ||
++        (status = alias_new_range( handle, process, base, alloc_size, TRUE )))
++    {
++        if (base == window)
++        {
++            release_size = 0;
++            NtFreeVirtualMemory( handle, &base, &release_size, MEM_RELEASE );
++        }
++        release_size = 0;
++        NtFreeVirtualMemory( NtCurrentProcess(), &window, &release_size, MEM_RELEASE );
++    }
++
++done:
++    if (!status)
++    {
++        *addr = base;
++        *size = alloc_size;
++    }
++    NtClose( handle );
++    return status;
++}
++
++static NTSTATUS context_free( PEPROCESS process, void **addr, SIZE_T *size, ULONG type )
++{
++    HANDLE handle = context_handle( process );
++    void *base = *addr;
++    NTSTATUS status;
++
++    if (!handle) return STATUS_INVALID_HANDLE;
++    if (!(status = NtFreeVirtualMemory( handle, addr, size, type )))
++    {
++        if (type & MEM_RELEASE) release_alias( process, base );
++        else refresh_alias( handle, process, base );
++    }
++    NtClose( handle );
++    return status;
++}
++
++static NTSTATUS context_map_view( PEPROCESS process, HANDLE section, void **addr, ULONG_PTR zero_bits,
++                                  SIZE_T commit_size, const LARGE_INTEGER *offset, SIZE_T *size,
++                                  SECTION_INHERIT inherit, ULONG type, ULONG protect )
++{
++    HANDLE handle = context_handle( process );
++    LARGE_INTEGER offset_copy, *view_offset = NULL;
++    void *base = *addr, *window;
++    SIZE_T view_size = *size, release_size;
++    NTSTATUS status, map_status;
++
++    if (!handle) return STATUS_INVALID_HANDLE;
++    if (offset)
++    {
++        offset_copy = *offset;
++        view_offset = &offset_copy;
++    }
++    map_status = NtMapViewOfSection( section, handle, &base, zero_bits, commit_size, view_offset, &view_size,
++                                     inherit, type, protect );
++    if (NT_ERROR( map_status ))
++    {
++        status = map_status;
++        goto done;
++    }
++    if (!(status = alias_new_range( handle, process, base, view_size, FALSE ))) goto done;
++    NtUnmapViewOfSection( handle, base );
++    if (*addr || zero_bits || (status = reserve_window_range( &window, view_size )))
++    {
++        WARN( "no address both processes have free for a %#Ix byte view\n", view_size );
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++    /* the view must take the reserved range's place in the process only */
++    base = window;
++    if (offset) offset_copy = *offset;
++    map_status = NtMapViewOfSection( section, handle, &base, 0, commit_size, view_offset, &view_size,
++                                     inherit, type, protect );
++    if (NT_ERROR( map_status )) status = map_status;
++    else if ((status = alias_new_range( handle, process, base, view_size, TRUE )))
++        NtUnmapViewOfSection( handle, base );
++    if (status)
++    {
++        release_size = 0;
++        NtFreeVirtualMemory( NtCurrentProcess(), &window, &release_size, MEM_RELEASE );
++    }
++
++done:
++    if (!status)
++    {
++        *addr = base;
++        *size = view_size;
++        if (offset) *(LARGE_INTEGER *)offset = offset_copy;
++        status = map_status;
++    }
++    NtClose( handle );
++    return status;
++}
++
++/***********************************************************************
++ *           NtAllocateVirtualMemory / ZwAllocateVirtualMemory   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtAllocateVirtualMemory( HANDLE process, void **addr, ULONG_PTR zero_bits,
++                                                SIZE_T *size, ULONG type, ULONG protect )
++{
++    PEPROCESS context;
++
++    if (process == NtCurrentProcess() && (context = context_process()))
++        return context_allocate( context, addr, zero_bits, size, type, protect );
++    return NtAllocateVirtualMemory( process, addr, zero_bits, size, type, protect );
++}
++
++/***********************************************************************
++ *           NtFreeVirtualMemory / ZwFreeVirtualMemory   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtFreeVirtualMemory( HANDLE process, void **addr, SIZE_T *size, ULONG type )
++{
++    PEPROCESS context;
++
++    if (process == NtCurrentProcess() && (context = context_process()))
++        return context_free( context, addr, size, type );
++    return NtFreeVirtualMemory( process, addr, size, type );
++}
++
++/***********************************************************************
++ *           ZwProtectVirtualMemory   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtProtectVirtualMemory( HANDLE process, void **addr, SIZE_T *size,
++                                               ULONG new_prot, ULONG *old_prot )
++{
++    PEPROCESS context;
++    HANDLE handle;
++    NTSTATUS status;
++    void *base;
++
++    if (process != NtCurrentProcess() || !(context = context_process()))
++        return NtProtectVirtualMemory( process, addr, size, new_prot, old_prot );
++    if (!(handle = context_handle( context ))) return STATUS_INVALID_HANDLE;
++    base = *addr;
++    if (!(status = NtProtectVirtualMemory( handle, addr, size, new_prot, old_prot )))
++        refresh_alias( handle, context, base );
++    NtClose( handle );
++    return status;
++}
++
++/***********************************************************************
++ *           ZwQueryVirtualMemory   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtQueryVirtualMemory( HANDLE process, const void *addr, MEMORY_INFORMATION_CLASS class,
++                                             void *info, SIZE_T len, SIZE_T *res_len )
++{
++    PEPROCESS context;
++    HANDLE handle;
++    NTSTATUS status;
++
++    if (process != NtCurrentProcess() || !(context = context_process()))
++        return NtQueryVirtualMemory( process, addr, class, info, len, res_len );
++    if (!(handle = context_handle( context ))) return STATUS_INVALID_HANDLE;
++    status = NtQueryVirtualMemory( handle, addr, class, info, len, res_len );
++    NtClose( handle );
++    return status;
++}
++
++/***********************************************************************
++ *           NtMapViewOfSection / ZwMapViewOfSection   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtMapViewOfSection( HANDLE section, HANDLE process, void **addr, ULONG_PTR zero_bits,
++                                           SIZE_T commit_size, const LARGE_INTEGER *offset, SIZE_T *size,
++                                           SECTION_INHERIT inherit, ULONG type, ULONG protect )
++{
++    PEPROCESS context;
++
++    if (process == NtCurrentProcess() && (context = context_process()))
++        return context_map_view( context, section, addr, zero_bits, commit_size, offset, size,
++                                 inherit, type, protect );
++    return NtMapViewOfSection( section, process, addr, zero_bits, commit_size, offset, size,
++                               inherit, type, protect );
++}
++
++/***********************************************************************
++ *           ZwUnmapViewOfSection   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI kernel_NtUnmapViewOfSection( HANDLE process, void *addr )
++{
++    PEPROCESS context;
++    HANDLE handle;
++    NTSTATUS status;
++
++    if (process != NtCurrentProcess() || !(context = context_process()))
++        return NtUnmapViewOfSection( process, addr );
++    if (!(handle = context_handle( context ))) return STATUS_INVALID_HANDLE;
++    if (!(status = NtUnmapViewOfSection( handle, addr ))) release_alias( context, addr );
++    NtClose( handle );
++    return status;
+ }
+ 
+ NTSTATUS WINAPI KdChangeOption(ULONG option, ULONG in_size, PVOID in_buffer,
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 3664df8..18bc1bd 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -567,7 +567,7 @@
+ @ stdcall KeAlertThread(ptr long)
+ @ stdcall KeAreAllApcsDisabled()
+ @ stdcall KeAreApcsDisabled()
+-@ stub KeAttachProcess
++@ stdcall KeAttachProcess(ptr)
+ @ stdcall KeBugCheck(long) __exevery_KeBugCheck
+ 
+ @ stdcall KeBugCheckEx(long long long long long) __exevery_KeBugCheckEx
+@@ -582,7 +582,8 @@
+ 
+ @ stdcall KeDeregisterBugCheckReasonCallback(ptr) __exevery_KeDeregisterBugCheckReasonCallback
+ 
+-@ stub KeDetachProcess
++@ stdcall KeDetachProcess()
++
+ @ stub KeDisconnectInterrupt
+ @ stdcall KeEnterCriticalRegion()
+ @ stub KeEnterKernelDebugger
+@@ -821,7 +822,7 @@
+ @ stdcall NtAdjustPrivilegesToken(long long ptr long ptr ptr)
+ @ stdcall NtAllocateLocallyUniqueId(ptr)
+ @ stdcall NtAllocateUuids(ptr ptr ptr ptr)
+-@ stdcall NtAllocateVirtualMemory(long ptr long ptr long long)
++@ stdcall NtAllocateVirtualMemory(long ptr long ptr long long) kernel_NtAllocateVirtualMemory
+ @ extern NtBuildNumber
+ @ stdcall NtClose(long)
+ @ stdcall NtConnectPort(ptr ptr ptr ptr ptr ptr ptr ptr)
+@@ -834,11 +835,11 @@
+ @ stdcall NtDuplicateObject(long long long ptr long long long)
+ @ stdcall NtDuplicateToken(long long ptr long long ptr)
+ @ stdcall NtFindAtom(ptr long ptr)
+-@ stdcall NtFreeVirtualMemory(long ptr ptr long)
++@ stdcall NtFreeVirtualMemory(long ptr ptr long) kernel_NtFreeVirtualMemory
+ @ stdcall NtFsControlFile(long long ptr ptr ptr long ptr long ptr long)
+ @ extern NtGlobalFlag
+ @ stdcall NtLockFile(long long ptr ptr ptr ptr ptr ptr long long)
+-@ stdcall NtMapViewOfSection(long long ptr long long ptr ptr long long long)
++@ stdcall NtMapViewOfSection(long long ptr long long ptr ptr long long long) kernel_NtMapViewOfSection
+ @ stdcall NtNotifyChangeDirectoryFile(long long ptr ptr ptr ptr long long long)
+ @ stdcall NtOpenFile(ptr long ptr ptr long long)
+ @ stdcall NtOpenProcess(ptr long ptr ptr)
+@@ -1453,7 +1454,7 @@
+ @ stdcall -private ZwAdjustPrivilegesToken(long long ptr long ptr ptr) NtAdjustPrivilegesToken
+ @ stdcall -private ZwAlertThread(long) NtAlertThread
+ @ stdcall -private ZwAllocateLocallyUniqueId(ptr) NtAllocateLocallyUniqueId
+-@ stdcall -private ZwAllocateVirtualMemory(long ptr long ptr long long) NtAllocateVirtualMemory
++@ stdcall -private ZwAllocateVirtualMemory(long ptr long ptr long long) kernel_NtAllocateVirtualMemory
+ @ stdcall -private ZwAssignProcessToJobObject(long long) NtAssignProcessToJobObject
+ @ stdcall -private ZwCancelIoFile(long ptr) NtCancelIoFile
+ @ stdcall -private ZwCancelIoFileEx(long ptr ptr) NtCancelIoFileEx
+@@ -1487,7 +1488,8 @@
+ @ stdcall -private ZwFlushInstructionCache(long ptr long) NtFlushInstructionCache
+ @ stdcall -private ZwFlushKey(long) NtFlushKey
+ @ stdcall -private ZwFlushVirtualMemory(long ptr ptr ptr) NtFlushVirtualMemory
+-@ stdcall -private ZwFreeVirtualMemory(long ptr ptr long) NtFreeVirtualMemory
++@ stdcall -private ZwFreeVirtualMemory(long ptr ptr long) kernel_NtFreeVirtualMemory
++
+ @ stdcall -private ZwFsControlFile(long long ptr ptr ptr long ptr long ptr long) NtFsControlFile
+ @ stdcall -private ZwImpersonateAnonymousToken(long) NtImpersonateAnonymousToken
+ @ stdcall -private ZwInitiatePowerAction(long long long long) NtInitiatePowerAction
+@@ -1498,7 +1500,7 @@
+ @ stdcall -private ZwLockVirtualMemory(long ptr ptr long) NtLockVirtualMemory
+ @ stdcall ZwMakePermanentObject(long) NtMakePermanentObject
+ @ stdcall ZwMakeTemporaryObject(long) NtMakeTemporaryObject
+-@ stdcall ZwMapViewOfSection(long long ptr long long ptr ptr long long long) NtMapViewOfSection
++@ stdcall ZwMapViewOfSection(long long ptr long long ptr ptr long long long) kernel_NtMapViewOfSection
+ @ stdcall -private ZwNotifyChangeDirectoryFile(long long ptr ptr ptr ptr long long long) NtNotifyChangeDirectoryFile
+ @ stdcall -private ZwNotifyChangeKey(long long ptr ptr ptr long long ptr long long) NtNotifyChangeKey
+ @ stdcall ZwOpenDirectoryObject(ptr long ptr) NtOpenDirectoryObject
+@@ -1519,7 +1521,7 @@
+ @ stdcall -private ZwOpenThreadTokenEx(long long long long ptr) NtOpenThreadTokenEx
+ @ stdcall -private ZwOpenTimer(ptr long ptr) NtOpenTimer
+ @ stdcall -private ZwPowerInformation(long ptr long ptr long) NtPowerInformation
+-@ stdcall -private ZwProtectVirtualMemory(long ptr ptr long ptr) NtProtectVirtualMemory
++@ stdcall -private ZwProtectVirtualMemory(long ptr ptr long ptr) kernel_NtProtectVirtualMemory
+ @ stdcall -private ZwPulseEvent(long ptr) NtPulseEvent
+ @ stub ZwQueryBootEntryOrder
+ @ stub ZwQueryBootOptions
+@@ -1546,7 +1548,7 @@
+ @ stdcall -private ZwQuerySystemInformationEx(long ptr long ptr long ptr) NtQuerySystemInformationEx
+ @ stdcall -private ZwQueryTimerResolution(ptr ptr ptr) NtQueryTimerResolution
+ @ stdcall ZwQueryValueKey(long ptr long ptr long ptr) NtQueryValueKey
+-@ stdcall -private ZwQueryVirtualMemory(long ptr long ptr long ptr) NtQueryVirtualMemory
++@ stdcall -private ZwQueryVirtualMemory(long ptr long ptr long ptr) kernel_NtQueryVirtualMemory
+ @ stdcall -private ZwQueryVolumeInformationFile(long ptr ptr long long) NtQueryVolumeInformationFile
+ @ stdcall -private ZwReadFile(long long ptr ptr ptr ptr long ptr ptr) NtReadFile
+ @ stdcall -private ZwRemoveIoCompletion(ptr ptr ptr ptr ptr) NtRemoveIoCompletion
+@@ -1591,7 +1593,7 @@
+ @ stdcall -private ZwUnloadKey(ptr) NtUnloadKey
+ @ stdcall -private ZwUnlockFile(long ptr ptr ptr ptr) NtUnlockFile
+ @ stdcall -private ZwUnlockVirtualMemory(long ptr ptr long) NtUnlockVirtualMemory
+-@ stdcall ZwUnmapViewOfSection(long ptr) NtUnmapViewOfSection
++@ stdcall ZwUnmapViewOfSection(long ptr) kernel_NtUnmapViewOfSection
+ @ stdcall -private ZwWaitForMultipleObjects(long ptr long long ptr) NtWaitForMultipleObjects
+ @ stdcall ZwWaitForSingleObject(long long ptr) NtWaitForSingleObject
+ @ stdcall ZwWriteFile(long long ptr ptr ptr ptr long ptr ptr) NtWriteFile
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 5142db4..b072015 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6699,6 +6699,22 @@ struct query_file_filter_interest_reply
+ };
+ 
+ 
++/* Map a range of a process's memory at the same address in the calling
++ * process, sharing the pages. A driver host uses it for memory a driver
++ * allocates or maps in the context of the process it is running for. */
++struct alias_process_memory_request
++{
++    struct request_header __header;
++    obj_handle_t handle;
++    client_ptr_t addr;
++    mem_size_t   size;
++};
++struct alias_process_memory_reply
++{
++    struct reply_header __header;
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -7043,6 +7059,7 @@ enum request
+     REQ_file_filter_dispatch_failure,
+     REQ_file_filter_cleanup_handle,
+     REQ_query_file_filter_interest,
++    REQ_alias_process_memory,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -7392,6 +7409,7 @@ union generic_request
+     struct file_filter_dispatch_failure_request file_filter_dispatch_failure_request;
+     struct file_filter_cleanup_handle_request file_filter_cleanup_handle_request;
+     struct query_file_filter_interest_request query_file_filter_interest_request;
++    struct alias_process_memory_request alias_process_memory_request;
+ };
+ union generic_reply
+ {
+@@ -7739,8 +7757,9 @@ union generic_reply
+     struct file_filter_dispatch_failure_reply file_filter_dispatch_failure_reply;
+     struct file_filter_cleanup_handle_reply file_filter_cleanup_handle_reply;
+     struct query_file_filter_interest_reply query_file_filter_interest_reply;
++    struct alias_process_memory_reply alias_process_memory_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 976
++#define SERVER_PROTOCOL_VERSION 977
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/mach.c b/server/mach.c
+index 358239c..f2955d4 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -418,6 +418,32 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t
+     return (ret == KERN_SUCCESS);
+ }
+ 
++/* map a range of a process's memory at the same address in the current
++ * process, sharing the pages */
++int alias_process_memory( struct process *process, client_ptr_t addr, mem_size_t size )
++{
++    mach_port_t process_port = get_process_port( process );
++    mach_port_t current_port = get_process_port( current->process );
++    mach_vm_address_t target = addr;
++    vm_prot_t cur_prot, max_prot;
++    kern_return_t ret;
++
++    if (!process_port || !current_port || (mach_vm_address_t)addr != addr || (mach_vm_size_t)size != size)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return 0;
++    }
++    ret = mach_vm_remap( current_port, &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                         process_port, addr, FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE );
++    if (ret == KERN_SUCCESS && target != addr)
++    {
++        mach_vm_deallocate( current_port, target, size );
++        ret = KERN_NO_SPACE;
++    }
++    mach_set_error( ret );
++    return (ret == KERN_SUCCESS);
++}
++
+ /* write data to a process memory space */
+ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
+                           data_size_t *written )
+diff --git a/server/process.c b/server/process.c
+index a33b152..d729c7f 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1736,6 +1736,23 @@ DECL_HANDLER(set_process_info)
+ }
+ 
+ /* read data from a process address space */
++DECL_HANDLER(alias_process_memory)
++{
++    struct process *process;
++    unsigned int page_mask = get_page_size() - 1;
++
++    if ((req->addr & page_mask) || (req->size & page_mask) || !req->size || req->addr + req->size < req->addr)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    if (!(process = get_process_from_handle( req->handle, PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE )))
++        return;
++    if (process == current->process) set_error( STATUS_INVALID_PARAMETER );
++    else alias_process_memory( process, req->addr, req->size );
++    release_object( process );
++}
++
+ DECL_HANDLER(read_process_memory)
+ {
+     struct process *process;
+diff --git a/server/process.h b/server/process.h
+index ce14cff..1d8938d 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -139,6 +139,7 @@ extern void init_tracing_mechanism(void);
+ extern void init_process_tracing( struct process *process );
+ extern void finish_process_tracing( struct process *process );
+ extern int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest );
++extern int alias_process_memory( struct process *process, client_ptr_t addr, mem_size_t size );
+ extern int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
+                                  data_size_t *written );
+ 
+diff --git a/server/procfs.c b/server/procfs.c
+index eb32e8a..d644bf9 100644
+--- a/server/procfs.c
++++ b/server/procfs.c
+@@ -125,6 +125,13 @@ int send_thread_signal( struct thread *thread, int sig )
+     return (ret == sizeof(kill));
+ }
+ 
++/* sharing another process's pages is not implemented with procfs */
++int alias_process_memory( struct process *process, client_ptr_t addr, mem_size_t size )
++{
++    set_error( STATUS_NOT_SUPPORTED );
++    return 0;
++}
++
+ /* read data from a process memory space */
+ int read_process_memory( struct process *process, client_ptr_t ptr, size_t size, char *dest )
+ {
+diff --git a/server/protocol.def b/server/protocol.def
+index 6c65b9b..0f3aa75 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4564,3 +4564,13 @@ enum inproc_sync_type
+ @REPLY
+     unsigned int enabled;
+ @END
++
++
++/* Map a range of a process's memory at the same address in the calling
++ * process, sharing the pages. A driver host uses it for memory a driver
++ * allocates or maps in the context of the process it is running for. */
++@REQ(alias_process_memory)
++    obj_handle_t handle;        /* process owning the range */
++    client_ptr_t addr;          /* page-aligned start of the range */
++    mem_size_t   size;          /* page-aligned size of the range */
++@END
+diff --git a/server/ptrace.c b/server/ptrace.c
+index 2e6d93b..66003b3 100644
+--- a/server/ptrace.c
++++ b/server/ptrace.c
+@@ -470,6 +470,13 @@ static int read_process_memory_ptrace( struct thread *thread, client_ptr_t ptr,
+     return !len;
+ }
+ 
++/* sharing another process's pages is not implemented with ptrace */
++int alias_process_memory( struct process *process, client_ptr_t addr, mem_size_t size )
++{
++    set_error( STATUS_NOT_SUPPORTED );
++    return 0;
++}
++
+ /* read data from a process memory space */
+ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest )
+ {
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 21ebc05..3c49a87 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -349,6 +349,7 @@ DECL_HANDLER(file_filter_cancel_io);
+ DECL_HANDLER(file_filter_dispatch_failure);
+ DECL_HANDLER(file_filter_cleanup_handle);
+ DECL_HANDLER(query_file_filter_interest);
++DECL_HANDLER(alias_process_memory);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -695,6 +696,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_file_filter_dispatch_failure,
+     (req_handler)req_file_filter_cleanup_handle,
+     (req_handler)req_query_file_filter_interest,
++    (req_handler)req_alias_process_memory,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -2608,3 +2610,7 @@ C_ASSERT( offsetof(struct query_file_filter_interest_request, major) == 12 );
+ C_ASSERT( sizeof(struct query_file_filter_interest_request) == 16 );
+ C_ASSERT( offsetof(struct query_file_filter_interest_reply, enabled) == 8 );
+ C_ASSERT( sizeof(struct query_file_filter_interest_reply) == 16 );
++C_ASSERT( offsetof(struct alias_process_memory_request, handle) == 12 );
++C_ASSERT( offsetof(struct alias_process_memory_request, addr) == 16 );
++C_ASSERT( offsetof(struct alias_process_memory_request, size) == 24 );
++C_ASSERT( sizeof(struct alias_process_memory_request) == 32 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index fb4008b..6f617d5 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3846,6 +3846,13 @@ static void dump_query_file_filter_interest_reply( const struct query_file_filte
+     fprintf( stderr, " enabled=%08x", req->enabled );
+ }
+ 
++static void dump_alias_process_memory_request( const struct alias_process_memory_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    dump_uint64( ", addr=", &req->addr );
++    dump_uint64( ", size=", &req->size );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -4192,6 +4199,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_file_filter_dispatch_failure_request,
+     (dump_func)dump_file_filter_cleanup_handle_request,
+     (dump_func)dump_query_file_filter_interest_request,
++    (dump_func)dump_alias_process_memory_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4538,6 +4546,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     NULL,
+     NULL,
+     (dump_func)dump_query_file_filter_interest_reply,
++    NULL,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4884,6 +4893,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "file_filter_dispatch_failure",
+     "file_filter_cleanup_handle",
+     "query_file_filter_interest",
++    "alias_process_memory",
+ };
+ 
+ static const struct

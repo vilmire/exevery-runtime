@@ -1,0 +1,386 @@
+Apply tile mappings from a thread that waits on the CPU.
+
+A Metal 4 command queue does not reliably keep the order of mapping operations
+it receives behind a pending waitForEvent, so tiles that a later update had set
+to NULL still read old data.
+
+The submission thread now signals an event and hands the update to a mapping
+thread, which waits for the event on the CPU, sends the operations and waits
+for their barrier. The work after the update waits on the GPU. An update
+retains the resource, heaps and residency table it names.
+
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 04698d8..bc2f2b4 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -136,7 +136,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   WMT::Reference<WMT::Fence> fence_;
+ 
+   WMT::Reference<WMT::ComputePipelineState> pso_occlusion_query_resolve_;
+-  /* the blit that carries a timestamp sample writes here; nothing reads it */
++  /* the blit that carries a timestamp sample, and the one that orders a tile
++     mapping update against the queue's passes, write here; nothing reads it */
+   WMT::Reference<WMT::Buffer> timestamp_dummy_buffer_;
+ 
+   /* Operations for the submission thread */
+@@ -242,10 +243,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     Submit(std::move(op));
+   }
+ 
+-  /* Submission thread: the command buffer that signals the mapping queue is
+-     committed before the mappings change; the work behind waits for them */
++  /* Submission thread: the command buffer that lets the mapping thread go
++     is committed before the mappings change; the work behind waits for them */
+   void
+-  ApplyTileMapping(SubmissionBatch &batch, const SparseMappingUpdate &update) {
++  ApplyTileMapping(SubmissionBatch &batch, SparseMappingUpdate &&update) {
+     if (!sparse_)
+       sparse_ = std::make_unique<SparseMappingQueue>(device_->GetMTLDevice());
+     if (!sparse_->valid()) {
+@@ -253,11 +254,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       return;
+     }
+     Begin(batch);
+-    sparse_->Before(batch.cmdbuf);
++    sparse_->Before(batch.cmdbuf, fence_, timestamp_dummy_buffer_);
+     Flush(batch);
+-    sparse_->Apply(update);
+     Begin(batch);
+-    sparse_->After(batch.cmdbuf, update);
++    sparse_->After(batch.cmdbuf, fence_, timestamp_dummy_buffer_, update);
++    sparse_->Enqueue(std::move(update));
+   }
+ 
+   void
+@@ -406,7 +407,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       Flush(batch);
+       break;
+     case QueueOp::Type::TileMapping:
+-      ApplyTileMapping(batch, op.tile_mapping);
++      ApplyTileMapping(batch, std::move(op.tile_mapping));
+       break;
+     }
+     return true;
+diff --git a/src/d3d12/d3d12_reserved.cpp b/src/d3d12/d3d12_reserved.cpp
+index 9d70750..7f66341 100644
+--- a/src/d3d12/d3d12_reserved.cpp
++++ b/src/d3d12/d3d12_reserved.cpp
+@@ -429,6 +429,16 @@ ApplyChanges(ReservedResourceState &state, const std::map<uint32_t, ReservedTile
+     update.residency_table = state.residency_table->current()->buffer().handle;
+     update.residency_fills = std::move(fills);
+   }
++  if (!update.empty()) {
++    auto retain = [&](obj_handle_t handle) {
++      if (handle)
++        update.retained.emplace_back(WMT::Object(handle));
++    };
++    retain(update.resource);
++    retain(update.residency_table);
++    for (auto &group : update.groups)
++      retain(group.heap);
++  }
+   return update;
+ }
+ 
+@@ -607,29 +617,133 @@ SparseMappingQueue::SparseMappingQueue(WMT::Device device) : device_(device) {
+   call.a = device.handle;
+   WMTSparse(&call);
+   queue_ = call.ret;
+-  event_ = device.newEvent();
++  event_ = device.newSharedEvent();
+   done_ = device.newSharedEvent();
++  if (valid())
++    thread_ = dxmt::thread([this]() { Thread(); });
+ }
+ 
+ SparseMappingQueue::~SparseMappingQueue() {
++  if (thread_.joinable()) {
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      stopping_ = true;
++    }
++    cond_.notify_one();
++    thread_.join();
++  }
+   if (queue_)
+     NSObject_release(queue_);
+ }
+ 
++namespace {
++
++/* A blit pass in the D3D12 queue's encoder order (its fence), so what is
++   signaled or waited around it is ordered against every pass of the queue,
++   including those of earlier command buffers */
+ void
+-SparseMappingQueue::Before(WMT::CommandBuffer cmdbuf) {
++EncodeOrderedBlit(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Buffer scratch, const SparseMappingUpdate *update) {
++  std::vector<wmtcmd_blit_fillbuffer> fills;
++  if (update && update->residency_table) {
++    fills.resize(update->residency_fills.size());
++    for (size_t i = 0; i < fills.size(); i++) {
++      auto &cmd = fills[i];
++      cmd.type = WMTBlitCommandFillBuffer;
++      cmd.buffer = update->residency_table;
++      cmd.offset = update->residency_fills[i].first;
++      cmd.length = update->residency_fills[i].count;
++      cmd.value = update->residency_fills[i].value;
++    }
++  }
++  if (fills.empty()) {
++    /* a pass with no command may be dropped, and its fence with it */
++    auto &cmd = fills.emplace_back();
++    cmd.type = WMTBlitCommandFillBuffer;
++    cmd.buffer = scratch;
++    cmd.offset = 0;
++    cmd.length = 4;
++    cmd.value = 0;
++  }
++  for (size_t i = 0; i < fills.size(); i++)
++    fills[i].next.set(i + 1 < fills.size() ? &fills[i + 1] : nullptr);
++  auto encoder = cmdbuf.blitCommandEncoder();
++  encoder.waitForFence(fence);
++  encoder.encodeCommands((const wmtcmd_blit_nop *)fills.data());
++  encoder.updateFence(fence);
++  encoder.endEncoding();
++}
++
++} // namespace
++
++void
++SparseMappingQueue::Before(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Buffer scratch) {
++  EncodeOrderedBlit(cmdbuf, fence, scratch, nullptr);
+   cmdbuf.encodeSignalEvent(event_, ++value_);
+ }
+ 
+ void
+-SparseMappingQueue::Apply(const SparseMappingUpdate &update) {
+-  WMTSparseCall call{};
+-  call.op = WMTSparseOpQueueWait;
+-  call.a = queue_;
+-  call.b = event_.handle;
+-  call.u0 = value_;
+-  WMTSparse(&call);
++SparseMappingQueue::After(
++    WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Buffer scratch, const SparseMappingUpdate &update
++) {
++  cmdbuf.encodeWaitForEvent(done_, ++done_value_);
++  EncodeOrderedBlit(cmdbuf, fence, scratch, &update);
++}
++
++void
++SparseMappingQueue::Enqueue(SparseMappingUpdate &&update) {
++  {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    pending_.push_back({std::move(update), value_, done_value_});
++  }
++  cond_.notify_one();
++}
++
++void
++SparseMappingQueue::Thread() {
++  env::setThreadName("dxmt-d3d12-tile-mapping-thread");
++  for (;;) {
++    Pending next;
++    {
++      std::unique_lock<dxmt::mutex> lock(mutex_);
++      cond_.wait(lock, [&]() { return !pending_.empty() || stopping_; });
++      if (pending_.empty())
++        break;
++      next = std::move(pending_.front());
++      pending_.pop_front();
++    }
++    Apply(next.update, next.before, next.done);
++  }
++}
+ 
++/* Waits for an event value; gives up only once the queue is going away and
++   the value has not come for 5 s (a command buffer that never completes) */
++bool
++SparseMappingQueue::WaitOrGiveUp(WMT::SharedEvent event, uint64_t value) {
++  unsigned waited = 0;
++  while (!event.waitUntilSignaledValue(value, 100)) {
++    if (event.signaledValue() >= value)
++      return true;
++    bool stopping;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      stopping = stopping_;
++    }
++    if (stopping && ++waited >= 50)
++      return false;
++  }
++  return true;
++}
++
++void
++SparseMappingQueue::Apply(const SparseMappingUpdate &update, uint64_t before, uint64_t done) {
++  /* The work submitted before the update is done with the old mappings */
++  if (!WaitOrGiveUp(event_, before)) {
++    WARN("D3D12CommandQueue: dropping a tile mapping update its queue never reached");
++    done_.signalValue(done);
++    return;
++  }
++
++  WMTSparseCall call{};
+   for (auto &group : update.groups) {
+     call = {};
+     call.a = queue_;
+@@ -647,35 +761,20 @@ SparseMappingQueue::Apply(const SparseMappingUpdate &update) {
+     WMTSparse(&call);
+   }
+ 
++  /* The barrier signals done_ from the CPU once it has run. Waiting for it
++     here keeps one update in flight, so done_ only ever goes up. */
+   call = {};
+   call.op = WMTSparseOpMappingBarrier;
+   call.a = queue_;
+   call.b = device_.handle;
+   call.c = done_.handle;
+-  static const bool sync = env::getEnvVar("DXMT_D3D12_SPARSE_SYNC") == "1";
+-  call.u0 = sync ? 2000 : 0;
+-  call.u1 = ++done_value_;
++  call.u0 = 0;
++  call.u1 = done;
+   WMTSparse(&call);
+-}
+-
+-void
+-SparseMappingQueue::After(WMT::CommandBuffer cmdbuf, const SparseMappingUpdate &update) {
+-  cmdbuf.encodeWaitForEvent(done_, done_value_);
+-  if (!update.residency_table || update.residency_fills.empty())
+-    return;
+-  std::vector<wmtcmd_blit_fillbuffer> fills(update.residency_fills.size());
+-  for (size_t i = 0; i < fills.size(); i++) {
+-    auto &cmd = fills[i];
+-    cmd.type = WMTBlitCommandFillBuffer;
+-    cmd.next.set(i + 1 < fills.size() ? &fills[i + 1] : nullptr);
+-    cmd.buffer = update.residency_table;
+-    cmd.offset = update.residency_fills[i].first;
+-    cmd.length = update.residency_fills[i].count;
+-    cmd.value = update.residency_fills[i].value;
++  if (!WaitOrGiveUp(done_, done)) {
++    WARN("D3D12CommandQueue: a tile mapping barrier did not complete");
++    done_.signalValue(done);
+   }
+-  auto encoder = cmdbuf.blitCommandEncoder();
+-  encoder.encodeCommands((const wmtcmd_blit_nop *)fills.data());
+-  encoder.endEncoding();
+ }
+ 
+ } // namespace dxmt
+diff --git a/src/d3d12/d3d12_reserved.hpp b/src/d3d12/d3d12_reserved.hpp
+index e36a1b3..f31149b 100644
+--- a/src/d3d12/d3d12_reserved.hpp
++++ b/src/d3d12/d3d12_reserved.hpp
+@@ -35,6 +35,7 @@
+ #include "d3d12_device.hpp"
+ #include "dxmt_buffer.hpp"
+ #include "thread.hpp"
++#include <deque>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -143,6 +144,11 @@ struct SparseMappingUpdate {
+   };
+   std::vector<Fill> residency_fills;
+ 
++  /* the resource, heaps and residency table the operations name, kept alive
++     until the mapping queue has applied them: the application may release
++     them as soon as the call returns */
++  std::vector<WMT::Reference<WMT::Object>> retained;
++
+   bool
+   empty() const {
+     return groups.empty() && residency_fills.empty();
+@@ -166,11 +172,23 @@ SparseMappingUpdate BuildCopyTileMappingUpdate(
+ /*
+  * The MTL4CommandQueue a D3D12 queue updates mappings on.
+  *
+- * The D3D12 queue commits a command buffer that signals the event (Before),
+- * the mapping queue waits for it, updates the mappings and signals again
+- * (Apply), and the next command buffer of the D3D12 queue waits for that
+- * (After). So the update happens after everything submitted before it and
+- * before everything submitted after it, without the CPU waiting.
++ * The D3D12 queue's submission thread commits a command buffer that signals
++ * an event once the work before it is done (Before), hands the update to the
++ * mapping thread (Enqueue), and makes the work after it wait for the update
++ * (After). The mapping thread waits on the CPU for the event, updates the
++ * mappings and commits a barrier, whose completion signals what After waits
++ * for. So an update happens after everything submitted before it and before
++ * everything submitted after it, and neither the application nor the
++ * submission thread waits for the GPU.
++ *
++ * The mapping thread waits on the CPU because mapping operations the queue
++ * receives while it waits on an event (MTL4CommandQueue waitForEvent) are not
++ * reliably applied in order on Apple GPUs: tiles that a later operation
++ * unmapped can still be read, more often still when the event is a
++ * shared one. Operations sent to a queue that is not waiting
++ * are. The barrier's completion is signalled from the CPU too, because a
++ * signal the mapping queue encodes itself can reach the command queue before
++ * the mapping operations are done.
+  */
+ class SparseMappingQueue {
+ public:
+@@ -182,36 +200,39 @@ public:
+     return queue_ != 0 && event_ && done_;
+   }
+ 
+-  /* Puts an update on the D3D12 queue's timeline. with_cmdbuf(f) must call
+-     f with a command buffer of the D3D12 queue, committed in queue order
+-     before with_cmdbuf returns or at least before anything submitted after
+-     it (a CommittingScope today; one queue operation in a submission-thread
+-     model). */
+-  template <typename WithCommandBuffer>
+-  void
+-  Submit(const SparseMappingUpdate &update, WithCommandBuffer &&with_cmdbuf) {
+-    with_cmdbuf([&](WMT::CommandBuffer cmdbuf) { Before(cmdbuf); });
+-    Apply(update);
+-    with_cmdbuf([&](WMT::CommandBuffer cmdbuf) { After(cmdbuf, update); });
+-  }
+-
+-  /* D3D12 queue: signals that work submitted so far is done with the old mappings */
+-  void Before(WMT::CommandBuffer cmdbuf);
+-  /* mapping queue: waits for that, changes the mappings */
+-  void Apply(const SparseMappingUpdate &update);
+-  /* D3D12 queue: waits for the new mappings, updates the residency table */
+-  void After(WMT::CommandBuffer cmdbuf, const SparseMappingUpdate &update);
++  /* D3D12 queue: signals that work submitted so far is done with the old
++     mappings. fence is the queue's encoder fence and scratch a small buffer
++     a blit pass may write. */
++  void Before(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Buffer scratch);
++  /* D3D12 queue: the work after this command buffer point waits for the
++     update and the residency table changes with it */
++  void After(WMT::CommandBuffer cmdbuf, WMT::Fence fence, WMT::Buffer scratch, const SparseMappingUpdate &update);
++  /* hands the update to the mapping thread; call after Before and After */
++  void Enqueue(SparseMappingUpdate &&update);
+ 
+ private:
++  void Thread();
++  void Apply(const SparseMappingUpdate &update, uint64_t before, uint64_t done);
++  bool WaitOrGiveUp(WMT::SharedEvent event, uint64_t value);
++
+   WMT::Device device_;
+   obj_handle_t queue_ = 0;
+-  WMT::Reference<WMT::Event> event_;
++  /* signaled by the D3D12 queue (Before), waited for on the CPU */
++  WMT::Reference<WMT::SharedEvent> event_;
+   uint64_t value_ = 0;
+-  /* Signaled from the CPU once the mapping barrier has run: a signal the
+-     mapping queue encodes itself can reach the command queue before the
+-     mapping operations are done */
++  /* signaled from the CPU once the mapping barrier has run */
+   WMT::Reference<WMT::SharedEvent> done_;
+   uint64_t done_value_ = 0;
++
++  struct Pending {
++    SparseMappingUpdate update;
++    uint64_t before, done;
++  };
++  dxmt::mutex mutex_;
++  dxmt::condition_variable cond_;
++  std::deque<Pending> pending_;
++  bool stopping_ = false;
++  dxmt::thread thread_;
+ };
+ 
+ } // namespace dxmt

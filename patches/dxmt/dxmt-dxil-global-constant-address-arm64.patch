@@ -1,0 +1,97 @@
+airconv: Convert constant addresses in static variables.
+
+A static variable of a shader becomes a variable of the function, but the address of
+an element at a constant index is a constant expression in DXIL, and those were
+converted as constants, which know no such variable: the shader was refused with
+"unsupported Global variable". Compute them once after the variables.
+
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -423,6 +423,8 @@
+   auto Found = value_map_.find(Value);
+   if (Found != value_map_.end())
+     return Found->second;
++  if (auto *Expr = llvm::dyn_cast<llvm::ConstantExpr>(Value); Expr && UsesPrivateGlobal(Expr))
++    return MapPrivateGlobalExpr(Expr);
+   if (auto *Constant = llvm::dyn_cast<llvm::Constant>(Value)) {
+     auto Mapped = MapConstant(Constant);
+     if (!Mapped)
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -238,6 +238,9 @@
+   llvm::Expected<llvm::Value *> EmitComputeSample(llvm::CallInst &Call, uint32_t OpId);
+   llvm::Expected<llvm::Value *> EmitComputeCalculateLOD(llvm::CallInst &Call);
+   llvm::Error Sm6PrivateGlobals();
++  llvm::Instruction *private_globals_end_ = nullptr;
++  bool UsesPrivateGlobal(const llvm::Constant *Constant) const;
++  llvm::Expected<llvm::Value *> MapPrivateGlobalExpr(llvm::ConstantExpr *Expr);
+   llvm::Value *Sm6ToLaneType(llvm::Value *Value);
+   llvm::Value *Sm6FromLaneType(llvm::Value *Value, llvm::Type *Original);
+   llvm::Value *Sm6Shuffle(llvm::Value *Value, Sm6ShuffleKind Kind, llvm::Value *Lane16);
+--- a/src/airconv/nt/dxil_converter_sm6.cpp
++++ b/src/airconv/nt/dxil_converter_sm6.cpp
+@@ -767,25 +767,56 @@
+       continue;
+     auto *Ty = MapType(Global->getValueType());
+     auto *Var = ir.CreateAlloca(Ty, nullptr, Global->getName());
++    private_globals_end_ = Var;
+     if (Global->hasInitializer() && !isa<UndefValue>(Global->getInitializer())) {
+       auto Init = MapConstant(Global->getInitializer());
+       if (!Init)
+         return Init.takeError();
+-      ir.CreateStore(*Init, Var);
++      private_globals_end_ = ir.CreateStore(*Init, Var);
+     }
+     value_map_[Global] = Var;
+   }
+   return llvm::Error::success();
+ }
+ 
++bool
++Converter::UsesPrivateGlobal(const llvm::Constant *Constant) const {
++  if (auto *Global = dyn_cast<llvm::GlobalVariable>(Constant))
++    return Global->getAddressSpace() == 0 && value_map_.count(Global);
++  return isa<llvm::ConstantExpr>(Constant) && any_of(Constant->operands(), [this](const llvm::Use &Operand) {
++    return UsesPrivateGlobal(cast<llvm::Constant>(Operand.get()));
++  });
++}
++
++/* A constant expression over such a global (the address of an array's element)
++   is no constant here. It is computed once, right after the variables, where
++   it reaches all of the function. */
++llvm::Expected<llvm::Value *>
++Converter::MapPrivateGlobalExpr(llvm::ConstantExpr *Expr) {
++  std::unique_ptr<llvm::Instruction, llvm::ValueDeleter> Inst(Expr->getAsInstruction());
++  for (auto &Operand : Inst->operands())
++    if (auto Mapped = Get(Operand.get()); !Mapped)
++      return Mapped.takeError();
++  llvm::IRBuilderBase::InsertPointGuard Guard(ir);
++  ir.SetInsertPoint(private_globals_end_->getParent(), std::next(private_globals_end_->getIterator()));
++  auto Mapped = TranslateInstruction(Inst.get());
++  if (!Mapped)
++    return Mapped.takeError();
++  if (auto *New = dyn_cast<llvm::Instruction>(*Mapped))
++    private_globals_end_ = New;
++  value_map_[Expr] = *Mapped;
++  return *Mapped;
++}
++
+ /* 64-bit atomics. Apple GPUs have 64-bit atomic max/min on unsigned values
+-   in device memory and nothing else: no add/and/or/xor/exchange/compare-
+-   exchange, no signed min/max, nothing in threadgroup memory, and max/min
+-   do not return the original value (an M4 driver's compiler crashes on any
+-   of these rather than refusing them). InterlockedMax/Min on a 64-bit
+-   unsigned buffer element without the original value -- what visibility
+-   buffers use -- is converted; any other 64-bit atomic makes the shader invalid here, with the
+-   reason in the log, before Metal sees it. */
++   in device memory and in textures of RG32Uint, and nothing else: no add/and/
++   or/xor/exchange/compare-exchange, no signed min/max, nothing in threadgroup
++   memory, and max/min do not return the original value (an M4 driver's
++   compiler crashes on any of these rather than refusing them).
++   InterlockedMax/Min on a 64-bit unsigned buffer element or texel without the
++   original value -- what visibility buffers use -- is converted; any other
++   64-bit atomic makes the shader invalid here, with the reason in the log,
++   before Metal sees it. */
+ llvm::Error
+ check_64bit_atomics(const llvm::Module &M) {
+   for (auto &F : M) {

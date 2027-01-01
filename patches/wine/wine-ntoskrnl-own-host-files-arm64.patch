@@ -1,0 +1,384 @@
+ntoskrnl: Let a driver use a device of its own host while it handles a request.
+
+One thread takes the requests for all devices of a host. A driver that opened,
+read, wrote or controlled another of them from its dispatch routine waited for
+the thread it ran in. That thread now lets another one take the requests first,
+and what it handles is pending. Hosts with Wine's own drivers only are as before.
+
+KeGetCurrentThread() gives the host's own thread when the thread that made the
+request has ended, and while the host ends. It gave nothing then, and a driver
+that entered a critical region ended the host before the others were unloaded.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 82b714b..2d929ee 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1113,6 +1113,7 @@ struct dispatch_context
+      * for which we do not actually allocate an IRP structure nor irp_data. */
+     void *out_buff;
+     ULONG_PTR out_size;
++    BOOL handed_over;   /* another thread takes the requests, and reports this one */
+ };
+ 
+ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_context *context )
+@@ -1147,6 +1148,7 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
+     KeLeaveCriticalRegion();
+     device->CurrentIrp = NULL;
+ 
++    if (context->handed_over) return STATUS_PENDING;  /* and irp_data may be gone */
+     if (status != STATUS_PENDING && !irp_data->complete)
+         ERR( "dispatch routine returned %#lx but didn't complete the IRP\n", status );
+ 
+@@ -1755,25 +1757,181 @@ static void load_boot_drivers(void)
+ 
+ static void stop_lifecycle_service(void);
+ 
+-NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
++/* One thread at a time takes the requests for the devices of this host. When a
++ * driver that handles one waits for another device of this host, that thread
++ * hands the taking over to another one, and what it handles is pending. */
++DECLARE_CRITICAL_SECTION(serve_cs);
++static CONDITION_VARIABLE serve_cv = CONDITION_VARIABLE_INIT;
++static struct dispatch_context *serving;    /* of the thread that takes them */
++static struct irp_data *handed_irp;         /* handed over, not yet reported */
++static unsigned int serve_waiting, serve_threads;
++static BOOL serve_stopped;
++static HANDLE serve_handles[2];             /* stop event and device manager */
++
++static BOOL start_serving( struct dispatch_context *context )
++{
++    BOOL ret;
++
++    EnterCriticalSection( &serve_cs );
++    serve_waiting++;
++    while (serving && !serve_stopped) SleepConditionVariableCS( &serve_cv, &serve_cs, INFINITE );
++    serve_waiting--;
++    if ((ret = !serve_stopped))
++    {
++        serving = context;
++        context->irp_data = handed_irp;
++        context->handle = 0;
++        context->handed_over = FALSE;
++        handed_irp = NULL;
++        request_thread = GetCurrentThreadId();
++    }
++    LeaveCriticalSection( &serve_cs );
++    return ret;
++}
++
++static void serve_requests(void);
++
++static DWORD CALLBACK serve_thread( void *arg )
+ {
+-    HANDLE manager = get_device_manager();
+-    struct dispatch_context context = {.in_size = 4096};
+-    NTSTATUS status = STATUS_SUCCESS;
+-    struct wine_driver *driver;
+-    HANDLE handles[2];
++    serve_requests();
++    EnterCriticalSection( &serve_cs );
++    serve_threads--;
++    LeaveCriticalSection( &serve_cs );
++    WakeAllConditionVariable( &serve_cv );
++    return 0;
++}
+ 
+-    /* Set the system process global before setting up the request thread trickery  */
+-    PsInitialSystemProcess = IoGetCurrentProcess();
+-    request_thread = GetCurrentThreadId();
+-    activate_running_processes( NULL );
++/* before a driver waits for a device of this host */
++static void hand_over_requests(void)
++{
++    HANDLE thread;
+ 
+-    load_boot_drivers();
++    if (GetCurrentThreadId() != request_thread) return;
++    KeGetCurrentThread();  /* stays the one of the request */
+ 
+-    pnp_manager_start();
++    EnterCriticalSection( &serve_cs );
++    if (serving && serving->irp_data)
++    {
++        if (!serve_waiting)
++        {
++            if (!(thread = CreateThread( NULL, 0, serve_thread, NULL, 0, NULL )))
++            {
++                ERR( "no thread to take requests, error %lu\n", GetLastError() );
++                LeaveCriticalSection( &serve_cs );
++                return;
++            }
++            CloseHandle( thread );
++            serve_threads++;
++        }
++        TRACE( "irp %p goes on beside others\n", serving->irp_data->irp );
++        handed_irp = serving->irp_data;
++        serving->irp_data = NULL;
++        serving->handed_over = TRUE;
++        serving = NULL;
++        request_thread = 0;
++    }
++    LeaveCriticalSection( &serve_cs );
++    WakeAllConditionVariable( &serve_cv );
++}
++
++/* Only drivers that are not Wine's may do it. Drives are of another host. */
++static void before_open( const OBJECT_ATTRIBUTES *attr )
++{
++    static const WCHAR *const prefixes[] = { L"\\??\\", L"\\DosDevices\\", L"\\GLOBAL??\\", L"\\Device\\" };
++    static const WCHAR volume[] = L"HarddiskVolume";
++    const WCHAR *name;
++    unsigned int i, len, skip;
++
++    if (GetCurrentThreadId() != request_thread || !GetModuleHandleW( L"exevery_ntoskrnl.dll" )) return;
++    if (!attr || !attr->ObjectName || attr->RootDirectory) return;
++    name = attr->ObjectName->Buffer;
++    len = attr->ObjectName->Length / sizeof(WCHAR);
++    for (i = 0; i < ARRAY_SIZE(prefixes); i++)
++    {
++        skip = wcslen( prefixes[i] );
++        if (len > skip && !wcsnicmp( name, prefixes[i], skip )) break;
++    }
++    if (i == ARRAY_SIZE(prefixes)) return;
++    if (len > skip + 1 && name[skip + 1] == ':') return;
++    if (len - skip >= ARRAY_SIZE(volume) - 1 && !wcsnicmp( name + skip, volume, ARRAY_SIZE(volume) - 1 )) return;
++    hand_over_requests();
++}
++
++static void before_io( HANDLE handle )
++{
++    struct wine_file_object *file = NULL;
++
++    if (GetCurrentThreadId() != request_thread || !GetModuleHandleW( L"exevery_ntoskrnl.dll" )) return;
++    SERVER_START_REQ( get_kernel_object_ptr )
++    {
++        req->manager = wine_server_obj_handle( get_device_manager() );
++        req->handle  = wine_server_obj_handle( handle );
++        if (!wine_server_call( req )) file = wine_server_get_ptr( reply->user_ptr );
++    }
++    SERVER_END_REQ;
++    if (file && ObGetObjectType( file ) == IoFileObjectType && file->device) hand_over_requests();
++}
++
++/***********************************************************************
++ *           ZwCreateFile   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI NTOSKRNL_ZwCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++                                       IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes,
++                                       ULONG sharing, ULONG disposition, ULONG options, void *ea, ULONG ea_size )
++{
++    before_open( attr );
++    return NtCreateFile( handle, access, attr, io, alloc_size, attributes, sharing, disposition, options, ea, ea_size );
++}
++
++/***********************************************************************
++ *           ZwOpenFile   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI NTOSKRNL_ZwOpenFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++                                     IO_STATUS_BLOCK *io, ULONG sharing, ULONG options )
++{
++    before_open( attr );
++    return NtOpenFile( handle, access, attr, io, sharing, options );
++}
+ 
+-    handles[0] = stop_event;
+-    handles[1] = manager;
++/***********************************************************************
++ *           ZwReadFile   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI NTOSKRNL_ZwReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                     IO_STATUS_BLOCK *io, void *buffer, ULONG size, LARGE_INTEGER *offset, ULONG *key )
++{
++    before_io( handle );
++    return NtReadFile( handle, event, apc, apc_context, io, buffer, size, offset, key );
++}
++
++/***********************************************************************
++ *           ZwWriteFile   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI NTOSKRNL_ZwWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                      IO_STATUS_BLOCK *io, const void *buffer, ULONG size, LARGE_INTEGER *offset, ULONG *key )
++{
++    before_io( handle );
++    return NtWriteFile( handle, event, apc, apc_context, io, buffer, size, offset, key );
++}
++
++/***********************************************************************
++ *           ZwDeviceIoControlFile   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI NTOSKRNL_ZwDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_context,
++                                                IO_STATUS_BLOCK *io, ULONG code, void *in, ULONG in_size,
++                                                void *out, ULONG out_size )
++{
++    before_io( handle );
++    return NtDeviceIoControlFile( handle, event, apc, apc_context, io, code, in, in_size, out, out_size );
++}
++
++static void serve_requests(void)
++{
++    HANDLE manager = serve_handles[1];
++    struct dispatch_context context = {.in_size = 4096};
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (!start_serving( &context )) return;
++    if (context.irp_data) status = STATUS_PENDING;
+ 
+     for (;;)
+     {
+@@ -1781,7 +1939,6 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+         if (!context.in_buff && !(context.in_buff = kernel_alloc( context.in_size )))
+         {
+             ERR( "failed to allocate buffer\n" );
+-            status = STATUS_NO_MEMORY;
+             goto done;
+         }
+ 
+@@ -1874,6 +2031,16 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+             assert( context.params.type != IRP_CALL_NONE && context.params.type < ARRAY_SIZE(dispatch_funcs) );
+             status = dispatch_funcs[context.params.type]( &context );
+             if (!context.in_buff) context.in_size = 4096;
++            if (context.handed_over)
++            {
++                set_current_kthread( NULL );
++                if (!start_serving( &context ))
++                {
++                    kernel_free( context.in_buff );
++                    return;
++                }
++                status = context.irp_data ? STATUS_PENDING : STATUS_SUCCESS;
++            }
+             break;
+         case STATUS_BUFFER_OVERFLOW:
+             kernel_free( context.in_buff );
+@@ -1883,11 +2050,10 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+         case STATUS_PENDING:
+             for (;;)
+             {
+-                DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
++                DWORD ret = WaitForMultipleObjectsEx( 2, serve_handles, FALSE, INFINITE, TRUE );
+                 if (ret == WAIT_OBJECT_0)
+                 {
+                     kernel_free( context.in_buff );
+-                    status = STATUS_SUCCESS;
+                     goto done;
+                 }
+                 if (ret != WAIT_IO_COMPLETION) break;
+@@ -1897,6 +2063,41 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+     }
+ 
+ done:
++    EnterCriticalSection( &serve_cs );
++    serve_stopped = TRUE;
++    serving = NULL;
++    LeaveCriticalSection( &serve_cs );
++    WakeAllConditionVariable( &serve_cv );
++}
++
++NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
++{
++    struct wine_driver *driver;
++
++    /* Set the system process global before setting up the request thread trickery  */
++    PsInitialSystemProcess = IoGetCurrentProcess();
++    request_thread = GetCurrentThreadId();
++    activate_running_processes( NULL );
++
++    load_boot_drivers();
++
++    pnp_manager_start();
++
++    serve_handles[0] = stop_event;
++    serve_handles[1] = get_device_manager();
++    serve_requests();
++
++    /* the thread that saw the stop event, and those still in a driver */
++    EnterCriticalSection( &serve_cs );
++    while (serve_threads)
++    {
++        if (SleepConditionVariableCS( &serve_cv, &serve_cs, 10000 )) continue;
++        WARN( "%u threads are still in a driver\n", serve_threads );
++        break;
++    }
++    LeaveCriticalSection( &serve_cs );
++    request_thread = 0;  /* what follows is done for no client */
++
+     io_shutdown_system();  /* IRP_MJ_SHUTDOWN to the devices registered for it, as at a Windows shutdown */
+     /* Native PnP drivers expect that all of their devices will be removed when
+      * their unload routine is called. Moreover, we cannot unload a module
+@@ -1907,7 +2108,7 @@ done:
+     wine_rb_destroy( &wine_drivers, unload_driver, NULL );
+     pnp_manager_stop();
+     stop_lifecycle_service();
+-    return status;
++    return STATUS_SUCCESS;
+ }
+ 
+ /***********************************************************************
+@@ -4261,8 +4462,8 @@ PRKTHREAD WINAPI KeGetCurrentThread(void)
+         HANDLE handle = GetCurrentThread();
+ 
+         /* FIXME: we shouldn't need it, GetCurrentThread() should be client thread already */
+-        if (GetCurrentThreadId() == request_thread)
+-            handle = OpenThread( MAXIMUM_ALLOWED, FALSE, client_tid );
++        if (GetCurrentThreadId() == request_thread && !(handle = OpenThread( MAXIMUM_ALLOWED, FALSE, client_tid )))
++            handle = GetCurrentThread();  /* the client's has ended */
+ 
+         kernel_object_from_handle( handle, PsThreadType, (void**)&thread );
+         if (handle != GetCurrentThread()) NtClose( handle );
+@@ -7351,6 +7552,7 @@ NTSTATUS WINAPI IoCreateFileEx(HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIB
+                               CREATE_FILE_TYPE file_type, VOID *parameters, ULONG options, void *driverctx)
+ {
+     FIXME(": semi-stub\n");
++    before_open( attr );
+     return NtCreateFile(handle, access, attr, io, alloc_size, attributes, sharing, disposition,
+                         create_options, ea_buffer, ea_length);
+ }
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 1cf4403..8a76c3e 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1916,7 +1916,7 @@
+ @ stdcall -private ZwConnectPort(ptr ptr ptr ptr ptr ptr ptr ptr) NtConnectPort
+ @ stdcall ZwCreateDirectoryObject(ptr long ptr) NtCreateDirectoryObject
+ @ stdcall ZwCreateEvent(ptr long ptr long long) NtCreateEvent
+-@ stdcall ZwCreateFile(ptr long ptr ptr ptr long long long long ptr long) NtCreateFile
++@ stdcall ZwCreateFile(ptr long ptr ptr ptr long long long long ptr long) NTOSKRNL_ZwCreateFile
+ @ stdcall -private ZwCreateIoCompletion(ptr long ptr long) NtCreateIoCompletion
+ @ stdcall -private ZwCreateJobObject(ptr long ptr) NtCreateJobObject
+ @ stdcall -private ZwCreateKey(ptr long ptr long ptr long ptr) NtCreateKey
+@@ -1928,7 +1928,7 @@
+ @ stdcall -private ZwDeleteFile(ptr) NtDeleteFile
+ @ stdcall -private ZwDeleteKey(long) NtDeleteKey
+ @ stdcall -private ZwDeleteValueKey(long ptr) NtDeleteValueKey
+-@ stdcall -private ZwDeviceIoControlFile(long long ptr ptr ptr long ptr long ptr long) NtDeviceIoControlFile
++@ stdcall -private ZwDeviceIoControlFile(long long ptr ptr ptr long ptr long ptr long) NTOSKRNL_ZwDeviceIoControlFile
+ @ stdcall -private ZwDisplayString(ptr) NtDisplayString
+ @ stdcall ZwDuplicateObject(long long long ptr long long long) NtDuplicateObject
+ @ stdcall -private ZwDuplicateToken(long long ptr long long ptr) NtDuplicateToken
+@@ -1956,7 +1956,7 @@
+ @ stdcall -private ZwNotifyChangeKey(long long ptr ptr ptr long long ptr long long) NtNotifyChangeKey
+ @ stdcall ZwOpenDirectoryObject(ptr long ptr) NtOpenDirectoryObject
+ @ stdcall -private ZwOpenEvent(ptr long ptr) NtOpenEvent
+-@ stdcall ZwOpenFile(ptr long ptr ptr long long) NtOpenFile
++@ stdcall ZwOpenFile(ptr long ptr ptr long long) NTOSKRNL_ZwOpenFile
+ @ stdcall -private ZwOpenJobObject(ptr long ptr) NtOpenJobObject
+ @ stdcall ZwOpenKey(ptr long ptr) NtOpenKey
+ @ stdcall -private ZwOpenKeyEx(ptr long ptr long) NtOpenKeyEx
+@@ -2001,7 +2001,7 @@
+ @ stdcall ZwQueryValueKey(long ptr long ptr long ptr) NtQueryValueKey
+ @ stdcall -private ZwQueryVirtualMemory(long ptr long ptr long ptr) kernel_NtQueryVirtualMemory
+ @ stdcall -private ZwQueryVolumeInformationFile(long ptr ptr long long) NtQueryVolumeInformationFile
+-@ stdcall -private ZwReadFile(long long ptr ptr ptr ptr long ptr ptr) NtReadFile
++@ stdcall -private ZwReadFile(long long ptr ptr ptr ptr long ptr ptr) NTOSKRNL_ZwReadFile
+ @ stdcall -private ZwRemoveIoCompletion(ptr ptr ptr ptr ptr) NtRemoveIoCompletion
+ @ stdcall -private ZwRemoveIoCompletionEx(ptr ptr long ptr ptr long) NtRemoveIoCompletionEx
+ @ stdcall -private ZwRenameKey(long ptr) NtRenameKey
+@@ -2047,7 +2047,7 @@
+ @ stdcall ZwUnmapViewOfSection(long ptr) kernel_NtUnmapViewOfSection
+ @ stdcall -private ZwWaitForMultipleObjects(long ptr long long ptr) NtWaitForMultipleObjects
+ @ stdcall ZwWaitForSingleObject(long long ptr) NtWaitForSingleObject
+-@ stdcall ZwWriteFile(long long ptr ptr ptr ptr long ptr ptr) NtWriteFile
++@ stdcall ZwWriteFile(long long ptr ptr ptr ptr long ptr ptr) NTOSKRNL_ZwWriteFile
+ @ stdcall -private ZwYieldExecution() NtYieldExecution
+ @ stdcall -arch=!i386,!arm64ec __C_specific_handler(ptr long ptr ptr)
+ @ stdcall -arch=arm64ec -norelay __C_specific_handler(ptr long ptr ptr)

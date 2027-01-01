@@ -1,0 +1,298 @@
+Compute what is the same in every turn of a shader's loop in front of it.
+
+Metal's compiler leaves such work in the loops of translated shaders. Pixel and
+compute shaders get their loops turned to test at the end, and arithmetic and
+loads from constant memory that every turn does anyway move in front, at most
+128 words for each loop. DXMT_LOOP_HOIST=0 turns it off.
+
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index fbd01544..92e4acb5 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -5,6 +5,7 @@
+ #include "llvm/IR/Metadata.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/Verifier.h"
++#include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/Passes/PassBuilder.h"
+ #include "llvm/Support/VersionTuple.h"
+ #include "llvm/Bitcode/BitcodeReader.h"
+@@ -33,6 +34,11 @@
+ #include "transforms/lower_16bit_texread.hpp"
+ #include "transforms/simdgroup_implicit_membarrier.hpp"
+ #include "transforms/hoist_derivatives.hpp"
++#include "transforms/hoist_loop_invariants.hpp"
++
++#include "llvm/Transforms/Scalar/LoopPassManager.h"
++#include "llvm/Transforms/Scalar/LoopRotation.h"
++#include <cstdlib>
+ 
+ using namespace llvm;
+ 
+@@ -65,6 +71,41 @@ void initializeModule(llvm::Module &M) {
+ 
+ static std::atomic_flag llvm_overwrite = false;
+ 
++/* Pixel and compute shaders. Not the stages in front of the rasterizer: passes
++   that draw the same geometry again must get the same positions from Metal's
++   compiler, and what it fuses there may depend on where an operation is. And
++   nothing that traces rays, whose loops wait for the hardware. */
++static bool
++mayHoistFromLoops(const Module &M) {
++  if (!M.getNamedMetadata("air.kernel") && !M.getNamedMetadata("air.fragment"))
++    return false;
++  return none_of(M, [](const Function &F) { return F.getName().contains("intersection_query"); });
++}
++
++/* Leaves functions without a loop exactly as they are */
++class FunctionsWithLoopsPass : public PassInfoMixin<FunctionsWithLoopsPass> {
++public:
++  explicit FunctionsWithLoopsPass(FunctionPassManager &&Passes) : Passes(std::move(Passes)) {}
++
++  PreservedAnalyses
++  run(Function &F, FunctionAnalysisManager &FAM) {
++    return FAM.getResult<LoopAnalysis>(F).empty() ? PreservedAnalyses::all() : Passes.run(F, FAM);
++  }
++
++private:
++  FunctionPassManager Passes;
++};
++
++/* DXMT_LOOP_HOIST=0 leaves loops as they are, another number is the limit in words */
++static unsigned
++getLoopHoistWords() {
++  static const unsigned Words = [] {
++    auto *Value = std::getenv("DXMT_LOOP_HOIST");
++    return Value && *Value ? (unsigned)std::strtoul(Value, nullptr, 10) : air::HoistLoopInvariantsPass::kWords;
++  }();
++  return Words;
++}
++
+ void
+ runOptimizationPasses(llvm::Module &M) {
+ 
+@@ -151,6 +192,18 @@ runOptimizationPasses(llvm::Module &M) {
+     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
+   }
+ 
++  if (unsigned Words = getLoopHoistWords(); Words && mayHoistFromLoops(M)) {
++    LoopPassManager LPM;
++    // A loop that tests at its end is entered only if it runs, so that what
++    // every turn loads is loaded anyway
++    LPM.addPass(LoopRotatePass(true, false));
++    LPM.addPass(air::HoistLoopInvariantsPass(Words));
++    FunctionPassManager LoopFPM;
++    LoopFPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM)));
++    LoopFPM.addPass(EarlyCSEPass(true));
++    MPM.addPass(createModuleToFunctionPassAdaptor(FunctionsWithLoopsPass(std::move(LoopFPM)), true /* ? */));
++  }
++
+   // MPM.addPass(VerifierPass());
+ 
+   // Optimize the IR!
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index e6576d92..e3e604f6 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 1061
++#define AIRCONV_VERSION 1062
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 4fe5fbcf..3dfa0c67 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -31,6 +31,7 @@ airconv_src = files([
+  'transforms/lower_16bit_texread.cpp',
+  'transforms/simdgroup_implicit_membarrier.cpp',
+  'transforms/hoist_derivatives.cpp',
++ 'transforms/hoist_loop_invariants.cpp',
+ ])
+ 
+ airconv_cli_src = files(['airconv_cli.cpp'])
+diff --git a/src/airconv/transforms/hoist_loop_invariants.cpp b/src/airconv/transforms/hoist_loop_invariants.cpp
+new file mode 100644
+index 00000000..e8cabd6a
+--- /dev/null
++++ b/src/airconv/transforms/hoist_loop_invariants.cpp
+@@ -0,0 +1,128 @@
++#include "hoist_loop_invariants.hpp"
++#include "llvm/ADT/SetVector.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/LoopIterator.h"
++#include "llvm/Analysis/MustExecute.h"
++#include "llvm/Analysis/ScalarEvolution.h"
++#include "llvm/Analysis/ValueTracking.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Transforms/Scalar/LoopPassManager.h"
++
++namespace llvm::air {
++
++/* The mathematics of AIR: results depend on the operands alone */
++static bool
++isMathematics(const CallInst &Call) {
++  auto *Callee = Call.getCalledFunction();
++  if (!Callee || Call.isConvergent() || !Call.doesNotAccessMemory() || !Call.doesNotThrow() ||
++      !Call.hasFnAttr(Attribute::WillReturn))
++    return false;
++  auto Name = Callee->getName();
++  for (auto Prefix : {"air.fast_", "air.convert.", "air.dot.", "air.fma.", "air.max.", "air.min.", "air.abs.", "air.sqrt.",
++                      "air.rsqrt.", "air.exp2.", "air.log2.", "air.sin.", "air.cos.", "air.floor.", "air.ceil.",
++                      "air.trunc.", "air.rint.", "air.fract.", "air.saturate."})
++    if (Name.startswith(Prefix))
++      return true;
++  return false;
++}
++
++/* Moving these by themselves saves nothing, they only go along with others */
++static bool
++isFree(const Instruction &I) {
++  if (auto *Cast = dyn_cast<CastInst>(&I))
++    return Cast->isNoopCast(I.getModule()->getDataLayout());
++  return isa<GetElementPtrInst, ExtractElementInst, InsertElementInst, ExtractValueInst, InsertValueInst,
++             ShuffleVectorInst>(I);
++}
++
++static bool
++mayMove(const Instruction &I, const Loop &L, const DominatorTree &DT, const LoopSafetyInfo &Safety) {
++  if (auto *Load = dyn_cast<LoadInst>(&I)) {
++    constexpr unsigned kConstantAddressSpace = 2;
++    return Load->isSimple() && Load->getPointerAddressSpace() == kConstantAddressSpace &&
++           Safety.isGuaranteedToExecute(I, &DT, &L);
++  }
++  if (auto *Call = dyn_cast<CallInst>(&I))
++    return isMathematics(*Call);
++  return isa<BinaryOperator, UnaryOperator, CastInst, CmpInst, SelectInst, GetElementPtrInst, ExtractValueInst,
++             InsertValueInst, ExtractElementInst, InsertElementInst, ShuffleVectorInst>(I) &&
++         isSafeToSpeculativelyExecute(&I);
++}
++
++static unsigned
++getWords(const Value &V, const DataLayout &Layout) {
++  return V.getType()->isSized() ? divideCeil(Layout.getTypeSizeInBits(V.getType()).getFixedSize(), 32) : 0;
++}
++
++/* What the loop keeps in registers anyway: what goes from turn to turn, and
++   what is computed in front of it. Not the arguments, which are addresses and
++   the like. */
++static unsigned
++getCarriedWords(const Loop &L, const DataLayout &Layout) {
++  SmallPtrSet<const Value *, 32> Carried;
++  for (auto &Phi : L.getHeader()->phis())
++    Carried.insert(&Phi);
++  for (auto *BB : L.blocks())
++    for (auto &I : *BB)
++      for (auto &Op : I.operands())
++        if (auto *From = dyn_cast<Instruction>(Op); From && !L.contains(From))
++          Carried.insert(From);
++  unsigned Words = 0;
++  for (auto *V : Carried)
++    Words += getWords(*V, Layout);
++  return Words;
++}
++
++PreservedAnalyses
++HoistLoopInvariantsPass::run(Loop &L, LoopAnalysisManager &, LoopStandardAnalysisResults &AR, LPMUpdater &) {
++  auto *Preheader = L.getLoopPreheader();
++  if (!Preheader)
++    return PreservedAnalyses::all();
++
++  SimpleLoopSafetyInfo Safety;
++  Safety.computeLoopSafetyInfo(&L);
++
++  // Operands come before their users
++  SmallSetVector<Instruction *, 32> Moved;
++  LoopBlocksRPO Blocks(&L);
++  Blocks.perform(&AR.LI);
++  for (auto *BB : Blocks)
++    for (auto &I : *BB)
++      if (all_of(I.operands(), [&](Value *Op) {
++            auto *From = dyn_cast<Instruction>(Op);
++            return !From || !L.contains(From) || Moved.contains(From);
++          }) && mayMove(I, L, AR.DT, Safety))
++        Moved.insert(&I);
++
++  auto StaysBehind = [&](User *U) { return L.contains(cast<Instruction>(U)) && !Moved.contains(cast<Instruction>(U)); };
++  auto DropFree = [&] {
++    for (size_t i = Moved.size(); i--;)
++      if (auto *I = Moved[i]; isFree(*I) && all_of(I->users(), [&](User *U) { return !Moved.contains(cast<Instruction>(U)); }))
++        Moved.remove(I);
++  };
++  auto &Layout = Preheader->getModule()->getDataLayout();
++  unsigned Carried = getCarriedWords(L, Layout), Room = Limit > Carried ? Limit - Carried : 0;
++  // The last ones go first, as nothing that is moved needs them
++  for (DropFree(); !Moved.empty(); DropFree()) {
++    unsigned Words = 0;
++    for (auto *I : Moved)
++      if (any_of(I->users(), StaysBehind))
++        Words += getWords(*I, Layout);
++    if (Words <= Room)
++      break;
++    Moved.pop_back();
++  }
++  if (Moved.empty())
++    return PreservedAnalyses::all();
++
++  for (auto *I : Moved)
++    I->moveBefore(Preheader->getTerminator());
++  AR.SE.forgetLoopDispositions(&L);
++  return getLoopPassPreservedAnalyses();
++}
++
++} // namespace llvm::air
+diff --git a/src/airconv/transforms/hoist_loop_invariants.hpp b/src/airconv/transforms/hoist_loop_invariants.hpp
+new file mode 100644
+index 00000000..b8202c89
+--- /dev/null
++++ b/src/airconv/transforms/hoist_loop_invariants.hpp
+@@ -0,0 +1,41 @@
++#pragma once
++#include "llvm/Analysis/LoopAnalysisManager.h"
++#include "llvm/IR/PassManager.h"
++
++/**
++ * Computes in front of a loop what is the same in every turn of it, such as
++ * the matrix and the colour of a light in a loop over the steps of a ray.
++ * Metal's compiler does this for its own shaders but not for what airconv
++ * makes. Unlike LLVM's LICM this one is for GPU functions:
++ *
++ * - The loop may end before it reaches the instruction. What moves is
++ *   therefore only arithmetic, which has no effect and cannot fault, and loads
++ *   from constant memory that happen anyway as soon as the loop is entered.
++ *   Textures, other memory, derivatives and everything convergent stay.
++ * - What is kept for the whole loop takes registers. A loop that needs more
++ *   than there are spills them in every turn, which costs more than what was
++ *   saved. So a loop keeps no more than Limit words together with what it
++ *   carries by itself; what has no room stays where it was.
++ *
++ * Operations are only moved, with their flags. Where the shader allows it,
++ * Metal's compiler may then join a multiplication and an addition that it did
++ * not join before, or the other way round.
++ */
++
++namespace llvm {
++class LPMUpdater;
++}
++
++namespace llvm::air {
++class HoistLoopInvariantsPass : public PassInfoMixin<HoistLoopInvariantsPass> {
++public:
++  static constexpr unsigned kWords = 128;
++
++  explicit HoistLoopInvariantsPass(unsigned Limit = kWords) : Limit(Limit) {}
++
++  PreservedAnalyses run(Loop &L, LoopAnalysisManager &AM, LoopStandardAnalysisResults &AR, LPMUpdater &U);
++
++private:
++  unsigned Limit;
++};
++} // namespace llvm::air

@@ -1,0 +1,2880 @@
+directmanipulation: Follow touches, the wheel and keys, and tell the handlers.
+
+The manager could not be activated, a viewport had no state and no handler
+was ever kept or called. A viewport has its states, configurations, options,
+rectangles, snap points, zoom limits and alignment now. Touches reach it
+through SetContact(), after DM_POINTERHITTEST asked the window for it; the
+wheel and keys through ProcessInput(). The content moves with them, goes on
+with inertia, and the handlers are called on the thread of their window, or
+by Update() in manual mode. Several viewports of one contact form a chain.
+
+Secondary content, behaviours and content of DirectComposition are refused.
+
+diff --git a/dlls/directmanipulation/Makefile.in b/dlls/directmanipulation/Makefile.in
+--- a/dlls/directmanipulation/Makefile.in
++++ b/dlls/directmanipulation/Makefile.in
+@@ -1,5 +1,5 @@ MODULE    = directmanipulation.dll
+ MODULE    = directmanipulation.dll
+-IMPORTS   = uuid
++IMPORTS   = uuid user32
+ 
+ SOURCES = \
+ 	directmanip.idl \
+diff --git a/dlls/directmanipulation/directmanipulation.c b/dlls/directmanipulation/directmanipulation.c
+--- a/dlls/directmanipulation/directmanipulation.c
++++ b/dlls/directmanipulation/directmanipulation.c
+@@ -18,30 +18,278 @@
+ #define COBJMACROS
+ 
+ #include <stdarg.h>
++#include <math.h>
++#include <float.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "winternl.h"
+ #include "oleidl.h"
+ #include "rpcproxy.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ #include "directmanipulation.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(manipulation);
+ 
++/* pseudo pointers of SetContact() */
++#define KEYBOARD_FOCUS  0xfffffffe
++#define MOUSE_FOCUS     0xfffffffd
++
++#define ALL_CONFIGURATIONS (DIRECTMANIPULATION_CONFIGURATION_INTERACTION | DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X | \
++                            DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y | DIRECTMANIPULATION_CONFIGURATION_SCALING | \
++                            DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA | DIRECTMANIPULATION_CONFIGURATION_SCALING_INERTIA | \
++                            DIRECTMANIPULATION_CONFIGURATION_RAILS_X | DIRECTMANIPULATION_CONFIGURATION_RAILS_Y)
++#define ALL_OPTIONS        0x1f
++#define ALL_GESTURES       (DIRECTMANIPULATION_GESTURE_CROSS_SLIDE_VERTICAL | DIRECTMANIPULATION_GESTURE_CROSS_SLIDE_HORIZONTAL | \
++                            DIRECTMANIPULATION_GESTURE_PINCH_ZOOM)
++#define INVALID_STATE      HRESULT_FROM_WIN32(ERROR_INVALID_STATE)
++
++#define MINIMUM_ZOOM    0.1f
++#define FRAME_TIME      16     /* ms between two steps of an animation that nobody else drives */
++#define INERTIA_TIME    600.0
++#define SCROLL_TIME     150.0
++#define LINE_HEIGHT     16     /* of the wheel and the arrow keys, at 96 dpi */
++
++enum { AXIS_X, AXIS_Y, AXIS_ZOOM, AXIS_COUNT };
++
++/* scale and position of the content, in the coordinates of the viewport */
++struct placement
++{
++    float scale;
++    float pos[2];
++};
++
++struct snap
++{
++    float *points;
++    DWORD  count;
++    float  interval;
++    float  offset;
++    float  origin;
++    DIRECTMANIPULATION_SNAPPOINT_TYPE type;
++    DIRECTMANIPULATION_SNAPPOINT_COORDINATE coordinate;
++};
++
++struct tag
++{
++    IUnknown *object;
++    UINT32    id;
++};
++
++struct contact
++{
++    struct list entry;
++    UINT32      id;
++    DWORD       order;  /* of the SetContact() calls: from the child to the parents */
++    POINT       pos;
++};
++
++struct configuration
++{
++    struct list entry;
++    DIRECTMANIPULATION_CONFIGURATION flags;
++};
++
++enum event_type
++{
++    EVENT_STATUS,
++    EVENT_CONTENT,
++    EVENT_VIEWPORT,
++    EVENT_INTERACTION,
++};
++
++struct event
++{
++    struct list     entry;
++    enum event_type type;
++    int             value;
++    int             previous;
++};
++
++struct event_handler
++{
++    struct list entry;
++    DWORD       cookie;
++    HWND        hwnd;
++    DWORD       tid;
++    BOOL        posted;
++    struct list events;
++    IDirectManipulationViewportEventHandler *handler;
++    IDirectManipulationInteractionEventHandler *interaction;
++};
++
+ struct directmanipulation
+ {
+     IDirectManipulationManager2 IDirectManipulationManager2_iface;
+     IDirectManipulationUpdateManager *updatemanager;
+     LONG ref;
++    struct list windows;
+ };
+ 
++struct active_window
++{
++    struct list entry;
++    HWND        hwnd;
++    DWORD       tid;
++    LONG        count;      /* of the Activate() calls */
++    HWND        hittest;
++    DIRECTMANIPULATION_HITTEST_TYPE hittest_type;
++};
++
+ struct directupdatemanager
+ {
+     IDirectManipulationUpdateManager IDirectManipulationUpdateManager_iface;
++    struct directmanipulation *manager;  /* without a reference, only compared */
+     LONG ref;
+ };
+ 
++struct wait
++{
++    struct list entry;
++    DWORD       cookie;
++    HANDLE      wait;
++    struct directupdatemanager *manager;
++    IDirectManipulationUpdateHandler *handler;
++};
++
++struct directviewport
++{
++    IDirectManipulationViewport2 IDirectManipulationViewport2_iface;
++    IDirectManipulationPrimaryContent IDirectManipulationPrimaryContent_iface;
++    IDirectManipulationContent IDirectManipulationContent_iface;
++    LONG ref;
++
++    struct list entry;
++    DWORD id;
++    HWND hwnd;
++    struct directmanipulation *manager;
++    BOOL abandoned;
++    DIRECTMANIPULATION_STATUS status;
++    DIRECTMANIPULATION_VIEWPORT_OPTIONS options;
++    DIRECTMANIPULATION_GESTURE_CONFIGURATION manual_gestures;
++    UINT chaining;
++    DIRECTMANIPULATION_CONFIGURATION config;
++    struct list configurations;
++    struct list handlers;
++    struct tag tag, content_tag;
++
++    BOOL has_rect, has_content_rect;
++    RECT rect, content_rect;
++    float viewport_transform[6], display_transform[6];
++    float zoom_min, zoom_max;
++    UINT align[2];
++    struct snap snaps[AXIS_COUNT];
++
++    struct placement cur;
++    float sync_transform[6];    /* from the content transform to the output */
++
++    /* the gesture */
++    BOOL mouse_focus, keyboard_focus;
++    struct list contacts;
++    BOOL recognized;
++    UINT locked_axes;
++    float base_center[2], base_distance;
++    struct placement base, gesture_start;
++    double last_time;
++    float last_center[2], velocity[2];
++
++    /* the animation */
++    BOOL animating;
++    double anim_start, anim_time;
++    struct placement from, to;
++    HANDLE timer;
++};
++
++struct thread_hook
++{
++    struct list entry;
++    DWORD       tid;
++    LONG        ref;
++    HHOOK       hook;
++};
++
++static CRITICAL_SECTION manip_cs;
++static CRITICAL_SECTION_DEBUG manip_cs_debug =
++{
++    0, 0, &manip_cs,
++    { &manip_cs_debug.ProcessLocksList, &manip_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": manip_cs") }
++};
++static CRITICAL_SECTION manip_cs = { &manip_cs_debug, -1, 0, 0, 0, 0 };
++
++/* all under the lock; no callback and no message is sent while it is held */
++static struct list managed_viewports = LIST_INIT(managed_viewports);
++static struct list thread_hooks = LIST_INIT(thread_hooks);
++static struct list waits = LIST_INIT(waits);
++static DWORD last_id;
++static UINT32 last_down_id;
++static POINT last_down_pos;
++
++static LRESULT CALLBACK message_hook(int code, WPARAM wparam, LPARAM lparam);
++
++static const float identity[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
++
++static double get_time(void)
++{
++    LARGE_INTEGER counter, frequency;
++
++    QueryPerformanceCounter(&counter);
++    QueryPerformanceFrequency(&frequency);
++    return counter.QuadPart * 1000.0 / frequency.QuadPart;
++}
++
++static UINT get_frame_message(void)
++{
++    static UINT message;
++
++    if (!message) message = RegisterWindowMessageW(L"directmanipulation frame");
++    return message;
++}
++
++/* Input and events of a thread are met in its message queue. */
++static HRESULT add_thread_hook(DWORD tid)
++{
++    struct thread_hook *hook;
++
++    LIST_FOR_EACH_ENTRY(hook, &thread_hooks, struct thread_hook, entry)
++    {
++        if (hook->tid != tid) continue;
++        hook->ref++;
++        return S_OK;
++    }
++    if (!(hook = calloc(1, sizeof(*hook)))) return E_OUTOFMEMORY;
++    if (!(hook->hook = SetWindowsHookExW(WH_GETMESSAGE, message_hook, NULL, tid)))
++    {
++        free(hook);
++        return HRESULT_FROM_WIN32(GetLastError());
++    }
++    hook->tid = tid;
++    hook->ref = 1;
++    list_add_tail(&thread_hooks, &hook->entry);
++    return S_OK;
++}
++
++static void remove_thread_hook(DWORD tid)
++{
++    struct thread_hook *hook;
++
++    LIST_FOR_EACH_ENTRY(hook, &thread_hooks, struct thread_hook, entry)
++    {
++        if (hook->tid != tid) continue;
++        if (!--hook->ref)
++        {
++            UnhookWindowsHookEx(hook->hook);
++            list_remove(&hook->entry);
++            free(hook);
++        }
++        return;
++    }
++}
++
+ static inline struct directmanipulation *impl_from_IDirectManipulationManager2(IDirectManipulationManager2 *iface)
+ {
+     return CONTAINING_RECORD(iface, struct directmanipulation, IDirectManipulationManager2_iface);
+@@ -50,8 +298,837 @@ static inline struct directupdatemanager *impl_from_ID
+ static inline struct directupdatemanager *impl_from_IDirectManipulationUpdateManager(IDirectManipulationUpdateManager *iface)
+ {
+     return CONTAINING_RECORD(iface, struct directupdatemanager, IDirectManipulationUpdateManager_iface);
++}
++
++static inline struct directviewport *impl_from_IDirectManipulationPrimaryContent(IDirectManipulationPrimaryContent *iface)
++{
++    return CONTAINING_RECORD(iface, struct directviewport, IDirectManipulationPrimaryContent_iface);
++}
++
++static inline struct directviewport *impl_from_IDirectManipulationContent(IDirectManipulationContent *iface)
++{
++    return CONTAINING_RECORD(iface, struct directviewport, IDirectManipulationContent_iface);
++}
++
++static inline struct directviewport *impl_from_IDirectManipulationViewport2(IDirectManipulationViewport2 *iface)
++{
++    return CONTAINING_RECORD(iface, struct directviewport, IDirectManipulationViewport2_iface);
++}
++
++static inline BOOL is_manual(const struct directviewport *viewport)
++{
++    return (viewport->options & DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE) != 0;
++}
++
++/***********************************************************************
++ *  Events
++ */
++
++static void queue_event(struct directviewport *viewport, enum event_type type, int value, int previous)
++{
++    struct event_handler *handler;
++    struct event *event;
++
++    LIST_FOR_EACH_ENTRY(handler, &viewport->handlers, struct event_handler, entry)
++    {
++        if (type == EVENT_INTERACTION && !handler->interaction) continue;
++        if (type == EVENT_CONTENT || type == EVENT_VIEWPORT)
++        {
++            /* one call for everything since the last change of the status */
++            BOOL found = FALSE;
++            LIST_FOR_EACH_ENTRY_REV(event, &handler->events, struct event, entry)
++            {
++                if (event->type != EVENT_CONTENT && event->type != EVENT_VIEWPORT) break;
++                if ((found = event->type == type)) break;
++            }
++            if (found) continue;
++        }
++        if (!(event = malloc(sizeof(*event)))) continue;
++        event->type = type;
++        event->value = value;
++        event->previous = previous;
++        list_add_tail(&handler->events, &event->entry);
++    }
++}
++
++static void set_status(struct directviewport *viewport, DIRECTMANIPULATION_STATUS status)
++{
++    DIRECTMANIPULATION_STATUS previous = viewport->status;
++
++    if (status == previous) return;
++    TRACE("%p: %d -> %d\n", viewport, previous, status);
++    viewport->status = status;
++    queue_event(viewport, EVENT_STATUS, status, previous);
++}
++
++static void free_handler(struct event_handler *handler)
++{
++    struct event *event, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(event, next, &handler->events, struct event, entry) free(event);
++    if (handler->interaction) IDirectManipulationInteractionEventHandler_Release(handler->interaction);
++    IDirectManipulationViewportEventHandler_Release(handler->handler);
++    free(handler);
++}
++
++/* calls the handlers; with a thread only those whose window belongs to it */
++static void dispatch_events(struct directviewport *viewport, DWORD tid)
++{
++    IDirectManipulationViewport *iface = (IDirectManipulationViewport *)&viewport->IDirectManipulationViewport2_iface;
++    IDirectManipulationInteractionEventHandler *interaction;
++    IDirectManipulationViewportEventHandler *callback;
++    struct event_handler *handler;
++    struct list *ptr;
++    struct event *event;
++
++    for (;;)
++    {
++        event = NULL;
++        EnterCriticalSection(&manip_cs);
++        LIST_FOR_EACH_ENTRY(handler, &viewport->handlers, struct event_handler, entry)
++        {
++            if (tid && handler->tid != tid) continue;
++            handler->posted = FALSE;
++            if (!(ptr = list_head(&handler->events))) continue;
++            event = LIST_ENTRY(ptr, struct event, entry);
++            list_remove(&event->entry);
++            callback = handler->handler;
++            IDirectManipulationViewportEventHandler_AddRef(callback);
++            if ((interaction = handler->interaction)) IDirectManipulationInteractionEventHandler_AddRef(interaction);
++            break;
++        }
++        LeaveCriticalSection(&manip_cs);
++        if (!event) return;
++
++        switch (event->type)
++        {
++        case EVENT_STATUS:
++            IDirectManipulationViewportEventHandler_OnViewportStatusChanged(callback, iface, event->value, event->previous);
++            break;
++        case EVENT_CONTENT:
++            IDirectManipulationViewportEventHandler_OnContentUpdated(callback, iface, &viewport->IDirectManipulationContent_iface);
++            break;
++        case EVENT_VIEWPORT:
++            IDirectManipulationViewportEventHandler_OnViewportUpdated(callback, iface);
++            break;
++        case EVENT_INTERACTION:
++            IDirectManipulationInteractionEventHandler_OnInteraction(interaction, &viewport->IDirectManipulationViewport2_iface,
++                                                                     event->value);
++            break;
++        }
++        if (interaction) IDirectManipulationInteractionEventHandler_Release(interaction);
++        IDirectManipulationViewportEventHandler_Release(callback);
++        free(event);
++    }
++}
++
++/* Asks the threads of the handlers to call them. In manual mode that is the work of Update(). */
++static void post_events(struct directviewport *viewport)
++{
++    struct event_handler *handler;
++
++    if (is_manual(viewport)) return;
++    LIST_FOR_EACH_ENTRY(handler, &viewport->handlers, struct event_handler, entry)
++    {
++        if (handler->posted || list_empty(&handler->events)) continue;
++        handler->posted = PostMessageW(handler->hwnd, get_frame_message(), 0, viewport->id);
++    }
++}
++
++/***********************************************************************
++ *  Placement and animation
++ */
++
++static float clamp(float value, float low, float high)
++{
++    return value < low ? low : value > high ? high : value;
++}
++
++static float view_size(const struct directviewport *viewport, int axis)
++{
++    return axis == AXIS_X ? viewport->rect.right - viewport->rect.left : viewport->rect.bottom - viewport->rect.top;
++}
++
++/* keeps the content within the zoom boundaries and the viewport within the content */
++static void limit_placement(const struct directviewport *viewport, struct placement *place)
++{
++    float scale = clamp(place->scale, viewport->zoom_min, viewport->zoom_max);
++    int axis;
++
++    place->scale = scale;
++    if (!viewport->has_rect || !viewport->has_content_rect) return;
++    for (axis = AXIS_X; axis <= AXIS_Y; axis++)
++    {
++        float low = scale * (axis == AXIS_X ? viewport->content_rect.left : viewport->content_rect.top);
++        float high = scale * (axis == AXIS_X ? viewport->content_rect.right : viewport->content_rect.bottom);
++        float size = view_size(viewport, axis);
++
++        if (high - low > size) place->pos[axis] = clamp(place->pos[axis], size - high, -low);
++        else if (viewport->align[axis] & DIRECTMANIPULATION_HORIZONTALALIGNMENT_RIGHT) place->pos[axis] = size - high;
++        else if (viewport->align[axis] & DIRECTMANIPULATION_HORIZONTALALIGNMENT_CENTER) place->pos[axis] = (size - high - low) / 2;
++        else place->pos[axis] = -low;
++    }
++}
++
++static BOOL set_placement(struct directviewport *viewport, const struct placement *place)
++{
++    if (viewport->cur.scale == place->scale && viewport->cur.pos[0] == place->pos[0] && viewport->cur.pos[1] == place->pos[1])
++        return FALSE;
++    viewport->cur = *place;
++    queue_event(viewport, EVENT_CONTENT, 0, 0);
++    queue_event(viewport, EVENT_VIEWPORT, 0, 0);
++    return TRUE;
++}
++
++/* the snap point that follows value in the direction of dir, or the nearest one if dir is 0 */
++static BOOL find_snap_point(const struct snap *snap, float value, int dir, float *ret)
++{
++    float best = 0, point;
++    BOOL found = FALSE;
++    DWORD i;
++
++    if (snap->interval > 0)
++    {
++        float pos = (value - snap->offset) / snap->interval;
++        if (dir > 0) pos = floorf(pos + 0.001f) + 1;
++        else if (dir < 0) pos = ceilf(pos - 0.001f) - 1;
++        else pos = floorf(pos + 0.5f);
++        *ret = snap->offset + pos * snap->interval;
++        return TRUE;
++    }
++    for (i = 0; i < snap->count; i++)
++    {
++        point = snap->points[i];
++        if (dir > 0 && point <= value) continue;
++        if (dir < 0 && point >= value) continue;
++        if (found && fabsf(point - value) >= fabsf(best - value)) continue;
++        best = point;
++        found = TRUE;
++    }
++    *ret = best;
++    return found;
++}
++
++static float snap_value(const struct snap *snap, float start, float value, float near_distance)
++{
++    BOOL optional = snap->type == DIRECTMANIPULATION_SNAPPOINT_OPTIONAL || snap->type == DIRECTMANIPULATION_SNAPPOINT_OPTIONAL_SINGLE;
++    BOOL single = snap->type == DIRECTMANIPULATION_SNAPPOINT_MANDATORY_SINGLE || snap->type == DIRECTMANIPULATION_SNAPPOINT_OPTIONAL_SINGLE;
++    float point, next;
++
++    if (!find_snap_point(snap, value, 0, &point)) return value;
++    if (single && value != start && find_snap_point(snap, start, value > start ? 1 : -1, &next))
++    {
++        /* a gesture does not pass more than one of them */
++        if (value > start ? next < value : next > value) return next;
++        if (value > start ? next < point : next > point) point = next;
++    }
++    if (optional && fabsf(point - value) > near_distance) return value;
++    return point;
++}
++
++/* where a gesture that would end at place comes to rest */
++static void snap_placement(const struct directviewport *viewport, const struct placement *start, struct placement *place)
++{
++    const struct snap *snap = &viewport->snaps[AXIS_ZOOM];
++    int axis;
++
++    if (start->scale != place->scale && (snap->count || snap->interval > 0))
++    {
++        float scale = clamp(snap_value(snap, start->scale, place->scale, 0.1f), viewport->zoom_min, viewport->zoom_max);
++
++        for (axis = AXIS_X; axis <= AXIS_Y; axis++)
++        {
++            float center = viewport->last_center[axis];
++            place->pos[axis] = center - (center - place->pos[axis]) * scale / place->scale;
++        }
++        place->scale = scale;
++    }
++    for (axis = AXIS_X; axis <= AXIS_Y; axis++)
++    {
++        float origin, sign, size = view_size(viewport, axis), first, last;
++
++        snap = &viewport->snaps[axis];
++        if (!snap->count && !(snap->interval > 0)) continue;
++        first = last = 0;
++        if (viewport->has_content_rect)
++        {
++            first = axis == AXIS_X ? viewport->content_rect.left : viewport->content_rect.top;
++            last = axis == AXIS_X ? viewport->content_rect.right : viewport->content_rect.bottom;
++        }
++        /* The points are distances of the near edge of the viewport from the near edge of the
++         * content, or of the far edges from each other. */
++        origin = first;
++        sign = 1;
++        if (snap->coordinate & DIRECTMANIPULATION_COORDINATE_MIRRORED)
++        {
++            origin = last - size / place->scale;
++            sign = -1;
++        }
++        if (snap->coordinate & DIRECTMANIPULATION_COORDINATE_ORIGIN) origin += sign * snap->origin;
++        place->pos[axis] = -place->scale * (origin + sign * snap_value(snap, sign * (-start->pos[axis] / start->scale - origin),
++                                                                        sign * (-place->pos[axis] / place->scale - origin),
++                                                                        size / place->scale / 10));
++    }
++}
++
++static struct directviewport *grab_viewport(DWORD id)
++{
++    struct directviewport *viewport;
++
++    LIST_FOR_EACH_ENTRY(viewport, &managed_viewports, struct directviewport, entry)
++        if (viewport->id == id && InterlockedIncrement(&viewport->ref) > 1) return viewport;
++        else if (viewport->id == id) InterlockedDecrement(&viewport->ref);
++    return NULL;
++}
++
++static void stop_timer(struct directviewport *viewport)
++{
++    if (viewport->timer) DeleteTimerQueueTimer(NULL, viewport->timer, NULL);
++    viewport->timer = NULL;
++}
++
++static void end_manipulation(struct directviewport *viewport)
++{
++    viewport->animating = FALSE;
++    stop_timer(viewport);
++    if (viewport->status != DIRECTMANIPULATION_RUNNING && viewport->status != DIRECTMANIPULATION_INERTIA) return;
++    set_status(viewport, DIRECTMANIPULATION_READY);
++    if (viewport->options & DIRECTMANIPULATION_VIEWPORT_OPTIONS_AUTODISABLE) set_status(viewport, DIRECTMANIPULATION_DISABLED);
++}
++
++static void step_animation(struct directviewport *viewport, double now)
++{
++    struct placement place;
++    float part;
++    int i;
++
++    if (!viewport->animating) return;
++    if (viewport->anim_start < 0) viewport->anim_start = now;
++    part = clamp((now - viewport->anim_start) / viewport->anim_time, 0.0f, 1.0f);
++    if (part == 1.0f) place = viewport->to;
++    else
++    {
++        /* starts with three times the mean speed and slows down evenly */
++        part = 1.0f - (1.0f - part) * (1.0f - part) * (1.0f - part);
++        place.scale = viewport->from.scale + (viewport->to.scale - viewport->from.scale) * part;
++        for (i = 0; i < 2; i++) place.pos[i] = viewport->from.pos[i] + (viewport->to.pos[i] - viewport->from.pos[i]) * part;
++    }
++    set_placement(viewport, &place);
++    if (part == 1.0f) end_manipulation(viewport);
++}
++
++static void CALLBACK timer_callback(void *arg, BOOLEAN fired)
++{
++    struct directviewport *viewport;
++
++    EnterCriticalSection(&manip_cs);
++    viewport = grab_viewport(PtrToUlong(arg));
++    if (viewport && !is_manual(viewport))
++    {
++        step_animation(viewport, get_time());
++        post_events(viewport);
++    }
++    LeaveCriticalSection(&manip_cs);
++    if (viewport) IDirectManipulationViewport2_Release(&viewport->IDirectManipulationViewport2_iface);
++}
++
++static void start_animation(struct directviewport *viewport, const struct placement *to, double time, DIRECTMANIPULATION_STATUS status)
++{
++    viewport->from = viewport->cur;
++    viewport->to = *to;
++    viewport->anim_start = -1;
++    viewport->anim_time = time;
++    viewport->animating = TRUE;
++    set_status(viewport, status);
++    if (!is_manual(viewport) && !viewport->timer &&
++        !CreateTimerQueueTimer(&viewport->timer, NULL, timer_callback, ULongToPtr(viewport->id), 0, FRAME_TIME, 0))
++    {
++        viewport->timer = NULL;
++        set_placement(viewport, to);
++        end_manipulation(viewport);
++    }
++}
++
++/***********************************************************************
++ *  Gestures
++ */
++
++static BOOL is_active_window(struct directmanipulation *manager, HWND hwnd)
++{
++    struct active_window *window;
++
++    LIST_FOR_EACH_ENTRY(window, &manager->windows, struct active_window, entry)
++        if (window->hwnd == hwnd && window->count) return TRUE;
++    return FALSE;
++}
++
++static BOOL can_interact(struct directviewport *viewport)
++{
++    return !viewport->abandoned && viewport->status != DIRECTMANIPULATION_BUILDING &&
++           viewport->status != DIRECTMANIPULATION_DISABLED && is_active_window(viewport->manager, viewport->hwnd);
++}
++
++/* the way from the client area of the window to the viewport */
++static void map_to_viewport(const struct directviewport *viewport, float x, float y, float *ret)
++{
++    const float *t = viewport->viewport_transform, *d = viewport->display_transform;
++    float det = t[0] * t[3] - t[1] * t[2], dx = x - t[4], dy = y - t[5];
++
++    x = (dx * t[3] - dy * t[2]) / det - viewport->rect.left;
++    y = (dy * t[0] - dx * t[1]) / det - viewport->rect.top;
++    /* the display transform says how far the content goes for a move of the finger */
++    ret[0] = x * d[0] + y * d[2];
++    ret[1] = x * d[1] + y * d[3];
++}
++
++static void get_contact_center(struct directviewport *viewport, float *center, float *distance)
++{
++    float pos[2], sum = 0;
++    struct contact *contact;
++    int count = 0;
++
++    center[0] = center[1] = 0;
++    LIST_FOR_EACH_ENTRY(contact, &viewport->contacts, struct contact, entry)
++    {
++        map_to_viewport(viewport, contact->pos.x, contact->pos.y, pos);
++        center[0] += pos[0];
++        center[1] += pos[1];
++        count++;
++    }
++    if (count)
++    {
++        center[0] /= count;
++        center[1] /= count;
++    }
++    LIST_FOR_EACH_ENTRY(contact, &viewport->contacts, struct contact, entry)
++    {
++        map_to_viewport(viewport, contact->pos.x, contact->pos.y, pos);
++        sum += hypotf(pos[0] - center[0], pos[1] - center[1]);
++    }
++    *distance = count > 1 ? sum / count : 0;
++}
++
++/* the gesture goes on from the present positions */
++static void rebase_gesture(struct directviewport *viewport)
++{
++    get_contact_center(viewport, viewport->base_center, &viewport->base_distance);
++    memcpy(viewport->last_center, viewport->base_center, sizeof(viewport->last_center));
++    viewport->base = viewport->cur;
++    viewport->last_time = get_time();
++}
++
++static void begin_contact(struct directviewport *viewport)
++{
++    if (viewport->animating)
++    {
++        /* the finger stops the content */
++        viewport->animating = FALSE;
++        stop_timer(viewport);
++        viewport->recognized = TRUE;
++        set_status(viewport, DIRECTMANIPULATION_RUNNING);
++    }
++    if (list_count(&viewport->contacts) == 1)
++    {
++        viewport->gesture_start = viewport->cur;
++        viewport->locked_axes = 0;
++        viewport->velocity[0] = viewport->velocity[1] = 0;
++        queue_event(viewport, EVENT_INTERACTION, DIRECTMANIPULATION_INTERACTION_BEGIN, 0);
++    }
++    rebase_gesture(viewport);
+ }
+ 
++static void end_gesture(struct directviewport *viewport, BOOL inertia)
++{
++    struct placement to = viewport->cur;
++    BOOL moves = FALSE;
++    int axis;
++
++    queue_event(viewport, EVENT_INTERACTION, DIRECTMANIPULATION_INTERACTION_END, 0);
++    if (!viewport->recognized) return;
++    viewport->recognized = FALSE;
++
++    if (get_time() - viewport->last_time > 100) viewport->velocity[0] = viewport->velocity[1] = 0;
++    for (axis = AXIS_X; axis <= AXIS_Y; axis++)
++    {
++        if (!inertia || !(viewport->config & DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA)) break;
++        if (fabsf(viewport->velocity[axis]) > 0.05f) to.pos[axis] += viewport->velocity[axis] * INERTIA_TIME / 3;
++    }
++    limit_placement(viewport, &to);
++    if (inertia) snap_placement(viewport, &viewport->gesture_start, &to);
++    limit_placement(viewport, &to);
++    moves = memcmp(&to, &viewport->cur, sizeof(to));
++    if (moves) start_animation(viewport, &to, INERTIA_TIME, DIRECTMANIPULATION_INERTIA);
++    else end_manipulation(viewport);
++}
++
++static void remove_contact(struct directviewport *viewport, struct contact *contact, BOOL inertia)
++{
++    list_remove(&contact->entry);
++    free(contact);
++    if (list_empty(&viewport->contacts)) end_gesture(viewport, inertia);
++    else rebase_gesture(viewport);
++}
++
++static void remove_all_contacts(struct directviewport *viewport, BOOL inertia)
++{
++    struct contact *contact, *next;
++
++    viewport->mouse_focus = viewport->keyboard_focus = FALSE;
++    LIST_FOR_EACH_ENTRY_SAFE(contact, next, &viewport->contacts, struct contact, entry) remove_contact(viewport, contact, inertia);
++}
++
++static BOOL can_scale(const struct directviewport *viewport)
++{
++    return (viewport->config & DIRECTMANIPULATION_CONFIGURATION_SCALING) &&
++           !(viewport->manual_gestures & DIRECTMANIPULATION_GESTURE_PINCH_ZOOM);
++}
++
++/* whether the content can still go that way, or whether the parent should have the move */
++static BOOL has_room(const struct directviewport *viewport, int axis, float delta, BOOL has_parent)
++{
++    struct placement place = viewport->cur;
++
++    if (!has_parent || !(viewport->chaining & (1 << axis))) return TRUE;
++    place.pos[axis] += delta;
++    limit_placement(viewport, &place);
++    return place.pos[axis] != viewport->cur.pos[axis];
++}
++
++/* Whether the contacts have moved in a way that the configuration wants; before that the input is the program's. */
++static BOOL recognize_gesture(struct directviewport *viewport, const float *center, float distance, BOOL has_parent)
++{
++    static const UINT motions[2] = { DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X, DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y };
++    static const UINT rails[2] = { DIRECTMANIPULATION_CONFIGURATION_RAILS_X, DIRECTMANIPULATION_CONFIGURATION_RAILS_Y };
++    float threshold = 2 * GetSystemMetrics(SM_CXDRAG), delta[2];
++    int axis, other;
++
++    if (!(viewport->config & DIRECTMANIPULATION_CONFIGURATION_INTERACTION)) return FALSE;
++    if (can_scale(viewport) && fabsf(distance - viewport->base_distance) > threshold) return TRUE;
++
++    delta[0] = center[0] - viewport->base_center[0];
++    delta[1] = center[1] - viewport->base_center[1];
++    axis = fabsf(delta[0]) >= fabsf(delta[1]) ? AXIS_X : AXIS_Y;
++    other = !axis;
++    if (fabsf(delta[axis]) <= threshold) return FALSE;
++    if (!(viewport->config & motions[axis]))
++    {
++        /* mostly across the only way there is */
++        return FALSE;
++    }
++    if (!has_room(viewport, axis, delta[axis], has_parent)) return FALSE;
++    if ((viewport->config & rails[axis]) && fabsf(delta[axis]) > 2 * fabsf(delta[other])) viewport->locked_axes = 1 << other;
++    return TRUE;
++}
++
++static BOOL axis_moves(const struct directviewport *viewport, int axis)
++{
++    UINT flag = axis == AXIS_X ? DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X : DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y;
++    return (viewport->config & flag) && !(viewport->locked_axes & (1 << axis));
++}
++
++/* returns whether the gesture was recognized by this move */
++static BOOL move_contacts(struct directviewport *viewport, BOOL has_parent)
++{
++    float center[2], distance, elapsed;
++    BOOL recognized = FALSE;
++    struct placement place;
++    double now;
++    int axis;
++
++    get_contact_center(viewport, center, &distance);
++    if (!viewport->recognized)
++    {
++        if (!recognize_gesture(viewport, center, distance, has_parent)) return FALSE;
++        recognized = viewport->recognized = TRUE;
++        set_status(viewport, DIRECTMANIPULATION_RUNNING);
++        queue_event(viewport, EVENT_INTERACTION, DIRECTMANIPULATION_INTERACTION_TYPE_MANIPULATION, 0);
++    }
++
++    place.scale = viewport->base.scale;
++    if (can_scale(viewport) && distance > 1 && viewport->base_distance > 1)
++        place.scale = clamp(place.scale * distance / viewport->base_distance, viewport->zoom_min, viewport->zoom_max);
++    now = get_time();
++    elapsed = now - viewport->last_time;
++    for (axis = AXIS_X; axis <= AXIS_Y; axis++)
++    {
++        float base = viewport->base_center[axis], target = axis_moves(viewport, axis) ? center[axis] : base;
++
++        place.pos[axis] = target - (base - viewport->base.pos[axis]) * place.scale / viewport->base.scale;
++        if (elapsed >= 1)
++        {
++            float speed = axis_moves(viewport, axis) ? (center[axis] - viewport->last_center[axis]) / elapsed : 0;
++            viewport->velocity[axis] = viewport->velocity[axis] * 0.3f + speed * 0.7f;
++            viewport->last_center[axis] = center[axis];
++        }
++    }
++    if (elapsed >= 1) viewport->last_time = now;
++    limit_placement(viewport, &place);
++    set_placement(viewport, &place);
++    return recognized;
++}
++
++/* Moves the content a certain way with the wheel or a key; returns whether there was somewhere to go. */
++static BOOL scroll_content(struct directviewport *viewport, int axis, float delta)
++{
++    UINT flag = axis == AXIS_X ? DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X : DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y;
++    struct placement from = viewport->animating ? viewport->to : viewport->cur, to = from;
++
++    if (!(viewport->config & DIRECTMANIPULATION_CONFIGURATION_INTERACTION) || !(viewport->config & flag)) return FALSE;
++    if (!list_empty(&viewport->contacts)) return FALSE;
++    to.pos[axis] += delta;
++    limit_placement(viewport, &to);
++    snap_placement(viewport, &from, &to);
++    limit_placement(viewport, &to);
++    if (to.pos[axis] == from.pos[axis]) return FALSE;
++    start_animation(viewport, &to, SCROLL_TIME, DIRECTMANIPULATION_RUNNING);
++    return TRUE;
++}
++
++static BOOL zoom_content(struct directviewport *viewport, float factor, const float *center)
++{
++    struct placement from = viewport->animating ? viewport->to : viewport->cur, to = from;
++    int axis;
++
++    if (!(viewport->config & DIRECTMANIPULATION_CONFIGURATION_INTERACTION) ||
++        !(viewport->config & DIRECTMANIPULATION_CONFIGURATION_SCALING)) return FALSE;
++    if (!list_empty(&viewport->contacts)) return FALSE;
++    to.scale = clamp(to.scale * factor, viewport->zoom_min, viewport->zoom_max);
++    if (to.scale == from.scale) return FALSE;
++    for (axis = AXIS_X; axis <= AXIS_Y; axis++)
++    {
++        to.pos[axis] = center[axis] - (center[axis] - from.pos[axis]) * to.scale / from.scale;
++        viewport->last_center[axis] = center[axis];
++    }
++    snap_placement(viewport, &from, &to);
++    limit_placement(viewport, &to);
++    start_animation(viewport, &to, SCROLL_TIME, DIRECTMANIPULATION_RUNNING);
++    return TRUE;
++}
++
++static BOOL process_wheel(struct directviewport *viewport, const MSG *msg, UINT lines)
++{
++    float delta = GET_WHEEL_DELTA_WPARAM(msg->wParam) / (float)WHEEL_DELTA, center[2], line;
++    int axis = msg->message == WM_MOUSEHWHEEL || msg->message == WM_POINTERHWHEEL ? AXIS_X : AXIS_Y;
++
++    if (GetKeyState(VK_CONTROL) < 0)
++    {
++        POINT pt = {(short)LOWORD(msg->lParam), (short)HIWORD(msg->lParam)};
++
++        ScreenToClient(viewport->hwnd, &pt);
++        map_to_viewport(viewport, pt.x, pt.y, center);
++        return zoom_content(viewport, powf(1.1f, delta), center);
++    }
++    line = lines == WHEEL_PAGESCROLL ? view_size(viewport, axis) : (float)lines * LINE_HEIGHT * GetDpiForWindow(viewport->hwnd) / 96;
++    /* the horizontal wheel counts to the right, the vertical one away from the user */
++    return scroll_content(viewport, axis, axis == AXIS_X ? -delta * line : delta * line);
++}
++
++static BOOL process_key(struct directviewport *viewport, UINT key, BOOL control)
++{
++    float line = (float)LINE_HEIGHT * GetDpiForWindow(viewport->hwnd) / 96, page = view_size(viewport, AXIS_Y);
++    float center[2] = { view_size(viewport, AXIS_X) / 2, view_size(viewport, AXIS_Y) / 2 };
++    struct placement from = viewport->animating ? viewport->to : viewport->cur;
++
++    if (control)
++    {
++        switch (key)
++        {
++        case VK_ADD: case VK_OEM_PLUS: return zoom_content(viewport, 1.1f, center);
++        case VK_SUBTRACT: case VK_OEM_MINUS: return zoom_content(viewport, 1 / 1.1f, center);
++        }
++        return FALSE;
++    }
++    switch (key)
++    {
++    case VK_LEFT:  return scroll_content(viewport, AXIS_X, line);
++    case VK_RIGHT: return scroll_content(viewport, AXIS_X, -line);
++    case VK_UP:    return scroll_content(viewport, AXIS_Y, line);
++    case VK_DOWN:  return scroll_content(viewport, AXIS_Y, -line);
++    case VK_PRIOR: return scroll_content(viewport, AXIS_Y, page);
++    case VK_NEXT:  return scroll_content(viewport, AXIS_Y, -page);
++    case VK_HOME:  return viewport->has_content_rect && scroll_content(viewport, AXIS_Y, -viewport->content_rect.top * from.scale - from.pos[1]);
++    case VK_END:   return viewport->has_content_rect && scroll_content(viewport, AXIS_Y, page - viewport->content_rect.bottom * from.scale - from.pos[1]);
++    }
++    return FALSE;
++}
++
++static struct contact *find_contact(struct directviewport *viewport, UINT32 id)
++{
++    struct contact *contact;
++
++    LIST_FOR_EACH_ENTRY(contact, &viewport->contacts, struct contact, entry)
++        if (contact->id == id) return contact;
++    return NULL;
++}
++
++/* the viewport that comes after this order in the chain of a contact */
++static struct directviewport *next_in_chain(UINT32 id, DWORD order)
++{
++    struct directviewport *viewport, *best = NULL;
++    DWORD best_order = ~0u;
++    struct contact *contact;
++
++    LIST_FOR_EACH_ENTRY(viewport, &managed_viewports, struct directviewport, entry)
++    {
++        if (!(contact = find_contact(viewport, id)) || contact->order <= order || contact->order >= best_order) continue;
++        best = viewport;
++        best_order = contact->order;
++    }
++    return best;
++}
++
++/* A message of a pointer; returns whether a manipulation has used it. */
++static BOOL process_pointer(const MSG *msg)
++{
++    UINT32 captured[10], id = GET_POINTERID_WPARAM(msg->wParam);
++    POINT screen = {(short)LOWORD(msg->lParam), (short)HIWORD(msg->lParam)}, pt;
++    struct directviewport *viewport, *next, *other;
++    struct contact *contact, *ptr;
++    BOOL used = FALSE;
++    DWORD order = 0;
++    UINT count = 0, i;
++    HWND hwnd = 0;
++
++    if (msg->message != WM_POINTERUPDATE && msg->message != WM_POINTERUP) return FALSE;
++
++    EnterCriticalSection(&manip_cs);
++    for (viewport = next_in_chain(id, order); viewport; viewport = next)
++    {
++        contact = find_contact(viewport, id);
++        order = contact->order;
++        next = next_in_chain(id, order);
++        if (msg->message == WM_POINTERUP)
++        {
++            if (viewport->recognized && !(viewport->options & DIRECTMANIPULATION_VIEWPORT_OPTIONS_INPUT)) used = TRUE;
++            remove_contact(viewport, contact, !(HIWORD(msg->wParam) & POINTER_MESSAGE_FLAG_CANCELED));
++            post_events(viewport);
++            continue;
++        }
++        if (!can_interact(viewport)) continue;
++        pt = screen;
++        ScreenToClient(viewport->hwnd, &pt);
++        if (contact->pos.x != pt.x || contact->pos.y != pt.y)
++        {
++            BOOL recognized;
++
++            contact->pos = pt;
++            recognized = move_contacts(viewport, next != NULL);
++            post_events(viewport);
++            if (recognized)
++            {
++                /* the others do not get this gesture any more */
++                LIST_FOR_EACH_ENTRY(ptr, &viewport->contacts, struct contact, entry)
++                {
++                    if (count < ARRAY_SIZE(captured)) captured[count++] = ptr->id;
++                    LIST_FOR_EACH_ENTRY(other, &managed_viewports, struct directviewport, entry)
++                    {
++                        if (other == viewport || !(contact = find_contact(other, ptr->id))) continue;
++                        remove_contact(other, contact, FALSE);
++                        post_events(other);
++                    }
++                }
++                if (!(viewport->options & DIRECTMANIPULATION_VIEWPORT_OPTIONS_INPUT)) hwnd = viewport->hwnd;
++            }
++        }
++        if (viewport->recognized)
++        {
++            used = !(viewport->options & DIRECTMANIPULATION_VIEWPORT_OPTIONS_INPUT);
++            break;
++        }
++    }
++    LeaveCriticalSection(&manip_cs);
++
++    /* the program does not see the end of a contact that was taken from it */
++    for (i = 0; hwnd && i < count; i++)
++        SendMessageW(hwnd, WM_POINTERCAPTURECHANGED, MAKEWPARAM(captured[i], POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT), 0);
++    return used;
++}
++
++static BOOL has_contact(UINT32 id)
++{
++    BOOL ret;
++
++    EnterCriticalSection(&manip_cs);
++    ret = next_in_chain(id, 0) != NULL;
++    LeaveCriticalSection(&manip_cs);
++    return ret;
++}
++
++/* Asks where a new contact belongs. Returns whether the window is not to see the message. */
++static BOOL hit_test_contact(const MSG *msg)
++{
++    DIRECTMANIPULATION_HITTEST_TYPE type = 0;
++    struct directviewport *viewport;
++    struct active_window *window;
++    HWND hwnd, found = 0, hittest = 0;
++    POINTER_INPUT_TYPE pointer;
++    DWORD_PTR result;
++
++    if (!GetPointerType(GET_POINTERID_WPARAM(msg->wParam), &pointer) || (pointer != PT_TOUCH && pointer != PT_TOUCHPAD)) return FALSE;
++
++    EnterCriticalSection(&manip_cs);
++    last_down_id = GET_POINTERID_WPARAM(msg->wParam);
++    last_down_pos.x = (short)LOWORD(msg->lParam);
++    last_down_pos.y = (short)HIWORD(msg->lParam);
++    for (hwnd = msg->hwnd; hwnd && !found; hwnd = GetAncestor(hwnd, GA_PARENT))
++    {
++        LIST_FOR_EACH_ENTRY(viewport, &managed_viewports, struct directviewport, entry)
++        {
++            if (viewport->hwnd != hwnd || !can_interact(viewport)) continue;
++            found = hwnd;
++            LIST_FOR_EACH_ENTRY(window, &viewport->manager->windows, struct active_window, entry)
++            {
++                if (window->hwnd != hwnd || !window->hittest) continue;
++                hittest = window->hittest;
++                type = window->hittest_type;
++            }
++            break;
++        }
++    }
++    LeaveCriticalSection(&manip_cs);
++    if (!found) return FALSE;
++
++    if (hittest)
++    {
++        SendMessageTimeoutW(hittest, WM_POINTERDOWN, msg->wParam, msg->lParam, SMTO_ABORTIFHUNG, 1000, &result);
++        if (has_contact(last_down_id)) return type != DIRECTMANIPULATION_HITTEST_TYPE_SYNCHRONOUS;
++    }
++    SendMessageW(found, DM_POINTERHITTEST, msg->wParam, msg->lParam);
++    return FALSE;
++}
++
++static LRESULT CALLBACK message_hook(int code, WPARAM wparam, LPARAM lparam)
++{
++    struct directviewport *viewport;
++    MSG *msg = (MSG *)lparam;
++
++    if (code == HC_ACTION && wparam == PM_REMOVE)
++    {
++        if (msg->message == get_frame_message())
++        {
++            EnterCriticalSection(&manip_cs);
++            viewport = grab_viewport(msg->lParam);
++            LeaveCriticalSection(&manip_cs);
++            msg->message = WM_NULL;
++            if (viewport)
++            {
++                dispatch_events(viewport, GetCurrentThreadId());
++                IDirectManipulationViewport2_Release(&viewport->IDirectManipulationViewport2_iface);
++            }
++        }
++        else if (msg->message == WM_POINTERDOWN)
++        {
++            if (hit_test_contact(msg)) msg->message = WM_NULL;
++        }
++        else if (process_pointer(msg)) msg->message = WM_NULL;
++    }
++    return CallNextHookEx(0, code, wparam, lparam);
++}
++
++/***********************************************************************
++ *  Update manager
++ */
++
+ static HRESULT WINAPI update_manager_QueryInterface(IDirectManipulationUpdateManager *iface, REFIID riid,void **ppv)
+ {
+     struct directupdatemanager *This = impl_from_IDirectManipulationUpdateManager(iface);
+@@ -65,11 +1142,12 @@ static HRESULT WINAPI update_manager_QueryInterface(ID
+         return S_OK;
+     }
+ 
++    *ppv = NULL;
+     FIXME("(%p)->(%s,%p), not found\n", This, debugstr_guid(riid), ppv);
+     return E_NOINTERFACE;
+ }
+ 
+-ULONG WINAPI update_manager_AddRef(IDirectManipulationUpdateManager *iface)
++static ULONG WINAPI update_manager_AddRef(IDirectManipulationUpdateManager *iface)
+ {
+     struct directupdatemanager *This = impl_from_IDirectManipulationUpdateManager(iface);
+     ULONG ref = InterlockedIncrement(&This->ref);
+@@ -79,8 +1157,35 @@ ULONG WINAPI update_manager_AddRef(IDirectManipulation
+     return ref;
+ }
+ 
+-ULONG WINAPI update_manager_Release(IDirectManipulationUpdateManager *iface)
++static void CALLBACK wait_callback(void *arg, BOOLEAN timeout)
+ {
++    IDirectManipulationUpdateHandler *handler = NULL;
++    struct wait *wait;
++
++    EnterCriticalSection(&manip_cs);
++    LIST_FOR_EACH_ENTRY(wait, &waits, struct wait, entry)
++    {
++        if (wait->cookie != PtrToUlong(arg)) continue;
++        handler = wait->handler;
++        IDirectManipulationUpdateHandler_AddRef(handler);
++        break;
++    }
++    LeaveCriticalSection(&manip_cs);
++    if (!handler) return;
++    IDirectManipulationUpdateHandler_Update(handler);
++    IDirectManipulationUpdateHandler_Release(handler);
++}
++
++static void free_wait(struct wait *wait)
++{
++    /* does not wait for a call that runs now: it may be the one that got here */
++    UnregisterWaitEx(wait->wait, NULL);
++    IDirectManipulationUpdateHandler_Release(wait->handler);
++    free(wait);
++}
++
++static ULONG WINAPI update_manager_Release(IDirectManipulationUpdateManager *iface)
++{
+     struct directupdatemanager *This = impl_from_IDirectManipulationUpdateManager(iface);
+     ULONG ref = InterlockedDecrement(&This->ref);
+ 
+@@ -88,6 +1193,18 @@ ULONG WINAPI update_manager_Release(IDirectManipulatio
+ 
+     if (!ref)
+     {
++        struct list removed = LIST_INIT(removed);
++        struct wait *wait, *next;
++
++        EnterCriticalSection(&manip_cs);
++        LIST_FOR_EACH_ENTRY_SAFE(wait, next, &waits, struct wait, entry)
++        {
++            if (wait->manager != This) continue;
++            list_remove(&wait->entry);
++            list_add_tail(&removed, &wait->entry);
++        }
++        LeaveCriticalSection(&manip_cs);
++        LIST_FOR_EACH_ENTRY_SAFE(wait, next, &removed, struct wait, entry) free_wait(wait);
+         free(This);
+     }
+     return ref;
+@@ -97,25 +1214,92 @@ static HRESULT WINAPI update_manager_RegisterWaitHandl
+             IDirectManipulationUpdateHandler *handler, DWORD *cookie)
+ {
+     struct directupdatemanager *This = impl_from_IDirectManipulationUpdateManager(iface);
+-    FIXME("%p, %p, %p, %p\n", This, handle, handler, cookie);
+-    return E_NOTIMPL;
++    struct wait *wait;
++    DWORD id;
++
++    TRACE("%p, %p, %p, %p\n", This, handle, handler, cookie);
++
++    if (!handle || !handler || !cookie) return E_INVALIDARG;
++    if (!(wait = calloc(1, sizeof(*wait)))) return E_OUTOFMEMORY;
++    wait->manager = This;
++    wait->handler = handler;
++    IDirectManipulationUpdateHandler_AddRef(handler);
++
++    EnterCriticalSection(&manip_cs);
++    wait->cookie = id = ++last_id;
++    if (!RegisterWaitForSingleObject(&wait->wait, handle, wait_callback, ULongToPtr(id), INFINITE, WT_EXECUTEDEFAULT))
++    {
++        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
++
++        LeaveCriticalSection(&manip_cs);
++        IDirectManipulationUpdateHandler_Release(handler);
++        free(wait);
++        return hr;
++    }
++    list_add_tail(&waits, &wait->entry);
++    LeaveCriticalSection(&manip_cs);
++    *cookie = id;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI update_manager_UnregisterWaitHandleCallback(IDirectManipulationUpdateManager *iface, DWORD cookie)
+ {
+     struct directupdatemanager *This = impl_from_IDirectManipulationUpdateManager(iface);
+-    FIXME("%p, %lx\n", This, cookie);
+-    return E_NOTIMPL;
++    struct wait *wait, *found = NULL;
++
++    TRACE("%p, %lx\n", This, cookie);
++
++    EnterCriticalSection(&manip_cs);
++    LIST_FOR_EACH_ENTRY(wait, &waits, struct wait, entry)
++    {
++        if (wait->cookie != cookie || wait->manager != This) continue;
++        list_remove(&wait->entry);
++        found = wait;
++        break;
++    }
++    LeaveCriticalSection(&manip_cs);
++    if (!found) return E_INVALIDARG;
++    free_wait(found);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI update_manager_Update(IDirectManipulationUpdateManager *iface, IDirectManipulationFrameInfoProvider *provider)
+ {
+     struct directupdatemanager *This = impl_from_IDirectManipulationUpdateManager(iface);
+-    FIXME("%p, %p\n", This, provider);
+-    return E_NOTIMPL;
++    ULONGLONG time, process, composition;
++    struct directviewport *viewport, *found;
++    double now = get_time();
++    DWORD last = 0;
++
++    TRACE("%p, %p\n", This, provider);
++
++    if (provider)
++    {
++        HRESULT hr = IDirectManipulationFrameInfoProvider_GetNextFrameInfo(provider, &time, &process, &composition);
++        if (FAILED(hr)) return hr;
++        now = composition;
++    }
++
++    /* the callbacks may add and remove viewports, whose numbers only grow */
++    for (;;)
++    {
++        found = NULL;
++        EnterCriticalSection(&manip_cs);
++        LIST_FOR_EACH_ENTRY(viewport, &managed_viewports, struct directviewport, entry)
++        {
++            if (viewport->manager != This->manager || viewport->id <= last || !is_manual(viewport)) continue;
++            last = viewport->id;
++            if ((found = grab_viewport(viewport->id))) break;
++        }
++        if (found) step_animation(found, now);
++        LeaveCriticalSection(&manip_cs);
++        if (!found) return S_OK;
++        dispatch_events(found, 0);
++        IDirectManipulationViewport2_Release(&found->IDirectManipulationViewport2_iface);
++    }
+ }
+ 
+-struct IDirectManipulationUpdateManagerVtbl updatemanagerVtbl =
++static const struct IDirectManipulationUpdateManagerVtbl updatemanagerVtbl =
+ {
+     update_manager_QueryInterface,
+     update_manager_AddRef,
+@@ -125,15 +1309,16 @@ struct IDirectManipulationUpdateManagerVtbl updatemana
+     update_manager_Update
+ };
+ 
+-static HRESULT create_update_manager(IDirectManipulationUpdateManager **obj)
++static HRESULT create_update_manager(struct directmanipulation *manager, IDirectManipulationUpdateManager **obj)
+ {
+     struct directupdatemanager *object;
+ 
+-    object = malloc(sizeof(*object));
++    object = calloc(1, sizeof(*object));
+     if(!object)
+         return E_OUTOFMEMORY;
+ 
+     object->IDirectManipulationUpdateManager_iface.lpVtbl = &updatemanagerVtbl;
++    object->manager = manager;
+     object->ref = 1;
+ 
+     *obj = &object->IDirectManipulationUpdateManager_iface;
+@@ -141,135 +1326,288 @@ static HRESULT create_update_manager(IDirectManipulati
+     return S_OK;
+ }
+ 
+-struct primarycontext
+-{
+-    IDirectManipulationPrimaryContent IDirectManipulationPrimaryContent_iface;
+-    IDirectManipulationContent IDirectManipulationContent_iface;
+-    LONG ref;
+-};
++/***********************************************************************
++ *  Content
++ *
++ * The primary content is a part of its viewport and lives as long.
++ */
+ 
+-static inline struct primarycontext *impl_from_IDirectManipulationPrimaryContent(IDirectManipulationPrimaryContent *iface)
++static HRESULT set_tag(struct tag *tag, IUnknown *object, UINT32 id)
+ {
+-    return CONTAINING_RECORD(iface, struct primarycontext, IDirectManipulationPrimaryContent_iface);
++    IUnknown *old;
++
++    if (object) IUnknown_AddRef(object);
++    EnterCriticalSection(&manip_cs);
++    old = tag->object;
++    tag->object = object;
++    tag->id = id;
++    LeaveCriticalSection(&manip_cs);
++    if (old) IUnknown_Release(old);
++    return S_OK;
+ }
+ 
+-static inline struct primarycontext *impl_from_IDirectManipulationContent(IDirectManipulationContent *iface)
++static HRESULT get_tag(struct tag *tag, REFIID riid, void **object, UINT32 *id)
+ {
+-    return CONTAINING_RECORD(iface, struct primarycontext, IDirectManipulationContent_iface);
++    IUnknown *unk = NULL;
++    HRESULT hr = S_OK;
++
++    if (object) *object = NULL;
++    EnterCriticalSection(&manip_cs);
++    if (id) *id = tag->id;
++    if (object && (unk = tag->object)) IUnknown_AddRef(unk);
++    LeaveCriticalSection(&manip_cs);
++    if (unk)
++    {
++        hr = IUnknown_QueryInterface(unk, riid, object);
++        IUnknown_Release(unk);
++    }
++    return hr;
+ }
+ 
+ static HRESULT WINAPI primary_QueryInterface(IDirectManipulationPrimaryContent *iface, REFIID riid, void **ppv)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
+     TRACE("(%p)->(%s,%p)\n", This, debugstr_guid(riid), ppv);
+ 
+     if (IsEqualGUID(riid, &IID_IUnknown) ||
+         IsEqualGUID(riid, &IID_IDirectManipulationPrimaryContent))
+-    {
+-        IDirectManipulationPrimaryContent_AddRef(&This->IDirectManipulationPrimaryContent_iface);
+         *ppv = &This->IDirectManipulationPrimaryContent_iface;
+-        return S_OK;
+-    }
+     else if(IsEqualGUID(riid, &IID_IDirectManipulationContent))
+-    {
+-        IUnknown_AddRef(iface);
+         *ppv = &This->IDirectManipulationContent_iface;
+-        return S_OK;
++    else
++    {
++        FIXME("(%p)->(%s,%p),not found\n", This, debugstr_guid(riid), ppv);
++        *ppv = NULL;
++        return E_NOINTERFACE;
+     }
+-
+-    FIXME("(%p)->(%s,%p),not found\n", This, debugstr_guid(riid), ppv);
+-    return E_NOINTERFACE;
++    IDirectManipulationPrimaryContent_AddRef(iface);
++    return S_OK;
+ }
+ 
+ static ULONG WINAPI primary_AddRef(IDirectManipulationPrimaryContent *iface)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    ULONG ref = InterlockedIncrement(&This->ref);
+-
+-    TRACE("(%p) ref=%lu\n", This, ref);
+-
+-    return ref;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    return IDirectManipulationViewport2_AddRef(&This->IDirectManipulationViewport2_iface);
+ }
+ 
+ static ULONG WINAPI primary_Release(IDirectManipulationPrimaryContent *iface)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    ULONG ref = InterlockedDecrement(&This->ref);
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    return IDirectManipulationViewport2_Release(&This->IDirectManipulationViewport2_iface);
++}
+ 
+-    TRACE("(%p) ref=%lu\n", This, ref);
++/* calls set for the axes of motion */
++#define FOR_EACH_AXIS(axis, motion) \
++    for (axis = 0; axis < AXIS_COUNT; axis++) if ((motion) & (1 << axis))
+ 
+-    if (!ref)
++#define SNAP_MOTIONS (DIRECTMANIPULATION_MOTION_TRANSLATEX | DIRECTMANIPULATION_MOTION_TRANSLATEY | DIRECTMANIPULATION_MOTION_ZOOM)
++C_ASSERT(DIRECTMANIPULATION_MOTION_TRANSLATEX == 1 << AXIS_X);
++C_ASSERT(DIRECTMANIPULATION_MOTION_TRANSLATEY == 1 << AXIS_Y);
++C_ASSERT(DIRECTMANIPULATION_MOTION_ZOOM == 1 << AXIS_ZOOM);
++
++static HRESULT WINAPI primary_SetSnapInterval(IDirectManipulationPrimaryContent *iface, DIRECTMANIPULATION_MOTION_TYPES motion,
++            float interval, float offset)
++{
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    int axis;
++
++    TRACE("%p, %d, %f, %f\n", This, motion, interval, offset);
++
++    if (!motion || (motion & ~SNAP_MOTIONS) || !(interval >= 0)) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    FOR_EACH_AXIS(axis, motion)
+     {
+-        free(This);
++        free(This->snaps[axis].points);
++        This->snaps[axis].points = NULL;
++        This->snaps[axis].count = 0;
++        This->snaps[axis].interval = interval;
++        This->snaps[axis].offset = offset;
+     }
+-    return ref;
+-}
+-
+-static HRESULT WINAPI primary_SetSnapInterval(IDirectManipulationPrimaryContent *iface, DIRECTMANIPULATION_MOTION_TYPES motion,
+-            float interval, float offset)
+-{
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %d, %f, %f\n", This, motion, interval, offset);
+-    return E_NOTIMPL;
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI primary_SetSnapPoints(IDirectManipulationPrimaryContent *iface, DIRECTMANIPULATION_MOTION_TYPES motion,
+             const float *points, DWORD count)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %d, %p, %ld\n", This, motion, points, count);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    float *copies[AXIS_COUNT] = {0};
++    int axis;
++
++    TRACE("%p, %d, %p, %ld\n", This, motion, points, count);
++
++    if (!motion || (motion & ~SNAP_MOTIONS) || (count && !points)) return E_INVALIDARG;
++    FOR_EACH_AXIS(axis, motion)
++    {
++        if (!count) continue;
++        if (count > ~0u / sizeof(*points) || !(copies[axis] = malloc(count * sizeof(*points))))
++        {
++            while (axis--) free(copies[axis]);
++            return E_OUTOFMEMORY;
++        }
++        memcpy(copies[axis], points, count * sizeof(*points));
++    }
++    EnterCriticalSection(&manip_cs);
++    FOR_EACH_AXIS(axis, motion)
++    {
++        free(This->snaps[axis].points);
++        This->snaps[axis].points = copies[axis];
++        This->snaps[axis].count = count;
++        This->snaps[axis].interval = 0;
++    }
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI primary_SetSnapType(IDirectManipulationPrimaryContent *iface, DIRECTMANIPULATION_MOTION_TYPES motion,
+             DIRECTMANIPULATION_SNAPPOINT_TYPE type)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %d, %d\n", This, motion, type);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    int axis;
++
++    TRACE("%p, %d, %d\n", This, motion, type);
++
++    if (!motion || (motion & ~SNAP_MOTIONS) || type > DIRECTMANIPULATION_SNAPPOINT_OPTIONAL_SINGLE) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    FOR_EACH_AXIS(axis, motion) This->snaps[axis].type = type;
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI primary_SetSnapCoordinate(IDirectManipulationPrimaryContent *iface, DIRECTMANIPULATION_MOTION_TYPES motion,
+             DIRECTMANIPULATION_SNAPPOINT_COORDINATE coordinate, float origin)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %d, %d, %f\n", This, motion, coordinate, origin);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    int axis;
++
++    TRACE("%p, %d, %d, %f\n", This, motion, coordinate, origin);
++
++    if (!motion || (motion & ~SNAP_MOTIONS) || ((motion & DIRECTMANIPULATION_MOTION_ZOOM) &&
++        (coordinate != DIRECTMANIPULATION_COORDINATE_ORIGIN || origin)) || (coordinate & ~(DIRECTMANIPULATION_COORDINATE_ORIGIN | DIRECTMANIPULATION_COORDINATE_MIRRORED)))
++        return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    FOR_EACH_AXIS(axis, motion)
++    {
++        This->snaps[axis].coordinate = coordinate;
++        This->snaps[axis].origin = origin;
++    }
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
++/* new limits, while nobody moves the content */
++static void apply_limits(struct directviewport *viewport)
++{
++    struct placement place = viewport->cur;
++
++    if (viewport->recognized || viewport->animating) return;
++    limit_placement(viewport, &place);
++    if (!memcmp(&place, &viewport->cur, sizeof(place))) return;
++    if (viewport->config & DIRECTMANIPULATION_CONFIGURATION_SCALING_INERTIA && place.scale != viewport->cur.scale &&
++        (viewport->status == DIRECTMANIPULATION_ENABLED || viewport->status == DIRECTMANIPULATION_READY))
++        start_animation(viewport, &place, INERTIA_TIME, DIRECTMANIPULATION_INERTIA);
++    else
++        set_placement(viewport, &place);
++    post_events(viewport);
++}
++
+ static HRESULT WINAPI primary_SetZoomBoundaries(IDirectManipulationPrimaryContent *iface, float minimum, float maximum)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %f, %f\n", This, minimum, maximum);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++
++    TRACE("%p, %f, %f\n", This, minimum, maximum);
++
++    if (!(minimum >= MINIMUM_ZOOM) || !(maximum > minimum) || !(maximum < FLT_MAX)) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    This->zoom_min = minimum;
++    This->zoom_max = maximum;
++    apply_limits(This);
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
++static HRESULT set_alignment(struct directviewport *viewport, int axis, UINT alignment)
++{
++    UINT place = alignment & ~DIRECTMANIPULATION_HORIZONTALALIGNMENT_UNLOCKCENTER;
++
++    if ((alignment & ~0xf) || (place & (place - 1))) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    viewport->align[axis] = alignment;
++    apply_limits(viewport);
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
++}
++
+ static HRESULT WINAPI primary_SetHorizontalAlignment(IDirectManipulationPrimaryContent *iface, DIRECTMANIPULATION_HORIZONTALALIGNMENT alignment)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %d\n", This, alignment);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    TRACE("%p, %d\n", This, alignment);
++    return set_alignment(This, AXIS_X, alignment);
+ }
+ 
+ static HRESULT WINAPI primary_SetVerticalAlignment(IDirectManipulationPrimaryContent *iface, DIRECTMANIPULATION_VERTICALALIGNMENT alignment)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %d\n", This, alignment);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    TRACE("%p, %d\n", This, alignment);
++    return set_alignment(This, AXIS_Y, alignment);
+ }
+ 
++static void multiply_matrix(float *ret, const float *a, const float *b)
++{
++    float m[6];
++
++    m[0] = a[0] * b[0] + a[1] * b[2];
++    m[1] = a[0] * b[1] + a[1] * b[3];
++    m[2] = a[2] * b[0] + a[3] * b[2];
++    m[3] = a[2] * b[1] + a[3] * b[3];
++    m[4] = a[4] * b[0] + a[5] * b[2] + b[4];
++    m[5] = a[4] * b[1] + a[5] * b[3] + b[5];
++    memcpy(ret, m, sizeof(m));
++}
++
++static void placement_to_matrix(const struct placement *place, float *matrix)
++{
++    matrix[0] = matrix[3] = place->scale;
++    matrix[1] = matrix[2] = 0;
++    matrix[4] = place->pos[0];
++    matrix[5] = place->pos[1];
++}
++
+ static HRESULT WINAPI primary_GetInertiaEndTransform(IDirectManipulationPrimaryContent *iface, float *matrix, DWORD count)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p,  %p, %ld\n", This, matrix, count);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("%p,  %p, %ld\n", This, matrix, count);
++
++    if (!matrix || count != 6) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    if (This->status == DIRECTMANIPULATION_INERTIA) placement_to_matrix(&This->to, matrix);
++    else hr = INVALID_STATE;
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI primary_GetCenterPoint(IDirectManipulationPrimaryContent *iface, float *x, float *y)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationPrimaryContent(iface);
+-    FIXME("%p, %p, %p\n", This, x, y);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationPrimaryContent(iface);
++    HRESULT hr = S_OK;
++    float center[2];
++
++    TRACE("%p, %p, %p\n", This, x, y);
++
++    if (!x || !y) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    if (!This->has_rect) hr = INVALID_STATE;
++    else
++    {
++        center[0] = This->recognized ? This->last_center[0] : view_size(This, AXIS_X) / 2;
++        center[1] = This->recognized ? This->last_center[1] : view_size(This, AXIS_Y) / 2;
++        *x = (center[0] - This->cur.pos[0]) / This->cur.scale;
++        *y = (center[1] - This->cur.pos[1]) / This->cur.scale;
++    }
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static const IDirectManipulationPrimaryContentVtbl primaryVtbl =
+@@ -291,82 +1629,149 @@ static HRESULT WINAPI content_QueryInterface(IDirectMa
+ 
+ static HRESULT WINAPI content_QueryInterface(IDirectManipulationContent *iface, REFIID riid, void **ppv)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    TRACE("(%p)->(%s,%p)\n", This, debugstr_guid(riid), ppv);
+-
+-    return IDirectManipulationPrimaryContent_QueryInterface(&This->IDirectManipulationPrimaryContent_iface,
+-            riid, ppv);
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    return IDirectManipulationPrimaryContent_QueryInterface(&This->IDirectManipulationPrimaryContent_iface, riid, ppv);
+ }
+ 
+ static ULONG WINAPI content_AddRef(IDirectManipulationContent *iface)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    return IDirectManipulationPrimaryContent_AddRef(&This->IDirectManipulationPrimaryContent_iface);
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    return IDirectManipulationViewport2_AddRef(&This->IDirectManipulationViewport2_iface);
+ }
+ 
+ static ULONG WINAPI content_Release(IDirectManipulationContent *iface)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    return IDirectManipulationPrimaryContent_Release(&This->IDirectManipulationPrimaryContent_iface);
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    return IDirectManipulationViewport2_Release(&This->IDirectManipulationViewport2_iface);
+ }
+ 
++static HRESULT get_rect(const RECT *rect, const BOOL *has, RECT *ret)
++{
++    HRESULT hr = S_OK;
++
++    if (!ret) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    if (*has) *ret = *rect;
++    else hr = UI_E_VALUE_NOT_SET;
++    LeaveCriticalSection(&manip_cs);
++    return hr;
++}
++
++static HRESULT set_rect(struct directviewport *viewport, RECT *rect, BOOL *has, const RECT *value)
++{
++    if (!value || value->left > value->right || value->top > value->bottom) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    *rect = *value;
++    *has = TRUE;
++    apply_limits(viewport);
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
++}
++
+ static HRESULT WINAPI content_GetContentRect(IDirectManipulationContent *iface, RECT *size)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %p\n", This, size);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    TRACE("%p, %p\n", This, size);
++    return get_rect(&This->content_rect, &This->has_content_rect, size);
+ }
+ 
+ static HRESULT WINAPI content_SetContentRect(IDirectManipulationContent *iface, const RECT *size)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %p\n", This, size);
+-    return S_OK;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    TRACE("%p, %s\n", This, wine_dbgstr_rect(size));
++    return set_rect(This, &This->content_rect, &This->has_content_rect, size);
+ }
+ 
+ static HRESULT WINAPI content_GetViewport(IDirectManipulationContent *iface, REFIID riid, void **object)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %s, %p\n", This, debugstr_guid(riid), object);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    TRACE("%p, %s, %p\n", This, debugstr_guid(riid), object);
++    if (!object) return E_POINTER;
++    return IDirectManipulationViewport2_QueryInterface(&This->IDirectManipulationViewport2_iface, riid, object);
+ }
+ 
+ static HRESULT WINAPI content_GetTag(IDirectManipulationContent *iface, REFIID riid, void **object, UINT32 *id)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %s, %p, %p\n", This, debugstr_guid(riid), object, id);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    TRACE("%p, %s, %p, %p\n", This, debugstr_guid(riid), object, id);
++    return get_tag(&This->content_tag, riid, object, id);
+ }
+ 
+ static HRESULT WINAPI content_SetTag(IDirectManipulationContent *iface, IUnknown *object, UINT32 id)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %p, %d\n", This, object, id);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    TRACE("%p, %p, %d\n", This, object, id);
++    return set_tag(&This->content_tag, object, id);
+ }
+ 
+ static HRESULT WINAPI content_GetOutputTransform(IDirectManipulationContent *iface,
+                     float *matrix, DWORD count)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %p, %ld\n", This, matrix, count);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++
++    TRACE("%p, %p, %ld\n", This, matrix, count);
++
++    if (!matrix || count != 6) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    placement_to_matrix(&This->cur, matrix);
++    multiply_matrix(matrix, matrix, This->sync_transform);
++    if (!(This->options & DIRECTMANIPULATION_VIEWPORT_OPTIONS_DISABLEPIXELSNAPPING))
++    {
++        matrix[4] = floorf(matrix[4] + 0.5f);
++        matrix[5] = floorf(matrix[5] + 0.5f);
++    }
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI content_GetContentTransform(IDirectManipulationContent *iface,
+                     float *matrix, DWORD count)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %p, %ld\n", This, matrix, count);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++
++    TRACE("%p, %p, %ld\n", This, matrix, count);
++
++    if (!matrix || count != 6) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    placement_to_matrix(&This->cur, matrix);
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI content_SyncContentTransform(IDirectManipulationContent *iface,
+                     const float *matrix, DWORD count)
+ {
+-    struct primarycontext *This = impl_from_IDirectManipulationContent(iface);
+-    FIXME("%p, %p, %ld\n", This, matrix, count);
+-    return E_NOTIMPL;
++    struct directviewport *This = impl_from_IDirectManipulationContent(iface);
++    struct placement place;
++    float inverse[6], old[6];
++    HRESULT hr = S_OK;
++
++    TRACE("%p, %p, %ld\n", This, matrix, count);
++
++    if (!matrix || count != 6) return E_INVALIDARG;
++    /* content is moved and scaled evenly, nothing else */
++    if (!(matrix[0] > 0) || matrix[0] != matrix[3] || matrix[1] || matrix[2]) return E_INVALIDARG;
++
++    place.scale = matrix[0];
++    place.pos[0] = matrix[4];
++    place.pos[1] = matrix[5];
++    EnterCriticalSection(&manip_cs);
++    if (This->recognized || This->animating) hr = INVALID_STATE;
++    else
++    {
++        /* what is seen stays the same */
++        inverse[0] = inverse[3] = 1.0f / place.scale;
++        inverse[1] = inverse[2] = 0;
++        inverse[4] = -place.pos[0] / place.scale;
++        inverse[5] = -place.pos[1] / place.scale;
++        placement_to_matrix(&This->cur, old);
++        multiply_matrix(old, old, This->sync_transform);
++        multiply_matrix(This->sync_transform, inverse, old);
++        set_placement(This, &place);
++        post_events(This);
++    }
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static const IDirectManipulationContentVtbl contentVtbl =
+@@ -384,17 +1789,10 @@ static const IDirectManipulationContentVtbl contentVtb
+     content_SyncContentTransform
+ };
+ 
+-struct directviewport
+-{
+-    IDirectManipulationViewport2 IDirectManipulationViewport2_iface;
+-    LONG ref;
+-};
++/***********************************************************************
++ *  Viewport
++ */
+ 
+-static inline struct directviewport *impl_from_IDirectManipulationViewport2(IDirectManipulationViewport2 *iface)
+-{
+-    return CONTAINING_RECORD(iface, struct directviewport, IDirectManipulationViewport2_iface);
+-}
+-
+ static HRESULT WINAPI viewport_QueryInterface(IDirectManipulationViewport2 *iface, REFIID riid, void **ppv)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+@@ -409,6 +1807,7 @@ static HRESULT WINAPI viewport_QueryInterface(IDirectM
+         return S_OK;
+     }
+ 
++    *ppv = NULL;
+     FIXME("(%p)->(%s,%p),not found\n", This, debugstr_guid(riid), ppv);
+     return E_NOINTERFACE;
+ }
+@@ -423,6 +1822,23 @@ static ULONG WINAPI viewport_AddRef(IDirectManipulatio
+     return ref;
+ }
+ 
++/* takes the handlers away; they are to be freed without the lock */
++static void grab_handlers(struct directviewport *viewport, struct list *handlers)
++{
++    struct event_handler *handler;
++
++    list_init(handlers);
++    list_move_tail(handlers, &viewport->handlers);
++    LIST_FOR_EACH_ENTRY(handler, handlers, struct event_handler, entry) remove_thread_hook(handler->tid);
++}
++
++static void free_handlers(struct list *handlers)
++{
++    struct event_handler *handler, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(handler, next, handlers, struct event_handler, entry) free_handler(handler);
++}
++
+ static ULONG WINAPI viewport_Release(IDirectManipulationViewport2 *iface)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+@@ -432,6 +1848,23 @@ static ULONG WINAPI viewport_Release(IDirectManipulati
+ 
+     if (!ref)
+     {
++        struct configuration *config, *next;
++        struct list handlers;
++        int i;
++
++        EnterCriticalSection(&manip_cs);
++        list_remove(&This->entry);
++        grab_handlers(This, &handlers);
++        remove_all_contacts(This, FALSE);
++        stop_timer(This);
++        LeaveCriticalSection(&manip_cs);
++
++        free_handlers(&handlers);
++        LIST_FOR_EACH_ENTRY_SAFE(config, next, &This->configurations, struct configuration, entry) free(config);
++        for (i = 0; i < AXIS_COUNT; i++) free(This->snaps[i].points);
++        if (This->tag.object) IUnknown_Release(This->tag.object);
++        if (This->content_tag.object) IUnknown_Release(This->content_tag.object);
++        IDirectManipulationManager2_Release(&This->manager->IDirectManipulationManager2_iface);
+         free(This);
+     }
+     return ref;
+@@ -440,240 +1873,519 @@ static HRESULT WINAPI viewport_Enable(IDirectManipulat
+ static HRESULT WINAPI viewport_Enable(IDirectManipulationViewport2 *iface)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p\n", This);
+-    return E_NOTIMPL;
++    HRESULT hr = S_OK;
++
++    TRACE("%p\n", This);
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned) hr = INVALID_STATE;
++    else if (This->status != DIRECTMANIPULATION_BUILDING && This->status != DIRECTMANIPULATION_DISABLED) hr = S_FALSE;
++    else set_status(This, DIRECTMANIPULATION_ENABLED);
++    post_events(This);
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_Disable(IDirectManipulationViewport2 *iface)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p\n", This);
+-    return E_NOTIMPL;
++    HRESULT hr = S_OK;
++
++    TRACE("%p\n", This);
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned) hr = INVALID_STATE;
++    else if (This->status == DIRECTMANIPULATION_DISABLED) hr = S_FALSE;
++    else
++    {
++        remove_all_contacts(This, FALSE);
++        end_manipulation(This);
++        set_status(This, DIRECTMANIPULATION_DISABLED);
++    }
++    post_events(This);
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_SetContact(IDirectManipulationViewport2 *iface, UINT32 id)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, id);
+-    return E_NOTIMPL;
++    struct contact *contact;
++    HRESULT hr = S_OK;
++    POINTER_INFO info;
++    POINT pt = {0};
++
++    TRACE("%p, %#x\n", This, id);
++
++    if (id != KEYBOARD_FOCUS && id != MOUSE_FOCUS)
++    {
++        BOOL known;
++
++        EnterCriticalSection(&manip_cs);
++        if ((known = id && id == last_down_id)) pt = last_down_pos;
++        LeaveCriticalSection(&manip_cs);
++        if (!GetPointerInfo(id, &info))
++        {
++            /* the thread that tests hits does not own the message */
++            if (!known) return HRESULT_FROM_WIN32(GetLastError());
++        }
++        else pt = info.ptPixelLocation;
++        ScreenToClient(This->hwnd, &pt);
++    }
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned || This->status == DIRECTMANIPULATION_BUILDING || This->status == DIRECTMANIPULATION_DISABLED)
++        hr = INVALID_STATE;
++    else if (id == KEYBOARD_FOCUS) This->keyboard_focus = TRUE;
++    else if (id == MOUSE_FOCUS) This->mouse_focus = TRUE;
++    else if (find_contact(This, id)) hr = S_FALSE;
++    else if (!(contact = calloc(1, sizeof(*contact)))) hr = E_OUTOFMEMORY;
++    else
++    {
++        contact->id = id;
++        contact->order = ++last_id;
++        contact->pos = pt;
++        list_add_tail(&This->contacts, &contact->entry);
++        begin_contact(This);
++        post_events(This);
++    }
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_ReleaseContact(IDirectManipulationViewport2 *iface, UINT32 id)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, id);
+-    return E_NOTIMPL;
++    struct contact *contact;
++    HRESULT hr = S_OK;
++
++    TRACE("%p, %#x\n", This, id);
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned) hr = INVALID_STATE;
++    else if (id == KEYBOARD_FOCUS) This->keyboard_focus = FALSE;
++    else if (id == MOUSE_FOCUS) This->mouse_focus = FALSE;
++    else if ((contact = find_contact(This, id)))
++    {
++        remove_contact(This, contact, TRUE);
++        post_events(This);
++    }
++    else hr = E_INVALIDARG;
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_ReleaseAllContacts(IDirectManipulationViewport2 *iface)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p\n", This);
+-    return E_NOTIMPL;
++    HRESULT hr = S_OK;
++
++    TRACE("%p\n", This);
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned) hr = INVALID_STATE;
++    else remove_all_contacts(This, TRUE);
++    post_events(This);
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_GetStatus(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_STATUS *status)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p\n", This, status);
+-    return E_NOTIMPL;
++
++    TRACE("%p, %p\n", This, status);
++
++    if (!status) return E_INVALIDARG;
++    if (This->abandoned) return INVALID_STATE;
++    *status = This->status;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI viewport_GetTag(IDirectManipulationViewport2 *iface, REFIID riid, void **object, UINT32 *id)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %s, %p, %p\n", This, debugstr_guid(riid), object, id);
+-    return E_NOTIMPL;
++    TRACE("%p, %s, %p, %p\n", This, debugstr_guid(riid), object, id);
++    return get_tag(&This->tag, riid, object, id);
+ }
+ 
+ static HRESULT WINAPI viewport_SetTag(IDirectManipulationViewport2 *iface, IUnknown *object, UINT32 id)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p, %u\n", This, object, id);
+-    return E_NOTIMPL;
++    TRACE("%p, %p, %u\n", This, object, id);
++    return set_tag(&This->tag, object, id);
+ }
+ 
+ static HRESULT WINAPI viewport_GetViewportRect(IDirectManipulationViewport2 *iface, RECT *viewport)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p\n", This, viewport);
+-    return E_NOTIMPL;
++    TRACE("%p, %p\n", This, viewport);
++    return get_rect(&This->rect, &This->has_rect, viewport);
+ }
+ 
+ static HRESULT WINAPI viewport_SetViewportRect(IDirectManipulationViewport2 *iface, const RECT *viewport)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p\n", This, viewport);
+-    return S_OK;
++    TRACE("%p, %s\n", This, wine_dbgstr_rect(viewport));
++    if (This->abandoned) return INVALID_STATE;
++    return set_rect(This, &This->rect, &This->has_rect, viewport);
+ }
+ 
+ static HRESULT WINAPI viewport_ZoomToRect(IDirectManipulationViewport2 *iface, const float left,
+                     const float top, const float right, const float bottom, BOOL animate)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %f, %f, %f, %f, %d\n", This, left, top, right, bottom, animate);
+-    return E_NOTIMPL;
++    struct placement place;
++    HRESULT hr = S_OK;
++
++    TRACE("%p, %f, %f, %f, %f, %d\n", This, left, top, right, bottom, animate);
++
++    if (!(right > left) || !(bottom > top)) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned || !This->has_rect || !list_empty(&This->contacts) ||
++        view_size(This, AXIS_X) <= 0 || view_size(This, AXIS_Y) <= 0) hr = INVALID_STATE;
++    else
++    {
++        place.scale = min(view_size(This, AXIS_X) / (right - left), view_size(This, AXIS_Y) / (bottom - top));
++        place.scale = clamp(place.scale, This->zoom_min, This->zoom_max);
++        place.pos[0] = (view_size(This, AXIS_X) - (left + right) * place.scale) / 2;
++        place.pos[1] = (view_size(This, AXIS_Y) - (top + bottom) * place.scale) / 2;
++        limit_placement(This, &place);
++        if (!memcmp(&place, &This->cur, sizeof(place)) && !This->animating) hr = S_OK;
++        else if (animate && This->status != DIRECTMANIPULATION_BUILDING && This->status != DIRECTMANIPULATION_DISABLED)
++            start_animation(This, &place, INERTIA_TIME, DIRECTMANIPULATION_RUNNING);
++        else
++        {
++            set_placement(This, &place);
++            end_manipulation(This);
++        }
++        post_events(This);
++    }
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
++static HRESULT set_transform(struct directviewport *viewport, float *transform, const float *matrix, DWORD count)
++{
++    HRESULT hr = S_OK;
++    float det;
++
++    if (!matrix || count != 6) return E_INVALIDARG;
++    det = matrix[0] * matrix[3] - matrix[1] * matrix[2];
++    if (!det || !isfinite(det)) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    if (viewport->abandoned || viewport->recognized || viewport->animating) hr = INVALID_STATE;
++    else memcpy(transform, matrix, 6 * sizeof(*matrix));
++    LeaveCriticalSection(&manip_cs);
++    return hr;
++}
++
+ static HRESULT WINAPI viewport_SetViewportTransform(IDirectManipulationViewport2 *iface,
+                     const float *matrix, DWORD count)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p, %ld\n", This, matrix, count);
+-    return E_NOTIMPL;
++    TRACE("%p, %p, %ld\n", This, matrix, count);
++    return set_transform(This, This->viewport_transform, matrix, count);
+ }
+ 
+ static HRESULT WINAPI viewport_SyncDisplayTransform(IDirectManipulationViewport2 *iface,
+                     const float *matrix, DWORD count)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p, %ld\n", This, matrix, count);
+-    return E_NOTIMPL;
++    TRACE("%p, %p, %ld\n", This, matrix, count);
++    return set_transform(This, This->display_transform, matrix, count);
+ }
+ 
+ static HRESULT WINAPI viewport_GetPrimaryContent(IDirectManipulationViewport2 *iface, REFIID riid, void **object)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+     TRACE("%p, %s, %p\n", This, debugstr_guid(riid), object);
+-    if(IsEqualGUID(riid, &IID_IDirectManipulationPrimaryContent))
+-    {
+-        struct primarycontext *primary;
+-        TRACE("IDirectManipulationPrimaryContent\n");
+-        primary = malloc( sizeof(*primary));
+-        if(!primary)
+-            return E_OUTOFMEMORY;
+-
+-        primary->IDirectManipulationPrimaryContent_iface.lpVtbl = &primaryVtbl;
+-        primary->IDirectManipulationContent_iface.lpVtbl = &contentVtbl;
+-        primary->ref = 1;
+-
+-        *object = &primary->IDirectManipulationPrimaryContent_iface;
+-
+-        return S_OK;
+-    }
+-    else
+-        FIXME("Unsupported interface %s\n", debugstr_guid(riid));
+-    return E_NOTIMPL;
++    if (!object) return E_POINTER;
++    return IDirectManipulationPrimaryContent_QueryInterface(&This->IDirectManipulationPrimaryContent_iface, riid, object);
+ }
+ 
+ static HRESULT WINAPI viewport_AddContent(IDirectManipulationViewport2 *iface, IDirectManipulationContent *content)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
++    /* CreateContent() makes no secondary content */
+     FIXME("%p, %p\n", This, content);
+-    return E_NOTIMPL;
++    return content ? E_NOTIMPL : E_INVALIDARG;
+ }
+ 
+ static HRESULT WINAPI viewport_RemoveContent(IDirectManipulationViewport2 *iface, IDirectManipulationContent *content)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p\n", This, content);
+-    return E_NOTIMPL;
++    TRACE("%p, %p\n", This, content);
++    return E_INVALIDARG;
+ }
+ 
+ static HRESULT WINAPI viewport_SetViewportOptions(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_VIEWPORT_OPTIONS options)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, options);
++
++    TRACE("%p, %#x\n", This, options);
++
++    if (options & ~ALL_OPTIONS) return E_INVALIDARG;
++    if (This->abandoned) return INVALID_STATE;
++    EnterCriticalSection(&manip_cs);
++    This->options = options;
++    if (is_manual(This)) stop_timer(This);
++    post_events(This);
++    LeaveCriticalSection(&manip_cs);
+     return S_OK;
+ }
+ 
++static struct configuration *find_configuration(struct directviewport *viewport, DIRECTMANIPULATION_CONFIGURATION flags)
++{
++    struct configuration *config;
++
++    LIST_FOR_EACH_ENTRY(config, &viewport->configurations, struct configuration, entry)
++        if (config->flags == flags) return config;
++    return NULL;
++}
++
++static HRESULT add_configuration(struct directviewport *viewport, DIRECTMANIPULATION_CONFIGURATION flags)
++{
++    struct configuration *config;
++
++    if (viewport->abandoned) return INVALID_STATE;
++    if (find_configuration(viewport, flags)) return S_OK;
++    if (!(config = malloc(sizeof(*config)))) return E_OUTOFMEMORY;
++    config->flags = flags;
++    list_add_tail(&viewport->configurations, &config->entry);
++    return S_OK;
++}
++
+ static HRESULT WINAPI viewport_AddConfiguration(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_CONFIGURATION configuration)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, configuration);
+-    return E_NOTIMPL;
++    HRESULT hr;
++
++    TRACE("%p, %#x\n", This, configuration);
++
++    if (configuration & ~ALL_CONFIGURATIONS) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    hr = add_configuration(This, configuration);
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_RemoveConfiguration(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_CONFIGURATION configuration)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, configuration);
+-    return E_NOTIMPL;
++    struct configuration *config;
++    HRESULT hr = S_OK;
++
++    TRACE("%p, %#x\n", This, configuration);
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned) hr = INVALID_STATE;
++    else if (!(config = find_configuration(This, configuration))) hr = E_INVALIDARG;
++    else if (configuration == This->config) hr = INVALID_STATE;
++    else
++    {
++        list_remove(&config->entry);
++        free(config);
++    }
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_ActivateConfiguration(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_CONFIGURATION configuration)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, configuration);
+-    return S_OK;
++    HRESULT hr;
++
++    TRACE("%p, %#x\n", This, configuration);
++
++    if (configuration & ~ALL_CONFIGURATIONS) return E_INVALIDARG;
++    EnterCriticalSection(&manip_cs);
++    if (This->recognized) hr = INVALID_STATE;
++    else if (SUCCEEDED(hr = add_configuration(This, configuration))) This->config = configuration;
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_SetManualGesture(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_GESTURE_CONFIGURATION configuration)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, configuration);
+-    return E_NOTIMPL;
++
++    TRACE("%p, %#x\n", This, configuration);
++
++    if (configuration & ~ALL_GESTURES) return E_INVALIDARG;
++    if (This->abandoned) return INVALID_STATE;
++    /* The program finds these gestures itself. A pinch is left to it; a slide across the
++     * direction of the content never moves it anyway. */
++    This->manual_gestures = configuration;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI viewport_SetChaining(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_MOTION_TYPES enabledTypes)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, enabledTypes);
+-    return E_NOTIMPL;
++
++    TRACE("%p, %#x\n", This, enabledTypes);
++
++    if (enabledTypes & ~DIRECTMANIPULATION_MOTION_ALL) return E_INVALIDARG;
++    if (This->abandoned) return INVALID_STATE;
++    This->chaining = enabledTypes;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI viewport_AddEventHandler(IDirectManipulationViewport2 *iface, HWND window,
+                     IDirectManipulationViewportEventHandler *eventHandler, DWORD *cookie)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %p, %p, %p\n", This, window, eventHandler, cookie);
+-    return E_NOTIMPL;
++    struct event_handler *handler;
++    DWORD tid, pid;
++    HRESULT hr;
++
++    TRACE("%p, %p, %p, %p\n", This, window, eventHandler, cookie);
++
++    if (!eventHandler || !cookie) return E_INVALIDARG;
++    if (!window) window = This->hwnd;
++    if (!(tid = GetWindowThreadProcessId(window, &pid)) || pid != GetCurrentProcessId())
++        return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
++
++    if (!(handler = calloc(1, sizeof(*handler)))) return E_OUTOFMEMORY;
++    list_init(&handler->events);
++    handler->hwnd = window;
++    handler->tid = tid;
++    handler->handler = eventHandler;
++    IDirectManipulationViewportEventHandler_AddRef(eventHandler);
++    if (FAILED(IDirectManipulationViewportEventHandler_QueryInterface(eventHandler,
++               &IID_IDirectManipulationInteractionEventHandler, (void **)&handler->interaction))) handler->interaction = NULL;
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned) hr = INVALID_STATE;
++    else if (SUCCEEDED(hr = add_thread_hook(tid)))
++    {
++        *cookie = handler->cookie = ++last_id;
++        list_add_tail(&This->handlers, &handler->entry);
++    }
++    LeaveCriticalSection(&manip_cs);
++    if (FAILED(hr)) free_handler(handler);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_RemoveEventHandler(IDirectManipulationViewport2 *iface, DWORD cookie)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %ld\n", This, cookie);
+-    return E_NOTIMPL;
++    struct event_handler *handler, *found = NULL;
++
++    TRACE("%p, %ld\n", This, cookie);
++
++    EnterCriticalSection(&manip_cs);
++    LIST_FOR_EACH_ENTRY(handler, &This->handlers, struct event_handler, entry)
++    {
++        if (handler->cookie != cookie) continue;
++        list_remove(&handler->entry);
++        remove_thread_hook(handler->tid);
++        found = handler;
++        break;
++    }
++    LeaveCriticalSection(&manip_cs);
++    if (!found) return E_INVALIDARG;
++    free_handler(found);
++    return S_OK;
+ }
+ 
++static HRESULT set_mode(struct directviewport *viewport, DIRECTMANIPULATION_INPUT_MODE mode, UINT option)
++{
++    if (mode > DIRECTMANIPULATION_INPUT_MODE_MANUAL) return E_INVALIDARG;
++    return viewport_SetViewportOptions(&viewport->IDirectManipulationViewport2_iface,
++                                       mode ? viewport->options | option : viewport->options & ~option);
++}
++
+ static HRESULT WINAPI viewport_SetInputMode(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_INPUT_MODE mode)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, mode);
+-    return E_NOTIMPL;
++    TRACE("%p, %d\n", This, mode);
++    return set_mode(This, mode, DIRECTMANIPULATION_VIEWPORT_OPTIONS_INPUT);
+ }
+ 
+ static HRESULT WINAPI viewport_SetUpdateMode(IDirectManipulationViewport2 *iface, DIRECTMANIPULATION_INPUT_MODE mode)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %d\n", This, mode);
+-    return E_NOTIMPL;
++    TRACE("%p, %d\n", This, mode);
++    return set_mode(This, mode, DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE);
+ }
+ 
+ static HRESULT WINAPI viewport_Stop(IDirectManipulationViewport2 *iface)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p\n", This);
+-    return E_NOTIMPL;
++    struct placement to;
++    HRESULT hr = S_OK;
++    int axis;
++
++    TRACE("%p\n", This);
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned) hr = INVALID_STATE;
++    else
++    {
++        This->recognized = FALSE;
++        remove_all_contacts(This, FALSE);
++        to = This->cur;
++        for (axis = 0; axis < AXIS_COUNT; axis++)
++            if (This->snaps[axis].type == DIRECTMANIPULATION_SNAPPOINT_OPTIONAL ||
++                This->snaps[axis].type == DIRECTMANIPULATION_SNAPPOINT_OPTIONAL_SINGLE) break;
++        if (axis == AXIS_COUNT)
++        {
++            snap_placement(This, &This->cur, &to);
++            limit_placement(This, &to);
++        }
++        if (This->status != DIRECTMANIPULATION_RUNNING && This->status != DIRECTMANIPULATION_INERTIA) hr = S_FALSE;
++        else if (memcmp(&to, &This->cur, sizeof(to))) start_animation(This, &to, SCROLL_TIME, DIRECTMANIPULATION_INERTIA);
++        else end_manipulation(This);
++    }
++    post_events(This);
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI viewport_Abandon(IDirectManipulationViewport2 *iface)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p\n", This);
+-    return E_NOTIMPL;
++    struct list handlers;
++
++    TRACE("%p\n", This);
++
++    EnterCriticalSection(&manip_cs);
++    if (This->abandoned)
++    {
++        LeaveCriticalSection(&manip_cs);
++        return INVALID_STATE;
++    }
++    grab_handlers(This, &handlers);
++    remove_all_contacts(This, FALSE);
++    end_manipulation(This);
++    This->abandoned = TRUE;
++    LeaveCriticalSection(&manip_cs);
++    free_handlers(&handlers);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI viewport_AddBehavior(IDirectManipulationViewport2 *iface, IUnknown *behavior, DWORD *cookie)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
++    /* CreateBehavior() makes none */
+     FIXME("%p, %p, %p\n", This, behavior, cookie);
+-    return E_NOTIMPL;
++    return behavior && cookie ? E_NOTIMPL : E_INVALIDARG;
+ }
+ 
+ static HRESULT WINAPI viewport_RemoveBehavior(IDirectManipulationViewport2 *iface, DWORD cookie)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p, %ld\n", This, cookie);
+-    return E_NOTIMPL;
++    TRACE("%p, %ld\n", This, cookie);
++    return E_INVALIDARG;
+ }
+ 
+ static HRESULT WINAPI viewport_RemoveAllBehaviors(IDirectManipulationViewport2 *iface)
+ {
+     struct directviewport *This = impl_from_IDirectManipulationViewport2(iface);
+-    FIXME("%p\n", This);
+-    return E_NOTIMPL;
++    TRACE("%p\n", This);
++    return S_OK;
+ }
+ 
+ static const IDirectManipulationViewport2Vtbl viewportVtbl =
+@@ -714,22 +2426,47 @@ static const IDirectManipulationViewport2Vtbl viewport
+     viewport_RemoveAllBehaviors
+ };
+ 
+-static HRESULT create_viewport(IDirectManipulationViewport2 **obj)
++static HRESULT create_viewport(struct directmanipulation *manager, HWND hwnd, IDirectManipulationViewport2 **obj)
+ {
+     struct directviewport *object;
+ 
+-    object = malloc(sizeof(*object));
++    object = calloc(1, sizeof(*object));
+     if(!object)
+         return E_OUTOFMEMORY;
+ 
+     object->IDirectManipulationViewport2_iface.lpVtbl = &viewportVtbl;
++    object->IDirectManipulationPrimaryContent_iface.lpVtbl = &primaryVtbl;
++    object->IDirectManipulationContent_iface.lpVtbl = &contentVtbl;
+     object->ref = 1;
++    object->hwnd = hwnd;
++    object->manager = manager;
++    IDirectManipulationManager2_AddRef(&manager->IDirectManipulationManager2_iface);
++    object->status = DIRECTMANIPULATION_BUILDING;
++    object->chaining = DIRECTMANIPULATION_MOTION_ALL;
++    object->zoom_min = MINIMUM_ZOOM;
++    object->zoom_max = FLT_MAX;
++    object->cur.scale = 1.0f;
++    memcpy(object->viewport_transform, identity, sizeof(identity));
++    memcpy(object->display_transform, identity, sizeof(identity));
++    memcpy(object->sync_transform, identity, sizeof(identity));
++    list_init(&object->configurations);
++    list_init(&object->handlers);
++    list_init(&object->contacts);
+ 
++    EnterCriticalSection(&manip_cs);
++    object->id = ++last_id;
++    list_add_tail(&managed_viewports, &object->entry);
++    LeaveCriticalSection(&manip_cs);
++
+     *obj = &object->IDirectManipulationViewport2_iface;
+ 
+     return S_OK;
+ }
+ 
++/***********************************************************************
++ *  Manager
++ */
++
+ static HRESULT WINAPI direct_manip_QueryInterface(IDirectManipulationManager2 *iface, REFIID riid, void **ppv)
+ {
+     if (IsEqualGUID(riid, &IID_IUnknown) ||
+@@ -740,6 +2477,7 @@ static HRESULT WINAPI direct_manip_QueryInterface(IDir
+         return S_OK;
+     }
+ 
++    *ppv = NULL;
+     FIXME("(%p)->(%s,%p),not found\n", iface, debugstr_guid(riid), ppv);
+     return E_NOINTERFACE;
+ }
+@@ -763,6 +2501,15 @@ static ULONG WINAPI direct_manip_Release(IDirectManipu
+ 
+     if (!ref)
+     {
++        struct active_window *window, *next;
++
++        EnterCriticalSection(&manip_cs);
++        LIST_FOR_EACH_ENTRY_SAFE(window, next, &This->windows, struct active_window, entry)
++        {
++            if (window->count) remove_thread_hook(window->tid);
++            free(window);
++        }
++        LeaveCriticalSection(&manip_cs);
+         if(This->updatemanager)
+             IDirectManipulationUpdateManager_Release(This->updatemanager);
+         free(This);
+@@ -770,80 +2517,176 @@ static ULONG WINAPI direct_manip_Release(IDirectManipu
+     return ref;
+ }
+ 
++/* the entry of a window of this process, which stays until the manager goes */
++static HRESULT get_window_entry(struct directmanipulation *manager, HWND hwnd, struct active_window **ret)
++{
++    struct active_window *window, *next;
++    DWORD pid, tid;
++
++    LIST_FOR_EACH_ENTRY_SAFE(window, next, &manager->windows, struct active_window, entry)
++    {
++        if (IsWindow(window->hwnd)) continue;
++        if (window->count) remove_thread_hook(window->tid);
++        list_remove(&window->entry);
++        free(window);
++    }
++    if (!(tid = GetWindowThreadProcessId(hwnd, &pid)) || pid != GetCurrentProcessId())
++        return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
++    LIST_FOR_EACH_ENTRY(window, &manager->windows, struct active_window, entry)
++    {
++        if (window->hwnd != hwnd) continue;
++        *ret = window;
++        return S_OK;
++    }
++    if (!(window = calloc(1, sizeof(*window)))) return E_OUTOFMEMORY;
++    window->hwnd = hwnd;
++    window->tid = tid;
++    list_add_tail(&manager->windows, &window->entry);
++    *ret = window;
++    return S_OK;
++}
++
+ static HRESULT WINAPI direct_manip_Activate(IDirectManipulationManager2 *iface, HWND window)
+ {
+     struct directmanipulation *This = impl_from_IDirectManipulationManager2(iface);
+-    FIXME("%p, %p\n", This, window);
+-    return E_NOTIMPL;
++    struct active_window *entry;
++    HRESULT hr;
++
++    TRACE("%p, %p\n", This, window);
++
++    EnterCriticalSection(&manip_cs);
++    if (SUCCEEDED(hr = get_window_entry(This, window, &entry)) &&
++        (entry->count || SUCCEEDED(hr = add_thread_hook(entry->tid)))) entry->count++;
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI direct_manip_Deactivate(IDirectManipulationManager2 *iface, HWND window)
+ {
+     struct directmanipulation *This = impl_from_IDirectManipulationManager2(iface);
+-    FIXME("%p, %p\n", This, window);
+-    return E_NOTIMPL;
++    struct directviewport *viewport;
++    struct active_window *entry;
++    HRESULT hr;
++
++    TRACE("%p, %p\n", This, window);
++
++    EnterCriticalSection(&manip_cs);
++    if (SUCCEEDED(hr = get_window_entry(This, window, &entry)))
++    {
++        if (!entry->count) hr = INVALID_STATE;
++        else if (!--entry->count)
++        {
++            remove_thread_hook(entry->tid);
++            LIST_FOR_EACH_ENTRY(viewport, &managed_viewports, struct directviewport, entry)
++            {
++                if (viewport->manager != This || viewport->hwnd != window || viewport->abandoned) continue;
++                remove_all_contacts(viewport, FALSE);
++                end_manipulation(viewport);
++                post_events(viewport);
++            }
++        }
++    }
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI direct_manip_RegisterHitTestTarget(IDirectManipulationManager2 *iface, HWND window,
+                 HWND hittest, DIRECTMANIPULATION_HITTEST_TYPE type)
+ {
+     struct directmanipulation *This = impl_from_IDirectManipulationManager2(iface);
+-    FIXME("%p, %p, %p, %d\n", This, window, hittest, type);
+-    return E_NOTIMPL;
++    struct active_window *entry;
++    HRESULT hr;
++
++    TRACE("%p, %p, %p, %d\n", This, window, hittest, type);
++
++    if (type > DIRECTMANIPULATION_HITTEST_TYPE_AUTO_SYNCHRONOUS) return E_INVALIDARG;
++    if (hittest && !IsWindow(hittest)) return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
++    EnterCriticalSection(&manip_cs);
++    if (SUCCEEDED(hr = get_window_entry(This, window, &entry)))
++    {
++        entry->hittest = hittest;
++        entry->hittest_type = type;
++    }
++    LeaveCriticalSection(&manip_cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI direct_manip_ProcessInput(IDirectManipulationManager2 *iface, const MSG *msg, BOOL *handled)
+ {
+     struct directmanipulation *This = impl_from_IDirectManipulationManager2(iface);
+-    FIXME("%p, %p, %p\n", This, msg, handled);
+-    return E_NOTIMPL;
++    BOOL control = GetKeyState(VK_CONTROL) < 0, wheel;
++    struct directviewport *viewport;
++    UINT lines = 3;
++
++    TRACE("%p, %p, %p\n", This, msg, handled);
++
++    if (!msg || !handled) return E_INVALIDARG;
++    *handled = FALSE;
++
++    switch (msg->message)
++    {
++    case WM_MOUSEWHEEL:
++    case WM_POINTERWHEEL:
++        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
++        wheel = TRUE;
++        break;
++    case WM_MOUSEHWHEEL:
++    case WM_POINTERHWHEEL:
++        SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &lines, 0);
++        wheel = TRUE;
++        break;
++    case WM_KEYDOWN:
++        wheel = FALSE;
++        break;
++    default:
++        /* the contacts of pointers are followed without the program */
++        return S_OK;
++    }
++
++    EnterCriticalSection(&manip_cs);
++    LIST_FOR_EACH_ENTRY(viewport, &managed_viewports, struct directviewport, entry)
++    {
++        if (viewport->manager != This || !(wheel ? viewport->mouse_focus : viewport->keyboard_focus)) continue;
++        if (viewport->hwnd != msg->hwnd && !IsChild(viewport->hwnd, msg->hwnd)) continue;
++        if (!viewport->has_rect || !can_interact(viewport)) continue;
++        *handled = wheel ? process_wheel(viewport, msg, lines) : process_key(viewport, msg->wParam, control);
++        post_events(viewport);
++        if (*handled) break;
++    }
++    LeaveCriticalSection(&manip_cs);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI direct_manip_GetUpdateManager(IDirectManipulationManager2 *iface, REFIID riid, void **obj)
+ {
+     struct directmanipulation *This = impl_from_IDirectManipulationManager2(iface);
+-    HRESULT hr = E_FAIL;
++    HRESULT hr = S_OK;
+ 
+     TRACE("%p, %s, %p\n", This, debugstr_guid(riid), obj);
+ 
++    if (!obj) return E_POINTER;
+     *obj = NULL;
+-    if(IsEqualGUID(riid, &IID_IDirectManipulationUpdateManager))
+-    {
+-        if(!This->updatemanager)
+-        {
+-            hr = create_update_manager(&This->updatemanager);
+-        }
+-        else
+-        {
+-            hr = S_OK;
+-        }
+-
+-        if(hr == S_OK)
+-        {
+-            IDirectManipulationUpdateManager_AddRef(This->updatemanager);
+-            *obj = This->updatemanager;
+-        }
+-    }
+-    else
+-        FIXME("Interface %s currently not supported.\n", debugstr_guid(riid));
+-
+-    return hr;
++    EnterCriticalSection(&manip_cs);
++    if (!This->updatemanager) hr = create_update_manager(This, &This->updatemanager);
++    LeaveCriticalSection(&manip_cs);
++    if (FAILED(hr)) return hr;
++    return IDirectManipulationUpdateManager_QueryInterface(This->updatemanager, riid, obj);
+ }
+ 
+ static HRESULT WINAPI direct_manip_CreateViewport(IDirectManipulationManager2 *iface, IDirectManipulationFrameInfoProvider *frame,
+                 HWND window, REFIID riid, void **obj)
+ {
+-    HRESULT hr = E_NOTIMPL;
+     struct directmanipulation *This = impl_from_IDirectManipulationManager2(iface);
++    IDirectManipulationViewport2 *viewport;
++    HRESULT hr;
++
+     TRACE("%p, %p, %p, %s, %p\n", This, frame, window, debugstr_guid(riid), obj);
+ 
+-    if(IsEqualGUID(riid, &IID_IDirectManipulationViewport) ||
+-       IsEqualGUID(riid, &IID_IDirectManipulationViewport2) )
+-    {
+-        hr = create_viewport( (IDirectManipulationViewport2**)obj);
+-    }
+-    else
+-        FIXME("Unsupported interface %s\n", debugstr_guid(riid));
++    if (!obj) return E_POINTER;
++    *obj = NULL;
++    if (FAILED(hr = create_viewport(This, window, &viewport))) return hr;
++    hr = IDirectManipulationViewport2_QueryInterface(viewport, riid, obj);
++    IDirectManipulationViewport2_Release(viewport);
+     return hr;
+ }
+ 
+@@ -892,6 +2735,7 @@ static HRESULT WINAPI DirectManipulation_CreateInstanc
+ 
+     object->IDirectManipulationManager2_iface.lpVtbl = &directmanipVtbl;
+     object->ref = 1;
++    list_init(&object->windows);
+ 
+     ret = direct_manip_QueryInterface(&object->IDirectManipulationManager2_iface, riid, ppv);
+     direct_manip_Release(&object->IDirectManipulationManager2_iface);
+@@ -989,16 +2833,18 @@ static HRESULT WINAPI compositor_SetUpdateManager(IDir
+     if(!manager)
+         return E_INVALIDARG;
+ 
++    IDirectManipulationUpdateManager_AddRef(manager);
++    if (This->manager) IDirectManipulationUpdateManager_Release(This->manager);
+     This->manager = manager;
+-    IDirectManipulationUpdateManager_AddRef(This->manager);
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI compositor_Flush(IDirectManipulationCompositor2 *iface)
+ {
+     struct directcompositor *This = impl_from_IDirectManipulationCompositor2(iface);
+-    FIXME("%p\n", This);
+-    return E_NOTIMPL;
++    /* no content could be added, so nothing waits to be shown */
++    TRACE("%p\n", This);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI compositor_AddContentWithCrossProcessChaining(IDirectManipulationCompositor2 *iface,
+@@ -1043,8 +2889,17 @@ static HRESULT WINAPI provider_GetNextFrameInfo(IDirec
+             ULONGLONG *process, ULONGLONG *composition)
+ {
+     struct directcompositor *This = impl_from_IDirectManipulationFrameInfoProvider(iface);
+-    FIXME("%p, %p, %p, %p\n", This, time, process, composition);
+-    return E_NOTIMPL;
++    double now = get_time(), period = FRAME_TIME;
++    DEVMODEW mode = { .dmSize = sizeof(mode) };
++
++    TRACE("%p, %p, %p, %p\n", This, time, process, composition);
++
++    if (!time || !process || !composition) return E_INVALIDARG;
++    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) period = 1000.0 / mode.dmDisplayFrequency;
++    *time = now;
++    *process = now;
++    *composition = now + period;
++    return S_OK;
+ }
+ 
+ static const struct IDirectManipulationFrameInfoProviderVtbl providerVtbl =

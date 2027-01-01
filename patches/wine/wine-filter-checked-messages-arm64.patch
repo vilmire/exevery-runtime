@@ -1,0 +1,418 @@
+server, ntdll: file filters see files only, and every message is checked
+
+A program could name another file than the one it had open, and set flags that
+only the server or the filter manager may set. The name of an open file and the
+flags now come from the server, and of a program's second message only the
+result is taken. Every size in a message is held against the operation's buffer
+and what is left of it behind the input, in the server and again in ntdll. A
+result that is refused ends the operation; the program waited for ever before.
+
+With a filter loaded, sockets, mailslots, consoles, serial ports and drivers'
+devices were closed through the driver host like files. A slow filter held up
+closesocket, and the port of a program that was ended stayed in use. Only files
+and directories on a disk go through it now, decided in one place.
+
+diff --git a/include/wine/file_filter.h b/include/wine/file_filter.h
+--- a/include/wine/file_filter.h
++++ b/include/wine/file_filter.h
+@@ -76,6 +76,19 @@
+ {
+     return over || (io->flags & WINE_FILTER_COMPLETED) ? io->output : 0;
+ }
++/* Whether the sizes in a message fit the operation's buffer. A warning, and a
++ * driver that answers a control code, may tell of more than has come out. */
++static inline int wine_filter_sizes_fit( const struct wine_filter_io *io )
++{
++    int control = io->major == WINE_FILTER_FSCTL || io->major == WINE_FILTER_IOCTL;
++    unsigned int room;
++    if (io->input > io->length || io->output > io->length) return 0;
++    room = io->length - io->output;
++    if (control && io->access > room) return 0;
++    if (io->major == WINE_FILTER_READ || io->major == WINE_FILTER_WRITE)
++        return io->status >= 0xc0000000 || io->information <= room;
++    return !(io->flags & WINE_FILTER_OUTPUT) || control || io->status >= 0x80000000 || io->information <= room;
++}
+ /* The operations any filter wants, a bit for each slot, stand in the last
+  * word of the page of the user shared data, which every process has: without
+  * a filter an operation costs no more than reading it. */
+diff --git a/server/file_filter_impl.h b/server/file_filter_impl.h
+--- a/server/file_filter_impl.h
++++ b/server/file_filter_impl.h
+@@ -140,13 +140,17 @@
+         if(t->object==obj)count+=(t->listener_handle!=0)+(t->operation_handle!=0);
+     return count;
+ }
++/* What filters are shown: files and directories on a disk. Everything else
++ * that is opened like a file, a socket or a pipe or a driver's device, is on no
++ * volume they could be attached to. */
++static int file_on_disk(const struct object *obj){return is_disk_file_object(obj)||is_directory_object(obj);}
+ /* Whether filters are asked before the handle is closed. */
+ int file_filter_close_seen(struct process *process,obj_handle_t handle)
+ {
+     struct object *obj;int ret;unsigned int saved=get_error();
+     if(!listener || !(file_interest&((1u<<WINE_FILTER_CLEANUP)|(1u<<WINE_FILTER_CLOSE))))return 0;
+     if(!(obj=get_handle_obj(process,handle,0,NULL))){set_error(saved);return 0;}
+-    ret=obj->ops->type==&file_type && obj->handle_count==1+file_own_handles(obj) && !is_named_pipe_object(obj);
++    ret=file_on_disk(obj) && obj->handle_count==1+file_own_handles(obj);
+     release_object(obj);return ret;
+ }
+ int file_filter_process_busy(struct process *process)
+@@ -246,24 +250,33 @@
+     if(!t || (worker?(t->generation!=epoch || current->process!=listener || t->worker!=current):t->owner!=current))
+     {set_error(STATUS_INVALID_PARAMETER);return NULL;}return t;
+ }
+-/* Takes a message in place of the last one. */
+-static int file_payload(struct file_filter_ticket *t,const void *message,unsigned int size)
++/* Takes a message in place of the last one. From the worker it says how the
++ * operation is to go on, from the program only what came of it. */
++static int file_payload(struct file_filter_ticket *t,const void *message,unsigned int size,int worker)
+ {
+-    const struct wine_filter_io *io=message;
++    struct wine_filter_io io;const unsigned int own=WINE_FILTER_COMPLETED|WINE_FILTER_NO_POST;
++    int control=t->io.major==WINE_FILTER_FSCTL||t->io.major==WINE_FILTER_IOCTL;
+     void *data=NULL;
+-    if(size<sizeof(*io) || io->major!=t->io.major || io->length>t->capacity || size-sizeof(*io)!=io->data_size ||
+-       io->data_size>(t->section?0:t->capacity) || (t->io.major==WINE_FILTER_FSCTL||t->io.major==WINE_FILTER_IOCTL?io->access>t->io.access:(io->access&~t->io.access)) ||
+-       io->input>t->capacity || io->output>t->capacity ||
+-       ((io->flags&WINE_FILTER_OUTPUT) && io->status<0xc0000000 && io->information>t->capacity))
+-    {set_error(STATUS_INVALID_PARAMETER);return 0;}
+-    if(io->data_size && !(data=memdup(io+1,io->data_size)))return 0;
+-    free(t->data);t->data=data;
++    if(size<sizeof(io))goto invalid;
++    memcpy(&io,message,sizeof(io));
++    if(io.major!=t->io.major || size-sizeof(io)!=io.data_size)goto invalid;
++    if(worker)
+     {
+-        unsigned int file_options=t->io.file_options;
+-        t->io=*io;t->io.requestor_pid=t->io.requestor_tid=0;t->io.file=t->io.root=t->io.object=0;t->io.file_options=file_options;
+-        t->io.name_size=0;
++        if(io.length>t->capacity || io.output!=t->io.output || (control?io.access>t->io.access:(io.access&~t->io.access)))goto invalid;
++        io.flags=(t->io.flags&~own)|(io.flags&own);io.cookie=t->io.cookie;io.file_options=t->io.file_options;
++        io.requestor_pid=io.requestor_tid=io.name_size=0;io.file=io.root=io.object=0;
+     }
++    else
++    {
++        struct wine_filter_io sent=io;
++        io=t->io;io.status=sent.status;io.information=sent.information;io.data_size=sent.data_size;io.name_size=0;
++    }
++    if(!wine_filter_sizes_fit(&io) || io.data_size>(t->section?0:io.length))goto invalid;
++    if(io.data_size && !(data=memdup((const char *)message+sizeof(io),io.data_size)))return 0;
++    free(t->data);t->data=data;t->io=io;
+     return 1;
++invalid:
++    set_error(STATUS_INVALID_PARAMETER);return 0;
+ }
+ static struct wine_filter_io *file_reply(struct file_filter_ticket *t,int name)
+ {
+@@ -281,9 +294,11 @@
+     file_set_interest(req->enabled);
+     if(!file_interest){struct file_filter_ticket *t;LIST_FOR_EACH_ENTRY(t,&file_tickets,struct file_filter_ticket,entry)file_drain(t);}
+ }
+-/* Namespace classification only; no open, I/O, or access grant occurs here.
+- * The original CREATE still performs its normal namespace/access checks. */
+-static int file_create_is_named_pipe( obj_handle_t root_handle, const struct wine_filter_io *io )
++/* Whether an open is of something the server has itself, a pipe, a socket, a
++ * mailslot or a console, or relative to what is no directory. Volumes are
++ * drivers' devices, and what is on them the server does not know by name.
++ * Only looks the name up; the open itself still checks everything. */
++static int file_create_is_elsewhere( obj_handle_t root_handle, const struct wine_filter_io *io )
+ {
+     struct object *root = NULL, *target = NULL;
+     struct unicode_str name = {(const WCHAR *)(io + 1), io->name_size}, left;
+@@ -292,9 +307,9 @@
+     if (root_handle) root = get_handle_obj( current->process, root_handle, 0, NULL );
+     if (!root_handle || root)
+     {
+-        if (root && is_named_pipe_object( root )) ret = 1;
++        if (root && root->ops->type == &file_type) ret = !file_on_disk( root );
+         else if ((target = lookup_named_object( root, name, OBJ_CASE_INSENSITIVE, &left )))
+-            ret = is_named_pipe_object( target );
++            ret = !is_driver_device( target );
+     }
+     if (target) release_object( target );
+     if (root) release_object( root );
+@@ -308,7 +323,7 @@
+     if(!file_interest||!listener)return;
+     if(size<sizeof(*io)||io->name_size>WINE_FILTER_MAX_NAME||(io->name_size&1)||io->data_size>WINE_FILTER_MAX_INLINE ||
+        io->data_size>io->length || size!=sizeof(*io)+io->name_size+io->data_size ||
+-       io->input>io->length || io->output>io->length || io->major>31 || !(WINE_FILTER_MAJORS&(1u<<io->major)))
++       (req->section && io->data_size) || !wine_filter_sizes_fit(io) || io->major>31 || !(WINE_FILTER_MAJORS&(1u<<io->major)))
+     {set_error(STATUS_INVALID_PARAMETER);return;}
+     if(!(file_interest&(1u<<io->major)))return;
+     /* The driver host's own image and data mappings are the kernel's, which
+@@ -317,10 +332,8 @@
+     /* The kernel asks for a file's name while it makes its object for it. */
+     if(io->major==WINE_FILTER_QUERY_INFORMATION && io->options==FileNameInformation && current->process==listener)return;
+     if(io->length>WINE_FILTER_MAX_INLINE && !req->section){set_error(STATUS_INVALID_PARAMETER);return;}
+-    /* FltRegisterFilter rejects the NPFS opt-in flag. These are outside the
+-     * registered filesystem scope, including async RPC/SCM pipe traffic.
+-     * Disk files and device IRPs retain their existing ticket/ACK contract. */
+-    if(io->major==0 && file_create_is_named_pipe(req->handle,io))return;
++    /* FltRegisterFilter refuses the flags that ask for pipes and mailslots. */
++    if(io->major==0 && file_create_is_elsewhere(req->handle,io))return;
+     if(req->handle && io->major==0)
+     {
+         if(!(root=get_handle_obj(current->process,req->handle,0,NULL)))return;
+@@ -330,13 +343,12 @@
+     {
+         struct fd *fd;
+         if(!(obj=get_handle_obj(current->process,req->handle,0,NULL)))return;
+-        if(is_named_pipe_object(obj)){release_object(obj);return;}
+-        if(obj->ops->type!=&file_type){release_object(obj);return;}
++        if(!file_on_disk(obj)){release_object(obj);return;}
+         /* the last handle, and for a close nothing else may have the file: a
+          * section or a driver, after which the server closes it */
+         if((io->major==WINE_FILTER_CLOSE||io->major==WINE_FILTER_CLEANUP) &&
+            (obj->handle_count!=1+file_own_handles(obj) || !file_filter_closable(current->process,req->handle) ||
+-            (io->major==WINE_FILTER_CLOSE && !file_filter_device_object(obj) && obj->refcount!=2)))
++            (io->major==WINE_FILTER_CLOSE && obj->refcount!=2)))
+         {release_object(obj);return;}
+         if((fd=get_obj_fd(obj)))
+         {
+@@ -357,14 +369,16 @@
+     t->id=(++file_ids)|(1ull<<62);t->parent=current->lifecycle_dispatch;
+     t->section=section;t->root=root;section=root=NULL;
+     t->io=*io;t->io.requestor_pid=t->io.requestor_tid=0;t->io.file=t->io.root=t->io.object=0;t->io.file_options=options;
++    /* what else the flags say is not for the program to tell */
++    t->io.flags=(io->flags&WINE_FILTER_OUTPUT)|(t->section?WINE_FILTER_SHARED:0);
++    /* only a file still to be opened is named by the program, others by what they were opened as */
++    if(io->major!=WINE_FILTER_CREATE)t->io.name_size=0;
+     if(!t->caller)goto failed;
+-    if(io->name_size && !(t->name=memdup(io+1,io->name_size)))goto failed;
++    if(t->io.name_size && !(t->name=memdup(io+1,io->name_size)))goto failed;
+     if(io->data_size && !(t->data=memdup((const char *)(io+1)+io->name_size,io->data_size)))goto failed;
+     if(obj)t->object=grab_object(obj);
+-    /* what a read or write runs on, whatever becomes of the program's handle;
+-     * a device takes its cleanup by it */
+-    if(obj && (io->major==WINE_FILTER_READ || io->major==WINE_FILTER_WRITE ||
+-               (io->major==WINE_FILTER_CLEANUP && file_filter_device_object(obj))))
++    /* what a read or write runs on, whatever becomes of the program's handle */
++    if(obj && (io->major==WINE_FILTER_READ || io->major==WINE_FILTER_WRITE))
+     {
+         unsigned int access=get_handle_access(current->process,req->handle);
+         t->operation_handle=alloc_handle_no_access_check(current->process,obj,access,0);
+@@ -404,7 +418,7 @@
+ {
+     struct file_filter_ticket *t;struct fd *fd;unsigned int seen=0,saved=get_error();
+     unsigned int as=major==WINE_FILTER_CLEANUP?FILE_FILTER_CLEANED:FILE_FILTER_CLOSED;
+-    if(!listener||!(file_interest&(1u<<major))||is_named_pipe_object(obj)||file_filter_device_object(obj))return 0;
++    if(!listener||!(file_interest&(1u<<major))||!file_on_disk(obj))return 0;
+     if(!(fd=get_obj_fd(obj))){set_error(saved);return 0;}
+     seen=file_filter_fd_state(fd,as)&as;
+     if(seen || !(t=calloc(1,sizeof(*t)))){release_object(fd);return 0;}
+@@ -420,7 +434,7 @@
+ void file_filter_handle_closed(struct object *obj)
+ {
+     struct fd *fd;unsigned int saved,own;int asked;
+-    if(!file_interest||obj->handle_count!=(own=file_own_handles(obj))||is_named_pipe_object(obj)||file_filter_device_object(obj))return;
++    if(!file_interest||obj->handle_count!=(own=file_own_handles(obj))||!file_on_disk(obj))return;
+     if(!(asked=file_close_unowned(obj,WINE_FILTER_CLEANUP)) && obj->refcount<2)return;
+     saved=get_error();
+     if((fd=get_obj_fd(obj)))
+@@ -442,12 +456,12 @@
+ }
+ /* What a section keeps of its file, if a filter wants to know when it goes. */
+ struct object *file_filter_section_file(struct object *obj)
+-{return (file_interest&(1u<<WINE_FILTER_CLOSE)) && !file_filter_device_object(obj)?grab_object(obj):NULL;}
++{return (file_interest&(1u<<WINE_FILTER_CLOSE)) && file_on_disk(obj)?grab_object(obj):NULL;}
+ /* Hands the operation over to the worker it was given to. */
+ static int file_take(struct file_filter_ticket *t,struct begin_file_filter_reply *reply)
+ {
+     struct wine_filter_io *io;struct object *obj;struct thread *asker;
+-    client_ptr_t object=0;unsigned int device=0;
++    client_ptr_t object=0;
+     current->lifecycle_dispatch=t->id;
+     if((obj=t->object))
+     {
+@@ -455,8 +469,7 @@
+          * not check a handle's access for kernel-originated requests. */
+         t->listener_handle=alloc_handle_no_access_check(current->process,obj,FILE_READ_DATA|FILE_READ_ATTRIBUTES|SYNCHRONIZE,0);
+         object=file_filter_kernel_object(current->process,obj);
+-        if(file_filter_device_object(obj))device=WINE_FILTER_DEVICE;
+-        else file_take_name(t,obj);
++        file_take_name(t,obj);
+     }
+     if(t->root)t->root_handle=alloc_handle_no_access_check(current->process,t->root,FILE_READ_ATTRIBUTES|FILE_TRAVERSE|SYNCHRONIZE,0);
+     clear_error();
+@@ -464,7 +477,7 @@
+     if(!(io=file_reply(t,1))){if(reply->section)close_handle(current->process,reply->section);reply->section=0;return 0;}
+     if((asker=t->owner?t->owner:t->closer)){io->requestor_pid=asker->process->id;io->requestor_tid=asker->id;}
+     io->file=t->listener_handle;io->root=t->root_handle;
+-    io->object=object;io->flags|=device;
++    io->object=object;
+     reply->id=t->id;reply->generation=t->generation;return 1;
+ }
+ /* A worker has done with its last operation, if it had one, and wants the next. */
+@@ -475,11 +488,11 @@
+     if(req->id && (t=file_authorize(req->id,req->generation,1)))
+     {
+         if(t->drained)file_drained(t);
+-        else if(t->state==1 && file_payload(t,get_req_data(),get_req_data_size()) && (t->io.flags&WINE_FILTER_NO_POST))
++        else if(t->state==1 && file_payload(t,get_req_data(),get_req_data_size(),1) && (t->io.flags&WINE_FILTER_NO_POST))
+         {t->state=2;t->drained=2;file_worker_release(t);file_signal(t);if(!t->owner)file_destroy(t);}
+         else
+         {
+-            if(t->state!=5 && (t->state!=3 || !file_payload(t,get_req_data(),get_req_data_size())))file_cancel(t,STATUS_INVALID_PARAMETER);
++            if(t->state!=5 && (t->state!=3 || !file_payload(t,get_req_data(),get_req_data_size(),1)))file_cancel(t,STATUS_INVALID_PARAMETER);
+             file_end(t);
+         }
+     }
+@@ -506,7 +519,7 @@
+ DECL_HANDLER(file_filter_pre_result)
+ {
+     struct file_filter_ticket *t=file_authorize(req->id,req->generation,1);if(!t)return;
+-    if(t->state!=1||!file_payload(t,get_req_data(),get_req_data_size())){set_error(STATUS_INVALID_PARAMETER);return;}
++    if(t->state!=1||!file_payload(t,get_req_data(),get_req_data_size(),1)){set_error(STATUS_INVALID_PARAMETER);return;}
+     t->state=2;reset_event(t->worker_event);file_signal(t);
+     if(!t->owner){t->state=3;set_event(t->worker_event);}  /* the server's part is done already */
+ }
+@@ -524,14 +537,17 @@
+ DECL_HANDLER(file_filter_send_post)
+ {
+     struct file_filter_ticket *t=file_authorize(req->id,0,0);if(!t)return;
+-    if(t->state!=2||!file_payload(t,get_req_data(),get_req_data_size())){set_error(STATUS_INVALID_PARAMETER);return;}
++    if(t->state!=2){set_error(STATUS_INVALID_PARAMETER);return;}
++    /* the program waits for the end of it, and the filters for their second turn */
++    if(!file_payload(t,get_req_data(),get_req_data_size(),0))
++    {file_close_own(current->process,&t->operation_handle);file_cancel(t,STATUS_INVALID_PARAMETER);set_error(STATUS_INVALID_PARAMETER);return;}
+     /* A create has a file now, which its post-operation callbacks get too. */
+     if(req->opened && t->worker && !t->listener_handle && t->io.major==WINE_FILTER_CREATE)
+     {
+         struct object *obj=get_handle_obj(current->process,req->opened,0,NULL);
+         if(obj)
+         {
+-            if(obj->ops->type==&file_type && !is_named_pipe_object(obj))
++            if(file_on_disk(obj))
+             {
+                 t->listener_handle=alloc_handle_no_access_check(t->worker->process,obj,FILE_READ_DATA|FILE_READ_ATTRIBUTES|SYNCHRONIZE,0);
+                 t->object=grab_object(obj);
+@@ -565,7 +581,7 @@
+     if(t->state==3&&t->irp&&!t->irp_done){set_error(STATUS_PENDING);return;}
+     if(t->state==1)file_cancel(t,STATUS_INVALID_PARAMETER);
+     if(t->state!=3&&t->state!=5){set_error(STATUS_INVALID_PARAMETER);return;}
+-    if(t->state!=5 && !file_payload(t,get_req_data(),get_req_data_size()))file_cancel(t,STATUS_INVALID_PARAMETER);
++    if(t->state!=5 && !file_payload(t,get_req_data(),get_req_data_size(),1))file_cancel(t,STATUS_INVALID_PARAMETER);
+     file_end(t);
+ }
+ DECL_HANDLER(cancel_file_filter)
+diff --git a/server/file.h b/server/file.h
+--- a/server/file.h
++++ b/server/file.h
+@@ -221,7 +221,6 @@
+ 
+ /* device functions */
+ 
+-extern int is_named_pipe_object( const struct object *obj );
+ extern struct object *create_named_pipe_device( struct object *root, struct unicode_str name,
+                                                 unsigned int attr, const struct security_descriptor *sd );
+ extern struct object *create_mailslot_device( struct object *root, struct unicode_str name,
+@@ -315,7 +314,9 @@
+ 
+ #endif  /* __WINE_SERVER_FILE_H */
+ 
+-extern int file_filter_device_object(struct object *);
++extern int is_disk_file_object( const struct object *obj );
++extern int is_directory_object( const struct object *obj );
++extern int is_driver_device( const struct object *obj );
+ #define FILE_FILTER_CLEANED 1u
+ #define FILE_FILTER_CLOSED 2u
+ extern unsigned int file_filter_fd_state(struct fd *,unsigned int);
+diff --git a/server/file.c b/server/file.c
+--- a/server/file.c
++++ b/server/file.c
+@@ -184,6 +184,13 @@
+     return &file->obj;
+ }
+ 
++int is_disk_file_object( const struct object *obj )
++{
++    const struct file *file = (const struct file *)obj;
++
++    return obj->ops == &file_ops && (S_ISREG(file->mode) || S_ISBLK(file->mode) || S_ISDIR(file->mode));
++}
++
+ int is_file_executable( const char *name )
+ {
+     int len = strlen( name );
+diff --git a/server/change.c b/server/change.c
+--- a/server/change.c
++++ b/server/change.c
+@@ -455,6 +455,11 @@
+     return &dir->kernel_object;
+ }
+ 
++int is_directory_object( const struct object *obj )
++{
++    return obj->ops == &dir_ops;
++}
++
+ struct dir *get_dir_obj( struct process *process, obj_handle_t handle, unsigned int access )
+ {
+     return (struct dir *)get_handle_obj( process, handle, access, &dir_ops );
+diff --git a/server/device.c b/server/device.c
+--- a/server/device.c
++++ b/server/device.c
+@@ -1466,7 +1466,7 @@
+     release_object( manager );
+ }
+ 
+-int file_filter_device_object(struct object *obj){return obj->ops==&device_file_ops;}
++int is_driver_device( const struct object *obj ) { return obj->ops == &device_ops; }
+ /* The kernel's object in a driver host for an object, if it has made one. */
+ client_ptr_t file_filter_kernel_object(struct process *process,struct object *obj)
+ {
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -1143,15 +1143,6 @@
+         reselect_read_queue( pipe_end, 0 );
+ }
+ 
+-/* All currently supported Flt registrations have Flags == 0: NPFS is not
+- * attached. Classify by server object identity, never by a service/pipe name. */
+-int is_named_pipe_object( const struct object *obj )
+-{
+-    return obj->ops == &pipe_server_ops || obj->ops == &pipe_client_ops ||
+-           obj->ops == &named_pipe_ops || obj->ops == &named_pipe_device_ops ||
+-           obj->ops == &named_pipe_device_file_ops || obj->ops == &named_pipe_dir_ops;
+-}
+-
+ static enum server_fd_type pipe_end_get_fd_type( struct fd *fd )
+ {
+     return FD_TYPE_DEVICE;
+diff --git a/dlls/ntdll/unix/file_filter_client.h b/dlls/ntdll/unix/file_filter_client.h
+--- a/dlls/ntdll/unix/file_filter_client.h
++++ b/dlls/ntdll/unix/file_filter_client.h
+@@ -52,6 +52,8 @@
+     }
+     if(status)return status;
+     if(size<sizeof(call->io))return STATUS_INVALID_PARAMETER;
++    if(call->message->length>call->capacity || !wine_filter_sizes_fit(call->message) || call->message->output!=call->io.output)
++        return STATUS_INVALID_PARAMETER;
+     call->io=*call->message;
+     if(size>sizeof(call->io) && call->data)
+     {
+@@ -157,10 +159,7 @@
+     status=file_filter_begin(&call,handle,&io,NULL,NULL,NULL);
+     if(status)return status;
+     if(!call.id&&file_filter_wanted(WINE_FILTER_CLEANUP))return STATUS_SUCCESS;  /* no file, or not its last handle */
+-    if(call.id){
+-        if(call.operation)  /* a device's own cleanup */
+-            SERVER_START_REQ(file_filter_cleanup_handle){req->id=call.id;status=wine_server_call(req);}SERVER_END_REQ;
+-        file_filter_finish(&call,status,0);file_filter_free(&call);*handled=FALSE;}
++    if(call.id){file_filter_finish(&call,status,0);file_filter_free(&call);}
+     /* Cleanup/close cannot veto resource release, including disconnect. */
+     io.major=WINE_FILTER_CLOSE;status=file_filter_begin(&call,handle,&io,NULL,NULL,NULL);
+     if(status){*handled=FALSE;return STATUS_SUCCESS;}
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -7615,7 +7615,7 @@
+         struct file_filter_call *filter = &fileio->filter;
+ 
+         *status = file_filter_finish( filter, *status, size );
+-        *info = NT_ERROR( *status ) ? 0 : filter->io.information;
++        *info = NT_ERROR( *status ) ? 0 : min( filter->io.information, fileio->buffer_size );
+         if (*info && !virtual_filter_copy( fileio->filtered, filter->data, *info ))
+         {
+             *status = STATUS_ACCESS_VIOLATION;

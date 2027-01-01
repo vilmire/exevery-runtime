@@ -1,0 +1,124 @@
+ntoskrnl: Serve an ARM64 driver's reads of KUSER_SHARED_DATA.
+
+Drivers read it at its kernel address, 0xfffff78000000000, which the host cannot
+map. A load that faults there is answered from the user-mode copy of the page,
+as instr.c does for x86 drivers. Stores still fault.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 1e7a54b..d29557a 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -8756,16 +8756,109 @@ ULONG get_host_pci_devices( struct pci_host_device *devices, ULONG capacity )
+  *           DllMain
+  */
+ #if defined(__aarch64__) && !defined(__arm64ec__)
+-/* ARM64 has no instructions to emulate (instr.c is x86's), but an attached
++/* Windows maps KUSER_SHARED_DATA in kernel space at 0xfffff78000000000 (on
++ * ARM64 as on x64), and drivers read it there. The host cannot map that
++ * address, so a load from it faults; serve it from the user-mode copy, the
++ * same page, as instr.c does for x86 drivers. Only loads are emulated: the
++ * page is read-only to drivers on Windows too. */
++#define KERNEL_SHARED_DATA 0xfffff78000000000ull
++
++static ULONG64 shared_data_value( ULONG_PTR addr, unsigned int size, BOOL sign, unsigned int ext_bits )
++{
++    const BYTE *src = (const BYTE *)0x7ffe0000 + (addr - KERNEL_SHARED_DATA);
++    ULONG64 value = 0;
++
++    memcpy( &value, src, size );
++    if (sign && size < 8)
++    {
++        unsigned int shift = 64 - size * 8;
++        value = (ULONG64)(((LONG64)(value << shift)) >> shift);
++    }
++    if (ext_bits == 32) value &= 0xffffffff;
++    return value;
++}
++
++static void set_xreg( CONTEXT *context, unsigned int reg, ULONG64 value )
++{
++    if (reg < 31) context->X[reg] = value;  /* 31 is xzr for a load's destination */
++}
++
++static ULONG64 *base_reg( CONTEXT *context, unsigned int reg )
++{
++    return reg == 31 ? &context->Sp : &context->X[reg];
++}
++
++static BOOL emulate_shared_data_load( EXCEPTION_RECORD *record, CONTEXT *context )
++{
++    ULONG_PTR addr = record->ExceptionInformation[1];
++    DWORD insn = *(const DWORD *)context->Pc;
++    unsigned int rt = insn & 0x1f, rn = (insn >> 5) & 0x1f, size, opc;
++
++    if (record->ExceptionInformation[0] != EXCEPTION_READ_FAULT) return FALSE;
++    if (addr - KERNEL_SHARED_DATA >= 0x1000) return FALSE;
++
++    if ((insn & 0x3ffffc00) == 0x08dffc00 || (insn & 0x3ffffc00) == 0x38bfc000)  /* ldar, ldapr */
++    {
++        size = 1 << (insn >> 30);
++        if (addr - KERNEL_SHARED_DATA + size > 0x1000) return FALSE;
++        set_xreg( context, rt, shared_data_value( addr, size, FALSE, 0 ));
++    }
++    else if ((insn & 0x3a000000) == 0x28000000 && (insn & 0x00400000) && !(insn & 0x04000000))  /* ldp, ldpsw */
++    {
++        unsigned int rt2 = (insn >> 10) & 0x1f, mode = (insn >> 23) & 3;
++        LONG64 imm = ((LONG64)((insn >> 15) & 0x7f) << 57) >> 57;
++        opc = insn >> 30;
++        if (opc == 3) return FALSE;
++        size = opc == 2 ? 8 : 4;
++        if (addr - KERNEL_SHARED_DATA + 2 * size > 0x1000) return FALSE;
++        set_xreg( context, rt, shared_data_value( addr, size, opc == 1, 0 ));
++        set_xreg( context, rt2, shared_data_value( addr + size, size, opc == 1, 0 ));
++        if (mode & 1) *base_reg( context, rn ) += imm * size;  /* post- and pre-index write back */
++    }
++    else if ((insn & 0x3b000000) == 0x38000000 || (insn & 0x3b000000) == 0x39000000)  /* ldr, ldur, ldrb/h, ldrs* */
++    {
++        BOOL sign;
++        unsigned int ext;
++        if (insn & 0x04000000) return FALSE;  /* SIMD&FP register */
++        size = 1 << (insn >> 30);
++        opc = (insn >> 22) & 3;
++        if (opc == 0) return FALSE;                /* a store */
++        if (size == 8 && opc != 1) return FALSE;   /* prfm */
++        if (size == 4 && opc == 3) return FALSE;
++        sign = opc >= 2;
++        ext = opc == 3 ? 32 : 0;
++        if (addr - KERNEL_SHARED_DATA + size > 0x1000) return FALSE;
++        set_xreg( context, rt, shared_data_value( addr, size, sign, ext ));
++        if (!(insn & 0x01000000) && !(insn & 0x00200000) && (insn & 0x400))  /* pre- or post-index */
++        {
++            LONG64 imm = ((LONG64)((insn >> 12) & 0x1ff) << 55) >> 55;
++            *base_reg( context, rn ) += imm;
++        }
++    }
++    else return FALSE;
++
++    context->Pc += 4;
++    return TRUE;
++}
++
++/* ARM64 has no privileged instructions to emulate (instr.c is x86's), but
++ * reads of the kernel's shared data page are served, and an attached
+  * thread's access to its process's memory is mapped and retried as there. */
+ static LONG CALLBACK alias_fault_handler( EXCEPTION_POINTERS *ptrs )
+ {
+     EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
+ 
+     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
+-        record->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT &&
+-        alias_attached_fault( (const void *)record->ExceptionInformation[1] ))
+-        return EXCEPTION_CONTINUE_EXECUTION;
++        record->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT)
++    {
++        if (emulate_shared_data_load( record, ptrs->ContextRecord ))
++        {
++            TRACE( "shared data read %p at pc %p\n", (void *)record->ExceptionInformation[1], (void *)ptrs->ContextRecord->Pc );
++            return EXCEPTION_CONTINUE_EXECUTION;
++        }
++        if (alias_attached_fault( (const void *)record->ExceptionInformation[1] ))
++            return EXCEPTION_CONTINUE_EXECUTION;
++    }
+     return EXCEPTION_CONTINUE_SEARCH;
+ }
+ #endif

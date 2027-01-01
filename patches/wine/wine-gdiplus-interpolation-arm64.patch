@@ -1,0 +1,548 @@
+--- a/dlls/gdiplus/graphics.c
++++ b/dlls/gdiplus/graphics.c
+@@ -474,7 +474,7 @@
+     GpRegion *rgn;
+     GpMatrix transform;
+     GpStatus stat;
+-    GpRectF bounds;
++    GpRectF bounds = {0};
+     RECT gdi_bounds;
+     BOOL identity;
+     HRGN hrgn;
+@@ -1047,23 +1047,398 @@
+     }
+ 
+     return fmt;
++}
++
++/* Resampling with a filter kernel: bicubic, and the high quality modes, which
++ * widen the kernel when the image shrinks so that every source pixel counts. */
++
++/* An image that shrinks more than this gets its colors from the middle of what each result covers. */
++#define MAX_FILTER_SCALE 1024.0f
++
++struct sample_filter
++{
++    BOOL cubic;
++    REAL scale_x, scale_y;      /* source pixels that one step of the kernel covers */
++    REAL support_x, support_y;  /* half of the kernel, in source pixels */
++    INT max_x, max_y;           /* the most source pixels one result needs */
++};
++
++static BOOL is_filter_mode(InterpolationMode interpolation)
++{
++    return interpolation == InterpolationModeBicubic ||
++           interpolation == InterpolationModeHighQualityBilinear ||
++           interpolation == InterpolationModeHighQualityBicubic;
++}
++
++static REAL get_filter_scale(REAL dx, REAL dy)
++{
++    REAL scale = sqrtf(dx * dx + dy * dy);
++
++    if (!(scale > 1.0f)) return 1.0f;  /* also for NaN */
++    return min(scale, MAX_FILTER_SCALE);
++}
++
++static void init_sample_filter(struct sample_filter *filter, InterpolationMode interpolation,
++    REAL x_dx, REAL x_dy, REAL y_dx, REAL y_dy)
++{
++    REAL radius;
++
++    filter->cubic = interpolation != InterpolationModeHighQualityBilinear;
++    filter->scale_x = filter->scale_y = 1.0;
++
++    if (interpolation != InterpolationModeBicubic)
++    {
++        /* how far one destination pixel reaches in the source */
++        filter->scale_x = get_filter_scale(x_dx, y_dx);
++        filter->scale_y = get_filter_scale(x_dy, y_dy);
++    }
++
++    radius = filter->cubic ? 2.0 : 1.0;
++    filter->support_x = radius * filter->scale_x;
++    filter->support_y = radius * filter->scale_y;
++    filter->max_x = (INT)ceilf(filter->support_x) * 2 + 2;
++    filter->max_y = (INT)ceilf(filter->support_y) * 2 + 2;
++}
++
++static inline REAL filter_kernel(BOOL cubic, REAL x)
++{
++    x = fabsf(x);
++    if (!cubic) return x < 1.0f ? 1.0f - x : 0.0f;
++    if (x < 1.0f) return (1.5f * x - 2.5f) * x * x + 1.0f;
++    if (x < 2.0f) return ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;
++    return 0.0f;
++}
++
++/* Fills in the weights for the pixels around center; their sum is 1. */
++static INT get_filter_weights(BOOL cubic, REAL center, REAL scale, REAL support,
++    INT max_count, REAL *weights, INT *first)
++{
++    INT i, start = (INT)ceilf(center - support), end = (INT)floorf(center + support);
++    INT count = max(1, min(end - start + 1, max_count));
++    REAL sum = 0.0;
++
++    for (i = 0; i < count; i++)
++        sum += weights[i] = filter_kernel(cubic, (start + i - center) / scale);
++    for (i = 0; i < count; i++)
++        weights[i] /= sum;
++
++    /* Leave out the ends that do not count. */
++    while (count > 1 && !weights[count - 1]) count--;
++    for (i = 0; i < count - 1 && !weights[i]; i++);
++    if (i) memmove(weights, weights + i, (count - i) * sizeof(*weights));
++
++    *first = start + i;
++    return count - i;
++}
++
++/* The place in the locked part of the bitmap of a coordinate, -1 when there is no such pixel. */
++static INT wrap_sample_coordinate(INT pos, INT size, BOOL clamp, BOOL flip, INT area_start, INT area_size)
++{
++    if (clamp)
++    {
++        if (pos < 0 || pos >= size) return -1;
++    }
++    else
++    {
++        INT tile = pos / size;
++
++        pos %= size;
++        if (pos < 0)
++        {
++            pos += size;
++            tile--;
++        }
++        if (flip && (tile & 1)) pos = size - 1 - pos;
++    }
++
++    pos -= area_start;
++    return pos >= 0 && pos < area_size ? pos : -1;
++}
++
++static inline void add_weighted_color(REAL *sum, ARGB color, REAL weight)
++{
++    REAL alpha = (color >> 24) * weight;
++
++    sum[0] += (color & 0xff) * alpha;
++    sum[1] += ((color >> 8) & 0xff) * alpha;
++    sum[2] += ((color >> 16) & 0xff) * alpha;
++    sum[3] += alpha;
++}
++
++static inline BYTE filter_result_to_byte(REAL value)
++{
++    if (value <= 0.0f) return 0;
++    if (value >= 255.0f) return 255;
++    return (BYTE)(value + 0.5f);
++}
++
++static inline ARGB filter_result_to_color(const REAL *sum)
++{
++    REAL alpha = sum[3], scale;
++
++    if (alpha < 0.5f) return 0;
++    scale = 1.0f / alpha;
++    return ((ARGB)filter_result_to_byte(alpha) << 24) |
++           (filter_result_to_byte(sum[2] * scale) << 16) |
++           (filter_result_to_byte(sum[1] * scale) << 8) |
++           filter_result_to_byte(sum[0] * scale);
++}
++
++/* Moves a point of the destination grid to the place in the source whose color it gets;
++ * source pixels have their centers at whole numbers. */
++static void apply_pixel_offset(PixelOffsetMode offset_mode, GpPointF *point,
++    REAL x_dx, REAL x_dy, REAL y_dx, REAL y_dy)
++{
++    if (offset_mode == PixelOffsetModeHalf || offset_mode == PixelOffsetModeHighQuality)
++    {
++        point->X += (x_dx + y_dx) * 0.5f - 0.5f;
++        point->Y += (x_dy + y_dy) * 0.5f - 0.5f;
++    }
++}
++
++/* The source is upright: filter the rows first, then the columns of the result. */
++static GpStatus filter_bitmap_upright(const struct sample_filter *filter, const GpRect *src_rect,
++    const ARGB *bits, INT width, INT height, const GpImageAttributes *attributes,
++    const GpPointF *origin, REAL x_dx, REAL y_dy, const BYTE *skip_columns,
++    ARGB *dst, INT dst_width, INT dst_height, INT dst_stride)
++{
++    BOOL clamp = attributes->wrap == WrapModeClamp;
++    REAL *weights, *row_weights, *rows, *sums;
++    INT *first, *count, *columns, *row_numbers;
++    INT x, y, i, j;
++    GpStatus stat = Ok;
++
++    if ((ULONGLONG)dst_width * filter->max_x > INT_MAX / sizeof(REAL) ||
++        (ULONGLONG)dst_width * filter->max_y > INT_MAX / (4 * sizeof(REAL)))
++        return OutOfMemory;
++
++    weights = malloc(dst_width * filter->max_x * sizeof(*weights));
++    columns = malloc(dst_width * filter->max_x * sizeof(*columns));
++    first = malloc(dst_width * sizeof(*first));
++    count = malloc(dst_width * sizeof(*count));
++    row_weights = malloc(filter->max_y * sizeof(*row_weights));
++    row_numbers = malloc(filter->max_y * sizeof(*row_numbers));
++    rows = calloc(dst_width * filter->max_y, 4 * sizeof(*rows));
++    sums = malloc(dst_width * 4 * sizeof(*sums));
++
++    if (!weights || !columns || !first || !count || !row_weights || !row_numbers || !rows || !sums)
++    {
++        stat = OutOfMemory;
++        goto done;
++    }
++
++    for (x = 0; x < dst_width; x++)
++    {
++        INT base = x * filter->max_x;
++
++        count[x] = get_filter_weights(filter->cubic, origin->X + x * x_dx, filter->scale_x,
++            filter->support_x, filter->max_x, weights + base, &first[x]);
++        for (i = 0; i < count[x]; i++)
++            columns[base + i] = wrap_sample_coordinate(first[x] + i, width, clamp,
++                attributes->wrap & WrapModeTileFlipX, src_rect->X, src_rect->Width);
++    }
++
++    /* Rows that were filtered stay as long as another line can need them. */
++    for (i = 0; i < filter->max_y; i++) row_numbers[i] = INT_MIN;
++
++    for (y = 0; y < dst_height; y++)
++    {
++        INT first_row, row_count;
++
++        row_count = get_filter_weights(filter->cubic, origin->Y + y * y_dy, filter->scale_y,
++            filter->support_y, filter->max_y, row_weights, &first_row);
++
++        memset(sums, 0, dst_width * 4 * sizeof(*sums));
++
++        for (j = 0; j < row_count; j++)
++        {
++            INT row = first_row + j, slot = row % filter->max_y;
++            REAL weight = row_weights[j], *line;
++
++            if (slot < 0) slot += filter->max_y;
++            line = rows + slot * dst_width * 4;
++
++            if (row_numbers[slot] != row)
++            {
++                INT src_y = wrap_sample_coordinate(row, height, clamp,
++                    attributes->wrap & WrapModeTileFlipY, src_rect->Y, src_rect->Height);
++                const ARGB *src = src_y < 0 ? NULL : bits + (SIZE_T)src_y * src_rect->Width;
++
++                memset(line, 0, dst_width * 4 * sizeof(*line));
++                for (x = 0; x < dst_width; x++)
++                {
++                    INT base = x * filter->max_x;
++
++                    if (skip_columns && skip_columns[x]) continue;
++                    for (i = 0; i < count[x]; i++)
++                    {
++                        INT column = columns[base + i];
++                        add_weighted_color(line + x * 4, src && column >= 0 ? src[column] :
++                            attributes->outside_color, weights[base + i]);
++                    }
++                }
++                row_numbers[slot] = row;
++            }
++
++            for (x = 0; x < dst_width * 4; x++) sums[x] += line[x] * weight;
++        }
++
++        for (x = 0; x < dst_width; x++)
++            if (!skip_columns || !skip_columns[x]) dst[x] = filter_result_to_color(sums + x * 4);
++        dst += dst_stride;
++    }
++
++done:
++    free(weights);
++    free(columns);
++    free(first);
++    free(count);
++    free(row_weights);
++    free(row_numbers);
++    free(rows);
++    free(sums);
++    return stat;
++}
++
++/* Fills dst with the bitmap seen through the filter. The point origin of the source belongs
++ * to the first pixel. Pixels whose place is not in clip, if there is one, stay as they are. */
++static GpStatus filter_bitmap(InterpolationMode interpolation, PixelOffsetMode offset_mode,
++    const GpRect *src_rect, const ARGB *bits, INT width, INT height, const GpImageAttributes *attributes,
++    const GpPointF *start, REAL x_dx, REAL x_dy, REAL y_dx, REAL y_dy, const GpRectF *clip,
++    ARGB *dst, INT dst_width, INT dst_height, INT dst_stride)
++{
++    BOOL clamp = attributes->wrap == WrapModeClamp;
++    BOOL half = offset_mode == PixelOffsetModeHalf || offset_mode == PixelOffsetModeHighQuality;
++    struct sample_filter filter;
++    REAL *weights_x, *weights_y;
++    GpPointF origin = *start;
++    GpRectF bounds = {0};
++    INT x, y, i, j;
++    INT *columns;
++
++    init_sample_filter(&filter, interpolation, x_dx, x_dy, y_dx, y_dy);
++    apply_pixel_offset(offset_mode, &origin, x_dx, x_dy, y_dx, y_dy);
++
++    if (clip)
++    {
++        bounds = *clip;
++        if (half)
++        {
++            bounds.X -= 0.5f;
++            bounds.Y -= 0.5f;
++        }
++    }
++
++    if (!x_dy && !y_dx)
++    {
++        BYTE *skip = NULL;
++        INT top = 0, bottom = dst_height;
++        GpStatus stat;
++
++        if (clip)
++        {
++            if (!(skip = malloc(dst_width))) return OutOfMemory;
++            for (x = 0; x < dst_width; x++)
++            {
++                REAL pos = origin.X + x * x_dx;
++                skip[x] = !(pos >= bounds.X && pos < bounds.X + bounds.Width);
++            }
++            while (top < bottom && !(origin.Y + top * y_dy >= bounds.Y &&
++                                     origin.Y + top * y_dy < bounds.Y + bounds.Height)) top++;
++            while (top < bottom && !(origin.Y + (bottom - 1) * y_dy >= bounds.Y &&
++                                     origin.Y + (bottom - 1) * y_dy < bounds.Y + bounds.Height)) bottom--;
++            origin.Y += top * y_dy;
++        }
++
++        stat = filter_bitmap_upright(&filter, src_rect, bits, width, height, attributes, &origin,
++            x_dx, y_dy, skip, dst + (SIZE_T)top * dst_stride, dst_width, bottom - top, dst_stride);
++        free(skip);
++        return stat;
++    }
++
++    weights_x = malloc(filter.max_x * sizeof(*weights_x));
++    weights_y = malloc(filter.max_y * sizeof(*weights_y));
++    columns = malloc(filter.max_x * sizeof(*columns));
++    if (!weights_x || !weights_y || !columns)
++    {
++        free(weights_x);
++        free(weights_y);
++        free(columns);
++        return OutOfMemory;
++    }
++
++    for (y = 0; y < dst_height; y++, dst += dst_stride)
++    {
++        for (x = 0; x < dst_width; x++)
++        {
++            REAL sum[4] = {0};
++            INT first_x, first_y, count_x, count_y;
++            GpPointF point;
++
++            point.X = origin.X + x * x_dx + y * y_dx;
++            point.Y = origin.Y + x * x_dy + y * y_dy;
++
++            if (clip && !(point.X >= bounds.X && point.X < bounds.X + bounds.Width &&
++                          point.Y >= bounds.Y && point.Y < bounds.Y + bounds.Height))
++                continue;
++
++            count_x = get_filter_weights(filter.cubic, point.X, filter.scale_x, filter.support_x,
++                filter.max_x, weights_x, &first_x);
++            count_y = get_filter_weights(filter.cubic, point.Y, filter.scale_y, filter.support_y,
++                filter.max_y, weights_y, &first_y);
++
++            for (i = 0; i < count_x; i++)
++                columns[i] = wrap_sample_coordinate(first_x + i, width, clamp,
++                    attributes->wrap & WrapModeTileFlipX, src_rect->X, src_rect->Width);
++
++            for (j = 0; j < count_y; j++)
++            {
++                INT src_y = wrap_sample_coordinate(first_y + j, height, clamp,
++                    attributes->wrap & WrapModeTileFlipY, src_rect->Y, src_rect->Height);
++                const ARGB *src = src_y < 0 ? NULL : bits + (SIZE_T)src_y * src_rect->Width;
++
++                for (i = 0; i < count_x; i++)
++                    add_weighted_color(sum, src && columns[i] >= 0 ? src[columns[i]] :
++                        attributes->outside_color, weights_x[i] * weights_y[j]);
++            }
++
++            dst[x] = filter_result_to_color(sum);
++        }
++    }
++
++    free(weights_x);
++    free(weights_y);
++    free(columns);
++    return Ok;
+ }
+ 
+ /* Given a bitmap and its source rectangle, find the smallest rectangle in the
+  * bitmap that contains all the pixels we may need to draw it. */
+-static void get_bitmap_sample_size(InterpolationMode interpolation, WrapMode wrap,
+-    GpBitmap* bitmap, REAL srcx, REAL srcy, REAL srcwidth, REAL srcheight,
+-    GpRect *rect)
++static void get_bitmap_sample_size(InterpolationMode interpolation, PixelOffsetMode offset_mode,
++    const GpMatrix *dst_to_src, WrapMode wrap, GpBitmap* bitmap, REAL srcx, REAL srcy,
++    REAL srcwidth, REAL srcheight, GpRect *rect)
+ {
+     INT left, top, right, bottom;
++    struct sample_filter filter;
+ 
+     switch (interpolation)
+     {
+     case InterpolationModeHighQualityBilinear:
+     case InterpolationModeHighQualityBicubic:
+-    /* FIXME: Include a greater range for the prefilter? */
+     case InterpolationModeBicubic:
++        init_sample_filter(&filter, interpolation, dst_to_src->matrix[0], dst_to_src->matrix[1],
++            dst_to_src->matrix[2], dst_to_src->matrix[3]);
++        left = (INT)floorf(srcx - filter.support_x) - 1;
++        top = (INT)floorf(srcy - filter.support_y) - 1;
++        right = (INT)ceilf(srcx + srcwidth + filter.support_x);
++        bottom = (INT)ceilf(srcy + srcheight + filter.support_y);
++        break;
+     case InterpolationModeBilinear:
++        if (offset_mode == PixelOffsetModeHalf || offset_mode == PixelOffsetModeHighQuality)
++        {
++            srcx -= 0.5f;
++            srcy -= 0.5f;
++        }
+         left = (INT)(floorf(srcx));
+         top = (INT)(floorf(srcy));
+         right = (INT)(ceilf(srcx+srcwidth));
+@@ -1167,14 +1542,9 @@
+     UINT height, GpPointF *point, GDIPCONST GpImageAttributes *attributes,
+     InterpolationMode interpolation, PixelOffsetMode offset_mode)
+ {
+-    static int fixme;
+-
+     switch (interpolation)
+     {
+     default:
+-        if (!fixme++)
+-            FIXME("Unimplemented interpolation %i\n", interpolation);
+-        /* fall-through */
+     case InterpolationModeBilinear:
+     {
+         REAL leftxf, topyf;
+@@ -1533,6 +1903,15 @@
+             REAL x_dy = draw_points[1].Y - draw_points[0].Y;
+             REAL y_dx = draw_points[2].X - draw_points[0].X;
+             REAL y_dy = draw_points[2].Y - draw_points[0].Y;
++
++            if (is_filter_mode(graphics->interpolation))
++                return filter_bitmap(graphics->interpolation, graphics->pixeloffset, &src_area,
++                    (ARGB *)fill->bitmap_bits, bitmap->width, bitmap->height, fill->imageattributes,
++                    draw_points, x_dx, x_dy, y_dx, y_dy, NULL, argb_pixels, fill_area->Width,
++                    fill_area->Height, cdwStride);
++
++            if (graphics->interpolation == InterpolationModeBilinear)
++                apply_pixel_offset(graphics->pixeloffset, draw_points, x_dx, x_dy, y_dx, y_dy);
+ 
+             for (y=0; y<fill_area->Height; y++)
+             {
+@@ -3347,6 +3726,7 @@
+             BitmapData lockeddata;
+             InterpolationMode interpolation = graphics->interpolation;
+             PixelOffsetMode offset_mode = graphics->pixeloffset;
++            GpMatrix dst_to_src;
+             static const GpImageAttributes defaultImageAttributes = {WrapModeClamp, 0, FALSE};
+ 
+             if (!imageAttributes)
+@@ -3376,7 +3756,18 @@
+ 
+             if (do_resampling)
+             {
+-                get_bitmap_sample_size(interpolation, imageAttributes->wrap,
++                REAL m11 = (ptf[1].X - ptf[0].X) / srcwidth;
++                REAL m12 = (ptf[1].Y - ptf[0].Y) / srcwidth;
++                REAL m21 = (ptf[2].X - ptf[0].X) / srcheight;
++                REAL m22 = (ptf[2].Y - ptf[0].Y) / srcheight;
++
++                GdipSetMatrixElements(&dst_to_src, m11, m12, m21, m22,
++                    ptf[0].X - m11 * srcx - m21 * srcy, ptf[0].Y - m12 * srcx - m22 * srcy);
++
++                stat = GdipInvertMatrix(&dst_to_src);
++                if (stat != Ok) return stat;
++
++                get_bitmap_sample_size(interpolation, offset_mode, &dst_to_src, imageAttributes->wrap,
+                     bitmap, srcx, srcy, srcwidth, srcheight, &src_area);
+             }
+             else
+@@ -3427,27 +3818,9 @@
+ 
+             if (do_resampling)
+             {
+-                GpMatrix dst_to_src;
+-                REAL m11, m12, m21, m22, mdx, mdy;
+                 REAL x_dx, x_dy, y_dx, y_dy;
+                 ARGB *dst_color;
+                 GpPointF src_pointf_row, src_pointf;
+-
+-                m11 = (ptf[1].X - ptf[0].X) / srcwidth;
+-                m12 = (ptf[1].Y - ptf[0].Y) / srcwidth;
+-                m21 = (ptf[2].X - ptf[0].X) / srcheight;
+-                m22 = (ptf[2].Y - ptf[0].Y) / srcheight;
+-                mdx = ptf[0].X - m11 * srcx - m21 * srcy;
+-                mdy = ptf[0].Y - m12 * srcx - m22 * srcy;
+-
+-                GdipSetMatrixElements(&dst_to_src, m11, m12, m21, m22, mdx, mdy);
+-
+-                stat = GdipInvertMatrix(&dst_to_src);
+-                if (stat != Ok)
+-                {
+-                    free(src_data);
+-                    return stat;
+-                }
+ 
+                 dst_stride = sizeof(ARGB) * (dst_area.right - dst_area.left);
+                 x_dx = dst_to_src.matrix[0];
+@@ -3479,7 +3852,21 @@
+                 src_pointf_row.Y = dst_to_src.matrix[5] +
+                                    dst_area.left * x_dy + dst_area.top * y_dy;
+ 
+-                for (y = dst_area.top; y < dst_area.bottom;
++                if (is_filter_mode(interpolation))
++                {
++                    GpRectF clip = { srcx, srcy, srcwidth, srcheight };
++
++                    stat = filter_bitmap(interpolation, offset_mode, &src_area, (ARGB *)src_data,
++                        bitmap->width, bitmap->height, imageAttributes, &src_pointf_row,
++                        x_dx, x_dy, y_dx, y_dy, &clip, dst_color, dst_width, dst_height, dst_width);
++                    if (stat != Ok)
++                    {
++                        free(src_data);
++                        free(dst_dyn_data);
++                        return stat;
++                    }
++                }
++                else for (y = dst_area.top; y < dst_area.bottom;
+                      y++, src_pointf_row.X += y_dx, src_pointf_row.Y += y_dy)
+                 {
+                     for (x = dst_area.left, src_pointf = src_pointf_row; x < dst_area.right;
+@@ -3487,8 +3874,14 @@
+                     {
+                         if (src_pointf.X >= srcx && src_pointf.X < srcx + srcwidth &&
+                             src_pointf.Y >= srcy && src_pointf.Y < srcy + srcheight)
+-                            *dst_color = resample_bitmap_pixel(&src_area, src_data, bitmap->width, bitmap->height, &src_pointf,
++                        {
++                            GpPointF sample = src_pointf;
++
++                            if (interpolation == InterpolationModeBilinear)
++                                apply_pixel_offset(offset_mode, &sample, x_dx, x_dy, y_dx, y_dy);
++                            *dst_color = resample_bitmap_pixel(&src_area, src_data, bitmap->width, bitmap->height, &sample,
+                                                                imageAttributes, interpolation, offset_mode);
++                        }
+                         dst_color++;
+                     }
+                 }
+@@ -5394,7 +5787,6 @@
+     return Ok;
+ }
+ 
+-/* FIXME: Interpolation mode is not used anywhere except the getter/setter. */
+ GpStatus WINGDIPAPI GdipGetInterpolationMode(GpGraphics *graphics,
+     InterpolationMode *mode)
+ {

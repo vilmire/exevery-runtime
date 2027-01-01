@@ -1,0 +1,881 @@
+qmgr: Keep the destination until Complete, and let a job's settings act.
+
+Cancel deleted the destination file, also one that was there before the job.
+A file is now transferred into a temporary one beside its destination, which
+only Complete replaces; Cancel removes what the job made. Suspend stops a job,
+and Resume starts its unfinished file again.
+
+SetPriority, SetMinimumRetryDelay and SetNoProgressTimeout did nothing, and
+AddFileSet took any name. A job with a transient error now waits and tries again
+until the time-out ends, jobs are served by priority and take turns file by
+file, HTTP error statuses are errors, and a cut-short reply is not a file.
+
+--- a/dlls/qmgr/qmgr.h
++++ b/dlls/qmgr/qmgr.h
+@@ -66,6 +66,12 @@ typedef struct
+     HANDLE wait;
+     HANDLE cancel;
+     HANDLE done;
++    BG_JOB_PRIORITY priority;
++    ULONG retry_delay;         /* seconds */
++    ULONG no_progress_timeout; /* seconds */
++    ULONG error_count;
++    /* GetTickCount64 of the first transient error since the last progress, 0 if none, and of the last one */
++    ULONGLONG first_error, last_error;
+ } BackgroundCopyJobImpl;
+ 
+ /* Background copy file vtbl and related data */
+@@ -79,6 +85,7 @@ typedef struct
+     struct list entryFromJob;
+     BackgroundCopyJobImpl *owner;
+     DWORD read_size;
++    UINT64 reached; /* the most bytes any try has got, beyond it a try makes progress */
+ } BackgroundCopyFileImpl;
+ 
+ /* Background copy manager vtbl and related data */
+@@ -113,6 +120,11 @@ BOOL transitionJobState(BackgroundCopyJobImpl *job, BG
+ void processJob(BackgroundCopyJobImpl *job);
+ BOOL processFile(BackgroundCopyFileImpl *file, BackgroundCopyJobImpl *job);
+ BOOL transitionJobState(BackgroundCopyJobImpl *job, BG_JOB_STATE from, BG_JOB_STATE to);
++void queue_job(BackgroundCopyJobImpl *job);
++void wake_queue(void);
++ULONGLONG retry_time(const BackgroundCopyJobImpl *job);
++void notify_job_error(BackgroundCopyJobImpl *job);
++void transfer_failed(BackgroundCopyFileImpl *file, HRESULT code, BG_ERROR_CONTEXT context, BOOL transient);
+ 
+ /* Little helper functions */
+ static inline WCHAR *co_strdupW(const WCHAR *src)
+--- a/dlls/qmgr/job.c
++++ b/dlls/qmgr/job.c
+@@ -22,6 +22,7 @@
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winhttp.h"
+ #include "qmgr.h"
+ #include "wine/debug.h"
+ 
+@@ -41,6 +42,33 @@ BOOL transitionJobState(BackgroundCopyJobImpl *job, BG
+     return ret;
+ }
+ 
++/* Queues the job behind those of its priority that already wait. */
++void queue_job(BackgroundCopyJobImpl *job)
++{
++    EnterCriticalSection(&globalMgr.cs);
++    job->state = BG_JOB_STATE_QUEUED;
++    list_remove(&job->entryFromQmgr);
++    list_add_tail(&globalMgr.jobs, &job->entryFromQmgr);
++    LeaveCriticalSection(&globalMgr.cs);
++    wake_queue();
++}
++
++void wake_queue(void)
++{
++    EnterCriticalSection(&globalMgr.cs);
++    SetEvent(globalMgr.jobEvent);
++    LeaveCriticalSection(&globalMgr.cs);
++}
++
++/* When a job in the transient error state needs attention: to try again, or to give up. */
++ULONGLONG retry_time(const BackgroundCopyJobImpl *job)
++{
++    ULONGLONG retry = job->last_error + job->retry_delay * 1000ull;
++    ULONGLONG end = job->first_error + job->no_progress_timeout * 1000ull;
++
++    return min(retry, end);
++}
++
+ struct copy_error
+ {
+     IBackgroundCopyError  IBackgroundCopyError_iface;
+@@ -200,6 +228,57 @@ static HRESULT create_copy_error(
+     *obj = &error->IBackgroundCopyError_iface;
+     TRACE("returning iface %p\n", *obj);
+     return S_OK;
++}
++
++void notify_job_error(BackgroundCopyJobImpl *job)
++{
++    IBackgroundCopyError *error;
++
++    if (!job->callback || !(job->notify_flags & BG_NOTIFY_JOB_ERROR) || (job->notify_flags & BG_NOTIFY_DISABLE))
++        return;
++    if (FAILED(create_copy_error(job->error.context, job->error.code, job->error.file, &error))) return;
++
++    TRACE("Calling JobError -->\n");
++    IBackgroundCopyCallback2_JobError(job->callback, (IBackgroundCopyJob *)&job->IBackgroundCopyJob4_iface, error);
++    TRACE("Called JobError <--\n");
++    IBackgroundCopyError_Release(error);
++}
++
++/* A try has failed. The job waits for another one, or ends in the error state. */
++void transfer_failed(BackgroundCopyFileImpl *file, HRESULT code, BG_ERROR_CONTEXT context, BOOL transient)
++{
++    BackgroundCopyJobImpl *job = file->owner;
++    BG_JOB_STATE state = BG_JOB_STATE_ERROR;
++    ULONGLONG now = GetTickCount64();
++
++    EnterCriticalSection(&job->cs);
++    if (job->state != BG_JOB_STATE_CONNECTING && job->state != BG_JOB_STATE_TRANSFERRING)
++    {
++        LeaveCriticalSection(&job->cs);
++        return;
++    }
++
++    TRACE("%p: error %#lx, context %d, transient %d\n", job, code, context, transient);
++
++    job->error.code = code;
++    job->error.context = context;
++    if (job->error.file) IBackgroundCopyFile2_Release(job->error.file);
++    job->error.file = &file->IBackgroundCopyFile2_iface;
++    IBackgroundCopyFile2_AddRef(job->error.file);
++    job->error_count++;
++
++    /* a delay longer than the whole period leaves no second try */
++    if (transient && job->no_progress_timeout && job->retry_delay <= job->no_progress_timeout)
++    {
++        if (!job->first_error) job->first_error = now;
++        job->last_error = now;
++        if (now < job->first_error + job->no_progress_timeout * 1000ull) state = BG_JOB_STATE_TRANSIENT_ERROR;
++    }
++    job->state = state;
++    LeaveCriticalSection(&job->cs);
++
++    if (state == BG_JOB_STATE_ERROR) notify_job_error(job);
++    else wake_queue();
+ }
+ 
+ static inline BOOL is_job_done(const BackgroundCopyJobImpl *job)
+@@ -274,6 +353,7 @@ static ULONG WINAPI BackgroundCopyJob_Release(IBackgro
+                 free(cred->Credentials.Basic.Password);
+             }
+         }
++        if (job->error.file) IBackgroundCopyFile2_Release(job->error.file);
+         CloseHandle(job->wait);
+         CloseHandle(job->cancel);
+         CloseHandle(job->done);
+@@ -285,6 +365,42 @@ static ULONG WINAPI BackgroundCopyJob_Release(IBackgro
+ 
+ /*** IBackgroundCopyJob methods ***/
+ 
++static BOOL is_full_path(const WCHAR *path)
++{
++    if (path[0] == '\\' && path[1] == '\\') return path[2] && path[2] != '\\';
++    return ((path[0] | 0x20) >= 'a' && (path[0] | 0x20) <= 'z') && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
++}
++
++static HRESULT check_file_names(const WCHAR *remote, const WCHAR *local)
++{
++    const WCHAR *scheme_end, *p;
++    URL_COMPONENTSW uc;
++    size_t len;
++
++    if (!remote || !*remote || !local || !*local) return E_INVALIDARG;
++
++    /* the local name is a full path of a file */
++    len = wcslen(local);
++    if (!is_full_path(local) || local[len - 1] == '\\' || local[len - 1] == '/') return E_INVALIDARG;
++    p = local + 2;
++    if (!wcsncmp(local, L"\\\\?\\", 4)) p = local + 4;
++    else if (wcschr(p, ':')) return E_INVALIDARG;
++    if (wcspbrk(p, L"<>\"|?*")) return E_INVALIDARG;
++
++    /* the remote name is an HTTP or HTTPS address, or a file */
++    if (!(scheme_end = wcsstr(remote, L"://"))) return is_full_path(remote) ? S_OK : E_INVALIDARG;
++    len = scheme_end - remote;
++    if (len == 4 && !wcsnicmp(remote, L"file", 4)) return scheme_end[3] ? S_OK : E_INVALIDARG;
++    if (!(len == 4 && !wcsnicmp(remote, L"http", 4)) && !(len == 5 && !wcsnicmp(remote, L"https", 5)))
++        return BG_E_PROTOCOL_NOT_AVAILABLE;
++
++    memset(&uc, 0, sizeof(uc));
++    uc.dwStructSize = sizeof(uc);
++    uc.dwHostNameLength = ~0u;
++    if (!WinHttpCrackUrl(remote, 0, 0, &uc) || !uc.dwHostNameLength) return E_INVALIDARG;
++    return S_OK;
++}
++
+ static HRESULT WINAPI BackgroundCopyJob_AddFileSet(IBackgroundCopyJob4 *iface, ULONG cFileCount, BG_FILE_INFO *pFileSet)
+ {
+     BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
+@@ -293,20 +409,23 @@ static HRESULT WINAPI BackgroundCopyJob_AddFileSet(IBa
+ 
+     TRACE("%p, %lu, %p.\n", iface, cFileCount, pFileSet);
+ 
++    if (cFileCount && !pFileSet) return E_INVALIDARG;
++
++    /* the whole set is added, or none of it */
++    for (i = 0; i < cFileCount; ++i)
++        if (FAILED(hr = check_file_names(pFileSet[i].RemoteName, pFileSet[i].LocalName))) return hr;
++
+     EnterCriticalSection(&job->cs);
+ 
+     for (i = 0; i < cFileCount; ++i)
+     {
+         BackgroundCopyFileImpl *file;
+ 
+-        /* We should return E_INVALIDARG in these cases. */
+-        FIXME("Check for valid filenames and supported protocols\n");
+-
+         hr = BackgroundCopyFileConstructor(job, pFileSet[i].RemoteName, pFileSet[i].LocalName, &file);
+         if (hr != S_OK) break;
+ 
+         /* Add a reference to the file to file list */
+-        list_add_head(&job->files, &file->entryFromJob);
++        list_add_tail(&job->files, &file->entryFromJob);
+         job->jobProgress.BytesTotal = BG_SIZE_UNKNOWN;
+         ++job->jobProgress.FilesTotal;
+     }
+@@ -336,8 +455,30 @@ static HRESULT WINAPI BackgroundCopyJob_Suspend(IBackg
+ 
+ static HRESULT WINAPI BackgroundCopyJob_Suspend(IBackgroundCopyJob4 *iface)
+ {
+-    FIXME("(%p): stub\n", iface);
+-    return E_NOTIMPL;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("%p.\n", iface);
++
++    EnterCriticalSection(&job->cs);
++    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
++    /* a job whose files have all arrived has nothing left to stop */
++    else if (!job->jobProgress.FilesTotal || job->jobProgress.FilesTransferred != job->jobProgress.FilesTotal)
++    {
++        BOOL running = job->state == BG_JOB_STATE_CONNECTING || job->state == BG_JOB_STATE_TRANSFERRING;
++
++        job->state = BG_JOB_STATE_SUSPENDED;
++        if (running)
++        {
++            /* the file it was on starts again after Resume */
++            SetEvent(job->cancel);
++            LeaveCriticalSection(&job->cs);
++            WaitForSingleObject(job->done, INFINITE);
++            return S_OK;
++        }
++    }
++    LeaveCriticalSection(&job->cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_Resume(IBackgroundCopyJob4 *iface)
+@@ -359,7 +500,7 @@ static HRESULT WINAPI BackgroundCopyJob_Resume(IBackgr
+     else if (job->state != BG_JOB_STATE_CONNECTING
+              && job->state != BG_JOB_STATE_TRANSFERRING)
+     {
+-        job->state = BG_JOB_STATE_QUEUED;
++        if (job->state != BG_JOB_STATE_TRANSIENT_ERROR) job->first_error = 0;
+         job->error.context = 0;
+         job->error.code = S_OK;
+         if (job->error.file)
+@@ -367,7 +508,7 @@ static HRESULT WINAPI BackgroundCopyJob_Resume(IBackgr
+             IBackgroundCopyFile2_Release(job->error.file);
+             job->error.file = NULL;
+         }
+-        SetEvent(globalMgr.jobEvent);
++        queue_job(job);
+     }
+     LeaveCriticalSection(&globalMgr.cs);
+ 
+@@ -408,11 +549,6 @@ static HRESULT WINAPI BackgroundCopyJob_Cancel(IBackgr
+                 WARN("Couldn't delete %s (%lu)\n", debugstr_w(file->tempFileName), GetLastError());
+                 hr = BG_S_UNABLE_TO_DELETE_FILES;
+             }
+-            if (file->info.LocalName && !DeleteFileW(file->info.LocalName))
+-            {
+-                WARN("Couldn't delete %s (%lu)\n", debugstr_w(file->info.LocalName), GetLastError());
+-                hr = BG_S_UNABLE_TO_DELETE_FILES;
+-            }
+         }
+         job->state = BG_JOB_STATE_CANCELLED;
+     }
+@@ -597,16 +733,49 @@ static HRESULT WINAPI BackgroundCopyJob_GetDescription
+     return return_strval(job->description, desc);
+ }
+ 
++static HRESULT set_transfer_setting(BackgroundCopyJobImpl *job, ULONG *setting, ULONG value)
++{
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection(&job->cs);
++    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
++    else *setting = value;
++    LeaveCriticalSection(&job->cs);
++
++    /* a job that waits may be due at another time now */
++    if (SUCCEEDED(hr)) wake_queue();
++    return hr;
++}
++
+ static HRESULT WINAPI BackgroundCopyJob_SetPriority(IBackgroundCopyJob4 *iface, BG_JOB_PRIORITY priority)
+ {
+-    FIXME("%p, %d: stub\n", iface, priority);
+-    return S_OK;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++    ULONG value = priority;
++    HRESULT hr;
++
++    TRACE("%p, %d.\n", iface, priority);
++
++    if (value > BG_JOB_PRIORITY_LOW) return E_INVALIDARG;
++    EnterCriticalSection(&job->cs);
++    if (is_job_done(job)) hr = BG_E_INVALID_STATE;
++    else
++    {
++        job->priority = priority;
++        hr = S_OK;
++    }
++    LeaveCriticalSection(&job->cs);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_GetPriority(IBackgroundCopyJob4 *iface, BG_JOB_PRIORITY *priority)
+ {
+-    FIXME("%p, %p: stub\n", iface, priority);
+-    return E_NOTIMPL;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++
++    TRACE("%p, %p.\n", iface, priority);
++
++    if (!priority) return E_INVALIDARG;
++    *priority = job->priority;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_SetNotifyFlags(IBackgroundCopyJob4 *iface, ULONG flags)
+@@ -684,34 +853,53 @@ static HRESULT WINAPI BackgroundCopyJob_SetMinimumRetr
+ 
+ static HRESULT WINAPI BackgroundCopyJob_SetMinimumRetryDelay(IBackgroundCopyJob4 *iface, ULONG delay)
+ {
+-    FIXME("%p, %lu.\n", iface, delay);
+-    return S_OK;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++
++    TRACE("%p, %lu.\n", iface, delay);
++
++    return set_transfer_setting(job, &job->retry_delay, max(delay, 5));
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_GetMinimumRetryDelay(IBackgroundCopyJob4 *iface, ULONG *delay)
+ {
+-    FIXME("%p, %p: stub\n", iface, delay);
+-    *delay = 30;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++
++    TRACE("%p, %p.\n", iface, delay);
++
++    if (!delay) return E_INVALIDARG;
++    *delay = job->retry_delay;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_SetNoProgressTimeout(IBackgroundCopyJob4 *iface, ULONG timeout)
+ {
+-    FIXME("%p, %lu.: stub\n", iface, timeout);
+-    return S_OK;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++
++    TRACE("%p, %lu.\n", iface, timeout);
++
++    return set_transfer_setting(job, &job->no_progress_timeout, timeout);
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_GetNoProgressTimeout(IBackgroundCopyJob4 *iface, ULONG *timeout)
+ {
+-    FIXME("%p, %p: stub\n", iface, timeout);
+-    *timeout = 900;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++
++    TRACE("%p, %p.\n", iface, timeout);
++
++    if (!timeout) return E_INVALIDARG;
++    *timeout = job->no_progress_timeout;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_GetErrorCount(IBackgroundCopyJob4 *iface, ULONG *count)
+ {
+-    FIXME("%p, %p: stub\n", iface, count);
+-    return E_NOTIMPL;
++    BackgroundCopyJobImpl *job = impl_from_IBackgroundCopyJob4(iface);
++
++    TRACE("%p, %p.\n", iface, count);
++
++    if (!count) return E_INVALIDARG;
++    *count = job->error_count;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI BackgroundCopyJob_SetProxySettings(IBackgroundCopyJob4 *iface, BG_JOB_PROXY_USAGE proxy_usage,
+@@ -1187,11 +1375,17 @@ HRESULT BackgroundCopyJobConstructor(LPCWSTR displayNa
+     This->error.code = S_OK;
+     This->error.file = NULL;
+ 
++    This->priority = BG_JOB_PRIORITY_NORMAL;
++    This->retry_delay = 600;
++    This->no_progress_timeout = 14 * 24 * 60 * 60;
++    This->error_count = 0;
++    This->first_error = This->last_error = 0;
++
+     memset(&This->http_options, 0, sizeof(This->http_options));
+ 
+     This->wait   = CreateEventW(NULL, FALSE, FALSE, NULL);
+     This->cancel = CreateEventW(NULL, FALSE, FALSE, NULL);
+-    This->done   = CreateEventW(NULL, FALSE, FALSE, NULL);
++    This->done   = CreateEventW(NULL, TRUE, FALSE, NULL); /* a suspend and a cancel may both wait */
+ 
+     *job = This;
+ 
+@@ -1200,34 +1394,44 @@ HRESULT BackgroundCopyJobConstructor(LPCWSTR displayNa
+     return S_OK;
+ }
+ 
+-void processJob(BackgroundCopyJobImpl *job)
++static BackgroundCopyFileImpl *next_file(BackgroundCopyJobImpl *job)
+ {
+-    for (;;)
+-    {
+-        BackgroundCopyFileImpl *file;
+-        BOOL done = TRUE;
++    BackgroundCopyFileImpl *file, *ret = NULL;
+ 
+-        EnterCriticalSection(&job->cs);
+-        LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
+-            if (!file->fileProgress.Completed)
+-            {
+-                done = FALSE;
+-                break;
+-            }
+-        LeaveCriticalSection(&job->cs);
+-        if (done)
++    EnterCriticalSection(&job->cs);
++    LIST_FOR_EACH_ENTRY(file, &job->files, BackgroundCopyFileImpl, entryFromJob)
++        if (!file->fileProgress.Completed)
++        {
++            ret = file;
++            break;
++        }
++    LeaveCriticalSection(&job->cs);
++    return ret;
++}
++
++/* Transfers one file of a queued job. Jobs of one priority take turns this way,
++ * and a job of a higher one goes before their next files. */
++void processJob(BackgroundCopyJobImpl *job)
++{
++    BackgroundCopyFileImpl *file;
++
++    if ((file = next_file(job)))
++    {
++        if (!processFile(file, job)) return;
++        if (next_file(job))
+         {
+-            transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSFERRED);
+-            if (job->callback && (job->notify_flags & BG_NOTIFY_JOB_TRANSFERRED))
+-            {
+-                TRACE("Calling JobTransferred -->\n");
+-                IBackgroundCopyCallback2_JobTransferred(job->callback, (IBackgroundCopyJob*)&job->IBackgroundCopyJob4_iface);
+-                TRACE("Called JobTransferred <--\n");
+-            }
++            EnterCriticalSection(&globalMgr.cs);
++            if (job->state == BG_JOB_STATE_QUEUED) queue_job(job);
++            LeaveCriticalSection(&globalMgr.cs);
+             return;
+         }
++    }
+ 
+-        if (!processFile(file, job))
+-          return;
++    if (!transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSFERRED)) return;
++    if (job->callback && (job->notify_flags & BG_NOTIFY_JOB_TRANSFERRED) && !(job->notify_flags & BG_NOTIFY_DISABLE))
++    {
++        TRACE("Calling JobTransferred -->\n");
++        IBackgroundCopyCallback2_JobTransferred(job->callback, (IBackgroundCopyJob*)&job->IBackgroundCopyJob4_iface);
++        TRACE("Called JobTransferred <--\n");
+     }
+ }
+--- a/dlls/qmgr/qmgr.c
++++ b/dlls/qmgr/qmgr.c
+@@ -148,6 +148,7 @@ DWORD WINAPI fileTransfer(void *param)
+ DWORD WINAPI fileTransfer(void *param)
+ {
+     BackgroundCopyManagerImpl *qmgr = &globalMgr;
++    DWORD timeout = INFINITE;
+     HANDLE events[2];
+ 
+     events[0] = stop_event;
+@@ -155,11 +156,11 @@ DWORD WINAPI fileTransfer(void *param)
+ 
+     for (;;)
+     {
+-        BackgroundCopyJobImpl *job, *jobCur;
+-        BOOL haveJob = FALSE;
++        BackgroundCopyJobImpl *job, *jobCur, *next = NULL, *failed = NULL;
++        ULONGLONG now;
+ 
+         /* Check if it's the stop_event */
+-        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0)
++        if (WaitForMultipleObjects(2, events, FALSE, timeout) == WAIT_OBJECT_0)
+         {
+             LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
+             {
+@@ -173,6 +174,8 @@ DWORD WINAPI fileTransfer(void *param)
+            this thread ever deletes them so we don't need to worry about jobs
+            magically disappearing from the list.  */
+         EnterCriticalSection(&qmgr->cs);
++        now = GetTickCount64();
++        timeout = INFINITE;
+ 
+         LIST_FOR_EACH_ENTRY_SAFE(job, jobCur, &qmgr->jobs, BackgroundCopyJobImpl, entryFromQmgr)
+         {
+@@ -180,12 +183,30 @@ DWORD WINAPI fileTransfer(void *param)
+             {
+                 list_remove(&job->entryFromQmgr);
+                 IBackgroundCopyJob4_Release(&job->IBackgroundCopyJob4_iface);
++                continue;
+             }
+-            else if (job->state == BG_JOB_STATE_QUEUED)
++            /* a cancel holds the job's lock only */
++            EnterCriticalSection(&job->cs);
++            if (job->state == BG_JOB_STATE_TRANSIENT_ERROR)
+             {
+-                haveJob = TRUE;
+-                break;
++                ULONGLONG due = retry_time(job);
++
++                if (now < due) timeout = min(timeout, min(due - now, 60000));
++                else if (now < job->first_error + job->no_progress_timeout * 1000ull)
++                    job->state = BG_JOB_STATE_QUEUED;
++                else if (!failed)
++                {
++                    job->state = BG_JOB_STATE_ERROR;
++                    failed = job;
++                }
++                else timeout = 0;
+             }
++            LeaveCriticalSection(&job->cs);
++            if (job->state == BG_JOB_STATE_QUEUED)
++            {
++                /* the most urgent, and of those the longest in the queue */
++                if (!next || job->priority < next->priority) next = job;
++            }
+             else if (job->state == BG_JOB_STATE_CONNECTING
+                      || job->state == BG_JOB_STATE_TRANSFERRING)
+             {
+@@ -193,12 +214,16 @@ DWORD WINAPI fileTransfer(void *param)
+             }
+         }
+ 
+-        if (!haveJob)
++        if (next || failed)
++            timeout = 0;
++        else
+             ResetEvent(qmgr->jobEvent);
+ 
+         LeaveCriticalSection(&qmgr->cs);
+ 
+-        if (haveJob)
+-            processJob(job);
++        if (failed)
++            notify_job_error(failed);
++        if (next)
++            processJob(next);
+     }
+ }
+--- a/dlls/qmgr/file.c
++++ b/dlls/qmgr/file.c
+@@ -198,21 +198,34 @@ static HRESULT hresult_from_http_response(DWORD code)
+ 
+ static HRESULT hresult_from_http_response(DWORD code)
+ {
++    /* the BG_E_HTTP_ERROR_ codes are the status in the HTTP facility */
++    return code < 300 ? S_OK : MAKE_HRESULT(SEVERITY_ERROR, FACILITY_HTTP, code);
++}
++
++/* Whether a failed try is worth another one. */
++static BOOL is_transient_error(HRESULT hr)
++{
++    DWORD code = HRESULT_CODE(hr);
++
++    if (HRESULT_FACILITY(hr) == FACILITY_HTTP)
++        return code == 408 || code == 429 || (code >= 500 && code != 501 && code != 505);
++    if (HRESULT_FACILITY(hr) != FACILITY_WIN32) return FALSE;
++
+     switch (code)
+     {
+-    case 200: return S_OK;
+-    case 400: return BG_E_HTTP_ERROR_400;
+-    case 401: return BG_E_HTTP_ERROR_401;
+-    case 404: return BG_E_HTTP_ERROR_404;
+-    case 407: return BG_E_HTTP_ERROR_407;
+-    case 414: return BG_E_HTTP_ERROR_414;
+-    case 501: return BG_E_HTTP_ERROR_501;
+-    case 503: return BG_E_HTTP_ERROR_503;
+-    case 504: return BG_E_HTTP_ERROR_504;
+-    case 505: return BG_E_HTTP_ERROR_505;
++    case ERROR_WINHTTP_TIMEOUT:
++    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
++    case ERROR_WINHTTP_CANNOT_CONNECT:
++    case ERROR_WINHTTP_CONNECTION_ERROR:
++    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE:
++    case ERROR_BAD_NETPATH:
++    case ERROR_BAD_NET_NAME:
++    case ERROR_UNEXP_NET_ERR:
++    case ERROR_NETNAME_DELETED:
++    case ERROR_SEM_TIMEOUT:
++        return TRUE;
+     default:
+-        FIXME("unhandled response code %lu\n", code);
+-        return S_OK;
++        return code >= 10050 && code <= 10065; /* socket errors of the network */
+     }
+ }
+ 
+@@ -234,31 +247,7 @@ static void CALLBACK progress_callback_http(HINTERNET 
+         if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+                                 NULL, &code, &size, NULL))
+         {
+-            if ((job->error.code = hresult_from_http_response(code)))
+-            {
+-                EnterCriticalSection(&job->cs);
+-
+-                job->error.context = BG_ERROR_CONTEXT_REMOTE_FILE;
+-                if (job->error.file) IBackgroundCopyFile2_Release(job->error.file);
+-                job->error.file = &file->IBackgroundCopyFile2_iface;
+-                IBackgroundCopyFile2_AddRef(job->error.file);
+-
+-                LeaveCriticalSection(&job->cs);
+-                transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
+-            }
+-            else
+-            {
+-                EnterCriticalSection(&job->cs);
+-
+-                job->error.context = 0;
+-                if (job->error.file)
+-                {
+-                    IBackgroundCopyFile2_Release(job->error.file);
+-                    job->error.file = NULL;
+-                }
+-
+-                LeaveCriticalSection(&job->cs);
+-            }
++            job->error.code = hresult_from_http_response(code);
+         }
+         size = sizeof(len);
+         if (WinHttpQueryHeaders(handle, WINHTTP_QUERY_CONTENT_LENGTH|WINHTTP_QUERY_FLAG_NUMBER,
+@@ -277,7 +266,6 @@ static void CALLBACK progress_callback_http(HINTERNET 
+     {
+         WINHTTP_ASYNC_RESULT *result = (WINHTTP_ASYNC_RESULT *)buf;
+         job->error.code = HRESULT_FROM_WIN32(result->dwError);
+-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
+         break;
+     }
+     default: break;
+@@ -367,12 +355,16 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl 
+     HINTERNET ses, con = NULL, req = NULL;
+     DWORD flags = (uc->nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+     char buf[4096];
+-    BOOL ret = FALSE;
++    BOOL ret = FALSE, local_error = FALSE;
+     DWORD written;
++    HRESULT hr;
+ 
+-    transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_CONNECTING);
++    if (!transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_CONNECTING))
++    {
++        return FALSE;
++    }
+ 
+-    if (!(ses = WinHttpOpen(NULL, 0, NULL, NULL, WINHTTP_FLAG_ASYNC))) return FALSE;
++    if (!(ses = WinHttpOpen(NULL, 0, NULL, NULL, WINHTTP_FLAG_ASYNC))) goto done;
+     WinHttpSetStatusCallback(ses, progress_callback_http, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
+     if (!WinHttpSetOption(ses, WINHTTP_OPTION_CONTEXT_VALUE, &file, sizeof(file))) goto done;
+ 
+@@ -389,36 +381,69 @@ static BOOL transfer_file_http(BackgroundCopyFileImpl 
+     transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_TRANSFERRING);
+ 
+     handle = CreateFileW(tmpfile, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+-    if (handle == INVALID_HANDLE_VALUE) goto done;
++    if (handle == INVALID_HANDLE_VALUE)
++    {
++        local_error = TRUE;
++        goto done;
++    }
+ 
+     for (;;)
+     {
+         file->read_size = 0;
+         if (!(ret = WinHttpReadData(req, buf, sizeof(buf), NULL))) break;
+-        if (wait_for_completion(job) || FAILED(job->error.code))
++        /* a cancel or a suspend does not wait for the whole reply */
++        if (wait_for_completion(job) || FAILED(job->error.code) || job->state != BG_JOB_STATE_TRANSFERRING)
+         {
+             ret = FALSE;
+             break;
+         }
+         if (!file->read_size) break;
+-        if (!(ret = WriteFile(handle, buf, file->read_size, &written, NULL))) break;
++        if (!(ret = WriteFile(handle, buf, file->read_size, &written, NULL)))
++        {
++            local_error = TRUE;
++            break;
++        }
+ 
+         EnterCriticalSection(&job->cs);
+         file->fileProgress.BytesTransferred += file->read_size;
+         job->jobProgress.BytesTransferred += file->read_size;
++        if (file->fileProgress.BytesTransferred > file->reached)
++        {
++            file->reached = file->fileProgress.BytesTransferred;
++            job->first_error = 0;
++        }
+         LeaveCriticalSection(&job->cs);
+     }
+ 
+     CloseHandle(handle);
++
++    /* the server may close before it has sent what it announced */
++    if (ret && file->fileProgress.BytesTotal != BG_SIZE_UNKNOWN
++        && file->fileProgress.BytesTransferred < file->fileProgress.BytesTotal)
++    {
++        job->error.code = HRESULT_FROM_WIN32(ERROR_WINHTTP_CONNECTION_ERROR);
++        ret = FALSE;
++    }
+ 
+ done:
++    /* taken before the handles close, which may change the last error */
++    hr = job->error.code;
++    if (!ret && SUCCEEDED(hr))
++    {
++        DWORD error = GetLastError();
++        hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
++    }
+     WinHttpCloseHandle(req);
+     WinHttpCloseHandle(con);
+     WinHttpCloseHandle(ses);
+-    if (!ret && !transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_ERROR))
+-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
++    if (!ret)
++    {
++        if (local_error) transfer_failed(file, hr, BG_ERROR_CONTEXT_LOCAL_FILE, FALSE);
++        else transfer_failed(file, hr, HRESULT_FACILITY(hr) == FACILITY_HTTP ? BG_ERROR_CONTEXT_REMOTE_FILE
++                                                                          : BG_ERROR_CONTEXT_GENERAL_TRANSPORT,
++                             is_transient_error(hr));
++    }
+ 
+-    SetEvent(job->done);
+     return ret;
+ }
+ 
+@@ -451,7 +476,8 @@ static BOOL transfer_file_local(BackgroundCopyFileImpl
+     const WCHAR *ptr;
+     BOOL ret;
+ 
+-    transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSFERRING);
++    if (!transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSFERRING))
++        return FALSE;
+ 
+     if (lstrlenW(file->info.RemoteName) > 7 && !wcsnicmp(file->info.RemoteName, L"file://", 7))
+         ptr = file->info.RemoteName + 7;
+@@ -460,11 +486,12 @@ static BOOL transfer_file_local(BackgroundCopyFileImpl
+ 
+     if (!(ret = CopyFileExW(ptr, tmpname, progress_callback_local, file, NULL, 0)))
+     {
+-        WARN("Local file copy failed: error %lu\n", GetLastError());
+-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_ERROR);
++        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
++
++        WARN("Local file copy failed: %#lx\n", hr);
++        transfer_failed(file, hr, BG_ERROR_CONTEXT_REMOTE_FILE, is_transient_error(hr));
+     }
+ 
+-    SetEvent(job->done);
+     return ret;
+ }
+ 
+@@ -473,25 +500,41 @@ BOOL processFile(BackgroundCopyFileImpl *file, Backgro
+     WCHAR tmpDir[MAX_PATH], tmpName[MAX_PATH];
+     WCHAR host[MAX_PATH];
+     URL_COMPONENTSW uc;
+-    BOOL ret;
++    const WCHAR *name, *p;
++    BOOL ret, done = FALSE;
++    DWORD len;
+ 
+-    if (!GetTempPathW(MAX_PATH, tmpDir))
++    /* The transfer goes into a file of its own beside the destination. What is at the destination
++     * stays as it is until the job is completed. */
++    for (name = p = file->info.LocalName; *p; p++)
++        if (*p == '\\' || *p == '/') name = p + 1;
++    len = name - file->info.LocalName;
++    if (len < MAX_PATH)
+     {
+-        ERR("Couldn't create temp file name: %ld\n", GetLastError());
+-        /* Guessing on what state this should give us */
+-        transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSIENT_ERROR);
+-        return FALSE;
++        memcpy(tmpDir, file->info.LocalName, len * sizeof(WCHAR));
++        tmpDir[len] = 0;
+     }
++    else SetLastError(ERROR_FILENAME_EXCED_RANGE);
+ 
+-    if (!GetTempFileNameW(tmpDir, L"BIT", 0, tmpName))
++    if (len >= MAX_PATH || !GetTempFileNameW(tmpDir, L"BIT", 0, tmpName))
+     {
+-        ERR("Couldn't create temp file: %ld\n", GetLastError());
+-        /* Guessing on what state this should give us */
+-        transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_TRANSIENT_ERROR);
++        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
++
++        WARN("Couldn't create a file beside %s: %#lx\n", debugstr_w(file->info.LocalName), hr);
++        if (transitionJobState(job, BG_JOB_STATE_QUEUED, BG_JOB_STATE_CONNECTING))
++            transfer_failed(file, hr, BG_ERROR_CONTEXT_LOCAL_FILE, FALSE);
+         return FALSE;
+     }
+ 
++    /* set again by a cancel or a completion of this try; before the job is seen as connecting */
++    ResetEvent(job->wait);
++    ResetEvent(job->cancel);
++    ResetEvent(job->done);
++
+     EnterCriticalSection(&job->cs);
++    job->error.code = S_OK;
++    job->error.context = 0;
++    job->jobProgress.BytesTransferred -= file->fileProgress.BytesTransferred;
+     file->fileProgress.BytesTotal = BG_SIZE_UNKNOWN;
+     file->fileProgress.BytesTransferred = 0;
+     file->fileProgress.Completed = FALSE;
+@@ -525,21 +568,20 @@ BOOL processFile(BackgroundCopyFileImpl *file, Backgro
+     }
+     else if (!transfer_file_http(file, &uc, tmpName)) WARN("HTTP transfer failed\n");
+ 
+-    if (transitionJobState(job, BG_JOB_STATE_CONNECTING, BG_JOB_STATE_QUEUED) ||
+-        transitionJobState(job, BG_JOB_STATE_TRANSFERRING, BG_JOB_STATE_QUEUED))
++    /* a cancel or a completion changes the state under the job's lock, and then reads the names */
++    EnterCriticalSection(&job->cs);
++    if (job->state == BG_JOB_STATE_CONNECTING || job->state == BG_JOB_STATE_TRANSFERRING)
+     {
++        job->state = BG_JOB_STATE_QUEUED;
+         lstrcpyW(file->tempFileName, tmpName);
+-
+-        EnterCriticalSection(&job->cs);
+         file->fileProgress.Completed = TRUE;
+         job->jobProgress.FilesTransferred++;
+-        LeaveCriticalSection(&job->cs);
+-
+-        return TRUE;
++        job->first_error = 0;
++        done = TRUE;
+     }
+-    else
+-    {
+-        DeleteFileW(tmpName);
+-        return FALSE;
+-    }
++    LeaveCriticalSection(&job->cs);
++
++    if (!done) DeleteFileW(tmpName);
++    SetEvent(job->done);
++    return done;
+ }

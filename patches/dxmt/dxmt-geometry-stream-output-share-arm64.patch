@@ -1,0 +1,631 @@
+Let geometry shaders that stream out share a mesh threadgroup.
+
+Every invocation that streamed out had a mesh threadgroup of its own, in both
+passes. They now share one as those that only draw do, and up to 32 where
+nothing is rasterized, since the mesh is empty then.
+
+Direct3D 11 dropped draws that stream out from a geometry shader after
+tessellation. Each window of such a draw now counts and streams out what its
+geometry shader emits, after the window before it.
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index d95bfbb7..9bd17e85 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 1050
++#define AIRCONV_VERSION 1051
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index a45b71b9..0cfac58a 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -132,10 +132,10 @@ geometry_invocations_per_threadgroup(const SM50ShaderInternal *pGeometryStage) {
+ static llvm::Value *
+ geometry_mesh_grid(
+     llvm::air::AIRBuilder &air, const SM50ShaderInternal *pGeometryStage,
+-    const SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data, bool stream_output, uint32_t warp_primitive_count
++    const SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data, uint32_t warp_primitive_count
+ ) {
+   uint32_t instances = pGeometryStage->gs_instance_count;
+-  uint32_t invocations = pso_data && !stream_output ? std::max(pso_data->invocations, 1u) : 1;
++  uint32_t invocations = pso_data ? std::max(pso_data->invocations, 1u) : 1;
+   return air.getInt3((warp_primitive_count * instances + invocations - 1) / invocations, 1, 1);
+ }
+ 
+@@ -228,9 +228,9 @@ convert_dxbc_geometry_shader(
+     return llvm::make_error<UnsupportedFeature>("unsupported geometry shader output topology");
+   }
+ 
+-  // Streaming out keeps to one invocation
+-  uint32_t invocations = pso_data && !stream_output ? std::max(pso_data->invocations, 1u) : 1;
+-  if (invocations > geometry_invocations_per_threadgroup(pShaderInternal))
++  // A pass of stream output that rasterizes nothing has no mesh to fit into
++  uint32_t invocations = pso_data ? std::max(pso_data->invocations, 1u) : 1;
++  if (invocations > (build_mesh ? geometry_invocations_per_threadgroup(pShaderInternal) : 32u))
+     return llvm::make_error<UnsupportedFeature>("too many geometry shader invocations for a mesh threadgroup");
+   bool packed = invocations > 1;
+   auto [warp_vertex_count, warp_primitive_count, vertex_per_primitive] =
+@@ -242,7 +242,7 @@ convert_dxbc_geometry_shader(
+       func_signature.DefineInput(air::InputPayload{.size = geometry_payload_size(pVertexStage->max_output_register)});
+   // it's intended to declare a bit more max primitive count
+   auto mesh_idx = func_signature.DefineInput(
+-      air::InputMesh{(uint32_t)max_vertex_out * lanes, (uint32_t)max_vertex_out * lanes, topology}
++      air::InputMesh{build_mesh ? (uint32_t)max_vertex_out * lanes : 1u, build_mesh ? (uint32_t)max_vertex_out * lanes : 1u, topology}
+   );
+   uint32_t tg_in_grid_idx = func_signature.DefineInput(air::InputThreadgroupPositionInGrid{});
+   uint32_t thread_idx = packed ? func_signature.DefineInput(air::InputThreadPositionInThreadgroup{}) : ~0u;
+@@ -744,9 +744,27 @@ convert_dxbc_geometry_shader(
+   if (stream_output)
+     resource_map.emit_stream = stream_output->rasterized_stream;
+   resource_map.call_cut();
+-  if (stream_output)
++  if (stream_output && lane_active) {
++    // a thread past the last invocation has no count of its own
++    auto finish = llvm::BasicBlock::Create(context, "stream_output_finish", function);
++    auto finished = llvm::BasicBlock::Create(context, "stream_output_finished", function);
++    builder.CreateCondBr(lane_active, finish, finished);
++    builder.SetInsertPoint(finish);
+     io.FinishGeometryStreamOutput(stream_output_state);
+-  if (packed) {
++    builder.CreateBr(finished);
++    builder.SetInsertPoint(finished);
++  } else if (stream_output) {
++    io.FinishGeometryStreamOutput(stream_output_state);
++  }
++  if (packed && !build_mesh) {
++    auto set_count = llvm::BasicBlock::Create(context, "set_count", function);
++    auto end = llvm::BasicBlock::Create(context, "end", function);
++    builder.CreateCondBr(builder.CreateICmpEQ(lane, zero_const), set_count, end);
++    builder.SetInsertPoint(set_count);
++    air.CreateSetMeshPrimitiveCount(zero_const);
++    builder.CreateBr(end);
++    builder.SetInsertPoint(end);
++  } else if (packed) {
+     auto count = builder.CreateLoad(types._int, vertices_per_output == 1 ? next_write_vertex : primitive_count);
+     auto counts_type = llvm::ArrayType::get(types._int, invocations);
+     auto counts = new llvm::GlobalVariable(
+@@ -968,7 +986,7 @@ convert_tessellation_input_for_geometry_shader(
+     );
+   SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso_data = nullptr;
+   args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso_data);
+-  air.CreateSetMeshProperties(geometry_mesh_grid(air, pGeometryStage, pso_data, stream_output, warp_primitive_count));
++  air.CreateSetMeshProperties(geometry_mesh_grid(air, pGeometryStage, pso_data, warp_primitive_count));
+   builder.CreateBr(return_bb);
+ 
+   builder.SetInsertPoint(return_bb);
+@@ -1436,7 +1454,7 @@ convert_dxbc_vertex_for_geometry_shader(
+         builder.CreateConstInBoundsGEP1_32(types._int, payload, 3)
+     );
+ 
+-  air.CreateSetMeshProperties(geometry_mesh_grid(air, pGeometryStage, pso_data, stream_output, warp_primitive_count));
++  air.CreateSetMeshProperties(geometry_mesh_grid(air, pGeometryStage, pso_data, warp_primitive_count));
+ 
+   builder.CreateBr(return_);
+ 
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 90053bd2..d0ae5a81 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1764,7 +1764,11 @@ public:
+      if it takes any */
+   uint64_t
+   PreAllocateTessellationGeometry() {
+-    return tess_geometry_ ? PreAllocateArgumentBuffer(kTessellationGeometryArgumentSize, 32) : 0;
++    if (likely(!tess_geometry_))
++      return 0;
++    return PreAllocateArgumentBuffer(
++        so_geometry_valid_ ? kTessellationGeometryStreamOutputArgumentSize : kTessellationGeometryArgumentSize, 32
++    );
+   }
+ 
+   void
+@@ -5482,8 +5486,7 @@ public:
+     if (!Desc.RasterizationEnabled)
+       Desc.PixelShader = nullptr; // Even rasterization is disabled, Metal still checks if VS-PS signatures match.
+     Desc.SampleMask = state_.OutputMerger.SampleMask;
+-    // A tessellation draw streams nothing out, but it draws
+-    Desc.GSPassthrough = GS && (!Desc.SOLayout || Desc.HullShader) ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
++    Desc.GSPassthrough = GS && !Desc.SOLayout ? GS->reflection().GeometryShader.GSPassThrough : ~0u;
+     if (unlikely(Desc.GSPassthrough == ~0u && Desc.GeometryShader != nullptr)) {
+       Desc.GSStripTopology = is_strip_topology(state_.InputAssembler.Topology);
+     } else {
+@@ -5559,7 +5562,10 @@ public:
+       return DrawCallStatus::Invalid;
+     }
+     auto GS = GetManagedShader<PipelineStage::Geometry>();
+-    bool geometry = GS && GS->reflection().GeometryShader.GSPassThrough == ~0u;
++    bool geometry = GS && (GS->reflection().GeometryShader.GSPassThrough == ~0u ||
++                           com_cast<IMTLD3D11StreamOutputLayout>(
++                               state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()
++                           ) != nullptr);
+     // what a geometry shader makes of lines and points is drawn
+     switch (geometry ? MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW : HS->reflection().Tessellator.OutputPrimitive) {
+     case MTL_TESSELLATOR_OUTPUT_LINE:
+@@ -5578,12 +5584,8 @@ public:
+     if (!state_.ShaderStages[PipelineStage::Domain].Shader) {
+       return DrawCallStatus::Invalid;
+     }
+-    // Streaming out after tessellation is not implemented
+-    if (geometry && (com_cast<IMTLD3D11StreamOutputLayout>(
+-                         state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()
+-                     ) != nullptr ||
+-                     !IsGeometryShaderAfterTessellator(HS, GS))) {
+-      ERR_ONCE("Omitted draws with a geometry shader after tessellation: it streams out, or takes other primitives");
++    if (geometry && !IsGeometryShaderAfterTessellator(HS, GS)) {
++      ERR_ONCE("Omitted draws whose geometry shader does not take what the tessellator outputs");
+       EmitST([](ArgumentEncodingContext &enc) {
+         enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedGeometryTessellationDraw);
+       });
+@@ -5600,19 +5602,33 @@ public:
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+     UpdateShaderDepthBias(pipelineDesc.ShaderDepthBias);
+ 
++    so_geometry_valid_ = false;
++    if (geometry && pipelineDesc.SOLayout) {
++      if (!InitializeGeometryStreamOutput(pipelineDesc))
++        return DrawCallStatus::Invalid;
++      so_geometry_valid_ = true;
++      // Targets bound while the pipeline did not stream out were not recorded
++      state_.StreamOutput.Targets.set_dirty();
++    }
++
+     if (FAILED(device->CreateTessellationMeshPipeline(&pipelineDesc, &pipeline))) {
+       return DrawCallStatus::Invalid;
+     }
+ 
+     tess_geometry_ = geometry;
+-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
++    if (so_geometry_valid_)
++      EmitST([so = so_geometry_](ArgumentEncodingContext &enc) { enc.tess_geometry.stream_output_draw = so; });
++    EmitST([pso = std::move(pipeline), so = so_geometry_valid_](ArgumentEncodingContext &enc) {
+       auto render_encoder = enc.currentRenderEncoder();
+       render_encoder->use_tessellation = 1;
+       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
+       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
++      GraphicsPipeline.Geometry.stream_output = so;
++      GraphicsPipeline.Geometry.stream_output_draw = enc.tess_geometry.stream_output_draw;
+       enc.tess_geometry = GraphicsPipeline.Geometry;
++      enc.so_geometry_count_pso = GraphicsPipeline.Geometry.stream_output_count_pso;
+       enc.currentRenderEncoder()->pso_valid = bool(GraphicsPipeline.PipelineState);
+       if (!GraphicsPipeline.PipelineState)
+         return;
+@@ -5957,7 +5973,9 @@ public:
+     }
+ 
+     if (cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+-        (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady && so_geometry_valid_))
++        ((cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady ||
++          cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) &&
++         so_geometry_valid_))
+       EmitST([](ArgumentEncodingContext &enc) { enc.trackStreamOutputTargets(); });
+     else if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
+       EmitST([](ArgumentEncodingContext &enc) { ERR("unimplemented stream output from tessellation pipeline"); });
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 32872aa3..5f4b6fba 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -195,6 +195,10 @@ CreateGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDes
+ std::unique_ptr<MTLCompiledTessellationMeshPipeline>
+ CreateTessellationMeshPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+ 
++/* The geometry shader invocations to put into a mesh threadgroup: what the
++   shader's mesh has room for, or a SIMD group if it only streams out */
++uint32_t GetGeometryInvocations(const MTL_GRAPHICS_PIPELINE_DESC *pDesc);
++
+ /* The largest tessellation factor the shaders of a tessellation pipeline are
+    compiled for */
+ uint32_t GetMaxPotentialTessFactor(MTLD3D11Device *pDevice, const MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 98bbcffb..8be47b9e 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -25,6 +25,13 @@
+ 
+ namespace dxmt {
+ 
++uint32_t
++GetGeometryInvocations(const MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
++  if (pDesc->SOLayout && !pDesc->RasterizationEnabled)
++    return 32;
++  return pDesc->GeometryShader->reflection().GeometryShader.InvocationsPerThreadgroup;
++}
++
+ class MTLCompiledGeometryPipelineImpl
+     : public MTLCompiledGeometryPipeline {
+ public:
+@@ -53,16 +60,7 @@ public:
+                          SM50_GEOMETRY_STREAM_OUTPUT_WRITE,
+                          pDesc->SOLayout && pDesc->RasterizationEnabled,
+                          1};
+-    // A geometry shader that streams out keeps to one invocation
+-    SetInvocations(
+-        pDesc->SOLayout ? 1 : pDesc->GeometryShader->reflection().GeometryShader.InvocationsPerThreadgroup
+-    );
+-    // The pass that counts what a draw that streams out writes
+-    CountGeometryShader = nullptr;
+-    if (pDesc->SOLayout)
+-      CountGeometryShader = pDesc->GeometryShader->get_shader(ShaderVariantGeometry{
+-          pDesc->VertexShader, pDesc->GSStripTopology, (uint64_t)pDesc->SOLayout, SM50_GEOMETRY_STREAM_OUTPUT_COUNT,
+-          false, 1});
++    SetInvocations(GetGeometryInvocations(pDesc));
+ 
+     if (pDesc->PixelShader) {
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+@@ -109,6 +107,8 @@ public:
+       if (!CountGeometryShader->GetShader(&count_gs)) {
+         return CountGeometryShader;
+       }
++      if (!count_gs.Function && invocations_ > 1)
++        return RetryAlone("Invalid geometry shader for stream output");
+       if (!count_gs.Function) {
+         ERR("Failed to create mesh PSO, which skips its draws: Invalid geometry shader for stream output.");
+         return this;
+@@ -190,8 +190,11 @@ public:
+       count_info.payload_memory_length = info.payload_memory_length;
+       count_info.immutable_object_buffers = info.immutable_object_buffers;
+       count_info.immutable_mesh_buffers = info.immutable_mesh_buffers;
++      count_info.mesh_threads = invocations_;
+       count_info.rasterization_enabled = false;
+       state_count_ = device_->GetMTLDevice().newRenderPipelineState(count_info, err);
++      if (state_count_ == nullptr && invocations_ > 1)
++        return RetryAlone(err.description().getUTF8String());
+       if (state_count_ == nullptr) {
+         ERR("Failed to create mesh PSO for stream output, which skips its draws: ", err.description().getUTF8String());
+         state_mesh_ = nullptr;
+@@ -215,6 +218,14 @@ private:
+     geometry_variant_.invocations = invocations_;
+     VertexShader = geometry_variant_.vertex_shader_handle->get_shader(vertex_variant_);
+     GeometryShader = vertex_variant_.geometry_shader_handle->get_shader(geometry_variant_);
++    // The pass that counts what a draw that streams out writes
++    CountGeometryShader = nullptr;
++    if (geometry_variant_.stream_output_layout_handle) {
++      auto count_variant = geometry_variant_;
++      count_variant.stream_output_pass = SM50_GEOMETRY_STREAM_OUTPUT_COUNT;
++      count_variant.rasterized = false;
++      CountGeometryShader = vertex_variant_.geometry_shader_handle->get_shader(count_variant);
++    }
+   }
+ 
+   /* Without the pipeline whose geometry shader invocations share a mesh
+diff --git a/src/d3d11/d3d11_pipeline_tsgs.cpp b/src/d3d11/d3d11_pipeline_tsgs.cpp
+index e7b253e5..900c2b6e 100644
+--- a/src/d3d11/d3d11_pipeline_tsgs.cpp
++++ b/src/d3d11/d3d11_pipeline_tsgs.cpp
+@@ -70,9 +70,16 @@ public:
+         pDesc->InputLayout, pDesc->VertexShader, pDesc->IndexBufferFormat, geometry_.max_factor, true});
+     DomainShader = pDesc->DomainShader->get_shader(
+         ShaderVariantTessellationDomain{pDesc->HullShader, ~0u, geometry_.max_factor, true, true});
+-    input_variant_ = {nullptr, pDesc->GeometryShader, SM50_INDEX_BUFFER_FORMAT_NONE, false, false, 1, true};
+-    geometry_variant_ = {pDesc->DomainShader, false, 0, SM50_GEOMETRY_STREAM_OUTPUT_WRITE, false, 1, true};
+-    SetInvocations(pDesc->GeometryShader->reflection().GeometryShader.InvocationsPerThreadgroup);
++    input_variant_ = {
++        nullptr, pDesc->GeometryShader, SM50_INDEX_BUFFER_FORMAT_NONE, false, pDesc->SOLayout != nullptr, 1, true};
++    geometry_variant_ = {pDesc->DomainShader,
++                         false,
++                         (uint64_t)pDesc->SOLayout,
++                         SM50_GEOMETRY_STREAM_OUTPUT_WRITE,
++                         pDesc->SOLayout && pDesc->RasterizationEnabled,
++                         1,
++                         true};
++    SetInvocations(GetGeometryInvocations(pDesc));
+     if (pDesc->PixelShader) {
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+@@ -89,6 +96,7 @@ public:
+     ready_.wait(false, std::memory_order_acquire);
+     geometry_.capture_pso = state_capture_;
+     geometry_.geometry_pso = state_geometry_;
++    geometry_.stream_output_count_pso = state_count_;
+     *pPipeline = {state_geometry_, hull_reflection.NumOutputElement, hull_reflection.ThreadsPerPatch, geometry_};
+   }
+ 
+@@ -116,6 +124,17 @@ public:
+       ERR("Failed to create tess-geometry PSO, which skips its draws: Invalid geometry shader.");
+       return this;
+     }
++    MTL_COMPILED_SHADER count_gs;
++    if (CountGeometryShader) {
++      if (!CountGeometryShader->GetShader(&count_gs))
++        return CountGeometryShader;
++      if (!count_gs.Function) {
++        if (geometry_.invocations > 1)
++          return RetryAlone("Invalid geometry shader for stream output");
++        ERR("Failed to create tess-geometry PSO, which skips its draws: Invalid geometry shader for stream output.");
++        return this;
++      }
++    }
+     if (PixelShader) {
+       if (!PixelShader->GetShader(&ps))
+         return PixelShader;
+@@ -192,6 +211,21 @@ public:
+ 
+     state_geometry_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
++    if (state_geometry_ && CountGeometryShader) {
++      WMTMeshRenderPipelineInfo count_info;
++      WMT::InitializeMeshRenderPipelineInfo(count_info);
++      count_info.object_function = input.Function;
++      count_info.mesh_function = count_gs.Function;
++      count_info.payload_memory_length = info.payload_memory_length;
++      count_info.mesh_threads = geometry_.invocations;
++      count_info.immutable_object_buffers = info.immutable_object_buffers;
++      count_info.immutable_mesh_buffers = info.immutable_mesh_buffers;
++      count_info.rasterization_enabled = false;
++      state_count_ = device_->GetMTLDevice().newRenderPipelineState(count_info, err);
++      // no draw without its count pass
++      if (!state_count_)
++        state_geometry_ = nullptr;
++    }
+     if (!state_geometry_ && geometry_.invocations > 1)
+       return RetryAlone(err.description().getUTF8String());
+     if (!state_geometry_)
+@@ -213,6 +247,13 @@ private:
+     geometry_variant_.invocations = geometry_.invocations;
+     InputFunction = geometry_variant_.vertex_shader_handle->get_shader(input_variant_);
+     GeometryShader = input_variant_.geometry_shader_handle->get_shader(geometry_variant_);
++    CountGeometryShader = nullptr;
++    if (geometry_variant_.stream_output_layout_handle) {
++      auto count_variant = geometry_variant_;
++      count_variant.stream_output_pass = SM50_GEOMETRY_STREAM_OUTPUT_COUNT;
++      count_variant.rasterized = false;
++      CountGeometryShader = input_variant_.geometry_shader_handle->get_shader(count_variant);
++    }
+   }
+ 
+   /* As that of d3d11_pipeline_gs.cpp */
+@@ -232,6 +273,7 @@ private:
+   IMTLD3D11BlendState *pBlendState;
+   WMT::Reference<WMT::RenderPipelineState> state_capture_;
+   WMT::Reference<WMT::RenderPipelineState> state_geometry_;
++  WMT::Reference<WMT::RenderPipelineState> state_count_;
+   bool RasterizationEnabled;
+   UINT SampleCount;
+   uint8_t ShaderDepthBias;
+@@ -246,6 +288,7 @@ private:
+   CompiledShader *DomainShader;
+   CompiledShader *InputFunction;
+   CompiledShader *GeometryShader;
++  CompiledShader *CountGeometryShader;
+   CompiledShader *PixelShader;
+ };
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 8fa265a7..cd774257 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1592,13 +1592,13 @@ public:
+         draw.indirect_args_buffer = Indirect.buffer;
+         draw.indirect_args_offset = Indirect.offset;
+         draw.object_threadgroup_size = ObjectThreadgroup;
+-        draw.mesh_threadgroup_size = {1, 1, 1};
++        draw.mesh_threadgroup_size = pso_graphics_->mesh_threadgroup_size;
+       } else {
+         auto &draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
+         draw.type = WMTRenderCommandDrawMeshThreadgroups;
+         draw.threadgroup_per_grid = Grid;
+         draw.object_threadgroup_size = ObjectThreadgroup;
+-        draw.mesh_threadgroup_size = {1, 1, 1};
++        draw.mesh_threadgroup_size = pso_graphics_->mesh_threadgroup_size;
+       }
+     };
+ 
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 17bf5c26..c83aa26a 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1432,9 +1432,12 @@ public:
+     // SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT): the count pass emits
+     // nothing, and the write pass also rasterizes the rasterized stream
+     bool stream_output = pDesc->StreamOutput.NumEntries;
+-    // A geometry shader that streams out keeps to one invocation
+-    if (share_threadgroup && !stream_output)
+-      mesh_threadgroup_size.width = std::max(ref_gs.GeometryShader.InvocationsPerThreadgroup, 1u);
++    // Without a mesh to fit into, a threadgroup takes a SIMD group of invocations
++    if (share_threadgroup)
++      mesh_threadgroup_size.width =
++          stream_output && pDesc->StreamOutput.RasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM
++              ? 32
++              : std::max(ref_gs.GeometryShader.InvocationsPerThreadgroup, 1u);
+     SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT_DATA so_data = {};
+     so_data.type = SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT;
+     if (stream_output) {
+@@ -2093,9 +2096,12 @@ public:
+ 
+     // A geometry shader that streams out runs twice, as without tessellation
+     bool stream_output = pDesc->StreamOutput.NumEntries;
+-    // A geometry shader that streams out keeps to one invocation
+-    if (share_threadgroup && !stream_output)
+-      mesh_threadgroup_size.width = std::max(ref_gs.GeometryShader.InvocationsPerThreadgroup, 1u);
++    // Without a mesh to fit into, a threadgroup takes a SIMD group of invocations
++    if (share_threadgroup)
++      mesh_threadgroup_size.width =
++          stream_output && pDesc->StreamOutput.RasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM
++              ? 32
++              : std::max(ref_gs.GeometryShader.InvocationsPerThreadgroup, 1u);
+     SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT_DATA so_data = {};
+     so_data.type = SM50_SHADER_EMULATE_GEOMETRY_STREAM_OUTPUT;
+     if (stream_output) {
+@@ -2264,6 +2270,7 @@ public:
+     }
+ 
+     info.object_function = object_func.handle;
++    info.mesh_threads = mesh_threadgroup_size.width;
+     if (stream_output) {
+       info.mesh_function = gs_count_func.handle;
+       info.fragment_function = {};
+@@ -2275,7 +2282,6 @@ public:
+       }
+       info.rasterization_enabled = so_rasterized;
+     }
+-    info.mesh_threads = mesh_threadgroup_size.width;
+     info.mesh_function = gs_func.handle;
+     info.fragment_function = ps_func.handle;
+     if (stream_output && !so_rasterized)
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index e6619707..f5761de3 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -748,11 +748,14 @@ so_geometry_count(constant DXMTGeometryStreamOutputTask& task) {
+ [[vertex]] void so_geometry_prologue(
+     constant DXMTGeometryStreamOutputTask& task [[buffer(kCustomBufferArgumentIndex0)]]
+ ) {
+-  if (task.dispatch && !so_geometry_count(task) && task.arguments[0] && task.arguments[1])
++  if (task.arguments && !so_geometry_count(task) && task.arguments[0] && task.arguments[1])
+     *task.omitted = 1;
+   ulong needed[4] = {0, 0, 0, 0};
+   if (task.block_count > 1) {
+-    for (uint block = 0; block < task.block_count; block++) {
++    // an indirect draw has room for more blocks than it may have
++    ulong used = (so_geometry_count(task) + kGeometryStreamOutputBlock - 1) / kGeometryStreamOutputBlock;
++    uint blocks = used < task.block_count ? (uint)used : task.block_count;
++    for (uint block = 0; block < blocks; block++) {
+       for (uint stream = 0; stream < task.streams; stream++) {
+         task.blocks[8 * block + 4 + stream] = (uint)needed[stream];
+         needed[stream] += task.blocks[8 * block + stream];
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index ae084bfe..4b558098 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -446,11 +446,12 @@ ArgumentEncodingContext::streamOutputCountersAddress() {
+ bool
+ ArgumentEncodingContext::countGeometryStreamOutput(
+     const GeometryStreamOutputDraw &draw, uint64_t argument_offset, uint64_t threadgroups,
+-    AllocatedTempBufferSlice const *dispatch, uint64_t arguments
++    AllocatedTempBufferSlice const *dispatch, uint64_t arguments, uint64_t indirect_threadgroups, bool reuse_scratch
+ ) {
++  if (dispatch)
++    threadgroups = indirect_threadgroups / std::max<uint64_t>(draw.mesh_threadgroups, 1);
+   // Compared before the product, which wraps for a large enough draw
+-  if (!dispatch && threadgroups > kGeometryStreamOutputMaxMeshThreadgroups /
+-                                      std::max<uint64_t>(draw.mesh_threadgroups, 1)) {
++  if (threadgroups > kGeometryStreamOutputMaxMeshThreadgroups / std::max<uint64_t>(draw.mesh_threadgroups, 1)) {
+     setCompatibilityFlag(FeatureCompatibility::UnsupportedGeometryDraw);
+     ERR_ONCE(
+         "Omitted a draw through a geometry shader that streams out: ", threadgroups, " object threadgroups of ",
+@@ -462,15 +463,16 @@ ArgumentEncodingContext::countGeometryStreamOutput(
+     return false;
+   // Every mesh threadgroup of the draw writes the count of each stream
+   uint64_t mesh_threadgroups =
+-      dispatch ? kGeometryStreamOutputIndirectThreadgroups : threadgroups * draw.mesh_threadgroups;
++      dispatch ? indirect_threadgroups : threadgroups * draw.mesh_threadgroups;
+   uint64_t entries = mesh_threadgroups * draw.streams;
+   uint64_t blocks = (mesh_threadgroups + kGeometryStreamOutputBlock - 1) / kGeometryStreamOutputBlock;
+   so_geometry_blocks_ = uint32_t(blocks);
+   constexpr uint64_t record_size = 64;
+   static_assert(sizeof(SO_GEOMETRY_RECORD) <= record_size);
+-  so_geometry_scratch_ = allocateTempBuffer1(
+-      record_size + entries * 2 * sizeof(uint32_t) + blocks * 2 * kStreamOutputStreams * sizeof(uint32_t), 16
+-  );
++  if (!reuse_scratch)
++    so_geometry_scratch_ = allocateTempBuffer1(
++        record_size + entries * 2 * sizeof(uint32_t) + blocks * 2 * kStreamOutputStreams * sizeof(uint32_t), 16
++    );
+   if (!so_geometry_scratch_.gpu_buffer) {
+     ERR_ONCE("Omitted a draw through a geometry shader that streams out: no scratch buffer");
+     return false;
+@@ -635,6 +637,9 @@ ArgumentEncodingContext::drawTessellationGeometry(const TessellationGeometryDraw
+   uint64_t vertices = patches * vertices_per_patch, primitives = patches * primitives_per_patch;
+   uint64_t window_vertices = kTessellationGeometryWindowBytes / vertex_size;
+   uint64_t window_primitives = kTessellationGeometryWindowPrimitives;
++  // Stream output counts every invocation of the geometry shader
++  if (pipeline.stream_output)
++    window_primitives /= std::max(pipeline.stream_output_draw.mesh_threadgroups / pipeline.warp_primitives, 1u);
+   uint64_t windows = 1;
+   if (vertices > window_vertices || primitives > window_primitives) {
+     // A window is full with this much of both, in proportion
+@@ -785,10 +790,25 @@ ArgumentEncodingContext::drawTessellationGeometry(const TessellationGeometryDraw
+     set_pso(pipeline.geometry_pso);
+     set_record(scratch.gpu_buffer, offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, read));
+     bindMeshStage(PipelineStage::Geometry);
+-    draw_indirect(
+-        scratch.gpu_buffer, offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, read_threadgroups),
+-        {pipeline.warp_vertices, 1, 1}, pipeline.invocations
+-    );
++    auto draw_geometry = [&]() {
++      draw_indirect(
++          scratch.gpu_buffer, offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, read_threadgroups),
++          {pipeline.warp_vertices, 1, 1}, pipeline.invocations
++      );
++    };
++    if (pipeline.stream_output) {
++      auto &so = pipeline.stream_output_draw;
++      auto so_offset =
++          argument_offset + kTessellationGeometryStreamOutputOffset + window * kGeometryStreamOutputArgumentSize;
++      AllocatedTempBufferSlice dispatch = scratch;
++      dispatch.offset = offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, read_threadgroups);
++      uint64_t threadgroups = (primitives + pipeline.warp_primitives - 1) / pipeline.warp_primitives;
++      if (!countGeometryStreamOutput(so, so_offset, 0, &dispatch, 0, threadgroups * so.mesh_threadgroups, window))
++        break;
++      draw_geometry();
++      writeGeometryStreamOutput(so, so_offset);
++    }
++    draw_geometry();
+   }
+ 
+   // What the draws after this one expect
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 6f2c4c96..6662f743 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -317,6 +317,11 @@ struct TessellationGeometryPipeline {
+   uint32_t warp_vertices;
+   uint32_t warp_primitives;
+   uint32_t invocations;
++  /* Of a geometry shader that streams out: each window is a draw of its own
++     that does, after the one before it */
++  bool stream_output;
++  GeometryStreamOutputDraw stream_output_draw;
++  WMT::RenderPipelineState stream_output_count_pso;
+ };
+ 
+ struct AllocatedTempBufferSlice;
+@@ -392,6 +397,11 @@ constexpr uint64_t kTessellationGeometryMaxWindows = 64;
+    count pass, then its TESSELLATION_GEOMETRY_TASK */
+ constexpr size_t kTessellationGeometryTaskOffset = 64;
+ constexpr size_t kTessellationGeometryArgumentSize = kTessellationGeometryTaskOffset + sizeof(TESSELLATION_GEOMETRY_TASK);
++/* With stream output, that of each window follows */
++constexpr size_t kTessellationGeometryStreamOutputOffset = 208;
++constexpr size_t kTessellationGeometryStreamOutputArgumentSize =
++    kTessellationGeometryStreamOutputOffset + kTessellationGeometryMaxWindows * kGeometryStreamOutputArgumentSize;
++static_assert(kTessellationGeometryArgumentSize <= kTessellationGeometryStreamOutputOffset);
+ static_assert(sizeof(SM50_TESSELLATION_CAPTURE_RECORD) == kTessellationGeometryTaskOffset);
+ 
+ /* A draw through the emulated stream output */
+@@ -892,13 +902,17 @@ public:
+      argument_offset is where the draw has kGeometryStreamOutputArgumentSize
+      bytes of the encoder's argument buffer. A direct draw passes its object
+      threadgroups, an indirect one its dispatch arguments and the GPU address
+-     of the draw arguments they are made from. False when the draw cannot
++     of the draw arguments they are made from, or 0 if it always has room: it
++     has room for indirect_threadgroups mesh threadgroups. With reuse_scratch
++     it takes the scratch buffer of the draw before it, of the same size and
++     with a barrier in between. False when the draw cannot
+      stream out and is not to be encoded: a direct one with more than
+      kGeometryStreamOutputMaxMeshThreadgroups, no pipeline of the count pass,
+      or no scratch buffer. */
+   bool countGeometryStreamOutput(
+       const GeometryStreamOutputDraw &draw, uint64_t argument_offset, uint64_t threadgroups,
+-      AllocatedTempBufferSlice const *dispatch, uint64_t arguments
++      AllocatedTempBufferSlice const *dispatch, uint64_t arguments,
++      uint64_t indirect_threadgroups = kGeometryStreamOutputIndirectThreadgroups, bool reuse_scratch = false
+   );
+   void writeGeometryStreamOutput(const GeometryStreamOutputDraw &draw, uint64_t argument_offset);
+ 
+@@ -906,7 +920,8 @@ public:
+   WMT::RenderPipelineState so_geometry_count_pso = {};
+ 
+   /* A draw through tess_geometry, which has kTessellationGeometryArgumentSize
+-     bytes of the encoder's argument buffer at argument_offset */
++     bytes of the encoder's argument buffer at argument_offset, or
++     kTessellationGeometryStreamOutputArgumentSize if it streams out */
+   void drawTessellationGeometry(const TessellationGeometryDraw &draw, uint64_t argument_offset);
+   /* The domain and the geometry shader have the same buffers of the mesh
+      stage: sets those of one of them */

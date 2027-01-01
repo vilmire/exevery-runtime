@@ -1,0 +1,707 @@
+--- a/dlls/ntoskrnl.exe/irp_forward.h
++++ b/dlls/ntoskrnl.exe/irp_forward.h
+@@ -0,0 +1,544 @@
++/*
++ * Devices of another driver host
++ *
++ * Drivers of different architectures run in different host processes, so a
++ * DEVICE_OBJECT of one cannot be handed to the other. IoGetDeviceObjectPointer
++ * gives a stand-in, whose IRPs travel through a handle on the device and arrive
++ * there as IRPs of a kernel caller. The buffers are copied: pointers inside
++ * them, or in the other parameters of a stack location, mean nothing there.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#define FORWARD_FACTS 0x100  /* not a major function: what the stand-in has to look like */
++
++struct forward_header
++{
++    ULONG major;
++    ULONG code;
++    LARGE_INTEGER offset;
++    ULONG key;
++    ULONG in_len;       /* bytes that follow */
++    ULONG no_file;
++    ULONG pad;
++};
++
++struct forward_facts
++{
++    ULONG64 device;     /* its address in its own host, which tells devices apart */
++    ULONG host;         /* process of that host */
++    ULONG type, characteristics, flags, alignment, sector_size;
++    ULONG stack_size;
++    ULONG pad;
++    WCHAR driver[64];
++};
++
++/* one per device of another host, kept: a driver may hold the pointer for as long as it likes */
++struct remote_device
++{
++    struct list entry;
++    struct list files;
++    ULONG64 id;
++    ULONG host;
++    struct wine_driver *driver;  /* objects of their own: a driver may take references on both */
++    struct wine_device *device;
++    WCHAR name[64];
++};
++
++struct remote_file
++{
++    struct list entry;
++    FILE_OBJECT *object;
++    struct remote_device *device;
++    HANDLE handle;
++    TP_IO *io;
++};
++
++/* one IRP on its way */
++struct forwarded_irp
++{
++    IO_STATUS_BLOCK iosb;  /* first: its address is the completion value */
++    LONG refs;
++    IRP *irp;
++    FILE_OBJECT *file;     /* referenced until the request has ended */
++    void *dest;            /* where the output goes */
++    ULONG dest_len;
++    BOOL whole;            /* all of it, not as many bytes as Information says */
++    BOOL cancel_asked;
++    char output[1];
++};
++
++/* the devices and their files, under obref_cs: a file is released with it held */
++static struct list remote_devices = LIST_INIT( remote_devices );
++
++static NTSTATUS WINAPI forward_dispatch( DEVICE_OBJECT *device, IRP *irp );
++
++static BOOL is_remote_device( const DEVICE_OBJECT *device )
++{
++    return device && device->DriverObject && device->DriverObject->MajorFunction[IRP_MJ_READ] == forward_dispatch;
++}
++
++/* ---- the host of the device ---- */
++
++static NTSTATUS dispatch_forwarded( struct dispatch_context *context )
++{
++    FILE_OBJECT *file = wine_server_get_ptr( context->params.ioctl.file );
++    ULONG out_size = context->params.ioctl.out_size;
++    struct forward_header header;
++    NTSTATUS status;
++
++    if (context->in_size < sizeof(header)) return STATUS_INVALID_PARAMETER;
++    memcpy( &header, context->in_buff, sizeof(header) );
++    if (header.in_len > context->in_size - sizeof(header)) return STATUS_INVALID_PARAMETER;
++
++    if (header.major == FORWARD_FACTS)
++    {
++        DEVICE_OBJECT *device = IoGetAttachedDevice( file->DeviceObject );
++        UNICODE_STRING *name = &device->DriverObject->DriverName;
++        struct forward_facts *facts;
++
++        if (out_size < sizeof(*facts)) return STATUS_BUFFER_TOO_SMALL;
++        if (!(facts = calloc( 1, sizeof(*facts) ))) return STATUS_NO_MEMORY;
++        facts->device = (ULONG_PTR)device;
++        facts->host = GetCurrentProcessId();
++        facts->type = device->DeviceType;
++        facts->characteristics = device->Characteristics;
++        facts->flags = device->Flags & ~DO_DEVICE_INITIALIZING;
++        facts->alignment = device->AlignmentRequirement;
++        facts->sector_size = device->SectorSize;
++        facts->stack_size = device->StackSize;
++        memcpy( facts->driver, name->Buffer, min( name->Length, sizeof(facts->driver) - sizeof(WCHAR) ) );
++        context->out_buff = facts;  /* freed with free() by the caller */
++        context->out_size = sizeof(*facts);
++        return STATUS_SUCCESS;
++    }
++
++    memmove( context->in_buff, (char *)context->in_buff + sizeof(header), header.in_len );
++    context->in_size = header.in_len;
++    context->from_kernel = TRUE;
++    context->kernel_major = header.major;
++    context->no_file = header.no_file;
++
++    switch (header.major)
++    {
++    case IRP_MJ_READ:
++        context->params.read.type = IRP_CALL_READ;
++        context->params.read.key = header.key;
++        context->params.read.out_size = out_size;
++        context->params.read.file = wine_server_client_ptr( file );
++        context->params.read.pos = header.offset.QuadPart;
++        status = dispatch_read( context );
++        break;
++    case IRP_MJ_WRITE:
++        context->params.write.type = IRP_CALL_WRITE;
++        context->params.write.key = header.key;
++        context->params.write.file = wine_server_client_ptr( file );
++        context->params.write.pos = header.offset.QuadPart;
++        status = dispatch_write( context );
++        break;
++    case IRP_MJ_FLUSH_BUFFERS:
++        context->params.flush.type = IRP_CALL_FLUSH;
++        context->params.flush.file = wine_server_client_ptr( file );
++        status = dispatch_flush( context );
++        break;
++    case IRP_MJ_DEVICE_CONTROL:
++    case IRP_MJ_INTERNAL_DEVICE_CONTROL:
++        context->params.ioctl.code = header.code;
++        context->params.ioctl.access &= ~FORWARD_FROM_KERNEL;
++        status = dispatch_ioctl( context );
++        break;
++    default:
++        status = STATUS_INVALID_DEVICE_REQUEST;
++        break;
++    }
++    context->from_kernel = FALSE;  /* if no IRP was made */
++    return status;
++}
++
++/* ---- the host of the caller ---- */
++
++static void release_forwarded( struct forwarded_irp *forward )
++{
++    if (InterlockedDecrement( &forward->refs )) return;
++    ObDereferenceObject( forward->file );
++    free( forward );
++}
++
++static void end_forwarded( struct forwarded_irp *forward, NTSTATUS status, ULONG_PTR information )
++{
++    IRP *irp = forward->irp;
++    KIRQL irql;
++
++    /* a cancel routine that is running has read what it needs once the lock is free */
++    IoSetCancelRoutine( irp, NULL );
++    IoAcquireCancelSpinLock( &irql );
++    IoReleaseCancelSpinLock( irql );
++
++    if (forward->dest && !NT_ERROR( status ))
++    {
++        ULONG size = forward->whole ? forward->dest_len : min( information, forward->dest_len );
++
++        __TRY
++        {
++            /* the second buffer of a direct request may be input in memory nobody may write */
++            if (!forward->whole || memcmp( forward->dest, forward->output, size ))
++                memcpy( forward->dest, forward->output, size );
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            status = STATUS_ACCESS_VIOLATION;
++            information = 0;
++        }
++        __ENDTRY
++    }
++    irp->IoStatus.Status = status;
++    irp->IoStatus.Information = information;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    release_forwarded( forward );
++}
++
++static void CALLBACK forwarded_done( TP_CALLBACK_INSTANCE *instance, void *arg, void *value, ULONG result,
++                                     ULONG_PTR size, TP_IO *io )
++{
++    struct forwarded_irp *forward = value;
++
++    end_forwarded( forward, forward->iosb.Status, forward->iosb.Information );
++}
++
++static void WINAPI forward_cancel( DEVICE_OBJECT *device, IRP *irp )
++{
++    struct forwarded_irp *forward = irp->Tail.Overlay.DriverContext[0];
++    struct remote_file *file = ((struct wine_file_object *)forward->file)->remote;
++    IO_STATUS_BLOCK io;
++
++    InterlockedIncrement( &forward->refs );
++    forward->cancel_asked = TRUE;
++    IoReleaseCancelSpinLock( irp->CancelIrql );
++    /* the other host calls its driver's cancel routine; the request ends when that driver ends it */
++    NtCancelIoFileEx( file->handle, &forward->iosb, &io );
++    release_forwarded( forward );
++}
++
++static NTSTATUS complete_now( IRP *irp, NTSTATUS status )
++{
++    irp->IoStatus.Status = status;
++    irp->IoStatus.Information = 0;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return status;
++}
++
++/* the stand-in file of a request, referenced: the one in the stack location, or any of the device */
++static FILE_OBJECT *grab_remote_file( DEVICE_OBJECT *device, FILE_OBJECT *wanted, BOOL *named )
++{
++    struct remote_device *remote;
++    struct remote_file *file;
++    FILE_OBJECT *ret = NULL;
++
++    *named = FALSE;
++    EnterCriticalSection( &obref_cs );
++    LIST_FOR_EACH_ENTRY( remote, &remote_devices, struct remote_device, entry )
++        if (&remote->device->device_obj == device) break;
++    if (&remote->entry != &remote_devices) LIST_FOR_EACH_ENTRY( file, &remote->files, struct remote_file, entry )
++    {
++        /* one that is being released cannot be taken any more */
++        if (wanted && file->object != wanted) continue;
++        if (!ObReferenceObjectSafe( file->object )) continue;
++        ret = file->object;
++        *named = wanted != NULL;
++        break;
++    }
++    LeaveCriticalSection( &obref_cs );
++    return ret;
++}
++
++static NTSTATUS WINAPI forward_dispatch( DEVICE_OBJECT *device, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    const void *in = NULL, *second = NULL;
++    ULONG in_len = 0, second_len = 0, out_len = 0;
++    struct forward_header header = {0};
++    struct forwarded_irp *forward;
++    struct remote_file *remote;
++    void *dest = NULL, *data;
++    BOOL whole = FALSE, named;
++    FILE_OBJECT *file;
++    NTSTATUS status;
++    char *wire;
++
++    header.major = stack->MajorFunction;
++    switch (stack->MajorFunction)
++    {
++    case IRP_MJ_READ:
++    case IRP_MJ_WRITE:
++        data = NULL;
++        if ((device->Flags & DO_DIRECT_IO) && irp->MdlAddress) data = MmGetSystemAddressForMdlSafe( irp->MdlAddress, NormalPagePriority );
++        else if (device->Flags & DO_BUFFERED_IO) data = irp->AssociatedIrp.SystemBuffer;
++        if (!data) data = irp->UserBuffer;
++        if (stack->MajorFunction == IRP_MJ_READ)
++        {
++            out_len = stack->Parameters.Read.Length;
++            header.key = stack->Parameters.Read.Key;
++            header.offset = stack->Parameters.Read.ByteOffset;
++            dest = data;
++        }
++        else
++        {
++            in = data;
++            in_len = stack->Parameters.Write.Length;
++            header.key = stack->Parameters.Write.Key;
++            header.offset = stack->Parameters.Write.ByteOffset;
++        }
++        if (stack->Parameters.Read.Length && !data) return complete_now( irp, STATUS_INVALID_USER_BUFFER );
++        break;
++    case IRP_MJ_FLUSH_BUFFERS:
++        break;
++    case IRP_MJ_DEVICE_CONTROL:
++    case IRP_MJ_INTERNAL_DEVICE_CONTROL:
++        header.code = stack->Parameters.DeviceIoControl.IoControlCode;
++        in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
++        out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
++        switch (header.code & 3)
++        {
++        case METHOD_BUFFERED:
++            in = dest = irp->AssociatedIrp.SystemBuffer;
++            break;
++        case METHOD_IN_DIRECT:
++        case METHOD_OUT_DIRECT:
++            in = irp->AssociatedIrp.SystemBuffer;
++            if (irp->MdlAddress) dest = MmGetSystemAddressForMdlSafe( irp->MdlAddress, NormalPagePriority );
++            second = dest;
++            second_len = out_len;
++            whole = TRUE;
++            break;
++        case METHOD_NEITHER:
++            in = stack->Parameters.DeviceIoControl.Type3InputBuffer;
++            dest = irp->UserBuffer;
++            second = dest;
++            second_len = out_len;
++            whole = TRUE;
++            break;
++        }
++        /* an internal request may carry pointers of the caller where the lengths are */
++        if ((in_len && !in) || (out_len && !dest) ||
++            (stack->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL && stack->Parameters.DeviceIoControl.Type3InputBuffer &&
++             ((header.code & 3) != METHOD_NEITHER || !in_len)))
++        {
++            WARN( "cannot pass code %#lx with these parameters to another driver host\n", header.code );
++            return complete_now( irp, STATUS_NOT_SUPPORTED );
++        }
++        break;
++    default:
++        /* create is what IoGetDeviceObjectPointer does; PnP, power and the like do not travel */
++        FIXME( "major function %#x is not passed to another driver host\n", stack->MajorFunction );
++        return complete_now( irp, STATUS_NOT_SUPPORTED );
++    }
++
++    if (!(file = grab_remote_file( device, stack->FileObject, &named ))) return complete_now( irp, STATUS_INVALID_HANDLE );
++    remote = ((struct wine_file_object *)file)->remote;
++    header.no_file = !named;
++    header.in_len = in_len + second_len;
++
++    forward = calloc( 1, offsetof( struct forwarded_irp, output[out_len] ) + 1 );
++    wire = malloc( sizeof(header) + (SIZE_T)in_len + second_len );
++    if (!forward || !wire || (ULONG64)in_len + second_len > 0x40000000 || out_len > 0x40000000)
++    {
++        free( forward );
++        free( wire );
++        ObDereferenceObject( file );
++        return complete_now( irp, STATUS_INSUFFICIENT_RESOURCES );
++    }
++    forward->refs = 2;  /* the request's and this function's */
++    forward->irp = irp;
++    forward->file = file;
++    forward->dest = out_len ? dest : NULL;
++    forward->dest_len = out_len;
++    forward->whole = whole;
++
++    status = STATUS_SUCCESS;
++    __TRY
++    {
++        memcpy( wire, &header, sizeof(header) );
++        if (in_len) memcpy( wire + sizeof(header), in, in_len );
++        if (second_len) memcpy( wire + sizeof(header) + in_len, second, second_len );
++        if (second_len) memcpy( forward->output, second, second_len );
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        status = STATUS_ACCESS_VIOLATION;
++    }
++    __ENDTRY
++    if (status)
++    {
++        free( wire );
++        free( forward );
++        ObDereferenceObject( file );
++        return complete_now( irp, status );
++    }
++
++    irp->Tail.Overlay.DriverContext[0] = forward;
++    IoMarkIrpPending( irp );
++    IoSetCancelRoutine( irp, forward_cancel );
++    if (irp->Cancel && IoSetCancelRoutine( irp, NULL ))
++    {
++        /* cancelled before it left */
++        free( wire );
++        end_forwarded( forward, STATUS_CANCELLED, 0 );
++        release_forwarded( forward );
++        return STATUS_PENDING;
++    }
++
++    StartThreadpoolIo( remote->io );
++    status = NtDeviceIoControlFile( remote->handle, NULL, NULL, &forward->iosb, &forward->iosb, IOCTL_FORWARD_IRP,
++                                    wire, sizeof(header) + header.in_len, forward->output, out_len );
++    free( wire );
++    if (NT_ERROR( status ))  /* nothing is queued to the port then */
++    {
++        CancelThreadpoolIo( remote->io );
++        end_forwarded( forward, status, 0 );
++    }
++    /* a cancel that came before the request was there found nothing to cancel */
++    else if (forward->cancel_asked)
++    {
++        IO_STATUS_BLOCK io;
++        NtCancelIoFileEx( remote->handle, &forward->iosb, &io );
++    }
++    release_forwarded( forward );
++    return STATUS_PENDING;
++}
++
++static void release_remote_file( struct wine_file_object *file )
++{
++    struct remote_file *remote = file->remote;
++
++    list_remove( &remote->entry );  /* obref_cs is held */
++    fsrtl_teardown_file_contexts( &file->file );
++    NtClose( remote->handle );  /* the other host sends cleanup and close */
++    CloseThreadpoolIo( remote->io );
++    free( remote );
++    HeapFree( GetProcessHeap(), 0, (struct object_header *)file - 1 );
++}
++
++/* with obref_cs held */
++static struct remote_device *get_remote_device( const struct forward_facts *facts )
++{
++    struct remote_device *remote;
++    struct wine_device *wine_device;
++    DEVICE_OBJECT *device;
++    unsigned int i;
++
++    LIST_FOR_EACH_ENTRY( remote, &remote_devices, struct remote_device, entry )
++        if (remote->id == facts->device && remote->host == facts->host) break;
++    if (&remote->entry == &remote_devices)
++    {
++        if (!(remote = calloc( 1, sizeof(*remote) ))) return NULL;
++        remote->driver = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*remote->driver), 1 );
++        wine_device = alloc_kernel_object( IoDeviceObjectType, NULL, sizeof(*wine_device), 1 );
++        if (!remote->driver || !wine_device)
++        {
++            if (remote->driver) free_kernel_object( remote->driver );
++            if (wine_device) free_kernel_object( wine_device );
++            free( remote );
++            return NULL;
++        }
++        remote->id = facts->device;
++        remote->host = facts->host;
++        remote->device = wine_device;
++        list_init( &remote->files );
++        remote->driver->driver_obj.Type = 4;  /* IO_TYPE_DRIVER */
++        remote->driver->driver_obj.Size = sizeof(DRIVER_OBJECT);
++        remote->driver->driver_obj.DriverExtension = &remote->driver->driver_extension;
++        remote->driver->driver_extension.DriverObject = &remote->driver->driver_obj;
++        for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) remote->driver->driver_obj.MajorFunction[i] = forward_dispatch;
++        wine_device->device_obj.Type = 3;  /* IO_TYPE_DEVICE */
++        wine_device->device_obj.Size = sizeof(DEVICE_OBJECT);
++        wine_device->device_obj.DriverObject = &remote->driver->driver_obj;
++        wine_device->device_obj.DeviceObjectExtension = &wine_device->devobj_ext;
++        wine_device->devobj_ext.DeviceObject = &wine_device->device_obj;
++        list_add_tail( &remote_devices, &remote->entry );
++    }
++    /* a new host may have the number and the address of an old one */
++    memcpy( remote->name, facts->driver, sizeof(remote->name) );
++    RtlInitUnicodeString( &remote->driver->driver_obj.DriverName, remote->name );
++    device = &remote->device->device_obj;
++    device->DeviceType = facts->type;
++    device->Characteristics = facts->characteristics;
++    device->Flags = facts->flags;
++    device->AlignmentRequirement = facts->alignment;
++    device->SectorSize = facts->sector_size;
++    device->StackSize = facts->stack_size;
++    return remote;
++}
++
++static NTSTATUS open_remote_device( UNICODE_STRING *name, ACCESS_MASK access, PFILE_OBJECT *file,
++                                    PDEVICE_OBJECT *device, void *caller )
++{
++    struct forward_header header = { .major = FORWARD_FACTS };
++    struct forward_facts facts = {0};
++    struct wine_file_object *obj = NULL;
++    struct remote_file *remote = NULL;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE handle, event;
++    NTSTATUS status;
++
++    InitializeObjectAttributes( &attr, name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
++    status = NtOpenFile( &handle, access | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0 );
++    if (status) return status;
++
++    if ((status = NtCreateEvent( &event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE )))
++    {
++        NtClose( handle );
++        return status;
++    }
++    status = NtDeviceIoControlFile( handle, event, NULL, NULL, &io, IOCTL_FORWARD_IRP,
++                                    &header, sizeof(header), &facts, sizeof(facts) );
++    if (status == STATUS_PENDING)
++    {
++        wait_in_driver( 1, &event, WaitAny, FALSE, NULL, caller );
++        status = io.Status;
++    }
++    NtClose( event );
++
++    /* a device no driver host answers for: a file, a pipe, one the server keeps itself */
++    if (status || io.Information != sizeof(facts) || facts.host == GetCurrentProcessId())
++    {
++        WARN( "%s is not a device that another driver host answers for, status %#lx\n", debugstr_us(name), status );
++        NtClose( handle );
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    if (!(remote = calloc( 1, sizeof(*remote) )) ||
++        !(remote->io = CreateThreadpoolIo( handle, forwarded_done, NULL, NULL )) ||
++        !(obj = alloc_kernel_object( IoFileObjectType, NULL, sizeof(*obj), 1 )))
++        goto failed;
++    remote->handle = handle;
++    remote->object = &obj->file;
++    obj->file.Type = 5;
++    obj->file.Size = sizeof(obj->file);
++    obj->local = TRUE;
++    obj->remote = remote;
++
++    EnterCriticalSection( &obref_cs );
++    if (!(remote->device = get_remote_device( &facts )))
++    {
++        LeaveCriticalSection( &obref_cs );
++        goto failed;
++    }
++    obj->file.DeviceObject = &remote->device->device->device_obj;
++    list_add_head( &remote->device->files, &remote->entry );  /* the newest is used first */
++    LeaveCriticalSection( &obref_cs );
++
++    *file = &obj->file;
++    *device = obj->file.DeviceObject;
++    return STATUS_SUCCESS;
++
++failed:
++    if (obj) HeapFree( GetProcessHeap(), 0, (struct object_header *)obj - 1 );
++    if (remote && remote->io) CloseThreadpoolIo( remote->io );
++    free( remote );
++    NtClose( handle );
++    return STATUS_INSUFFICIENT_RESOURCES;
++}
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -40,6 +40,10 @@
+ #include "wine/svcctl.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
++
++/* see irp_forward.h; the server has the same two numbers */
++#define IOCTL_FORWARD_IRP   0x804527c4  /* CTL_CODE( 0x8045, 0x9f1, METHOD_BUFFERED, FILE_ANY_ACCESS ) */
++#define FORWARD_FROM_KERNEL 0x80000000
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ 
+ static BOOL fill_mdl_frames( MDL *mdl );
+@@ -1087,8 +1091,12 @@
+     BOOL requests_too;      /* also those that are pending, not only those a thread still handles */
+     BOOL no_close;          /* a local file for which IRP_MJ_CLOSE is not sent */
+     DEVICE_OBJECT *target;  /* device that gets the cleanup and close of a local file, referenced, or NULL */
++    struct remote_file *remote;  /* a local file for a device of another driver host */
+ };
+ 
++static void release_remote_file( struct wine_file_object *file );
++static BOOL is_remote_device( const DEVICE_OBJECT *device );
++
+ static const WCHAR file_type_name[] = {'F','i','l','e',0};
+ 
+ static void release_file_object( void *obj );
+@@ -1306,6 +1314,9 @@
+     FILE_OBJECT *file;        /* of the request, once handed over */
+     struct irp_data *held;    /* the request itself, if its caller waits for this thread */
+     struct list entry;        /* in handed_contexts */
++    BOOL from_kernel;         /* the next IRP is one that a driver of another host sent */
++    UCHAR kernel_major;
++    BOOL no_file;             /* and it had no file object in its stack location */
+ };
+ 
+ static BOOL file_in_driver( FILE_OBJECT *file )
+@@ -1391,6 +1402,15 @@
+     context->security = NULL;
+ 
+     IoSetCompletionRoutine( irp, dispatch_irp_completion, irp_data, TRUE, TRUE, TRUE );
++    if (context->from_kernel)
++    {
++        IO_STACK_LOCATION *next = IoGetNextIrpStackLocation( irp );
++
++        context->from_kernel = FALSE;
++        irp->RequestorMode = KernelMode;
++        next->MajorFunction = context->kernel_major;
++        if (context->no_file) next->FileObject = NULL;
++    }
+     context->irp_data = irp_data;
+     context->handle = 0;
+ 
+@@ -1687,6 +1707,8 @@
+     return dispatch_irp( device, irp, context );
+ }
+ 
++static NTSTATUS dispatch_forwarded( struct dispatch_context *context );
++
+ /* process an ioctl request for a given device */
+ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+ {
+@@ -1701,6 +1723,9 @@
+ 
+     if (!file) return STATUS_INVALID_HANDLE;
+ 
++    if (context->params.ioctl.code == IOCTL_FORWARD_IRP && (context->params.ioctl.access & FORWARD_FROM_KERNEL))
++        return dispatch_forwarded( context );
++
+     device = IoGetAttachedDevice( file->DeviceObject );
+ 
+     TRACE( "ioctl %x device %p file %p in_size %lu out_size %lu\n",
+@@ -2908,6 +2933,12 @@
+                                                    DEVICE_OBJECT *target )
+ {
+     TRACE( "%p, %p\n", source, target );
++    /* requests to it go to the other host's stack, which this driver cannot join */
++    if (is_remote_device( target ))
++    {
++        WARN( "%p is a device of another driver host, not attaching\n", target );
++        return NULL;
++    }
+     target = IoGetAttachedDevice( target );
+     target->AttachedDevice = source;
+     source->DeviceObjectExtension->AttachedTo = target;
+@@ -3658,6 +3689,11 @@
+ {
+     struct wine_file_object *file = obj;
+ 
++    if (file->remote)
++    {
++        release_remote_file( file );
++        return;
++    }
+     if (file->local)
+     {
+         if (!file->cleaned_up) send_local_file_irp( &file->file, IRP_MJ_CLEANUP, 0, 0 );
+@@ -3866,6 +3902,8 @@
+     return create_stream_file( file, device, NULL, TRUE, FALSE );
+ }
+ 
++#include "irp_forward.h"
++
+ /***********************************************************************
+  *           IoGetDeviceObjectPointer   (NTOSKRNL.EXE.@)
+  */
+@@ -3889,18 +3927,8 @@
+ 
+     if (!target)
+     {
+-        /* A device of another driver host has no DEVICE_OBJECT in this
+-         * process to hand out: each host is a kernel of its own here. */
+-        OBJECT_ATTRIBUTES attr;
+-        IO_STATUS_BLOCK io;
+-        HANDLE handle;
+-
+-        InitializeObjectAttributes( &attr, name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
+-        status = NtOpenFile( &handle, access | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0 );
+-        if (status) return status;
+-        NtClose( handle );
+-        WARN( "%s is a device of another driver host\n", debugstr_us(name) );
+-        return STATUS_NOT_SUPPORTED;
++        /* each driver host is a kernel of its own: a stand-in for the other's device */
++        return open_remote_device( name, access, file, device, __builtin_return_address(0) );
+     }
+ 
+     if (!(obj = alloc_kernel_object( IoFileObjectType, NULL, sizeof(*obj) + rest.Length + sizeof(WCHAR), 1 )))
+@@ -7441,8 +7469,9 @@
+     *attached = NULL;
+     if ((status = IoGetDeviceObjectPointer( target, FILE_READ_ATTRIBUTES, &file, &device ))) return status;
+     *attached = IoAttachDeviceToDeviceStack( source, device );
++    status = *attached ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+     ObDereferenceObject( file );
+-    return STATUS_SUCCESS;
++    return status;
+ }
+ 
+ 
+--- a/server/device.c
++++ b/server/device.c
+@@ -856,6 +856,11 @@
+ 
+ extern unsigned int ioctl_handle_access;
+ 
++/* what a driver host sends to pass a request of one of its drivers on to a device
++ * of another host; ntoskrnl.exe has the same two numbers */
++#define IOCTL_FORWARD_IRP   0x804527c4  /* CTL_CODE( 0x8045, 0x9f1, METHOD_BUFFERED, FILE_ANY_ACCESS ) */
++#define FORWARD_FROM_KERNEL 0x80000000
++
+ static void device_file_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ {
+     struct device_file *file = get_fd_user( fd );
+@@ -865,6 +870,8 @@
+     params.ioctl.type = IRP_CALL_IOCTL;
+     params.ioctl.code = code;
+     params.ioctl.access = ioctl_handle_access;
++    /* only here is it known who asks: from anybody else the code is an ordinary one */
++    if (code == IOCTL_FORWARD_IRP && current->process->is_driver_host) params.ioctl.access |= FORWARD_FROM_KERNEL;
+     queue_irp( file, &params, async );
+ }
+ 

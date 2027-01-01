@@ -1,0 +1,2141 @@
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -1332,6 +1332,7 @@
+ enable_msscript_ocx
+ enable_mssign32
+ enable_mssip32
++enable_msspellcheckingfacility
+ enable_mstask
+ enable_msttsengine
+ enable_msv1_0
+@@ -22405,6 +22406,7 @@
+ wine_fn_config_makefile dlls/msscript.ocx/tests enable_tests
+ wine_fn_config_makefile dlls/mssign32 enable_mssign32
+ wine_fn_config_makefile dlls/mssip32 enable_mssip32
++wine_fn_config_makefile dlls/msspellcheckingfacility enable_msspellcheckingfacility
+ wine_fn_config_makefile dlls/mstask enable_mstask
+ wine_fn_config_makefile dlls/mstask/tests enable_tests
+ wine_fn_config_makefile dlls/msttsengine enable_msttsengine
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -2904,6 +2904,7 @@
+ WINE_CONFIG_MAKEFILE(dlls/msscript.ocx/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mssign32)
+ WINE_CONFIG_MAKEFILE(dlls/mssip32)
++WINE_CONFIG_MAKEFILE(dlls/msspellcheckingfacility)
+ WINE_CONFIG_MAKEFILE(dlls/mstask)
+ WINE_CONFIG_MAKEFILE(dlls/mstask/tests)
+ WINE_CONFIG_MAKEFILE(dlls/msttsengine)
+diff --git a/dlls/msspellcheckingfacility/Makefile.in b/dlls/msspellcheckingfacility/Makefile.in
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/Makefile.in
+@@ -0,0 +1,11 @@
++MODULE    = msspellcheckingfacility.dll
++UNIXLIB   = msspellcheckingfacility.so
++IMPORTS   = uuid ole32 advapi32 user32
++UNIX_CFLAGS = -fobjc-arc
++UNIX_LIBS = -framework AppKit -framework Foundation
++
++SOURCES = \
++	main.c \
++	msspellcheckingfacility.idl \
++	spell_cocoa.m \
++	unixlib.c
+diff --git a/dlls/msspellcheckingfacility/main.c b/dlls/msspellcheckingfacility/main.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/main.c
+@@ -0,0 +1,1537 @@
++/*
++ * Spell checker
++ *
++ * Copyright 2026 the Exevery project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#define COBJMACROS
++#include "unixlib.h"
++
++#include "winreg.h"
++#include "winuser.h"
++#include "ole2.h"
++#include "spellcheck.h"
++
++#include "wine/debug.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(spell);
++
++/* The Mac's spelling service says which words are misspelled and what could be meant. The words that
++ * programs add stay in the files where Windows keeps them; the dictionary of the Mac's user is read
++ * by the service and never changed from here. */
++
++#define MAX_WORD_LENGTH 128     /* as documented for spell check providers */
++#define MAX_DICTIONARY_SIZE (1024 * 1024)
++
++static LONG module_refs;
++static BOOL unix_ready;
++static CRITICAL_SECTION spell_cs = { NULL, -1, 0, 0, 0, 0 };
++static struct list checkers = LIST_INIT(checkers);
++
++static HRESULT copy_string(const WCHAR *src, WCHAR **ret)
++{
++    SIZE_T size;
++
++    if (!ret) return E_POINTER;
++    size = (wcslen(src) + 1) * sizeof(WCHAR);
++    if (!(*ret = CoTaskMemAlloc(size))) return E_OUTOFMEMORY;
++    memcpy(*ret, src, size);
++    return S_OK;
++}
++
++/* a list of words, or of pairs of words */
++
++struct word
++{
++    struct list entry;
++    WCHAR *text;
++    WCHAR *replacement;
++};
++
++static struct word *find_word(struct list *list, const WCHAR *text, UINT len)
++{
++    struct word *word;
++
++    LIST_FOR_EACH_ENTRY(word, list, struct word, entry)
++    {
++        BOOL ignore_case;
++
++        if (wcslen(word->text) != len) continue;
++        /* a word in small letters also stands for the one at the start of a sentence */
++        ignore_case = IsCharLowerW(word->text[0]);
++        if (CompareStringOrdinal(word->text, len, text, len, ignore_case) == CSTR_EQUAL) return word;
++    }
++    return NULL;
++}
++
++static void free_word(struct word *word)
++{
++    free(word->text);
++    free(word->replacement);
++    free(word);
++}
++
++static void free_words(struct list *list)
++{
++    struct word *word, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(word, next, list, struct word, entry)
++    {
++        list_remove(&word->entry);
++        free_word(word);
++    }
++}
++
++static HRESULT add_word(struct list *list, const WCHAR *text, const WCHAR *replacement)
++{
++    struct word *word;
++
++    if (!(word = calloc(1, sizeof(*word)))) return E_OUTOFMEMORY;
++    if (!(word->text = wcsdup(text)) || (replacement && !(word->replacement = wcsdup(replacement))))
++    {
++        free_word(word);
++        return E_OUTOFMEMORY;
++    }
++    list_add_tail(list, &word->entry);
++    return S_OK;
++}
++
++static BOOL remove_word(struct list *list, const WCHAR *text)
++{
++    struct word *word, *next;
++    BOOL found = FALSE;
++
++    LIST_FOR_EACH_ENTRY_SAFE(word, next, list, struct word, entry)
++    {
++        if (wcscmp(word->text, text)) continue;
++        list_remove(&word->entry);
++        free_word(word);
++        found = TRUE;
++    }
++    return found;
++}
++
++/* IEnumString */
++
++struct string_enum
++{
++    IEnumString IEnumString_iface;
++    LONG ref;
++    ULONG pos, count;
++    WCHAR *strings;     /* zero-terminated, one after the other */
++    ULONG size;
++};
++
++static struct string_enum *impl_from_IEnumString(IEnumString *iface)
++{
++    return CONTAINING_RECORD(iface, struct string_enum, IEnumString_iface);
++}
++
++static HRESULT create_string_enum(const WCHAR *strings, ULONG size, ULONG pos, IEnumString **out);
++
++static HRESULT WINAPI string_enum_QueryInterface(IEnumString *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IEnumString))
++    {
++        IEnumString_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    WARN("%s not supported\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI string_enum_AddRef(IEnumString *iface)
++{
++    return InterlockedIncrement(&impl_from_IEnumString(iface)->ref);
++}
++
++static ULONG WINAPI string_enum_Release(IEnumString *iface)
++{
++    struct string_enum *strings = impl_from_IEnumString(iface);
++    ULONG ref = InterlockedDecrement(&strings->ref);
++
++    if (!ref)
++    {
++        free(strings->strings);
++        free(strings);
++        InterlockedDecrement(&module_refs);
++    }
++    return ref;
++}
++
++static const WCHAR *string_at(const struct string_enum *strings, ULONG index)
++{
++    const WCHAR *ptr = strings->strings;
++    while (index--) ptr += wcslen(ptr) + 1;
++    return ptr;
++}
++
++static HRESULT WINAPI string_enum_Next(IEnumString *iface, ULONG count, LPOLESTR *out, ULONG *fetched)
++{
++    struct string_enum *strings = impl_from_IEnumString(iface);
++    HRESULT hr = S_OK;
++    ULONG i;
++
++    TRACE("%p, %lu, %p, %p\n", iface, count, out, fetched);
++
++    if (fetched) *fetched = 0;
++    if (!out) return E_POINTER;
++    EnterCriticalSection(&spell_cs);
++    for (i = 0; i < count && strings->pos < strings->count; i++)
++    {
++        if (FAILED(hr = copy_string(string_at(strings, strings->pos), &out[i]))) break;
++        strings->pos++;
++    }
++    LeaveCriticalSection(&spell_cs);
++    if (FAILED(hr))
++    {
++        while (i) CoTaskMemFree(out[--i]);
++        return hr;
++    }
++    if (fetched) *fetched = i;
++    return i == count ? S_OK : S_FALSE;
++}
++
++static HRESULT WINAPI string_enum_Skip(IEnumString *iface, ULONG count)
++{
++    struct string_enum *strings = impl_from_IEnumString(iface);
++    ULONG skip;
++
++    EnterCriticalSection(&spell_cs);
++    skip = min(count, strings->count - strings->pos);
++    strings->pos += skip;
++    LeaveCriticalSection(&spell_cs);
++    return skip == count ? S_OK : S_FALSE;
++}
++
++static HRESULT WINAPI string_enum_Reset(IEnumString *iface)
++{
++    InterlockedExchange((LONG *)&impl_from_IEnumString(iface)->pos, 0);
++    return S_OK;
++}
++
++static HRESULT WINAPI string_enum_Clone(IEnumString *iface, IEnumString **out)
++{
++    struct string_enum *strings = impl_from_IEnumString(iface);
++
++    if (!out) return E_POINTER;
++    return create_string_enum(strings->strings, strings->size, strings->pos, out);
++}
++
++static const IEnumStringVtbl string_enum_vtbl =
++{
++    string_enum_QueryInterface,
++    string_enum_AddRef,
++    string_enum_Release,
++    string_enum_Next,
++    string_enum_Skip,
++    string_enum_Reset,
++    string_enum_Clone
++};
++
++/* size is in characters, with the terminating zero of each string */
++static HRESULT create_string_enum(const WCHAR *strings, ULONG size, ULONG pos, IEnumString **out)
++{
++    struct string_enum *object;
++    ULONG i;
++
++    *out = NULL;
++    if (!(object = calloc(1, sizeof(*object)))) return E_OUTOFMEMORY;
++    if (!(object->strings = malloc(max(size, 1) * sizeof(WCHAR))))
++    {
++        free(object);
++        return E_OUTOFMEMORY;
++    }
++    if (size) memcpy(object->strings, strings, size * sizeof(WCHAR));
++    for (i = 0; i < size; i++) if (!strings[i]) object->count++;
++    object->IEnumString_iface.lpVtbl = &string_enum_vtbl;
++    object->ref = 1;
++    object->size = size;
++    object->pos = pos;
++    InterlockedIncrement(&module_refs);
++    *out = &object->IEnumString_iface;
++    return S_OK;
++}
++
++/* ISpellingError */
++
++struct error_info
++{
++    ULONG start;
++    ULONG len;
++    CORRECTIVE_ACTION action;
++    WCHAR *replacement;
++};
++
++struct spelling_error
++{
++    ISpellingError ISpellingError_iface;
++    LONG ref;
++    struct error_info info;
++};
++
++static struct spelling_error *impl_from_ISpellingError(ISpellingError *iface)
++{
++    return CONTAINING_RECORD(iface, struct spelling_error, ISpellingError_iface);
++}
++
++static HRESULT WINAPI spelling_error_QueryInterface(ISpellingError *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ISpellingError))
++    {
++        ISpellingError_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    WARN("%s not supported\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI spelling_error_AddRef(ISpellingError *iface)
++{
++    return InterlockedIncrement(&impl_from_ISpellingError(iface)->ref);
++}
++
++static ULONG WINAPI spelling_error_Release(ISpellingError *iface)
++{
++    struct spelling_error *error = impl_from_ISpellingError(iface);
++    ULONG ref = InterlockedDecrement(&error->ref);
++
++    if (!ref)
++    {
++        free(error->info.replacement);
++        free(error);
++        InterlockedDecrement(&module_refs);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI spelling_error_get_StartIndex(ISpellingError *iface, ULONG *value)
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ISpellingError(iface)->info.start;
++    return S_OK;
++}
++
++static HRESULT WINAPI spelling_error_get_Length(ISpellingError *iface, ULONG *value)
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ISpellingError(iface)->info.len;
++    return S_OK;
++}
++
++static HRESULT WINAPI spelling_error_get_CorrectiveAction(ISpellingError *iface, CORRECTIVE_ACTION *value)
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ISpellingError(iface)->info.action;
++    return S_OK;
++}
++
++static HRESULT WINAPI spelling_error_get_Replacement(ISpellingError *iface, WCHAR **value)
++{
++    struct spelling_error *error = impl_from_ISpellingError(iface);
++    return copy_string(error->info.replacement ? error->info.replacement : L"", value);
++}
++
++static const ISpellingErrorVtbl spelling_error_vtbl =
++{
++    spelling_error_QueryInterface,
++    spelling_error_AddRef,
++    spelling_error_Release,
++    spelling_error_get_StartIndex,
++    spelling_error_get_Length,
++    spelling_error_get_CorrectiveAction,
++    spelling_error_get_Replacement
++};
++
++/* IEnumSpellingError */
++
++struct error_enum
++{
++    IEnumSpellingError IEnumSpellingError_iface;
++    LONG ref;
++    LONG pos;
++    ULONG count;
++    struct error_info *errors;
++};
++
++static struct error_enum *impl_from_IEnumSpellingError(IEnumSpellingError *iface)
++{
++    return CONTAINING_RECORD(iface, struct error_enum, IEnumSpellingError_iface);
++}
++
++static HRESULT WINAPI error_enum_QueryInterface(IEnumSpellingError *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IEnumSpellingError))
++    {
++        IEnumSpellingError_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    WARN("%s not supported\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI error_enum_AddRef(IEnumSpellingError *iface)
++{
++    return InterlockedIncrement(&impl_from_IEnumSpellingError(iface)->ref);
++}
++
++static ULONG WINAPI error_enum_Release(IEnumSpellingError *iface)
++{
++    struct error_enum *errors = impl_from_IEnumSpellingError(iface);
++    ULONG i, ref = InterlockedDecrement(&errors->ref);
++
++    if (!ref)
++    {
++        for (i = 0; i < errors->count; i++) free(errors->errors[i].replacement);
++        free(errors->errors);
++        free(errors);
++        InterlockedDecrement(&module_refs);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI error_enum_Next(IEnumSpellingError *iface, ISpellingError **out)
++{
++    struct error_enum *errors = impl_from_IEnumSpellingError(iface);
++    struct spelling_error *error;
++    HRESULT hr = S_OK;
++
++    TRACE("%p, %p\n", iface, out);
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!(error = calloc(1, sizeof(*error)))) return E_OUTOFMEMORY;
++
++    EnterCriticalSection(&spell_cs);
++    if (errors->pos == errors->count) hr = S_FALSE;
++    else
++    {
++        error->info = errors->errors[errors->pos];
++        if (error->info.replacement && !(error->info.replacement = wcsdup(error->info.replacement))) hr = E_OUTOFMEMORY;
++        else errors->pos++;
++    }
++    LeaveCriticalSection(&spell_cs);
++
++    if (hr != S_OK)
++    {
++        free(error);
++        return hr;
++    }
++    error->ISpellingError_iface.lpVtbl = &spelling_error_vtbl;
++    error->ref = 1;
++    InterlockedIncrement(&module_refs);
++    *out = &error->ISpellingError_iface;
++    return S_OK;
++}
++
++static const IEnumSpellingErrorVtbl error_enum_vtbl =
++{
++    error_enum_QueryInterface,
++    error_enum_AddRef,
++    error_enum_Release,
++    error_enum_Next
++};
++
++/* languages */
++
++static HRESULT get_mac_languages(WCHAR **ret, ULONG *ret_size)
++{
++    struct languages_params params = { .size = 2048 };
++    WCHAR *buffer;
++
++    if (!unix_ready) return E_FAIL;
++    for (;;)
++    {
++        if (!(buffer = malloc(params.size * sizeof(WCHAR)))) return E_OUTOFMEMORY;
++        params.buffer = (UINT_PTR)buffer;
++        if (WINE_UNIX_CALL(unix_get_languages, &params))
++        {
++            WARN("the spelling service does not answer\n");
++            free(buffer);
++            return E_FAIL;
++        }
++        if (params.needed <= params.size) break;
++        free(buffer);
++        params.size = params.needed;
++    }
++    *ret = buffer;
++    *ret_size = params.needed;
++    return S_OK;
++}
++
++/* The Mac writes "pt_BR" for pt-BR, and "en" for the English of the United States next to en_GB and others. */
++static BOOL find_mac_language(const WCHAR *languages, ULONG size, const WCHAR *tag, char *ret, UINT ret_size)
++{
++    WCHAR name[32], *p;
++    const WCHAR *ptr;
++    UINT i;
++
++    if (wcslen(tag) >= min(ARRAY_SIZE(name), ret_size)) return FALSE;
++    for (i = 0; tag[i]; i++) name[i] = tag[i] == '-' ? '_' : tag[i];
++    name[i] = 0;
++
++    while (name[0])
++    {
++        for (ptr = languages; ptr < languages + size; ptr += wcslen(ptr) + 1)
++        {
++            if (wcsicmp(ptr, name)) continue;
++            for (i = 0; ptr[i]; i++) ret[i] = ptr[i];
++            ret[i] = 0;
++            return TRUE;
++        }
++        /* a language stands for its regions, but one region not for another */
++        if (!(p = wcsrchr(name, '_'))) break;
++        *p = 0;
++    }
++    return FALSE;
++}
++
++static HRESULT get_mac_language(const WCHAR *tag, char *ret, UINT ret_size)
++{
++    WCHAR *languages;
++    ULONG size;
++    HRESULT hr;
++
++    if (FAILED(hr = get_mac_languages(&languages, &size))) return hr;
++    hr = find_mac_language(languages, size, tag, ret, ret_size) ? S_OK : S_FALSE;
++    free(languages);
++    return hr;
++}
++
++/* user dictionaries: UTF-16 files with a word on each line, or "from|to" in those for autocorrection */
++
++enum dictionary_type { DICTIONARY_ADD, DICTIONARY_EXCLUDE, DICTIONARY_AUTOCORRECT, DICTIONARY_COUNT };
++
++static const WCHAR *const dictionary_ext[] = { L".dic", L".exc", L".acl" };
++static const WCHAR dictionaries_keyW[] = L"Software\\Microsoft\\Spelling\\Dictionaries";
++
++struct spell_checker
++{
++    ISpellChecker2 ISpellChecker2_iface;
++    LONG ref;
++    struct list entry;
++    WCHAR *tag;
++    char language[32];
++    struct list words[DICTIONARY_COUNT];
++    struct list ignored;
++    struct list handlers;
++    DWORD last_cookie;
++};
++
++struct handler
++{
++    struct list entry;
++    DWORD cookie;
++    ISpellCheckerChangedEventHandler *handler;
++};
++
++static struct spell_checker *impl_from_ISpellChecker2(ISpellChecker2 *iface)
++{
++    return CONTAINING_RECORD(iface, struct spell_checker, ISpellChecker2_iface);
++}
++
++static WCHAR *read_dictionary(const WCHAR *path)
++{
++    LARGE_INTEGER size;
++    WCHAR *text = NULL;
++    HANDLE file;
++    DWORD read;
++
++    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, 0);
++    if (file == INVALID_HANDLE_VALUE) return NULL;
++    if (GetFileSizeEx(file, &size) && size.QuadPart <= 2 * MAX_DICTIONARY_SIZE &&
++        (text = malloc(size.LowPart + 2 * sizeof(WCHAR))))
++    {
++        if (ReadFile(file, text, size.LowPart, &read, NULL))
++        {
++            text[read / sizeof(WCHAR)] = 0;
++            if (text[0] == 0xfeff) memmove(text, text + 1, wcslen(text) * sizeof(WCHAR));
++        }
++        else
++        {
++            free(text);
++            text = NULL;
++        }
++    }
++    CloseHandle(file);
++    return text;
++}
++
++static void load_dictionary(struct spell_checker *checker, const WCHAR *path)
++{
++    const WCHAR *ext = wcsrchr(path, '.');
++    WCHAR *text, *line, *next, *sep;
++    UINT type;
++
++    for (type = 0; type < DICTIONARY_COUNT; type++) if (ext && !wcsicmp(ext, dictionary_ext[type])) break;
++    if (type == DICTIONARY_COUNT || !(text = read_dictionary(path))) return;
++    TRACE("%s\n", debugstr_w(path));
++
++    for (line = text; line; line = next)
++    {
++        if ((next = wcspbrk(line, L"\r\n")))
++        {
++            *next++ = 0;
++            next += wcsspn(next, L"\r\n");
++        }
++        if (!line[0] || line[0] == '#') continue;
++        if (type != DICTIONARY_AUTOCORRECT) add_word(&checker->words[type], line, NULL);
++        else if ((sep = wcschr(line, '|')) && sep != line && sep[1])
++        {
++            *sep++ = 0;
++            remove_word(&checker->words[type], line);
++            add_word(&checker->words[type], line, sep);
++        }
++    }
++    free(text);
++}
++
++static WCHAR *get_default_dictionary(const WCHAR *tag, enum dictionary_type type, BOOL create)
++{
++    static const WCHAR *const dirs[] = { L"\\Microsoft", L"\\Spelling", L"\\" };
++    WCHAR *path;
++    DWORD len;
++    UINT i;
++
++    if (!(len = GetEnvironmentVariableW(L"APPDATA", NULL, 0))) return NULL;
++    if (!(path = malloc((len + wcslen(tag) + 64) * sizeof(WCHAR)))) return NULL;
++    GetEnvironmentVariableW(L"APPDATA", path, len);
++    for (i = 0; i < ARRAY_SIZE(dirs); i++)
++    {
++        wcscat(path, dirs[i]);
++        if (i == ARRAY_SIZE(dirs) - 1) wcscat(path, tag);
++        if (create) CreateDirectoryW(path, NULL);
++    }
++    wcscat(path, L"\\default");
++    wcscat(path, dictionary_ext[type]);
++    return path;
++}
++
++static WCHAR *get_registered_dictionaries(const WCHAR *tag)
++{
++    WCHAR *paths;
++    DWORD size;
++
++    if (RegGetValueW(HKEY_CURRENT_USER, dictionaries_keyW, tag, RRF_RT_REG_MULTI_SZ, NULL, NULL, &size)) return NULL;
++    if (!(paths = malloc(size))) return NULL;
++    if (!RegGetValueW(HKEY_CURRENT_USER, dictionaries_keyW, tag, RRF_RT_REG_MULTI_SZ, NULL, paths, &size)) return paths;
++    free(paths);
++    return NULL;
++}
++
++static void load_dictionaries(struct spell_checker *checker)
++{
++    const WCHAR *tags[] = { L"neutral", checker->tag };
++    WCHAR *path, *paths, *ptr;
++    UINT i, type;
++
++    for (type = 0; type < DICTIONARY_COUNT; type++) free_words(&checker->words[type]);
++    for (i = 0; i < ARRAY_SIZE(tags); i++)
++    {
++        for (type = 0; type < DICTIONARY_COUNT; type++)
++        {
++            if (!(path = get_default_dictionary(tags[i], type, FALSE))) continue;
++            load_dictionary(checker, path);
++            free(path);
++        }
++    }
++    if ((paths = get_registered_dictionaries(checker->tag)))
++    {
++        for (ptr = paths; *ptr; ptr += wcslen(ptr) + 1) load_dictionary(checker, ptr);
++        free(paths);
++    }
++}
++
++/* rewrites the file without the line of "remove" and with the line "add", either may be NULL */
++static HRESULT change_default_dictionary(const WCHAR *tag, enum dictionary_type type, const WCHAR *remove, const WCHAR *add)
++{
++    WCHAR *path, *temp = NULL, *text, *out = NULL, *line, *next;
++    HANDLE file = INVALID_HANDLE_VALUE;
++    SIZE_T pos = 0, len;
++    HRESULT hr = E_OUTOFMEMORY;
++    DWORD written;
++
++    if (!(path = get_default_dictionary(tag, type, TRUE))) return E_FAIL;
++    text = read_dictionary(path);
++    if ((out = malloc(((text ? wcslen(text) : 0) + (add ? wcslen(add) : 0) + 8) * 2 * sizeof(WCHAR))) &&
++        (temp = malloc((wcslen(path) + 5) * sizeof(WCHAR))))
++    {
++        out[pos++] = 0xfeff;
++        for (line = text; line; line = next)
++        {
++            if ((next = wcspbrk(line, L"\r\n")))
++            {
++                *next++ = 0;
++                next += wcsspn(next, L"\r\n");
++            }
++            len = wcslen(line);
++            if (!len) continue;
++            if (remove && !wcsncmp(line, remove, wcslen(remove)) &&
++                (!line[wcslen(remove)] || (type == DICTIONARY_AUTOCORRECT && line[wcslen(remove)] == '|'))) continue;
++            memcpy(out + pos, line, len * sizeof(WCHAR));
++            pos += len;
++            out[pos++] = '\r';
++            out[pos++] = '\n';
++        }
++        if (add)
++        {
++            len = wcslen(add);
++            memcpy(out + pos, add, len * sizeof(WCHAR));
++            pos += len;
++            out[pos++] = '\r';
++            out[pos++] = '\n';
++        }
++
++        /* the old words stay when the new file cannot be written completely */
++        wcscpy(temp, path);
++        wcscat(temp, L".new");
++        file = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
++        if (file == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32(GetLastError());
++        else
++        {
++            hr = WriteFile(file, out, pos * sizeof(WCHAR), &written, NULL) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
++            CloseHandle(file);
++            if (SUCCEEDED(hr) && !MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING)) hr = HRESULT_FROM_WIN32(GetLastError());
++            if (FAILED(hr)) DeleteFileW(temp);
++        }
++    }
++    free(temp);
++    free(out);
++    free(text);
++    free(path);
++    return hr;
++}
++
++/* tells about a change of the words, to one checker or to all of a language */
++static void notify_changed(struct spell_checker *only, const WCHAR *tag)
++{
++    struct { ISpellChecker2 *sender; ISpellCheckerChangedEventHandler *handler; } *calls;
++    struct spell_checker *checker;
++    struct handler *handler;
++    UINT count = 0, i = 0;
++
++    EnterCriticalSection(&spell_cs);
++    LIST_FOR_EACH_ENTRY(checker, &checkers, struct spell_checker, entry)
++        count += list_count(&checker->handlers);
++    if ((calls = malloc(max(count, 1) * sizeof(*calls))))
++    {
++        LIST_FOR_EACH_ENTRY(checker, &checkers, struct spell_checker, entry)
++        {
++            if (only ? checker != only : wcsicmp(checker->tag, tag)) continue;
++            LIST_FOR_EACH_ENTRY(handler, &checker->handlers, struct handler, entry)
++            {
++                calls[i].sender = &checker->ISpellChecker2_iface;
++                calls[i].handler = handler->handler;
++                InterlockedIncrement(&checker->ref);
++                ISpellCheckerChangedEventHandler_AddRef(handler->handler);
++                i++;
++            }
++        }
++    }
++    LeaveCriticalSection(&spell_cs);
++
++    for (count = i, i = 0; i < count; i++)
++    {
++        ISpellCheckerChangedEventHandler_Invoke(calls[i].handler, (ISpellChecker *)calls[i].sender);
++        ISpellCheckerChangedEventHandler_Release(calls[i].handler);
++        ISpellChecker2_Release(calls[i].sender);
++    }
++    free(calls);
++}
++
++static void reload_checkers(const WCHAR *tag)
++{
++    struct spell_checker *checker;
++
++    EnterCriticalSection(&spell_cs);
++    LIST_FOR_EACH_ENTRY(checker, &checkers, struct spell_checker, entry)
++        if (!wcsicmp(checker->tag, tag)) load_dictionaries(checker);
++    LeaveCriticalSection(&spell_cs);
++    notify_changed(NULL, tag);
++}
++
++static HRESULT change_words(struct spell_checker *checker, enum dictionary_type type, const WCHAR *remove, const WCHAR *add)
++{
++    HRESULT hr;
++
++    EnterCriticalSection(&spell_cs);
++    hr = change_default_dictionary(checker->tag, type, remove, add);
++    LeaveCriticalSection(&spell_cs);
++    if (SUCCEEDED(hr)) reload_checkers(checker->tag);
++    return hr;
++}
++
++static HRESULT check_word_arg(const WCHAR *word)
++{
++    if (!word) return E_POINTER;
++    if (!word[0] || wcslen(word) > MAX_WORD_LENGTH) return E_INVALIDARG;
++    return S_OK;
++}
++
++/* checking */
++
++struct error_array
++{
++    struct error_info *errors;
++    ULONG count, capacity;
++};
++
++static HRESULT add_error(struct error_array *array, ULONG start, ULONG len, CORRECTIVE_ACTION action, const WCHAR *replacement)
++{
++    struct error_info *error, *new_errors;
++    ULONG i, j;
++
++    /* what the user has decided goes before what the service says of the same place */
++    for (i = 0; i < array->count; i++)
++    {
++        error = &array->errors[i];
++        if (error->start >= start + len || start >= error->start + error->len) continue;
++        if (error->action != CORRECTIVE_ACTION_GET_SUGGESTIONS) return S_OK;
++        array->count--;
++        for (j = i; j < array->count; j++) array->errors[j] = array->errors[j + 1];
++        i--;
++    }
++
++    if (array->count == array->capacity)
++    {
++        ULONG capacity = max(16, array->capacity * 2);
++        if (!(new_errors = realloc(array->errors, capacity * sizeof(*new_errors)))) return E_OUTOFMEMORY;
++        array->errors = new_errors;
++        array->capacity = capacity;
++    }
++    for (i = array->count; i && array->errors[i - 1].start > start; i--) array->errors[i] = array->errors[i - 1];
++    error = &array->errors[i];
++    error->start = start;
++    error->len = len;
++    error->action = action;
++    error->replacement = NULL;
++    array->count++;
++    if (replacement && !(error->replacement = wcsdup(replacement))) return E_OUTOFMEMORY;
++    return S_OK;
++}
++
++static void free_errors(struct error_array *array)
++{
++    while (array->count) free(array->errors[--array->count].replacement);
++    free(array->errors);
++}
++
++static BOOL is_word_char(const WCHAR *text, ULONG pos, ULONG len)
++{
++    if (IsCharAlphaNumericW(text[pos])) return TRUE;
++    /* inside of a word only */
++    return (text[pos] == '\'' || text[pos] == 0x2019) && pos && pos + 1 < len &&
++           IsCharAlphaNumericW(text[pos - 1]) && IsCharAlphaNumericW(text[pos + 1]);
++}
++
++static HRESULT find_errors(struct spell_checker *checker, const WCHAR *text, struct error_array *array)
++{
++    ULONG len = wcslen(text), pos, start, previous = 0, previous_len = 0, i;
++    struct check_params params = { .len = len };
++    BOOL only_space = FALSE;
++    struct word *word;
++    UINT32 *ranges;
++    HRESULT hr = S_OK;
++
++    if (!len) return S_OK;
++
++    params.max_ranges = len / 2 + 1;
++    if (!(ranges = malloc(params.max_ranges * 2 * sizeof(*ranges)))) return E_OUTOFMEMORY;
++    strcpy(params.language, checker->language);
++    params.text = (UINT_PTR)text;
++    params.ranges = (UINT_PTR)ranges;
++    if (WINE_UNIX_CALL(unix_check, &params))
++    {
++        WARN("the spelling service does not answer\n");
++        free(ranges);
++        return E_FAIL;
++    }
++
++    EnterCriticalSection(&spell_cs);
++    for (i = 0; i < params.count && SUCCEEDED(hr); i++)
++    {
++        if (find_word(&checker->words[DICTIONARY_ADD], text + ranges[2 * i], ranges[2 * i + 1]) ||
++            find_word(&checker->ignored, text + ranges[2 * i], ranges[2 * i + 1])) continue;
++        hr = add_error(array, ranges[2 * i], ranges[2 * i + 1], CORRECTIVE_ACTION_GET_SUGGESTIONS, NULL);
++    }
++    for (pos = 0; pos < len && SUCCEEDED(hr); )
++    {
++        if (!is_word_char(text, pos, len))
++        {
++            if (!iswspace(text[pos++])) only_space = FALSE;
++            continue;
++        }
++        for (start = pos; pos < len && is_word_char(text, pos, len); ) pos++;
++
++        if ((word = find_word(&checker->words[DICTIONARY_AUTOCORRECT], text + start, pos - start)))
++            hr = add_error(array, start, pos - start, CORRECTIVE_ACTION_REPLACE, word->replacement);
++        else if (only_space && previous_len == pos - start && IsCharAlphaW(text[start]) &&
++                 CompareStringOrdinal(text + previous, previous_len, text + start, previous_len, TRUE) == CSTR_EQUAL)
++            /* the same word twice */
++            hr = add_error(array, start, pos - start, CORRECTIVE_ACTION_DELETE, NULL);
++        else if (find_word(&checker->words[DICTIONARY_EXCLUDE], text + start, pos - start) &&
++                 !find_word(&checker->ignored, text + start, pos - start))
++            hr = add_error(array, start, pos - start, CORRECTIVE_ACTION_GET_SUGGESTIONS, NULL);
++
++        previous = start;
++        previous_len = pos - start;
++        only_space = TRUE;
++    }
++    LeaveCriticalSection(&spell_cs);
++    free(ranges);
++    return hr;
++}
++
++static HRESULT WINAPI spell_checker_QueryInterface(ISpellChecker2 *iface, REFIID riid, void **out)
++{
++    TRACE("%p, %s, %p\n", iface, debugstr_guid(riid), out);
++
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ISpellChecker) || IsEqualGUID(riid, &IID_ISpellChecker2))
++    {
++        ISpellChecker2_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    WARN("%s not supported\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI spell_checker_AddRef(ISpellChecker2 *iface)
++{
++    return InterlockedIncrement(&impl_from_ISpellChecker2(iface)->ref);
++}
++
++static ULONG WINAPI spell_checker_Release(ISpellChecker2 *iface)
++{
++    struct spell_checker *checker = impl_from_ISpellChecker2(iface);
++    struct handler *handler, *next;
++    ULONG ref;
++    UINT i;
++
++    /* the list of checkers is only looked at under the lock */
++    EnterCriticalSection(&spell_cs);
++    if (!(ref = InterlockedDecrement(&checker->ref))) list_remove(&checker->entry);
++    LeaveCriticalSection(&spell_cs);
++
++    if (!ref)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE(handler, next, &checker->handlers, struct handler, entry)
++        {
++            ISpellCheckerChangedEventHandler_Release(handler->handler);
++            free(handler);
++        }
++        for (i = 0; i < DICTIONARY_COUNT; i++) free_words(&checker->words[i]);
++        free_words(&checker->ignored);
++        free(checker->tag);
++        free(checker);
++        InterlockedDecrement(&module_refs);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI spell_checker_get_LanguageTag(ISpellChecker2 *iface, WCHAR **value)
++{
++    TRACE("%p, %p\n", iface, value);
++    return copy_string(impl_from_ISpellChecker2(iface)->tag, value);
++}
++
++static HRESULT WINAPI spell_checker_Check(ISpellChecker2 *iface, const WCHAR *text, IEnumSpellingError **value)
++{
++    struct spell_checker *checker = impl_from_ISpellChecker2(iface);
++    struct error_array array = { 0 };
++    struct error_enum *errors;
++    HRESULT hr;
++
++    TRACE("%p, %p, %p\n", iface, text, value);
++
++    if (!text || !value) return E_POINTER;
++    *value = NULL;
++
++    hr = find_errors(checker, text, &array);
++    if (SUCCEEDED(hr) && !(errors = calloc(1, sizeof(*errors)))) hr = E_OUTOFMEMORY;
++    if (FAILED(hr))
++    {
++        free_errors(&array);
++        return hr;
++    }
++    errors->IEnumSpellingError_iface.lpVtbl = &error_enum_vtbl;
++    errors->ref = 1;
++    errors->errors = array.errors;
++    errors->count = array.count;
++    InterlockedIncrement(&module_refs);
++    *value = &errors->IEnumSpellingError_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI spell_checker_Suggest(ISpellChecker2 *iface, const WCHAR *word, IEnumString **value)
++{
++    struct spell_checker *checker = impl_from_ISpellChecker2(iface);
++    struct suggest_params params = { .size = 1024 };
++    struct error_array array = { 0 };
++    ULONG count, size;
++    WCHAR *buffer, *src, *dst;
++    HRESULT hr;
++
++    TRACE("%p, %s, %p\n", iface, debugstr_w(word), value);
++
++    if (!word || !value) return E_POINTER;
++    *value = NULL;
++    if (!word[0]) return E_INVALIDARG;
++
++    hr = find_errors(checker, word, &array);
++    count = array.count;
++    if (SUCCEEDED(hr) && count == 1 && array.errors[0].action == CORRECTIVE_ACTION_REPLACE &&
++        array.errors[0].len == wcslen(word))
++    {
++        hr = create_string_enum(array.errors[0].replacement, wcslen(array.errors[0].replacement) + 1, 0, value);
++        free_errors(&array);
++        return hr;
++    }
++    free_errors(&array);
++    if (FAILED(hr)) return hr;
++    if (!count)
++    {
++        hr = create_string_enum(word, wcslen(word) + 1, 0, value);
++        return FAILED(hr) ? hr : S_FALSE;
++    }
++
++    strcpy(params.language, checker->language);
++    params.word = (UINT_PTR)word;
++    params.len = wcslen(word);
++    for (;;)
++    {
++        if (!(buffer = malloc(params.size * sizeof(WCHAR)))) return E_OUTOFMEMORY;
++        params.buffer = (UINT_PTR)buffer;
++        if (WINE_UNIX_CALL(unix_suggest, &params))
++        {
++            WARN("the spelling service does not answer\n");
++            free(buffer);
++            return E_FAIL;
++        }
++        if (params.needed <= params.size) break;
++        free(buffer);
++        params.size = params.needed;
++    }
++
++    /* words that the user does not want are not suggested */
++    EnterCriticalSection(&spell_cs);
++    for (src = dst = buffer; src < buffer + params.needed; src += size)
++    {
++        size = wcslen(src) + 1;
++        if (find_word(&checker->words[DICTIONARY_EXCLUDE], src, size - 1)) continue;
++        memmove(dst, src, size * sizeof(WCHAR));
++        dst += size;
++    }
++    LeaveCriticalSection(&spell_cs);
++    hr = create_string_enum(buffer, dst - buffer, 0, value);
++    free(buffer);
++    return hr;
++}
++
++static HRESULT WINAPI spell_checker_Add(ISpellChecker2 *iface, const WCHAR *word)
++{
++    HRESULT hr;
++
++    TRACE("%p, %s\n", iface, debugstr_w(word));
++    if (FAILED(hr = check_word_arg(word))) return hr;
++    return change_words(impl_from_ISpellChecker2(iface), DICTIONARY_ADD, word, word);
++}
++
++static HRESULT WINAPI spell_checker_Ignore(ISpellChecker2 *iface, const WCHAR *word)
++{
++    struct spell_checker *checker = impl_from_ISpellChecker2(iface);
++    HRESULT hr;
++
++    TRACE("%p, %s\n", iface, debugstr_w(word));
++    if (FAILED(hr = check_word_arg(word))) return hr;
++    EnterCriticalSection(&spell_cs);
++    remove_word(&checker->ignored, word);
++    hr = add_word(&checker->ignored, word, NULL);
++    LeaveCriticalSection(&spell_cs);
++    if (SUCCEEDED(hr)) notify_changed(checker, NULL);
++    return hr;
++}
++
++static HRESULT WINAPI spell_checker_AutoCorrect(ISpellChecker2 *iface, const WCHAR *from, const WCHAR *to)
++{
++    WCHAR line[2 * MAX_WORD_LENGTH + 2];
++    HRESULT hr;
++
++    TRACE("%p, %s, %s\n", iface, debugstr_w(from), debugstr_w(to));
++    if (!from || !to) return E_POINTER;
++    if (FAILED(hr = check_word_arg(from)) || FAILED(hr = check_word_arg(to))) return hr;
++    wcscpy(line, from);
++    wcscat(line, L"|");
++    wcscat(line, to);
++    return change_words(impl_from_ISpellChecker2(iface), DICTIONARY_AUTOCORRECT, from, line);
++}
++
++/* the service has no options that depend on the language */
++static HRESULT WINAPI spell_checker_GetOptionValue(ISpellChecker2 *iface, const WCHAR *option, BYTE *value)
++{
++    TRACE("%p, %s, %p\n", iface, debugstr_w(option), value);
++    if (!option || !value) return E_POINTER;
++    *value = 0;
++    return E_INVALIDARG;
++}
++
++static HRESULT WINAPI spell_checker_get_OptionIds(ISpellChecker2 *iface, IEnumString **value)
++{
++    TRACE("%p, %p\n", iface, value);
++    if (!value) return E_POINTER;
++    return create_string_enum(NULL, 0, 0, value);
++}
++
++static HRESULT WINAPI spell_checker_get_Id(ISpellChecker2 *iface, WCHAR **value)
++{
++    TRACE("%p, %p\n", iface, value);
++    return copy_string(L"Exevery.macOS", value);
++}
++
++static HRESULT WINAPI spell_checker_get_LocalizedName(ISpellChecker2 *iface, WCHAR **value)
++{
++    TRACE("%p, %p\n", iface, value);
++    return copy_string(L"macOS", value);
++}
++
++static HRESULT WINAPI spell_checker_add_SpellCheckerChanged(ISpellChecker2 *iface, ISpellCheckerChangedEventHandler *handler,
++                                                           DWORD *cookie)
++{
++    struct spell_checker *checker = impl_from_ISpellChecker2(iface);
++    struct handler *entry;
++
++    TRACE("%p, %p, %p\n", iface, handler, cookie);
++
++    if (!handler || !cookie) return E_POINTER;
++    if (!(entry = malloc(sizeof(*entry)))) return E_OUTOFMEMORY;
++    entry->handler = handler;
++    ISpellCheckerChangedEventHandler_AddRef(handler);
++    EnterCriticalSection(&spell_cs);
++    *cookie = entry->cookie = ++checker->last_cookie;
++    list_add_tail(&checker->handlers, &entry->entry);
++    LeaveCriticalSection(&spell_cs);
++    return S_OK;
++}
++
++static HRESULT WINAPI spell_checker_remove_SpellCheckerChanged(ISpellChecker2 *iface, DWORD cookie)
++{
++    struct spell_checker *checker = impl_from_ISpellChecker2(iface);
++    struct handler *handler, *found = NULL;
++
++    TRACE("%p, %#lx\n", iface, cookie);
++
++    EnterCriticalSection(&spell_cs);
++    LIST_FOR_EACH_ENTRY(handler, &checker->handlers, struct handler, entry)
++    {
++        if (handler->cookie != cookie) continue;
++        list_remove(&handler->entry);
++        found = handler;
++        break;
++    }
++    LeaveCriticalSection(&spell_cs);
++    if (!found) return E_INVALIDARG;
++    ISpellCheckerChangedEventHandler_Release(found->handler);
++    free(found);
++    return S_OK;
++}
++
++static HRESULT WINAPI spell_checker_GetOptionDescription(ISpellChecker2 *iface, const WCHAR *option, IOptionDescription **value)
++{
++    TRACE("%p, %s, %p\n", iface, debugstr_w(option), value);
++    if (!option || !value) return E_POINTER;
++    *value = NULL;
++    return E_INVALIDARG;
++}
++
++static HRESULT WINAPI spell_checker_Remove(ISpellChecker2 *iface, const WCHAR *word)
++{
++    struct spell_checker *checker = impl_from_ISpellChecker2(iface);
++    HRESULT hr;
++
++    TRACE("%p, %s\n", iface, debugstr_w(word));
++
++    if (FAILED(hr = check_word_arg(word))) return hr;
++    EnterCriticalSection(&spell_cs);
++    remove_word(&checker->ignored, word);
++    LeaveCriticalSection(&spell_cs);
++    return change_words(checker, DICTIONARY_ADD, word, NULL);
++}
++
++static const ISpellChecker2Vtbl spell_checker_vtbl =
++{
++    spell_checker_QueryInterface,
++    spell_checker_AddRef,
++    spell_checker_Release,
++    spell_checker_get_LanguageTag,
++    spell_checker_Check,
++    spell_checker_Suggest,
++    spell_checker_Add,
++    spell_checker_Ignore,
++    spell_checker_AutoCorrect,
++    spell_checker_GetOptionValue,
++    spell_checker_get_OptionIds,
++    spell_checker_get_Id,
++    spell_checker_get_LocalizedName,
++    spell_checker_add_SpellCheckerChanged,
++    spell_checker_remove_SpellCheckerChanged,
++    spell_checker_GetOptionDescription,
++    spell_checker_Check,
++    spell_checker_Remove
++};
++
++/* ISpellCheckerFactory */
++
++struct factory
++{
++    ISpellCheckerFactory ISpellCheckerFactory_iface;
++    IUserDictionariesRegistrar IUserDictionariesRegistrar_iface;
++    LONG ref;
++};
++
++static struct factory *impl_from_ISpellCheckerFactory(ISpellCheckerFactory *iface)
++{
++    return CONTAINING_RECORD(iface, struct factory, ISpellCheckerFactory_iface);
++}
++
++static HRESULT WINAPI factory_QueryInterface(ISpellCheckerFactory *iface, REFIID riid, void **out)
++{
++    struct factory *factory = impl_from_ISpellCheckerFactory(iface);
++
++    TRACE("%p, %s, %p\n", iface, debugstr_guid(riid), out);
++
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ISpellCheckerFactory))
++        *out = &factory->ISpellCheckerFactory_iface;
++    else if (IsEqualGUID(riid, &IID_IUserDictionariesRegistrar))
++        *out = &factory->IUserDictionariesRegistrar_iface;
++    else
++    {
++        WARN("%s not supported\n", debugstr_guid(riid));
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    ISpellCheckerFactory_AddRef(iface);
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef(ISpellCheckerFactory *iface)
++{
++    return InterlockedIncrement(&impl_from_ISpellCheckerFactory(iface)->ref);
++}
++
++static ULONG WINAPI factory_Release(ISpellCheckerFactory *iface)
++{
++    struct factory *factory = impl_from_ISpellCheckerFactory(iface);
++    ULONG ref = InterlockedDecrement(&factory->ref);
++
++    if (!ref)
++    {
++        free(factory);
++        InterlockedDecrement(&module_refs);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI factory_get_SupportedLanguages(ISpellCheckerFactory *iface, IEnumString **value)
++{
++    WCHAR *languages, *tags, *src, *dst;
++    ULONG size;
++    HRESULT hr;
++
++    TRACE("%p, %p\n", iface, value);
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (FAILED(hr = get_mac_languages(&languages, &size))) return hr;
++    /* "en" gets longer */
++    if ((tags = malloc((size + 3) * sizeof(WCHAR))))
++    {
++        for (src = languages, dst = tags; src < languages + size; src += wcslen(src) + 1)
++        {
++            wcscpy(dst, wcscmp(src, L"en") ? src : L"en-US");
++            for (; *dst; dst++) if (*dst == '_') *dst = '-';
++            dst++;
++        }
++        hr = create_string_enum(tags, dst - tags, 0, value);
++        free(tags);
++    }
++    else hr = E_OUTOFMEMORY;
++    free(languages);
++    return hr;
++}
++
++static HRESULT WINAPI factory_IsSupported(ISpellCheckerFactory *iface, const WCHAR *tag, BOOL *value)
++{
++    char language[32];
++    HRESULT hr;
++
++    TRACE("%p, %s, %p\n", iface, debugstr_w(tag), value);
++
++    if (!tag || !value) return E_POINTER;
++    *value = FALSE;
++    if (FAILED(hr = get_mac_language(tag, language, sizeof(language)))) return hr;
++    *value = hr == S_OK;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_CreateSpellChecker(ISpellCheckerFactory *iface, const WCHAR *tag, ISpellChecker **value)
++{
++    struct spell_checker *checker;
++    HRESULT hr;
++    UINT i;
++
++    TRACE("%p, %s, %p\n", iface, debugstr_w(tag), value);
++
++    if (!tag || !value) return E_POINTER;
++    *value = NULL;
++    if (!(checker = calloc(1, sizeof(*checker)))) return E_OUTOFMEMORY;
++    hr = get_mac_language(tag, checker->language, sizeof(checker->language));
++    if (hr == S_FALSE) hr = E_INVALIDARG;
++    else if (hr == S_OK && !(checker->tag = wcsdup(tag))) hr = E_OUTOFMEMORY;
++    if (FAILED(hr))
++    {
++        free(checker);
++        return hr;
++    }
++    checker->ISpellChecker2_iface.lpVtbl = &spell_checker_vtbl;
++    checker->ref = 1;
++    for (i = 0; i < DICTIONARY_COUNT; i++) list_init(&checker->words[i]);
++    list_init(&checker->ignored);
++    list_init(&checker->handlers);
++
++    EnterCriticalSection(&spell_cs);
++    load_dictionaries(checker);
++    list_add_tail(&checkers, &checker->entry);
++    LeaveCriticalSection(&spell_cs);
++    InterlockedIncrement(&module_refs);
++    *value = (ISpellChecker *)&checker->ISpellChecker2_iface;
++    return S_OK;
++}
++
++static const ISpellCheckerFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_get_SupportedLanguages,
++    factory_IsSupported,
++    factory_CreateSpellChecker
++};
++
++/* IUserDictionariesRegistrar */
++
++static struct factory *impl_from_IUserDictionariesRegistrar(IUserDictionariesRegistrar *iface)
++{
++    return CONTAINING_RECORD(iface, struct factory, IUserDictionariesRegistrar_iface);
++}
++
++static HRESULT WINAPI registrar_QueryInterface(IUserDictionariesRegistrar *iface, REFIID riid, void **out)
++{
++    return ISpellCheckerFactory_QueryInterface(&impl_from_IUserDictionariesRegistrar(iface)->ISpellCheckerFactory_iface, riid, out);
++}
++
++static ULONG WINAPI registrar_AddRef(IUserDictionariesRegistrar *iface)
++{
++    return ISpellCheckerFactory_AddRef(&impl_from_IUserDictionariesRegistrar(iface)->ISpellCheckerFactory_iface);
++}
++
++static ULONG WINAPI registrar_Release(IUserDictionariesRegistrar *iface)
++{
++    return ISpellCheckerFactory_Release(&impl_from_IUserDictionariesRegistrar(iface)->ISpellCheckerFactory_iface);
++}
++
++static HRESULT change_registered(const WCHAR *path, const WCHAR *tag, BOOL add)
++{
++    WCHAR *old, *paths, *src, *dst;
++    BOOL found = FALSE;
++    SIZE_T size = 1;
++    LONG ret;
++
++    EnterCriticalSection(&spell_cs);
++    old = get_registered_dictionaries(tag);
++    for (src = old; src && *src; src += wcslen(src) + 1) size += wcslen(src) + 1;
++    if (!(paths = malloc((size + wcslen(path) + 2) * sizeof(WCHAR))))
++    {
++        LeaveCriticalSection(&spell_cs);
++        free(old);
++        return E_OUTOFMEMORY;
++    }
++    for (src = old, dst = paths; src && *src; src += wcslen(src) + 1)
++    {
++        if (!wcsicmp(src, path))
++        {
++            found = TRUE;
++            continue;
++        }
++        wcscpy(dst, src);
++        dst += wcslen(dst) + 1;
++    }
++    if (add)
++    {
++        wcscpy(dst, path);
++        dst += wcslen(dst) + 1;
++    }
++    *dst++ = 0;
++    if (!add && !found) ret = ERROR_SUCCESS;
++    else if (dst - paths == 1) ret = RegDeleteKeyValueW(HKEY_CURRENT_USER, dictionaries_keyW, tag);
++    else ret = RegSetKeyValueW(HKEY_CURRENT_USER, dictionaries_keyW, tag, REG_MULTI_SZ, paths, (dst - paths) * sizeof(WCHAR));
++    LeaveCriticalSection(&spell_cs);
++    free(paths);
++    free(old);
++    if (ret) return HRESULT_FROM_WIN32(ret);
++    if (add || found) reload_checkers(tag);
++    return S_OK;
++}
++
++static HRESULT WINAPI registrar_RegisterUserDictionary(IUserDictionariesRegistrar *iface, const WCHAR *path, const WCHAR *tag)
++{
++    DWORD bigger = 0, size = sizeof(bigger);
++    WIN32_FILE_ATTRIBUTE_DATA data;
++    const WCHAR *ext;
++    UINT i;
++
++    TRACE("%p, %s, %s\n", iface, debugstr_w(path), debugstr_w(tag));
++
++    if (!path || !tag) return E_POINTER;
++    if (!path[0] || !tag[0]) return E_INVALIDARG;
++    ext = wcsrchr(path, '.');
++    for (i = 0; i < DICTIONARY_COUNT; i++) if (ext && !wcsicmp(ext, dictionary_ext[i])) break;
++    if (i == DICTIONARY_COUNT) return E_INVALIDARG;
++    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data)) return HRESULT_FROM_WIN32(GetLastError());
++    RegGetValueW(HKEY_CURRENT_USER, dictionaries_keyW, L"AllowBiggerUD", RRF_RT_REG_DWORD, NULL, &bigger, &size);
++    if (data.nFileSizeHigh || data.nFileSizeLow > (bigger == 1 ? 2 : 1) * MAX_DICTIONARY_SIZE) return E_INVALIDARG;
++    return change_registered(path, tag, TRUE);
++}
++
++static HRESULT WINAPI registrar_UnregisterUserDictionary(IUserDictionariesRegistrar *iface, const WCHAR *path, const WCHAR *tag)
++{
++    TRACE("%p, %s, %s\n", iface, debugstr_w(path), debugstr_w(tag));
++
++    if (!path || !tag) return E_POINTER;
++    if (!path[0] || !tag[0]) return E_INVALIDARG;
++    return change_registered(path, tag, FALSE);
++}
++
++static const IUserDictionariesRegistrarVtbl registrar_vtbl =
++{
++    registrar_QueryInterface,
++    registrar_AddRef,
++    registrar_Release,
++    registrar_RegisterUserDictionary,
++    registrar_UnregisterUserDictionary
++};
++
++/* class factory */
++
++static HRESULT WINAPI class_factory_QueryInterface(IClassFactory *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IClassFactory))
++    {
++        IClassFactory_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    WARN("%s not supported\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI class_factory_AddRef(IClassFactory *iface)
++{
++    InterlockedIncrement(&module_refs);
++    return 2;
++}
++
++static ULONG WINAPI class_factory_Release(IClassFactory *iface)
++{
++    InterlockedDecrement(&module_refs);
++    return 1;
++}
++
++static HRESULT WINAPI class_factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID riid, void **out)
++{
++    struct factory *factory;
++    HRESULT hr;
++
++    TRACE("%p, %s, %p\n", outer, debugstr_guid(riid), out);
++
++    *out = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!(factory = calloc(1, sizeof(*factory)))) return E_OUTOFMEMORY;
++    factory->ISpellCheckerFactory_iface.lpVtbl = &factory_vtbl;
++    factory->IUserDictionariesRegistrar_iface.lpVtbl = &registrar_vtbl;
++    factory->ref = 1;
++    InterlockedIncrement(&module_refs);
++    hr = ISpellCheckerFactory_QueryInterface(&factory->ISpellCheckerFactory_iface, riid, out);
++    ISpellCheckerFactory_Release(&factory->ISpellCheckerFactory_iface);
++    return hr;
++}
++
++static HRESULT WINAPI class_factory_LockServer(IClassFactory *iface, BOOL lock)
++{
++    if (lock) InterlockedIncrement(&module_refs);
++    else InterlockedDecrement(&module_refs);
++    return S_OK;
++}
++
++static const IClassFactoryVtbl class_factory_vtbl =
++{
++    class_factory_QueryInterface,
++    class_factory_AddRef,
++    class_factory_Release,
++    class_factory_CreateInstance,
++    class_factory_LockServer
++};
++
++static IClassFactory class_factory = { &class_factory_vtbl };
++
++HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
++{
++    TRACE("%s, %s, %p\n", debugstr_guid(clsid), debugstr_guid(riid), out);
++
++    if (IsEqualGUID(clsid, &CLSID_SpellCheckerFactory)) return IClassFactory_QueryInterface(&class_factory, riid, out);
++    *out = NULL;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllCanUnloadNow(void)
++{
++    return module_refs ? S_FALSE : S_OK;
++}
++
++BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
++{
++    NTSTATUS status;
++
++    if (reason == DLL_PROCESS_ATTACH)
++    {
++        DisableThreadLibraryCalls(instance);
++        if ((status = __wine_init_unix_call())) ERR("no unix part, status %#lx\n", status);
++        else unix_ready = TRUE;
++    }
++    return TRUE;
++}
+diff --git a/dlls/msspellcheckingfacility/msspellcheckingfacility.idl b/dlls/msspellcheckingfacility/msspellcheckingfacility.idl
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/msspellcheckingfacility.idl
+@@ -0,0 +1,26 @@
++/*
++ * Copyright 2026 the Exevery project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++[
++    helpstring("Spell Checker Factory"),
++    threading(both),
++    uuid(7ab36653-1796-484b-bdfa-e74f1db7c1dc)
++]
++coclass SpellCheckerFactory { interface ISpellCheckerFactory; }
+diff --git a/dlls/msspellcheckingfacility/msspellcheckingfacility.spec b/dlls/msspellcheckingfacility/msspellcheckingfacility.spec
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/msspellcheckingfacility.spec
+@@ -0,0 +1,4 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/dlls/msspellcheckingfacility/spell_cocoa.h b/dlls/msspellcheckingfacility/spell_cocoa.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/spell_cocoa.h
+@@ -0,0 +1,33 @@
++/*
++ * Interface to the spelling service of the Mac
++ *
++ * Copyright 2026 the Exevery project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_SPELL_COCOA_H
++#define __WINE_SPELL_COCOA_H
++
++/* This header is seen by both Wine's and Apple's sources, so it uses neither's types. Texts are
++ * UTF-16. The functions return the number of units or errors, or -1 when the service did not answer. */
++
++extern int spell_get_languages(unsigned short *buffer, int size);
++extern int spell_check(const char *language, const unsigned short *text, int len,
++                       unsigned int *ranges, int max_ranges);
++extern int spell_suggest(const char *language, const unsigned short *word, int len,
++                         unsigned short *buffer, int size);
++
++#endif /* __WINE_SPELL_COCOA_H */
+diff --git a/dlls/msspellcheckingfacility/spell_cocoa.m b/dlls/msspellcheckingfacility/spell_cocoa.m
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/spell_cocoa.m
+@@ -0,0 +1,128 @@
++/*
++ * Spelling service of the Mac
++ *
++ * Copyright 2026 the Exevery project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#import <AppKit/AppKit.h>
++
++#include "spell_cocoa.h"
++
++/* The spelling server is started with the first question. */
++#define ANSWER_TIMEOUT (10 * NSEC_PER_SEC)
++
++/* NSSpellChecker belongs to the main thread. Everything the block needs is retained by it, because
++ * the caller does not wait for a main thread that is busy or gone. */
++static id ask_main_thread(id (^question)(NSSpellChecker *checker))
++{
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    NSMutableArray *answer = [NSMutableArray array];
++
++    dispatch_async(dispatch_get_main_queue(), ^{
++        @autoreleasepool
++        {
++            id result = nil;
++            @try
++            {
++                result = question([NSSpellChecker sharedSpellChecker]);
++            }
++            @catch (NSException *exception)
++            {
++            }
++            if (result) [answer addObject:result];
++            dispatch_semaphore_signal(done);
++        }
++    });
++    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, ANSWER_TIMEOUT))) return nil;
++    return answer.firstObject;
++}
++
++/* zero-terminated strings one after the other */
++static int copy_strings(NSArray<NSString *> *strings, unsigned short *buffer, int size)
++{
++    NSUInteger needed = 0;
++
++    for (NSString *string in strings)
++    {
++        NSUInteger len = string.length;
++        if (needed + len + 1 <= (NSUInteger)size)
++        {
++            [string getCharacters:buffer + needed range:NSMakeRange(0, len)];
++            buffer[needed + len] = 0;
++        }
++        needed += len + 1;
++    }
++    return (int)needed;
++}
++
++int spell_get_languages(unsigned short *buffer, int size)
++{
++    @autoreleasepool
++    {
++        NSArray *languages = ask_main_thread(^id(NSSpellChecker *checker) { return [checker.availableLanguages copy]; });
++        return languages ? copy_strings(languages, buffer, size) : -1;
++    }
++}
++
++int spell_check(const char *language, const unsigned short *text, int len, unsigned int *ranges, int max_ranges)
++{
++    @autoreleasepool
++    {
++        NSString *lang = @(language), *string = [NSString stringWithCharacters:text length:len];
++        NSArray<NSValue *> *errors = ask_main_thread(^id(NSSpellChecker *checker)
++        {
++            NSMutableArray *found = [NSMutableArray array];
++            NSInteger tag = [NSSpellChecker uniqueSpellDocumentTag], start = 0;
++
++            while (start < (NSInteger)string.length && found.count < (NSUInteger)max_ranges)
++            {
++                NSRange range = [checker checkSpellingOfString:string startingAt:start language:lang wrap:NO
++                                        inSpellDocumentWithTag:tag wordCount:NULL];
++                if (range.location == NSNotFound || !range.length) break;
++                [found addObject:[NSValue valueWithRange:range]];
++                start = NSMaxRange(range);
++            }
++            [checker closeSpellDocumentWithTag:tag];
++            return found;
++        });
++        int count = 0;
++
++        if (!errors) return -1;
++        for (NSValue *value in errors)
++        {
++            ranges[2 * count] = (unsigned int)value.rangeValue.location;
++            ranges[2 * count + 1] = (unsigned int)value.rangeValue.length;
++            count++;
++        }
++        return count;
++    }
++}
++
++int spell_suggest(const char *language, const unsigned short *word, int len, unsigned short *buffer, int size)
++{
++    @autoreleasepool
++    {
++        NSString *lang = @(language), *string = [NSString stringWithCharacters:word length:len];
++        NSArray *guesses = ask_main_thread(^id(NSSpellChecker *checker)
++        {
++            NSArray *list = [checker guessesForWordRange:NSMakeRange(0, string.length) inString:string
++                                                language:lang inSpellDocumentWithTag:0];
++            return list ? [list copy] : @[];
++        });
++        return guesses ? copy_strings(guesses, buffer, size) : -1;
++    }
++}
+diff --git a/dlls/msspellcheckingfacility/unixlib.c b/dlls/msspellcheckingfacility/unixlib.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/unixlib.c
+@@ -0,0 +1,76 @@
++/*
++ * Unix part of the spell checker
++ *
++ * Copyright 2026 the Exevery project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include "unixlib.h"
++#include "spell_cocoa.h"
++
++static NTSTATUS get_languages(void *args)
++{
++    struct languages_params *params = args;
++
++    params->needed = spell_get_languages((WCHAR *)(UINT_PTR)params->buffer, params->size);
++    return params->needed < 0 ? STATUS_TIMEOUT : STATUS_SUCCESS;
++}
++
++static NTSTATUS check(void *args)
++{
++    struct check_params *params = args;
++
++    params->count = spell_check(params->language, (const WCHAR *)(UINT_PTR)params->text, params->len,
++                                (unsigned int *)(UINT_PTR)params->ranges, params->max_ranges);
++    return params->count < 0 ? STATUS_TIMEOUT : STATUS_SUCCESS;
++}
++
++static NTSTATUS suggest(void *args)
++{
++    struct suggest_params *params = args;
++
++    params->needed = spell_suggest(params->language, (const WCHAR *)(UINT_PTR)params->word, params->len,
++                                   (WCHAR *)(UINT_PTR)params->buffer, params->size);
++    return params->needed < 0 ? STATUS_TIMEOUT : STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    get_languages,
++    check,
++    suggest,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
++
++#ifdef _WIN64
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    get_languages,
++    check,
++    suggest,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);
++
++#endif /* _WIN64 */
+diff --git a/dlls/msspellcheckingfacility/unixlib.h b/dlls/msspellcheckingfacility/unixlib.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/msspellcheckingfacility/unixlib.h
+@@ -0,0 +1,71 @@
++/*
++ * Unix part of the spell checker
++ *
++ * Copyright 2026 the Exevery project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_SPELLCHECK_UNIXLIB_H
++#define __WINE_SPELLCHECK_UNIXLIB_H
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++
++#include "wine/unixlib.h"
++
++/* Pointers are widened, so 32-bit and 64-bit callers use the same structures. */
++
++struct languages_params
++{
++    UINT64 buffer;      /* WCHAR *, zero-terminated strings */
++    INT32 size;
++    INT32 needed;
++};
++
++struct check_params
++{
++    char language[32];
++    UINT64 text;        /* const WCHAR * */
++    UINT64 ranges;      /* UINT32 pairs: start and length */
++    INT32 len;
++    INT32 max_ranges;
++    INT32 count;
++};
++
++struct suggest_params
++{
++    char language[32];
++    UINT64 word;        /* const WCHAR * */
++    UINT64 buffer;      /* WCHAR *, zero-terminated strings */
++    INT32 len;
++    INT32 size;
++    INT32 needed;
++};
++
++enum spell_funcs
++{
++    unix_get_languages,
++    unix_check,
++    unix_suggest,
++    unix_funcs_count,
++};
++
++#endif /* __WINE_SPELLCHECK_UNIXLIB_H */
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -916,6 +916,7 @@
+ 	spatialaudioclient.idl \
+ 	specstrings.h \
+ 	specstrings_strict.h \
++	spellcheck.idl \
+ 	sperror.h \
+ 	sql.h \
+ 	sqlext.h \
+diff --git a/include/spellcheck.idl b/include/spellcheck.idl
+new file mode 100644
+--- /dev/null
++++ b/include/spellcheck.idl
+@@ -0,0 +1,158 @@
++/*
++ * Copyright 2026 the Exevery project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "oaidl.idl";
++import "ocidl.idl";
++
++typedef [v1_enum] enum WORDLIST_TYPE
++{
++    WORDLIST_TYPE_IGNORE,
++    WORDLIST_TYPE_ADD,
++    WORDLIST_TYPE_EXCLUDE,
++    WORDLIST_TYPE_AUTOCORRECT
++} WORDLIST_TYPE;
++
++typedef [v1_enum] enum CORRECTIVE_ACTION
++{
++    CORRECTIVE_ACTION_NONE,
++    CORRECTIVE_ACTION_GET_SUGGESTIONS,
++    CORRECTIVE_ACTION_REPLACE,
++    CORRECTIVE_ACTION_DELETE
++} CORRECTIVE_ACTION;
++
++interface ISpellChecker;
++
++[
++    object,
++    uuid(b7c82d61-fbe8-4b47-9b27-6c0d2e0de0a3),
++    pointer_default(unique)
++]
++interface ISpellingError : IUnknown
++{
++    [propget] HRESULT StartIndex([out, retval] ULONG *value);
++    [propget] HRESULT Length([out, retval] ULONG *value);
++    [propget] HRESULT CorrectiveAction([out, retval] CORRECTIVE_ACTION *value);
++    [propget] HRESULT Replacement([out, retval] LPWSTR *value);
++}
++
++[
++    object,
++    uuid(803e3bd4-2828-4410-8290-418d1d73c762),
++    pointer_default(unique)
++]
++interface IEnumSpellingError : IUnknown
++{
++    HRESULT Next([out, retval] ISpellingError **value);
++}
++
++[
++    object,
++    uuid(432e5f85-35cf-4606-a801-6f70277e1d7a),
++    pointer_default(unique)
++]
++interface IOptionDescription : IUnknown
++{
++    [propget] HRESULT Id([out, retval] LPWSTR *value);
++    [propget] HRESULT Heading([out, retval] LPWSTR *value);
++    [propget] HRESULT Description([out, retval] LPWSTR *value);
++    [propget] HRESULT Labels([out, retval] IEnumString **value);
++}
++
++[
++    object,
++    uuid(0b83a5b0-792f-4eab-9799-acf52c5ed08a),
++    pointer_default(unique)
++]
++interface ISpellCheckerChangedEventHandler : IUnknown
++{
++    HRESULT Invoke([in] ISpellChecker *sender);
++}
++
++[
++    object,
++    uuid(b6fd0b71-e2bc-4653-8d05-f197e412770b),
++    pointer_default(unique)
++]
++interface ISpellChecker : IUnknown
++{
++    [propget] HRESULT LanguageTag([out, retval] LPWSTR *value);
++    HRESULT Check([in] LPCWSTR text, [out, retval] IEnumSpellingError **value);
++    HRESULT Suggest([in] LPCWSTR word, [out, retval] IEnumString **value);
++    HRESULT Add([in] LPCWSTR word);
++    HRESULT Ignore([in] LPCWSTR word);
++    HRESULT AutoCorrect([in] LPCWSTR from, [in] LPCWSTR to);
++    HRESULT GetOptionValue([in] LPCWSTR option_id, [out, retval] BYTE *value);
++    [propget] HRESULT OptionIds([out, retval] IEnumString **value);
++    [propget] HRESULT Id([out, retval] LPWSTR *value);
++    [propget] HRESULT LocalizedName([out, retval] LPWSTR *value);
++    HRESULT add_SpellCheckerChanged([in] ISpellCheckerChangedEventHandler *handler, [out, retval] DWORD *cookie);
++    HRESULT remove_SpellCheckerChanged([in] DWORD cookie);
++    HRESULT GetOptionDescription([in] LPCWSTR option_id, [out, retval] IOptionDescription **value);
++    HRESULT ComprehensiveCheck([in] LPCWSTR text, [out, retval] IEnumSpellingError **value);
++}
++
++[
++    object,
++    uuid(e7ed1c71-87f7-4378-a840-c9200dacee47),
++    pointer_default(unique)
++]
++interface ISpellChecker2 : ISpellChecker
++{
++    HRESULT Remove([in] LPCWSTR word);
++}
++
++[
++    object,
++    uuid(8e018a9d-2415-4677-bf08-794ea61f94bb),
++    pointer_default(unique)
++]
++interface ISpellCheckerFactory : IUnknown
++{
++    [propget] HRESULT SupportedLanguages([out, retval] IEnumString **value);
++    HRESULT IsSupported([in] LPCWSTR language_tag, [out, retval] BOOL *value);
++    HRESULT CreateSpellChecker([in] LPCWSTR language_tag, [out, retval] ISpellChecker **value);
++}
++
++[
++    object,
++    uuid(aa176b85-0e12-4844-8e1a-eef1da77f586),
++    pointer_default(unique)
++]
++interface IUserDictionariesRegistrar : IUnknown
++{
++    HRESULT RegisterUserDictionary([in] LPCWSTR path, [in] LPCWSTR language_tag);
++    HRESULT UnregisterUserDictionary([in] LPCWSTR path, [in] LPCWSTR language_tag);
++}
++
++[
++    uuid(4a250e01-61ea-400b-a27d-bf3744bcc9f5),
++    version(1.0)
++]
++library MsSpellCheckLib
++{
++    importlib("stdole2.tlb");
++
++    [
++        uuid(7ab36653-1796-484b-bdfa-e74f1db7c1dc)
++    ]
++    coclass SpellCheckerFactory
++    {
++        [default] interface ISpellCheckerFactory;
++        interface IUserDictionariesRegistrar;
++    }
++}
+diff --git a/libs/uuid/uuid.c b/libs/uuid/uuid.c
+--- a/libs/uuid/uuid.c
++++ b/libs/uuid/uuid.c
+@@ -101,6 +101,7 @@
+ #include "directmanipulation.h"
+ #include "devguid.h"
+ #include "propkey.h"
++#include "spellcheck.h"
+ #include "thumbcache.h"
+ 
+ #define __WINE_INIT_NPI_MODULEID

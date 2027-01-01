@@ -1,0 +1,1787 @@
+server, ntdll, ntoskrnl: Run object callbacks for handles other processes open.
+
+A driver's ObRegisterCallbacks routines see every process and thread handle that
+is opened or duplicated, and may reduce its access, as on Windows. The request
+is held on a ticket while the driver host runs them. Without a registered
+routine nothing is held.
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 7b221ec..f206f98 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -78,6 +78,7 @@
+ #include "wine/server.h"
+ #include "wine/debug.h"
+ #include "unix_private.h"
++#include "wine/lifecycle.h"
+ #include "ddk/wdm.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(server);
+@@ -298,18 +299,60 @@ unsigned int server_call_unlocked( void *req_ptr )
+  *
+  * Perform a server call.
+  */
++static unsigned int finish_remote_ob_call(void *req_ptr,data_size_t max_data);
++
+ unsigned int CDECL wine_server_call( void *req_ptr )
+ {
+     sigset_t old_set;
++    data_size_t max_data=((struct __server_request_info *)req_ptr)->u.req.request_header.reply_size;
+     unsigned int ret;
+ 
+     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+     ret = server_call_unlocked( req_ptr );
+     pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    if(ret==STATUS_WINE_OB_PENDING)ret=finish_remote_ob_call(req_ptr,max_data);
+     return ret;
+ }
+ 
+ 
++static unsigned int finish_remote_ob_call(void *req_ptr,data_size_t max_data)
++{
++    struct __server_request_info *info=req_ptr;
++    unsigned __int64 id=info->u.reply.remote_ob_pending_reply.id;
++    HANDLE event=wine_server_ptr_handle(info->u.reply.remote_ob_pending_reply.event);
++    char *buffer=NULL;unsigned int status;int received=0;
++    status=NtWaitForSingleObject(event,FALSE,NULL);
++    if(!status && max_data<=~(data_size_t)0-sizeof(union generic_reply))
++        buffer=malloc(sizeof(union generic_reply)+max_data);
++    if(!status && !buffer)status=STATUS_NO_MEMORY;
++    if(!status)
++    {
++        SERVER_START_REQ(get_remote_ob_result)
++        {
++            req->id=id;wine_server_set_reply(req,buffer,sizeof(union generic_reply)+max_data);
++            status=wine_server_call(req);
++        }
++        SERVER_END_REQ;
++        if(!status)
++        {
++            memcpy(&info->u.reply,buffer,sizeof(info->u.reply));received=1;
++            if(info->u.reply.reply_header.reply_size>max_data)status=STATUS_INVALID_PARAMETER;
++            else
++            {
++                if(info->u.reply.reply_header.reply_size)
++                    memcpy(info->reply_data,buffer+sizeof(info->u.reply),info->u.reply.reply_header.reply_size);
++                status=info->u.reply.reply_header.error;
++            }
++        }
++    }
++    if(status && !received)
++    {
++        SERVER_START_REQ(cancel_remote_ob_result){req->id=id;wine_server_call(req);}SERVER_END_REQ;
++        memset(&info->u.reply,0,sizeof(info->u.reply));info->u.reply.reply_header.error=status;
++    }
++    NtClose(event);free(buffer);return status;
++}
++
+ /***********************************************************************
+  *           unixcall_wine_server_call
+  *
+@@ -1931,15 +1974,30 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+         req->access      = access;
+         req->attributes  = attributes;
+         req->options     = options;
+-        if (!(ret = wine_server_call( req )))
++        if (options & DUPLICATE_CLOSE_SOURCE)
+         {
+-            if (dest) *dest = wine_server_ptr_handle( reply->handle );
++            /* signals are already blocked by the section; leave it before any
++             * object callbacks run, they may need the fd cache */
++            ret = server_call_unlocked( req );
++            server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++            if (ret == STATUS_WINE_OB_PENDING)
++            {
++                int stale_fd = -1;
++                ret = finish_remote_ob_call( req, 0 );
++                /* CLOSE_SOURCE was deferred by the server. Remove any cache entry
++                 * another local thread rebuilt while callbacks ran, too. */
++                server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++                stale_fd = remove_fd_from_cache( source );
++                close_inproc_sync( source );
++                server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++                if (stale_fd != -1) close( stale_fd );
++            }
+         }
++        else ret = wine_server_call( req );
++        if (!ret && dest) *dest = wine_server_ptr_handle( reply->handle );
+     }
+     SERVER_END_REQ;
+ 
+-    if (options & DUPLICATE_CLOSE_SOURCE) server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+-
+     if (fd != -1) close( fd );
+     return ret;
+ }
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 2c8f5f4..f0d37fa 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1768,7 +1768,7 @@ NTSTATUS WINAPI NtOpenThread( HANDLE *handle, ACCESS_MASK access,
+         req->access     = access;
+         req->attributes = attr ? attr->Attributes : 0;
+         ret = wine_server_call( req );
+-        *handle = wine_server_ptr_handle( reply->handle );
++        if(!ret)*handle = wine_server_ptr_handle( reply->handle );
+     }
+     SERVER_END_REQ;
+     return ret;
+diff --git a/dlls/ntoskrnl.exe/lifecycle_notify.h b/dlls/ntoskrnl.exe/lifecycle_notify.h
+index ee11f35..d473d84 100644
+--- a/dlls/ntoskrnl.exe/lifecycle_notify.h
++++ b/dlls/ntoskrnl.exe/lifecycle_notify.h
+@@ -174,10 +174,13 @@ static NTSTATUS deliver_lifecycle_event( struct lifecycle_delivery *event )
+     return status;
+ }
+ 
++static void remote_ob_worker(struct lifecycle_delivery *event);
++
+ static void WINAPI lifecycle_worker( void *arg )
+ {
+     struct lifecycle_delivery *event = arg;
+     NTSTATUS status;
++    if(event->type==WINE_LIFECYCLE_OB){remote_ob_worker(event);return;}
+     SERVER_START_REQ( begin_lifecycle_callback )
+     {
+         req->id = event->id;
+@@ -387,3 +390,5 @@ static void deliver_image_notify( UNICODE_STRING *name, HANDLE pid, IMAGE_INFO *
+     snapshot_lifecycle_slots( serial );
+     deliver_lifecycle_kind( 2, serial, &event, NULL, NULL, image, name );
+ }
++
++#include "remote_ob_notify.h"
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 1382226..62ba59b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -30,6 +30,9 @@
+ #include "evntprov.h"
+ #include "ddk/csq.h"
+ #include "wine/server.h"
++#include "wine/lifecycle.h"
++#include "wine/exception.h"
++static PEPROCESS remote_ob_process_metadata(HANDLE id);
+ #include "wine/svcctl.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+@@ -436,6 +439,7 @@ NTSTATUS WINAPI ObOpenObjectByPointer( void *obj, ULONG attr, ACCESS_STATE *acce
+         req->manager  = wine_server_obj_handle( get_device_manager() );
+         req->user_ptr = wine_server_client_ptr( obj );
+         req->access   = access;
++        req->ob_local = 1;
+         if (!(status = wine_server_call( req )))
+             *handle = wine_server_ptr_handle( reply->handle );
+     }
+@@ -2795,6 +2799,14 @@ const char *WINAPI PsGetProcessImageFileName( PEPROCESS process )
+     return process->image_name;
+ }
+ 
++static HANDLE remote_ob_owner_handle(HANDLE thread)
++{
++    HANDLE handle=NULL;NTSTATUS status;
++    SERVER_START_REQ(remote_ob_thread_process)
++    {req->thread=wine_server_obj_handle(thread);status=wine_server_call(req);if(!status)handle=wine_server_ptr_handle(reply->process);}SERVER_END_REQ;
++    return handle;
++}
++
+ static void *create_thread_object( HANDLE handle )
+ {
+     THREAD_BASIC_INFORMATION info;
+@@ -2810,7 +2822,9 @@ static void *create_thread_object( HANDLE handle )
+     if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ))
+     {
+         thread->id = info.ClientId;
+-        if ((process = OpenProcess( PROCESS_QUERY_INFORMATION, FALSE, HandleToUlong(thread->id.UniqueProcess) )))
++        thread->process=remote_ob_process_metadata(thread->id.UniqueProcess);
++        if (!thread->process && ((process=remote_ob_owner_handle(handle)) ||
++            (process=OpenProcess(PROCESS_QUERY_INFORMATION,FALSE,HandleToUlong(thread->id.UniqueProcess)))))
+         {
+             kernel_object_from_handle( process, PsProcessType, (void**)&thread->process );
+             NtClose( process );
+@@ -3534,6 +3548,7 @@ struct ob_call_entry
+     struct ob_registration *reg;
+     struct ob_operation *op;
+     void *context;
++    BOOL started;
+ };
+ 
+ struct ob_call
+@@ -3541,13 +3556,19 @@ struct ob_call
+     unsigned int count;
+     void *object;
+     POBJECT_TYPE type;
+-    ULONG flags;
++    ULONG flags, operation;
++    PEPROCESS source, target;
++    struct ob_call *previous;
+     struct ob_call_entry entries[1];
+ };
+ 
+ static struct list ob_registrations = LIST_INIT( ob_registrations );
+ DECLARE_CRITICAL_SECTION(ob_registrations_cs);
+ static CONDITION_VARIABLE ob_registrations_cv = CONDITION_VARIABLE_INIT;
++DECLARE_CRITICAL_SECTION(ob_interest_cs);
++static DWORD ob_call_tls=TLS_OUT_OF_INDEXES, ob_metadata_tls=TLS_OUT_OF_INDEXES;
++static NTSTATUS start_remote_ob_service(void);
++static NTSTATUS update_remote_ob_interest(void);
+ 
+ /* Compare decimal altitude strings without integer overflow. */
+ static int ob_compare_altitude( const WCHAR *a, const WCHAR *b )
+@@ -3581,6 +3602,7 @@ NTSTATUS WINAPI ObRegisterCallbacks( POB_CALLBACK_REGISTRATION callback, void **
+         !callback->Altitude.Length || callback->Altitude.Length % sizeof(WCHAR) ||
+         !callback->Altitude.Buffer) return STATUS_INVALID_PARAMETER;
+     *handle = NULL;
++    {NTSTATUS status=start_remote_ob_service();if(status)return status;}
+     for (i = 0; i < callback->Altitude.Length / sizeof(WCHAR); ++i)
+     {
+         WCHAR c = callback->Altitude.Buffer[i];
+@@ -3590,7 +3612,7 @@ NTSTATUS WINAPI ObRegisterCallbacks( POB_CALLBACK_REGISTRATION callback, void **
+     for (i = 0; i < callback->OperationRegistrationCount; ++i)
+     {
+         const OB_OPERATION_REGISTRATION *op = &callback->OperationRegistration[i];
+-        if (!op->ObjectType || (*op->ObjectType != *PsProcessType && *op->ObjectType != *PsThreadType) ||
++        if (!op->ObjectType || (*op->ObjectType != PsProcessType && *op->ObjectType != PsThreadType) ||
+             !op->Operations || (op->Operations & ~(OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE)) ||
+             (!op->PreOperation && !op->PostOperation)) return STATUS_INVALID_PARAMETER;
+     }
+@@ -3613,6 +3635,7 @@ NTSTATUS WINAPI ObRegisterCallbacks( POB_CALLBACK_REGISTRATION callback, void **
+         reg->ops[i].pre = op->PreOperation;
+         reg->ops[i].post = op->PostOperation;
+     }
++    EnterCriticalSection( &ob_interest_cs );
+     EnterCriticalSection( &ob_registrations_cs );
+     LIST_FOR_EACH_ENTRY( other, &ob_registrations, struct ob_registration, entry )
+     {
+@@ -3620,42 +3643,41 @@ NTSTATUS WINAPI ObRegisterCallbacks( POB_CALLBACK_REGISTRATION callback, void **
+         if (order > 0 && before == &ob_registrations) before = &other->entry;
+         if (order) continue;
+         LeaveCriticalSection( &ob_registrations_cs );
++        LeaveCriticalSection(&ob_interest_cs);
+         free( reg->altitude );
+         free( reg );
+         return STATUS_FLT_INSTANCE_ALTITUDE_COLLISION;
+     }
+     list_add_before( before, &reg->entry );
+     LeaveCriticalSection( &ob_registrations_cs );
+-    WARN( "Ob callbacks cover driverhost ObOpenObjectByPointer only; remote create/duplicate are not intercepted\n" );
++    {NTSTATUS status=update_remote_ob_interest();
++     if(status){EnterCriticalSection(&ob_registrations_cs);list_remove(&reg->entry);LeaveCriticalSection(&ob_registrations_cs);
++         LeaveCriticalSection(&ob_interest_cs);free(reg->altitude);free(reg);return status;}}
++    LeaveCriticalSection(&ob_interest_cs);
+     *handle = reg;
+     return STATUS_SUCCESS;
+ }
+ 
+-void WINAPI ObUnRegisterCallbacks( void *handle )
++void WINAPI ObUnRegisterCallbacks(void *handle)
+ {
+-    struct ob_registration *reg;
+-
+-    EnterCriticalSection( &ob_registrations_cs );
+-    LIST_FOR_EACH_ENTRY( reg, &ob_registrations, struct ob_registration, entry )
++    struct ob_registration *reg;struct ob_call *call;unsigned int i;
++    for(call=TlsGetValue(ob_call_tls);call;call=call->previous)
++        for(i=0;i<call->count;i++)if(call->entries[i].reg==handle)
++        {WARN("cannot unregister a registration pinned by this callback frame\n");return;}
++    EnterCriticalSection(&ob_interest_cs);EnterCriticalSection(&ob_registrations_cs);
++    LIST_FOR_EACH_ENTRY(reg,&ob_registrations,struct ob_registration,entry)
+     {
+-        if (reg != handle) continue;
+-        list_remove( &reg->entry );
+-        /* No new operation can pin this registration after removal. The
+-         * existing pre/transport/post sequence owns it until post returns.
+-         * Unregister from a callback participating in that sequence is not
+-         * supported: drivers must unregister outside their callbacks. */
+-        while (reg->users)
+-            SleepConditionVariableCS( &ob_registrations_cv, &ob_registrations_cs, INFINITE );
+-        LeaveCriticalSection( &ob_registrations_cs );
+-        free( reg->altitude );
+-        free( reg );
+-        return;
++        if(reg!=handle)continue;
++        list_remove(&reg->entry);LeaveCriticalSection(&ob_registrations_cs);
++        update_remote_ob_interest();LeaveCriticalSection(&ob_interest_cs);
++        EnterCriticalSection(&ob_registrations_cs);
++        while(reg->users)SleepConditionVariableCS(&ob_registrations_cv,&ob_registrations_cs,INFINITE);
++        LeaveCriticalSection(&ob_registrations_cs);free(reg->altitude);free(reg);return;
+     }
+-    LeaveCriticalSection( &ob_registrations_cs );
+-    WARN( "%p is not a registration\n", handle );
++    LeaveCriticalSection(&ob_registrations_cs);LeaveCriticalSection(&ob_interest_cs);
+ }
+ 
+-static NTSTATUS ob_pre_open( void *object, ULONG attr, ACCESS_MASK *access, struct ob_call **ret )
++static NTSTATUS ob_pre_operation(void *object,ULONG attr,ACCESS_MASK *access,ACCESS_MASK original,ULONG operation,PEPROCESS source,PEPROCESS target,struct ob_call **ret)
+ {
+     struct ob_registration *reg;
+     struct ob_call *call;
+@@ -3663,14 +3685,14 @@ static NTSTATUS ob_pre_open( void *object, ULONG attr, ACCESS_MASK *access, stru
+     OB_PRE_OPERATION_INFORMATION info = {0};
+     POBJECT_TYPE type = ObGetObjectType( object );
+     unsigned int count = 0, i;
+-    ACCESS_MASK allowed, previous, original = *access;
++    ACCESS_MASK allowed, previous;
+ 
+     *ret = NULL;
+-    if (type != *PsProcessType && type != *PsThreadType) return STATUS_SUCCESS;
++    if (type != PsProcessType && type != PsThreadType) return STATUS_SUCCESS;
+     EnterCriticalSection( &ob_registrations_cs );
+     LIST_FOR_EACH_ENTRY( reg, &ob_registrations, struct ob_registration, entry )
+         for (i = 0; i < reg->count; ++i)
+-            if (reg->ops[i].type == type && (reg->ops[i].operations & OB_OPERATION_HANDLE_CREATE)) ++count;
++            if (reg->ops[i].type == type && (reg->ops[i].operations & operation)) ++count;
+     if (!count)
+     {
+         LeaveCriticalSection( &ob_registrations_cs );
+@@ -3683,11 +3705,11 @@ static NTSTATUS ob_pre_open( void *object, ULONG attr, ACCESS_MASK *access, stru
+     }
+     call->object = object;
+     call->type = type;
+-    call->flags = !!(attr & OBJ_KERNEL_HANDLE);
++    call->flags = !!(attr & OBJ_KERNEL_HANDLE);call->operation=operation;call->source=source;call->target=target;
+     LIST_FOR_EACH_ENTRY( reg, &ob_registrations, struct ob_registration, entry )
+         for (i = 0; i < reg->count; ++i)
+         {
+-            if (reg->ops[i].type != type || !(reg->ops[i].operations & OB_OPERATION_HANDLE_CREATE)) continue;
++            if (reg->ops[i].type != type || !(reg->ops[i].operations & operation)) continue;
+             call->entries[call->count].reg = reg;
+             call->entries[call->count++].op = &reg->ops[i];
+             ++reg->users;
+@@ -3695,19 +3717,23 @@ static NTSTATUS ob_pre_open( void *object, ULONG attr, ACCESS_MASK *access, stru
+     LeaveCriticalSection( &ob_registrations_cs );
+     /* Only documented modifiable rights may be removed. No callback can
+      * add access, even when an earlier callback removed it. */
+-    allowed = type == *PsProcessType ?
++    allowed = type == PsProcessType ?
+         PROCESS_CREATE_PROCESS | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE | PROCESS_SET_QUOTA |
+         PROCESS_SET_INFORMATION | PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE | PROCESS_VM_OPERATION | PROCESS_VM_WRITE :
+         THREAD_DIRECT_IMPERSONATION | THREAD_IMPERSONATE | THREAD_SET_CONTEXT | THREAD_SET_INFORMATION |
+         THREAD_SET_LIMITED_INFORMATION | THREAD_SET_THREAD_TOKEN | THREAD_SUSPEND_RESUME | THREAD_TERMINATE;
++    *ret=call;call->previous=TlsGetValue(ob_call_tls);TlsSetValue(ob_call_tls,call);
+     for (i = 0; i < call->count; ++i)
+     {
+         struct ob_call_entry *entry = &call->entries[i];
++        entry->started=TRUE;
+         if (!entry->op->pre) continue;
+         previous = *access;
+         params.CreateHandleInformation.DesiredAccess = previous;
+         params.CreateHandleInformation.OriginalDesiredAccess = original;
+-        info.Operation = OB_OPERATION_HANDLE_CREATE;
++        if(operation==OB_OPERATION_HANDLE_DUPLICATE)
++        {params.DuplicateHandleInformation.SourceProcess=source;params.DuplicateHandleInformation.TargetProcess=target;}
++        info.Operation = operation;
+         info.Flags = call->flags;
+         info.Object = object;
+         info.ObjectType = type;
+@@ -3721,6 +3747,17 @@ static NTSTATUS ob_pre_open( void *object, ULONG attr, ACCESS_MASK *access, stru
+     return STATUS_SUCCESS;
+ }
+ 
++static void CALLBACK ob_release_call(BOOL normal,void *arg)
++{
++    struct ob_call *call=arg;unsigned int i;
++    EnterCriticalSection( &ob_registrations_cs );
++    for (i = 0; i < call->count; ++i) --call->entries[i].reg->users;
++    WakeAllConditionVariable( &ob_registrations_cv );
++    LeaveCriticalSection( &ob_registrations_cs );
++    TlsSetValue(ob_call_tls,call->previous);
++    free( call );
++}
++
+ static void ob_post_open( struct ob_call *call, NTSTATUS status, ACCESS_MASK granted )
+ {
+     OB_POST_OPERATION_PARAMETERS params = {{0}};
+@@ -3728,12 +3765,14 @@ static void ob_post_open( struct ob_call *call, NTSTATUS status, ACCESS_MASK gra
+     unsigned int i;
+ 
+     if (!call) return;
++    __TRY
++    {
+     for (i = call->count; i; --i)
+     {
+         struct ob_call_entry *entry = &call->entries[i - 1];
+-        if (!entry->op->post) continue;
++        if (!entry->started || !entry->op->post) continue;
+         params.CreateHandleInformation.GrantedAccess = status ? 0 : granted;
+-        info.Operation = OB_OPERATION_HANDLE_CREATE;
++        info.Operation = call->operation;
+         info.Flags = call->flags;
+         info.Object = call->object;
+         info.ObjectType = call->type;
+@@ -3742,13 +3781,14 @@ static void ob_post_open( struct ob_call *call, NTSTATUS status, ACCESS_MASK gra
+         info.Parameters = &params;
+         entry->op->post( entry->reg->context, &info );
+     }
+-    EnterCriticalSection( &ob_registrations_cs );
+-    for (i = 0; i < call->count; ++i) --call->entries[i].reg->users;
+-    WakeAllConditionVariable( &ob_registrations_cv );
+-    LeaveCriticalSection( &ob_registrations_cs );
+-    free( call );
++
++    }
++    __FINALLY_CTX(ob_release_call,call)
+ }
+ 
++static NTSTATUS ob_pre_open(void *object,ULONG attr,ACCESS_MASK *access,struct ob_call **ret)
++{return ob_pre_operation(object,attr,access,*access,OB_OPERATION_HANDLE_CREATE,NULL,NULL,ret);}
++
+ /***********************************************************************
+  *           ObGetFilterVersion (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/remote_ob_notify.h b/dlls/ntoskrnl.exe/remote_ob_notify.h
+new file mode 100644
+index 0000000..40d08f7
+--- /dev/null
++++ b/dlls/ntoskrnl.exe/remote_ob_notify.h
+@@ -0,0 +1,89 @@
++/* Private remote Ob receiver. SPDX-License-Identifier: LGPL-2.1-or-later */
++struct remote_ob_frame {struct remote_ob_frame *previous;PEPROCESS process[4];};
++static PEPROCESS remote_ob_process_metadata(HANDLE id)
++{
++    struct remote_ob_frame *frame;unsigned int i;
++    if(ob_metadata_tls==TLS_OUT_OF_INDEXES)return NULL;
++    frame=TlsGetValue(ob_metadata_tls);
++    if(frame)for(i=0;i<4;i++)if(frame->process[i] && PsGetProcessId(frame->process[i])==id)return frame->process[i];
++    return NULL;
++}
++static INIT_ONCE remote_ob_once=INIT_ONCE_STATIC_INIT;
++static BOOL CALLBACK init_ob_tls(INIT_ONCE *once,void *arg,void **context)
++{
++    ob_call_tls=TlsAlloc();if(ob_call_tls==TLS_OUT_OF_INDEXES)return FALSE;
++    ob_metadata_tls=TlsAlloc();if(ob_metadata_tls==TLS_OUT_OF_INDEXES){TlsFree(ob_call_tls);return FALSE;}return TRUE;
++}
++static NTSTATUS start_remote_ob_service(void)
++{
++    if(!InitOnceExecuteOnce(&notify_once,init_lifecycle_service,NULL,NULL) ||
++       !InitOnceExecuteOnce(&remote_ob_once,init_ob_tls,NULL,NULL))return STATUS_UNSUCCESSFUL;
++    return STATUS_SUCCESS;
++}
++static NTSTATUS update_remote_ob_interest(void)
++{
++    struct ob_registration *reg;unsigned int i,mask=0;NTSTATUS status;
++    EnterCriticalSection(&ob_registrations_cs);
++    LIST_FOR_EACH_ENTRY(reg,&ob_registrations,struct ob_registration,entry)for(i=0;i<reg->count;i++)
++    {
++        unsigned int kind=reg->ops[i].type==PsProcessType?0:2;
++        if(reg->ops[i].operations&OB_OPERATION_HANDLE_CREATE)mask|=1u<<kind;
++        if(reg->ops[i].operations&OB_OPERATION_HANDLE_DUPLICATE)mask|=2u<<kind;
++    }
++    LeaveCriticalSection(&ob_registrations_cs);
++    SERVER_START_REQ(set_remote_ob_interest){req->mask=mask;status=wine_server_call(req);}SERVER_END_REQ;
++    return status;
++}
++static void remote_ob_worker(struct lifecycle_delivery *event)
++{
++    struct remote_ob_frame frame={0};HANDLE handles[6]={0};void *object=NULL;
++    PETHREAD creator=NULL;PEPROCESS source=NULL,target=NULL;
++    struct _KTHREAD *saved=NtCurrentTeb()->Instrumentation[1];
++    struct ob_call *call=NULL;NTSTATUS status;ACCESS_MASK original,access,granted=0;
++    ULONG operation,kind,attr;unsigned int i;
++    SERVER_START_REQ(begin_remote_ob)
++    {
++        req->id=event->id;req->generation=event->generation;status=wine_server_call(req);
++        operation=reply->ob_operation;kind=reply->ob_kind;original=reply->ob_original;
++        access=reply->ob_desired;attr=reply->ob_attributes;
++    }SERVER_END_REQ;
++    if(status){free(event);return;}
++    frame.previous=TlsGetValue(ob_metadata_tls);TlsSetValue(ob_metadata_tls,&frame);
++    for(i=0;i<6 && !status;i++)
++    {
++        SERVER_START_REQ(remote_ob_metadata)
++        {req->id=event->id;req->generation=event->generation;req->role=i;
++         status=wine_server_call(req);handles[i]=wine_server_ptr_handle(reply->handle);}SERVER_END_REQ;
++    }
++    /* Resolve process metadata first, so constructing either thread never
++     * opens another ordinary process handle and recursively filters itself. */
++    for(i=0;i<4 && !status;i++)
++    {
++        static const unsigned int roles[4]={1,2,3,5};
++        status=ObReferenceObjectByHandle(handles[roles[i]],0,PsProcessType,KernelMode,(void **)&frame.process[i],NULL);
++    }
++    source=frame.process[0];target=frame.process[1];
++    if(!status)status=ObReferenceObjectByHandle(handles[0],0,kind==1?PsProcessType:PsThreadType,KernelMode,&object,NULL);
++    if(!status)status=ObReferenceObjectByHandle(handles[4],0,PsThreadType,KernelMode,(void **)&creator,NULL);
++    if(!status)set_current_kthread(&creator->kthread);
++    __TRY
++    {
++        if(!status)status=ob_pre_operation(object,attr,&access,original,operation,source,target,&call);
++    }
++    __EXCEPT_ALL {status=GetExceptionCode();}
++    __ENDTRY
++    SERVER_START_REQ(remote_ob_pre_result)
++    {
++        req->id=event->id;req->generation=event->generation;req->access=access;req->status=status;
++        status=wine_server_call(req);if(!status){status=reply->status;granted=reply->granted;}
++    }SERVER_END_REQ;
++    __TRY {ob_post_open(call,status,granted);call=NULL;}
++    __EXCEPT_ALL {status=GetExceptionCode();call=NULL;}
++    __ENDTRY
++    SERVER_START_REQ(remote_ob_post_result)
++    {req->id=event->id;req->generation=event->generation;req->status=status;wine_server_call(req);}SERVER_END_REQ;
++    set_current_kthread(saved);
++    if(creator)ObDereferenceObject(creator);if(object)ObDereferenceObject(object);
++    for(i=0;i<4;i++)if(frame.process[i])ObDereferenceObject(frame.process[i]);
++    TlsSetValue(ob_metadata_tls,frame.previous);free(event);
++}
+diff --git a/include/wine/lifecycle.h b/include/wine/lifecycle.h
+index 932a17a..626ccef 100644
+--- a/include/wine/lifecycle.h
++++ b/include/wine/lifecycle.h
+@@ -7,4 +7,14 @@
+ #define WINE_LIFECYCLE_LAST   2
+ /* Only the subscribed driverhost may create exempt dispatcher workers. */
+ #define WINE_LIFECYCLE_WORKER 0x80000000u
++#define WINE_LIFECYCLE_OB 3
++#define STATUS_WINE_OB_PENDING 0xe0fe0001u
++static inline unsigned int wine_ob_restrict_access(unsigned int kind,unsigned int before,unsigned int requested)
++{
++    unsigned int allowed=kind==1 ? PROCESS_CREATE_PROCESS|PROCESS_CREATE_THREAD|PROCESS_DUP_HANDLE|PROCESS_SET_QUOTA|
++        PROCESS_SET_INFORMATION|PROCESS_SUSPEND_RESUME|PROCESS_TERMINATE|PROCESS_VM_OPERATION|PROCESS_VM_WRITE :
++        THREAD_DIRECT_IMPERSONATION|THREAD_IMPERSONATE|THREAD_SET_CONTEXT|THREAD_SET_INFORMATION|
++        THREAD_SET_LIMITED_INFORMATION|THREAD_SET_THREAD_TOKEN|THREAD_SUSPEND_RESUME|THREAD_TERMINATE;
++    return before & (requested | ~allowed);
++}
+ #endif
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index baa68c5..e543f4e 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -5475,7 +5475,7 @@ struct get_kernel_object_handle_request
+     obj_handle_t manager;
+     client_ptr_t user_ptr;
+     unsigned int access;
+-    char __pad_28[4];
++    unsigned int ob_local;
+ };
+ struct get_kernel_object_handle_reply
+ {
+@@ -6397,6 +6397,121 @@ struct get_lifecycle_result_reply
+     char __pad_12[4];
+ };
+ 
++struct remote_ob_pending_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++};
++struct remote_ob_pending_reply
++{
++    struct reply_header __header;
++    unsigned __int64 id;
++    obj_handle_t event;
++    char __pad_20[4];
++};
++struct set_remote_ob_interest_request
++{
++    struct request_header __header;
++    unsigned int mask;
++};
++struct set_remote_ob_interest_reply
++{
++    struct reply_header __header;
++};
++struct begin_remote_ob_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    char __pad_28[4];
++};
++struct begin_remote_ob_reply
++{
++    struct reply_header __header;
++    unsigned int ob_kind;
++    unsigned int ob_operation;
++    unsigned int ob_original;
++    unsigned int ob_desired;
++    unsigned int ob_attributes;
++    char __pad_28[4];
++};
++struct remote_ob_metadata_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    unsigned int role;
++};
++struct remote_ob_metadata_reply
++{
++    struct reply_header __header;
++    obj_handle_t handle;
++    char __pad_12[4];
++};
++struct remote_ob_pre_result_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    unsigned int access;
++    unsigned int status;
++    char __pad_36[4];
++};
++struct remote_ob_pre_result_reply
++{
++    struct reply_header __header;
++    unsigned int status;
++    unsigned int granted;
++};
++struct remote_ob_post_result_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++    unsigned int generation;
++    unsigned int status;
++};
++struct remote_ob_post_result_reply
++{
++    struct reply_header __header;
++};
++struct get_remote_ob_result_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++};
++struct get_remote_ob_result_reply
++{
++    struct reply_header __header;
++    /* VARARG(result,bytes); */
++};
++struct cancel_remote_ob_result_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++    unsigned __int64 id;
++};
++struct cancel_remote_ob_result_reply
++{
++    struct reply_header __header;
++};
++
++struct remote_ob_thread_process_request
++{
++    struct request_header __header;
++    obj_handle_t thread;
++};
++struct remote_ob_thread_process_reply
++{
++    struct reply_header __header;
++    obj_handle_t process;
++    char __pad_12[4];
++};
++
+ 
+ enum request
+ {
+@@ -6718,6 +6833,15 @@ enum request
+     REQ_begin_lifecycle_callback,
+     REQ_ack_lifecycle,
+     REQ_get_lifecycle_result,
++    REQ_remote_ob_pending,
++    REQ_set_remote_ob_interest,
++    REQ_begin_remote_ob,
++    REQ_remote_ob_metadata,
++    REQ_remote_ob_pre_result,
++    REQ_remote_ob_post_result,
++    REQ_get_remote_ob_result,
++    REQ_cancel_remote_ob_result,
++    REQ_remote_ob_thread_process,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -7043,6 +7167,15 @@ union generic_request
+     struct begin_lifecycle_callback_request begin_lifecycle_callback_request;
+     struct ack_lifecycle_request ack_lifecycle_request;
+     struct get_lifecycle_result_request get_lifecycle_result_request;
++    struct remote_ob_pending_request remote_ob_pending_request;
++    struct set_remote_ob_interest_request set_remote_ob_interest_request;
++    struct begin_remote_ob_request begin_remote_ob_request;
++    struct remote_ob_metadata_request remote_ob_metadata_request;
++    struct remote_ob_pre_result_request remote_ob_pre_result_request;
++    struct remote_ob_post_result_request remote_ob_post_result_request;
++    struct get_remote_ob_result_request get_remote_ob_result_request;
++    struct cancel_remote_ob_result_request cancel_remote_ob_result_request;
++    struct remote_ob_thread_process_request remote_ob_thread_process_request;
+ };
+ union generic_reply
+ {
+@@ -7366,8 +7499,17 @@ union generic_reply
+     struct begin_lifecycle_callback_reply begin_lifecycle_callback_reply;
+     struct ack_lifecycle_reply ack_lifecycle_reply;
+     struct get_lifecycle_result_reply get_lifecycle_result_reply;
+-};
+-
+-#define SERVER_PROTOCOL_VERSION 974
++    struct remote_ob_pending_reply remote_ob_pending_reply;
++    struct set_remote_ob_interest_reply set_remote_ob_interest_reply;
++    struct begin_remote_ob_reply begin_remote_ob_reply;
++    struct remote_ob_metadata_reply remote_ob_metadata_reply;
++    struct remote_ob_pre_result_reply remote_ob_pre_result_reply;
++    struct remote_ob_post_result_reply remote_ob_post_result_reply;
++    struct get_remote_ob_result_reply get_remote_ob_result_reply;
++    struct cancel_remote_ob_result_reply cancel_remote_ob_result_reply;
++    struct remote_ob_thread_process_reply remote_ob_thread_process_reply;
++};
++
++#define SERVER_PROTOCOL_VERSION 975
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/handle.c b/server/handle.c
+index 1933b2f..7172963 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -37,11 +37,24 @@
+ #include "thread.h"
+ #include "security.h"
+ #include "request.h"
++#include "lifecycle.h"
++#include "remote_ob.h"
++
++struct remote_ob_operation;
++static int ob_interested(struct object*,unsigned int);
++static obj_handle_t ob_stage(struct process*,struct object*,unsigned int,unsigned int,unsigned int,struct process*,obj_handle_t,unsigned int,unsigned int);
++static unsigned __int64 handle_serial;
++static unsigned int ob_internal;
++static obj_handle_t ob_fixed_handle;
++static int remote_ob_building_entry(struct remote_ob_operation*);
++static int remote_ob_deferred_close(void);
+ 
+ struct handle_entry
+ {
+     struct object *ptr;       /* object */
+     unsigned int   access;    /* access rights */
++    unsigned __int64 serial;
++    struct remote_ob_operation *pending;
+ };
+ 
+ struct handle_table
+@@ -231,6 +244,8 @@ static obj_handle_t alloc_entry( struct handle_table *table, void *obj, unsigned
+     table->free = i + 1;
+     entry->ptr    = grab_object_for_handle( obj );
+     entry->access = access;
++    entry->serial = ++handle_serial;
++    entry->pending = NULL;
+     return index_to_handle(i);
+ }
+ 
+@@ -255,6 +270,8 @@ static obj_handle_t alloc_handle_entry( struct process *process, void *ptr,
+ obj_handle_t alloc_handle_no_access_check( struct process *process, void *ptr, unsigned int access, unsigned int attr )
+ {
+     struct object *obj = ptr;
++    if(ob_interested(obj,1))
++        return ob_stage(process,obj,map_obj_access(obj,access)&~RESERVED_ALL,attr,0,NULL,0,0,0);
+     if (access & MAXIMUM_ALLOWED) access = GENERIC_ALL;
+     access = map_obj_access( obj, access ) & ~RESERVED_ALL;
+     return alloc_handle_entry( process, ptr, access, attr );
+@@ -267,6 +284,8 @@ obj_handle_t alloc_handle( struct process *process, void *ptr, unsigned int acce
+ {
+     struct object *obj = ptr;
+ 
++    if(ob_interested(obj,1))
++        return ob_stage(process,obj,map_obj_access(obj,access)&~RESERVED_ALL,attr,1,NULL,0,0,0);
+     if (!(access = map_obj_access( obj, access ) & ~RESERVED_ALL))
+     {
+         set_error( STATUS_ACCESS_DENIED );
+@@ -316,6 +335,7 @@ static struct handle_entry *get_handle( struct process *process, obj_handle_t ha
+     if (index > table->last) return NULL;
+     entry = table->entries + index;
+     if (!entry->ptr) return NULL;
++    if(entry->pending && !remote_ob_building_entry(entry->pending))return NULL;
+     return entry;
+ }
+ 
+@@ -395,11 +415,32 @@ struct handle_table *copy_handle_table( struct process *process, struct process
+             for (i = 0; i <= table->last; i++, ptr++)
+             {
+                 if (!ptr->ptr) continue;
+-                if (ptr->access & RESERVED_INHERIT) grab_object_for_handle( ptr->ptr );
++                if ((ptr->access & RESERVED_INHERIT) && !ptr->pending) grab_object_for_handle( ptr->ptr );
+                 else ptr->ptr = NULL; /* don't inherit this entry */
+             }
+         }
+     }
++    /* Inherited process/thread handles use DUPLICATE callbacks too, preserving
++     * their numerical values. The table is private until this request returns. */
++    {
++        struct handle_table *saved=process->handles;int failed=0;
++        process->handles=table;
++        for(i=0;i<=table->last;i++)
++        {
++            struct handle_entry *entry=&table->entries[i];
++            if(!entry->ptr)continue;
++            entry->serial=++handle_serial;
++            if(!ob_interested(entry->ptr,2))continue;
++            if(entry->pending){set_error(STATUS_NOT_SUPPORTED);failed=1;break;}
++            ob_fixed_handle=index_to_handle(i);
++            if(!ob_stage(process,entry->ptr,entry->access&~RESERVED_ALL,
++                         (entry->access&RESERVED_INHERIT)?OBJ_INHERIT:0,0,parent,index_to_handle(i),
++                         entry->access&~RESERVED_ALL,0))failed=1;
++            ob_fixed_handle=0;if(failed)break;
++        }
++        process->handles=saved;
++        if(failed){release_object(table);return NULL;}
++    }
+     /* attempt to shrink the table */
+     shrink_handle_table( table );
+     return table;
+@@ -411,7 +452,7 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
+     struct handle_table *table;
+     struct handle_entry *entry;
+     struct object *obj;
+-    int index = handle_to_index( handle );
++    int index = handle_to_index( handle_is_global(handle) ? handle_global_to_local(handle) : handle );
+ 
+     if (!(entry = get_handle( process, handle ))) return STATUS_INVALID_HANDLE;
+     if (entry->access & RESERVED_CLOSE_PROTECT) return STATUS_HANDLE_NOT_CLOSABLE;
+@@ -574,6 +615,12 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
+     else
+         access = map_obj_access( obj, access ) & ~RESERVED_ALL;
+ 
++    if(ob_interested(obj,2))
++    {
++        res=ob_stage(dst,obj,access,attr,0,src,src_handle,src_access,options);
++        if(res && (options&DUPLICATE_SAME_ATTRIBUTES))set_handle_flags(dst,res,~0u,src_flags);
++        release_object(obj);return res;
++    }
+     /* asking for the more access rights than src_access? */
+     if (access & ~src_access)
+     {
+@@ -598,6 +645,7 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
+         {
+             if (attr & OBJ_INHERIT) access |= RESERVED_INHERIT;
+             entry->access = access;
++            entry->serial = ++handle_serial; /* CLOSE_SOURCE created a new logical handle */
+             res = src_handle;
+         }
+         else
+@@ -678,7 +726,7 @@ DECL_HANDLER(dup_handle)
+             release_object( dst );
+         }
+         /* close the handle no matter what happened */
+-        if ((req->options & DUPLICATE_CLOSE_SOURCE) && (src != dst || req->src_handle != reply->handle))
++        if ((req->options & DUPLICATE_CLOSE_SOURCE) && !remote_ob_deferred_close() && (src != dst || req->src_handle != reply->handle))
+             close_handle( src, req->src_handle );
+         release_object( src );
+     }
+@@ -835,7 +883,7 @@ static int enum_handles( struct process *process, void *user )
+ 
+     for (i = 0, entry = table->entries; i <= table->last; i++, entry++)
+     {
+-        if (!entry->ptr) continue;
++        if (!entry->ptr || entry->pending) continue;
+         if (!info->handle)
+         {
+             info->count++;
+@@ -949,3 +997,5 @@ DECL_HANDLER(compare_objects)
+     release_object( obj2 );
+     release_object( obj1 );
+ }
++
++#include "remote_ob_impl.h"
+diff --git a/server/lifecycle.c b/server/lifecycle.c
+index 87f807d..b761907 100644
+--- a/server/lifecycle.c
++++ b/server/lifecycle.c
+@@ -22,6 +22,7 @@
+ #include "process.h"
+ #include "request.h"
+ #include "lifecycle.h"
++#include "remote_ob.h"
+ 
+ struct lifecycle_ticket
+ {
+@@ -55,10 +56,20 @@ static int deliverable( struct lifecycle_ticket *ticket )
+     struct lifecycle_ticket *before, *parent;
+     unsigned __int64 id, ancestor = 0;
+     if (ticket->delivered || ticket->done) return 0;
+-    for (id = ticket->parent; id; id = parent->parent)
++    for (id = ticket->parent; id; )
+     {
+-        if (!(parent = find_ticket( id ))) break;
+-        if (parent->target->process == ticket->target->process) ancestor = parent->id;
++        if ((parent = find_ticket(id)))
++        {
++            if(parent->target->process==ticket->target->process)ancestor=parent->id;
++            id=parent->parent;
++        }
++        else
++        {
++            struct process *process=remote_ob_process(id);
++            if(!process)break;
++            if(process==ticket->target->process)ancestor=id;
++            id=remote_ob_parent(id);
++        }
+     }
+     LIST_FOR_EACH_ENTRY( before, &tickets, struct lifecycle_ticket, entry )
+     {
+@@ -78,9 +89,14 @@ static void refresh_ready(void)
+     if (!ready_event) return;
+     LIST_FOR_EACH_ENTRY( ticket, &tickets, struct lifecycle_ticket, entry )
+         if (deliverable( ticket )) { set_event( ready_event ); return; }
+-    reset_event( ready_event );
++    if(remote_ob_ready())set_event(ready_event);
++    else reset_event( ready_event );
+ }
+ 
++struct process *lifecycle_owner(void){return listener;}
++unsigned int lifecycle_epoch(void){return generation;}
++void lifecycle_ready_changed(void){refresh_ready();}
++
+ static void free_ticket( struct lifecycle_ticket *ticket )
+ {
+     list_remove( &ticket->entry );
+@@ -191,6 +207,7 @@ static void disconnect_listener(void)
+ {
+     struct lifecycle_ticket *ticket;
+     if (!listener) return;
++    remote_ob_disconnect();
+     release_object( ready_event ); ready_event = NULL;
+     release_object( listener_thread ); listener_thread = NULL;
+     release_object( listener ); listener = NULL;
+@@ -207,6 +224,7 @@ void lifecycle_thread_exit( struct thread *thread )
+     struct lifecycle_ticket *ticket;
+     unsigned int saved_error = get_error();
+     if (thread == listener_thread || (thread->process == listener && thread->process->running_threads == 1)) disconnect_listener();
++    remote_ob_thread_exit(thread);
+     LIST_FOR_EACH_ENTRY( ticket, &tickets, struct lifecycle_ticket, entry )
+     {
+         if (ticket->waiter == thread)
+@@ -296,6 +314,7 @@ DECL_HANDLER(get_lifecycle_event)
+         refresh_ready();
+         return;
+     }
++    if(remote_ob_get_event(reply)){refresh_ready();return;}
+     set_error( STATUS_NO_MORE_ENTRIES );
+ }
+ 
+diff --git a/server/lifecycle.h b/server/lifecycle.h
+index 66d8c5e..e1c2e8a 100644
+--- a/server/lifecycle.h
++++ b/server/lifecycle.h
+@@ -6,4 +6,7 @@ extern obj_handle_t lifecycle_create( struct thread *thread, unsigned int flags
+ extern obj_handle_t lifecycle_process_create( struct thread *thread );
+ extern void lifecycle_complete_start( struct thread *thread );
+ extern void lifecycle_thread_exit( struct thread *thread );
++extern struct process *lifecycle_owner(void);
++extern unsigned int lifecycle_epoch(void);
++extern void lifecycle_ready_changed(void);
+ #endif
+diff --git a/server/protocol.def b/server/protocol.def
+index ee220fe..53271f5 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3881,6 +3881,7 @@ struct handle_info
+     obj_handle_t manager;         /* handle to the device manager */
+     client_ptr_t user_ptr;        /* kernel object pointer */
+     unsigned int access;          /* wanted access rights */
++    unsigned int ob_local; /* driverhost local Ob pre/post already owns this operation */
+ @REPLY
+     obj_handle_t handle;          /* kernel object handle */
+ @END
+@@ -4428,3 +4429,57 @@ enum inproc_sync_type
+ @REPLY
+     unsigned int status;
+ @END
++
++@REQ(remote_ob_pending)
++@REPLY
++    unsigned __int64 id;
++    obj_handle_t event;
++@END
++@REQ(set_remote_ob_interest)
++    unsigned int mask;
++@END
++@REQ(begin_remote_ob)
++    unsigned __int64 id;
++    unsigned int generation;
++@REPLY
++    unsigned int ob_kind;
++    unsigned int ob_operation;
++    unsigned int ob_original;
++    unsigned int ob_desired;
++    unsigned int ob_attributes;
++@END
++@REQ(remote_ob_metadata)
++    unsigned __int64 id;
++    unsigned int generation;
++    unsigned int role;
++@REPLY
++    obj_handle_t handle;
++@END
++@REQ(remote_ob_pre_result)
++    unsigned __int64 id;
++    unsigned int generation;
++    unsigned int access;
++    unsigned int status;
++@REPLY
++    unsigned int status;
++    unsigned int granted;
++@END
++@REQ(remote_ob_post_result)
++    unsigned __int64 id;
++    unsigned int generation;
++    unsigned int status;
++@END
++@REQ(get_remote_ob_result)
++    unsigned __int64 id;
++@REPLY
++    VARARG(result,bytes);
++@END
++@REQ(cancel_remote_ob_result)
++    unsigned __int64 id;
++@END
++
++@REQ(remote_ob_thread_process)
++    obj_handle_t thread;
++@REPLY
++    obj_handle_t process;
++@END
+diff --git a/server/remote_ob.h b/server/remote_ob.h
+new file mode 100644
+index 0000000..f24bacf
+--- /dev/null
++++ b/server/remote_ob.h
+@@ -0,0 +1,13 @@
++/* Private Ob gate. SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef __WINE_SERVER_REMOTE_OB_H
++#define __WINE_SERVER_REMOTE_OB_H
++extern int remote_ob_ready(void);
++extern int remote_ob_get_event(struct get_lifecycle_event_reply *reply);
++extern void remote_ob_disconnect(void);
++extern void remote_ob_thread_exit(struct thread *thread);
++extern unsigned __int64 remote_ob_parent(unsigned __int64 id);
++extern struct process *remote_ob_process(unsigned __int64 id);
++extern void remote_ob_request_begin(void);
++extern void remote_ob_wrap_reply(union generic_reply *reply);
++extern obj_handle_t remote_ob_apc_transfer(struct process*,obj_handle_t,struct process*,unsigned int,unsigned int);
++#endif
+diff --git a/server/remote_ob_impl.h b/server/remote_ob_impl.h
+new file mode 100644
+index 0000000..477c3ec
+--- /dev/null
++++ b/server/remote_ob_impl.h
+@@ -0,0 +1,369 @@
++/* Included in handle.c: quarantine uses the real handle table and DACL paths.
++ * Copyright 2026 Exevery contributors. SPDX-License-Identifier: LGPL-2.1-or-later */
++struct ob_transaction;
++struct remote_ob_operation
++{
++    struct list entry;
++    unsigned __int64 id, parent, serial, source_serial;
++    struct ob_transaction *transaction;
++    struct object *object;
++    struct process *destination, *source;
++    struct token *token;
++    struct thread *worker;
++    unsigned int operation, kind, original, desired, attr, checked, status, granted, options;
++    obj_handle_t handle, source_handle, metadata[6];
++    unsigned __int64 metadata_serial[6];
++    int delivered, pre_done, done;
++};
++struct ob_transaction
++{
++    struct list entry, operations;
++    unsigned __int64 id;
++    struct thread *owner;
++    struct event *event;
++    obj_handle_t event_handle;
++    union generic_reply reply;
++    void *data;
++    data_size_t size;
++    unsigned int status, generation;
++    int wrapped, complete;
++
++};
++static struct list ob_transactions = LIST_INIT(ob_transactions);
++static struct ob_transaction *ob_building;
++static unsigned __int64 ob_ids;
++static unsigned int ob_interest;
++static int remote_ob_building_entry(struct remote_ob_operation *o){return ob_building==o->transaction && !o->transaction->wrapped;}
++static int remote_ob_deferred_close(void){return ob_building && !list_empty(&ob_building->operations);}
++
++static unsigned int ob_kind(struct object *obj)
++{
++    return obj->ops->type == &process_type ? 1 : obj->ops->type == &thread_type ? 2 : 0;
++}
++static int ob_interested(struct object *obj,unsigned int operation)
++{
++    unsigned int kind=ob_kind(obj);
++    if(current && current->process==lifecycle_owner())
++    {
++        if(current->req.request_header.req==REQ_get_kernel_object_handle &&
++           current->req.get_kernel_object_handle_request.ob_local)return 0;
++        if(operation==1 && kind==2 && ((struct thread *)obj)->lifecycle_internal &&
++           current->req.request_header.req==REQ_new_thread &&
++           (current->req.new_thread_request.flags&WINE_LIFECYCLE_WORKER))return 0;
++    }
++    return !ob_internal && lifecycle_owner() && kind &&
++           (ob_interest & (1u << ((kind-1)*2 + (operation==2))));
++}
++static struct handle_entry *ob_entry(struct process *p,obj_handle_t h)
++{
++    struct handle_table *table=p?p->handles:NULL;
++    int i;
++    if(handle_is_global(h)){table=global_table;h=handle_global_to_local(h);}
++    i=handle_to_index(h);
++    if(!table || i<0 || i>table->last)return NULL;
++    return &table->entries[i];
++}
++static void ob_close_matching(struct process *p,obj_handle_t h,unsigned __int64 serial)
++{
++    struct handle_entry *e=ob_entry(p,h);
++    if(e && e->ptr && e->serial==serial)
++    {
++        struct remote_ob_operation *pending=e->pending;
++        e->pending=NULL;
++        if(pending)e->access&=~RESERVED_CLOSE_PROTECT;
++        close_handle(p,h);
++        /* Protected source handles retain their original state. */
++        e=ob_entry(p,h);
++        if(e && e->ptr && e->serial==serial)e->pending=pending;
++    }
++}
++static struct remote_ob_operation *ob_find(unsigned __int64 id)
++{
++    struct ob_transaction *t;struct remote_ob_operation *o;
++    LIST_FOR_EACH_ENTRY(t,&ob_transactions,struct ob_transaction,entry)
++        LIST_FOR_EACH_ENTRY(o,&t->operations,struct remote_ob_operation,entry)if(o->id==id)return o;
++    return NULL;
++}
++unsigned __int64 remote_ob_parent(unsigned __int64 id)
++{struct remote_ob_operation *o=ob_find(id);return o?o->parent:0;}
++struct process *remote_ob_process(unsigned __int64 id)
++{struct remote_ob_operation *o=ob_find(id);return o?o->destination:NULL;}
++static void ob_finish_transaction(struct ob_transaction *t)
++{
++    struct remote_ob_operation *o;struct handle_entry *e;
++    LIST_FOR_EACH_ENTRY(o,&t->operations,struct remote_ob_operation,entry)if(!o->done)return;
++    if(t->complete)return;
++    t->complete=1;
++    LIST_FOR_EACH_ENTRY(o,&t->operations,struct remote_ob_operation,entry)
++    {
++        e=ob_entry(o->destination,o->handle);
++        if(t->status)ob_close_matching(o->destination,o->handle,o->serial);
++        else if(e && e->ptr==o->object && e->serial==o->serial)e->pending=NULL;
++    }
++    set_event(t->event);
++}
++static void ob_finish(struct remote_ob_operation *o,unsigned int status)
++{
++    unsigned int i;
++    if(o->done)return;
++    o->done=1;
++    if(status && !o->transaction->status)o->transaction->status=status;
++    if(o->options&DUPLICATE_CLOSE_SOURCE)ob_close_matching(o->source,o->source_handle,o->source_serial);
++    for(i=0;i<6;i++)if(o->metadata[i])
++    {ob_close_matching(lifecycle_owner(),o->metadata[i],o->metadata_serial[i]);o->metadata[i]=0;}
++    if(o->worker)
++    {
++        if(o->worker->lifecycle_dispatch==o->id)o->worker->lifecycle_dispatch=0;
++        release_object(o->worker);o->worker=NULL;
++    }
++    ob_finish_transaction(o->transaction);
++    lifecycle_ready_changed();
++}
++static void ob_free_transaction(struct ob_transaction *t)
++{
++    struct remote_ob_operation *o,*next;
++    list_remove(&t->entry);
++    LIST_FOR_EACH_ENTRY_SAFE(o,next,&t->operations,struct remote_ob_operation,entry)
++    {
++        release_object(o->object);release_object(o->destination);
++        if(o->source)release_object(o->source);
++        if(o->token)release_object(o->token);
++        free(o);
++    }
++    release_object(t->owner);release_object(t->event);free(t->data);free(t);
++}
++static void ob_cancel(struct ob_transaction *t,unsigned int status)
++{
++    struct remote_ob_operation *o;
++    if(!t->status)t->status=status;
++    LIST_FOR_EACH_ENTRY(o,&t->operations,struct remote_ob_operation,entry)ob_finish(o,status);
++}
++void remote_ob_request_begin(void){ob_building=NULL;}
++/* Called before access authorization. A zero-access reserved slot is never
++ * available to another request, even if its numerical value is guessed. */
++static obj_handle_t ob_stage(struct process *dst,struct object *obj,unsigned int access,unsigned int attr,
++                            unsigned int checked,struct process *src,obj_handle_t source_handle,
++                            unsigned int source_access,unsigned int options)
++{
++    struct ob_transaction *t=ob_building;struct remote_ob_operation *o;
++    struct handle_entry *e;obj_handle_t h;unsigned int operation=src?2:1;
++    if(!dst){set_error(STATUS_NOT_SUPPORTED);return 0;}
++    if(!t)
++    {
++        if(!(t=calloc(1,sizeof(*t)))){set_error(STATUS_NO_MEMORY);return 0;}
++        if(!(t->event=create_event(NULL,empty_str,0,1,0,NULL))){free(t);return 0;}
++        list_init(&t->operations);t->owner=(struct thread *)grab_object(current);t->generation=lifecycle_epoch();
++        t->id=(++ob_ids)|(1ull<<63);list_add_tail(&ob_transactions,&t->entry);ob_building=t;
++    }
++    if(!(o=calloc(1,sizeof(*o)))){set_error(STATUS_NO_MEMORY);return 0;}
++    h=ob_fixed_handle?ob_fixed_handle:alloc_handle_entry(dst,obj,0,attr);
++    if(!h){free(o);return 0;}
++    o->id=(++ob_ids)|(1ull<<63);o->parent=current->lifecycle_dispatch;o->transaction=t;
++    o->object=grab_object(obj);o->destination=(struct process *)grab_object(dst);
++    o->source=src?(struct process *)grab_object(src):NULL;
++    o->token=(struct token *)grab_object(current->token?current->token:current->process->token);
++    o->kind=ob_kind(obj);o->operation=operation;o->original=access;
++    /* MAXIMUM_ALLOWED must be expanded without exposing an unfiltered handle.
++     * This is a ceiling query; the final DACL decision is repeated after pre. */
++    if(access&MAXIMUM_ALLOWED)
++    {
++        unsigned int ceiling=access;
++        if(src)ceiling=source_access;
++        else if(!checked)ceiling=obj->ops->map_access(obj,(access&~MAXIMUM_ALLOWED)|GENERIC_ALL)&~RESERVED_ALL;
++        else if(!check_object_access(o->token,obj,&ceiling))ceiling=0;
++        o->original=ceiling;
++        clear_error();
++    }
++    o->desired=src?o->original&source_access:o->original;
++    o->attr=attr;o->checked=checked;o->options=options;o->source_handle=source_handle;
++    if(src && (e=get_handle(src,source_handle)))o->source_serial=e->serial;
++    o->handle=h;e=ob_entry(dst,h);o->serial=e->serial;e->pending=o;e->access&=RESERVED_ALL;
++    list_add_tail(&t->operations,&o->entry);
++    return h;
++}
++int remote_ob_ready(void)
++{
++    struct ob_transaction *t;struct remote_ob_operation *o;
++    LIST_FOR_EACH_ENTRY(t,&ob_transactions,struct ob_transaction,entry)
++        if(t->wrapped)LIST_FOR_EACH_ENTRY(o,&t->operations,struct remote_ob_operation,entry)
++        {if(o->done)continue;if(!o->delivered)return 1;break;}
++    return 0;
++}
++int remote_ob_get_event(struct get_lifecycle_event_reply *reply)
++{
++    struct ob_transaction *t;struct remote_ob_operation *o;
++    LIST_FOR_EACH_ENTRY(t,&ob_transactions,struct ob_transaction,entry)
++        if(t->wrapped)LIST_FOR_EACH_ENTRY(o,&t->operations,struct remote_ob_operation,entry)
++        {
++            if(o->done)continue;
++            if(o->delivered)break;
++            o->delivered=1;reply->id=o->id;reply->generation=t->generation;reply->type=WINE_LIFECYCLE_OB;
++            reply->pid=o->kind==1?((struct process *)o->object)->id:((struct thread *)o->object)->process->id;
++            reply->tid=o->kind==2?((struct thread *)o->object)->id:0;
++            reply->creator_pid=t->owner->process->id;reply->creator_tid=t->owner->id;
++
++            return 1;
++        }
++    return 0;
++}
++void remote_ob_wrap_reply(union generic_reply *reply)
++{
++    struct ob_transaction *t=ob_building;ob_building=NULL;
++    if(!t)return;
++    t->reply=*reply;t->status=get_error();t->reply.reply_header.error=t->status;
++    t->data=current->reply_data;t->size=current->reply_size;t->reply.reply_header.reply_size=t->size;
++    current->reply_data=NULL;current->reply_size=0;t->wrapped=1;
++    t->event_handle=alloc_handle(current->process,t->event,SYNCHRONIZE,0);
++    if(!t->event_handle)
++    {
++        unsigned int error=get_error();ob_cancel(t,error);ob_free_transaction(t);set_error(error);return;
++    }
++    memset(reply,0,sizeof(*reply));reply->remote_ob_pending_reply.id=t->id;
++    reply->remote_ob_pending_reply.event=t->event_handle;
++    ob_finish_transaction(t);
++    set_error(STATUS_WINE_OB_PENDING);lifecycle_ready_changed();
++}
++void remote_ob_disconnect(void)
++{
++    struct ob_transaction *t;
++    LIST_FOR_EACH_ENTRY(t,&ob_transactions,struct ob_transaction,entry)ob_cancel(t,STATUS_PORT_DISCONNECTED);
++    ob_interest=0;
++}
++void remote_ob_thread_exit(struct thread *thread)
++{
++    struct ob_transaction *t,*next;struct remote_ob_operation *o;
++    LIST_FOR_EACH_ENTRY_SAFE(t,next,&ob_transactions,struct ob_transaction,entry)
++    {
++        if(t->owner==thread)
++        {
++            ob_cancel(t,STATUS_CANCELLED);
++            if(t->event_handle)close_handle(thread->process,t->event_handle);
++            if(ob_building==t)ob_building=NULL;
++            ob_free_transaction(t);continue;
++        }
++        LIST_FOR_EACH_ENTRY(o,&t->operations,struct remote_ob_operation,entry)
++            if(o->worker==thread)ob_finish(o,STATUS_UNSUCCESSFUL);
++    }
++}
++static struct remote_ob_operation *ob_bound(unsigned __int64 id,unsigned int epoch)
++{
++    struct remote_ob_operation *o=ob_find(id);
++    if(current->process!=lifecycle_owner() || !o || o->transaction->generation!=epoch || o->done || o->worker!=current)
++    {set_error(STATUS_INVALID_PARAMETER);return NULL;}return o;
++}
++DECL_HANDLER(remote_ob_pending) { set_error(STATUS_INVALID_PARAMETER); }
++
++DECL_HANDLER(set_remote_ob_interest)
++{
++    if(current->process!=lifecycle_owner() || req->mask&~15u){set_error(STATUS_ACCESS_DENIED);return;}
++    ob_interest=req->mask;
++}
++DECL_HANDLER(begin_remote_ob)
++{
++    struct remote_ob_operation *o=ob_find(req->id);
++    if(current->process!=lifecycle_owner() || !o || o->transaction->generation!=req->generation ||
++       !o->delivered || o->done || o->worker || current->lifecycle_dispatch)
++    {set_error(STATUS_INVALID_PARAMETER);return;}
++    o->worker=(struct thread *)grab_object(current);current->lifecycle_dispatch=o->id;
++    reply->ob_kind=o->kind;reply->ob_operation=o->operation;reply->ob_original=o->original;
++    reply->ob_desired=o->desired;reply->ob_attributes=o->attr;
++}
++DECL_HANDLER(remote_ob_metadata)
++{
++    struct remote_ob_operation *o=ob_bound(req->id,req->generation);
++    struct object *obj=NULL;unsigned int access=PROCESS_QUERY_INFORMATION;
++    if(!o)return;
++    if(req->role>=6){set_error(STATUS_INVALID_PARAMETER);return;}
++    switch(req->role)
++    {
++    case 0: obj=o->object;access=o->kind==1?PROCESS_QUERY_INFORMATION:THREAD_QUERY_INFORMATION;break;
++    case 1: obj=(struct object *)(o->source?o->source:o->transaction->owner->process);break;
++    case 2: obj=(struct object *)o->destination;break;
++    case 3: obj=o->kind==1?o->object:(struct object *)((struct thread *)o->object)->process;break;
++    case 4: obj=(struct object *)o->transaction->owner;access=THREAD_QUERY_INFORMATION;break;
++    case 5: obj=(struct object *)o->transaction->owner->process;break;
++    }
++    if(!o->metadata[req->role])
++    {
++        ++ob_internal;
++        o->metadata[req->role]=alloc_handle_no_access_check(current->process,obj,access,0);
++        --ob_internal;
++        if(!o->metadata[req->role])return;
++        o->metadata_serial[req->role]=ob_entry(current->process,o->metadata[req->role])->serial;
++    }
++    reply->handle=o->metadata[req->role];
++}
++DECL_HANDLER(remote_ob_pre_result)
++{
++    struct remote_ob_operation *o=ob_bound(req->id,req->generation);
++    struct handle_entry *e;unsigned int access;
++    if(!o)return;
++    if(o->pre_done){set_error(STATUS_INVALID_PARAMETER);return;}
++    o->pre_done=1;access=wine_ob_restrict_access(o->kind,o->desired,req->access);
++    o->status=req->status;
++    if(!o->status)o->status=o->transaction->status;
++    e=ob_entry(o->destination,o->handle);
++    if(!e || e->ptr!=o->object || e->serial!=o->serial)o->status=STATUS_INVALID_HANDLE;
++    if(!o->status && o->checked && !check_object_access(o->token,o->object,&access))o->status=get_error();
++    clear_error();
++    if(!o->status){o->granted=access;e->access=(e->access&RESERVED_ALL)|access;}
++    if(o->options&DUPLICATE_CLOSE_SOURCE)
++    {ob_close_matching(o->source,o->source_handle,o->source_serial);o->options&=~DUPLICATE_CLOSE_SOURCE;}
++    reply->status=o->status;reply->granted=o->granted;
++}
++DECL_HANDLER(remote_ob_post_result)
++{
++    struct remote_ob_operation *o=ob_bound(req->id,req->generation);
++    if(!o)return;
++    if(!o->pre_done){set_error(STATUS_INVALID_PARAMETER);return;}
++    ob_finish(o,req->status?req->status:o->status);
++}
++DECL_HANDLER(get_remote_ob_result)
++{
++    struct ob_transaction *t;char *data;
++    LIST_FOR_EACH_ENTRY(t,&ob_transactions,struct ob_transaction,entry)
++    {
++        if(t->id!=req->id || t->owner!=current)continue;
++        if(!t->complete){set_error(STATUS_PENDING);return;}
++        if(get_reply_max_size()<sizeof(t->reply)+t->size){set_error(STATUS_BUFFER_TOO_SMALL);return;}
++        t->reply.reply_header.error=t->status;
++        if(!(data=set_reply_data_size(sizeof(t->reply)+t->size)))return;
++        memcpy(data,&t->reply,sizeof(t->reply));if(t->size)memcpy(data+sizeof(t->reply),t->data,t->size);
++        ob_free_transaction(t);return;
++    }
++    set_error(STATUS_INVALID_PARAMETER);
++}
++DECL_HANDLER(cancel_remote_ob_result)
++{
++    struct ob_transaction *t;
++    LIST_FOR_EACH_ENTRY(t,&ob_transactions,struct ob_transaction,entry)
++        if(t->id==req->id && t->owner==current){ob_cancel(t,STATUS_CANCELLED);ob_free_transaction(t);return;}
++    set_error(STATUS_INVALID_PARAMETER);
++}
++
++/* Only driverhost kernel-object construction may resolve a possessed thread's
++ * associated process. This is query-only, never an ordinary OpenProcess skip. */
++DECL_HANDLER(remote_ob_thread_process)
++{
++    struct thread *thread;
++    if(current->process!=lifecycle_owner()){set_error(STATUS_NOT_SUPPORTED);return;}
++    if(!(thread=get_thread_from_handle(req->thread,THREAD_QUERY_INFORMATION)))return;
++    ++ob_internal;
++    reply->process=alloc_handle_no_access_check(current->process,thread->process,PROCESS_QUERY_INFORMATION,0);
++    --ob_internal;release_object(thread);
++}
++
++/* Verified APC transport capabilities, not caller-requested DUPLICATE operations.
++ * Copy exactly the already-granted rights; never accept an arbitrary object. */
++obj_handle_t remote_ob_apc_transfer(struct process *src,obj_handle_t h,struct process *dst,
++                                   unsigned int kind,unsigned int expected_id)
++{
++    struct object *obj=get_handle_obj(src,h,kind==1?PROCESS_DUP_HANDLE:0,NULL);
++    obj_handle_t result;
++    if(!obj)return 0;
++    if(ob_kind(obj)!=kind || (kind==2 && ((struct thread *)obj)->id!=expected_id))
++    {release_object(obj);set_error(STATUS_OBJECT_TYPE_MISMATCH);return 0;}
++    release_object(obj);
++    ++ob_internal;result=duplicate_handle(src,h,dst,0,0,DUPLICATE_SAME_ACCESS);--ob_internal;
++    return result;
++}
+diff --git a/server/request.c b/server/request.c
+index 5135ed5..ccfa101 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -59,6 +59,8 @@
+ #include "thread.h"
+ #include "security.h"
+ #include "handle.h"
++#include "remote_ob.h"
++#include "lifecycle.h"
+ #include "request_handlers.h"
+ 
+ /* Some versions of glibc don't define this */
+@@ -280,6 +282,7 @@ static void call_req_handler( struct thread *thread )
+ 
+     if (debug_level) trace_request();
+ 
++    remote_ob_request_begin();
+     if (req < REQ_NB_REQUESTS)
+         req_handlers[req]( &current->req, &reply );
+     else
+@@ -287,11 +290,12 @@ static void call_req_handler( struct thread *thread )
+ 
+     if (current)
+     {
++        remote_ob_wrap_reply(&reply);
+         if (current->reply_fd)
+         {
+             reply.reply_header.error = current->error;
+             reply.reply_header.reply_size = current->reply_size;
+-            if (debug_level) trace_reply( req, &reply );
++            if (debug_level) trace_reply( current->error==STATUS_WINE_OB_PENDING ? REQ_remote_ob_pending : req, &reply );
+             send_reply( &reply );
+         }
+         else
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 3e045f8..13a0a6e 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -325,6 +325,15 @@ DECL_HANDLER(get_lifecycle_event);
+ DECL_HANDLER(begin_lifecycle_callback);
+ DECL_HANDLER(ack_lifecycle);
+ DECL_HANDLER(get_lifecycle_result);
++DECL_HANDLER(remote_ob_pending);
++DECL_HANDLER(set_remote_ob_interest);
++DECL_HANDLER(begin_remote_ob);
++DECL_HANDLER(remote_ob_metadata);
++DECL_HANDLER(remote_ob_pre_result);
++DECL_HANDLER(remote_ob_post_result);
++DECL_HANDLER(get_remote_ob_result);
++DECL_HANDLER(cancel_remote_ob_result);
++DECL_HANDLER(remote_ob_thread_process);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -647,6 +656,15 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_begin_lifecycle_callback,
+     (req_handler)req_ack_lifecycle,
+     (req_handler)req_get_lifecycle_result,
++    (req_handler)req_remote_ob_pending,
++    (req_handler)req_set_remote_ob_interest,
++    (req_handler)req_begin_remote_ob,
++    (req_handler)req_remote_ob_metadata,
++    (req_handler)req_remote_ob_pre_result,
++    (req_handler)req_remote_ob_post_result,
++    (req_handler)req_get_remote_ob_result,
++    (req_handler)req_cancel_remote_ob_result,
++    (req_handler)req_remote_ob_thread_process,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -2167,6 +2185,7 @@ C_ASSERT( sizeof(struct release_kernel_object_request) == 24 );
+ C_ASSERT( offsetof(struct get_kernel_object_handle_request, manager) == 12 );
+ C_ASSERT( offsetof(struct get_kernel_object_handle_request, user_ptr) == 16 );
+ C_ASSERT( offsetof(struct get_kernel_object_handle_request, access) == 24 );
++C_ASSERT( offsetof(struct get_kernel_object_handle_request, ob_local) == 28 );
+ C_ASSERT( sizeof(struct get_kernel_object_handle_request) == 32 );
+ C_ASSERT( offsetof(struct get_kernel_object_handle_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct get_kernel_object_handle_reply) == 16 );
+@@ -2466,3 +2485,45 @@ C_ASSERT( offsetof(struct get_lifecycle_result_request, event) == 12 );
+ C_ASSERT( sizeof(struct get_lifecycle_result_request) == 16 );
+ C_ASSERT( offsetof(struct get_lifecycle_result_reply, status) == 8 );
+ C_ASSERT( sizeof(struct get_lifecycle_result_reply) == 16 );
++C_ASSERT( sizeof(struct remote_ob_pending_request) == 16 );
++C_ASSERT( offsetof(struct remote_ob_pending_reply, id) == 8 );
++C_ASSERT( offsetof(struct remote_ob_pending_reply, event) == 16 );
++C_ASSERT( sizeof(struct remote_ob_pending_reply) == 24 );
++C_ASSERT( offsetof(struct set_remote_ob_interest_request, mask) == 12 );
++C_ASSERT( sizeof(struct set_remote_ob_interest_request) == 16 );
++C_ASSERT( offsetof(struct begin_remote_ob_request, id) == 16 );
++C_ASSERT( offsetof(struct begin_remote_ob_request, generation) == 24 );
++C_ASSERT( sizeof(struct begin_remote_ob_request) == 32 );
++C_ASSERT( offsetof(struct begin_remote_ob_reply, ob_kind) == 8 );
++C_ASSERT( offsetof(struct begin_remote_ob_reply, ob_operation) == 12 );
++C_ASSERT( offsetof(struct begin_remote_ob_reply, ob_original) == 16 );
++C_ASSERT( offsetof(struct begin_remote_ob_reply, ob_desired) == 20 );
++C_ASSERT( offsetof(struct begin_remote_ob_reply, ob_attributes) == 24 );
++C_ASSERT( sizeof(struct begin_remote_ob_reply) == 32 );
++C_ASSERT( offsetof(struct remote_ob_metadata_request, id) == 16 );
++C_ASSERT( offsetof(struct remote_ob_metadata_request, generation) == 24 );
++C_ASSERT( offsetof(struct remote_ob_metadata_request, role) == 28 );
++C_ASSERT( sizeof(struct remote_ob_metadata_request) == 32 );
++C_ASSERT( offsetof(struct remote_ob_metadata_reply, handle) == 8 );
++C_ASSERT( sizeof(struct remote_ob_metadata_reply) == 16 );
++C_ASSERT( offsetof(struct remote_ob_pre_result_request, id) == 16 );
++C_ASSERT( offsetof(struct remote_ob_pre_result_request, generation) == 24 );
++C_ASSERT( offsetof(struct remote_ob_pre_result_request, access) == 28 );
++C_ASSERT( offsetof(struct remote_ob_pre_result_request, status) == 32 );
++C_ASSERT( sizeof(struct remote_ob_pre_result_request) == 40 );
++C_ASSERT( offsetof(struct remote_ob_pre_result_reply, status) == 8 );
++C_ASSERT( offsetof(struct remote_ob_pre_result_reply, granted) == 12 );
++C_ASSERT( sizeof(struct remote_ob_pre_result_reply) == 16 );
++C_ASSERT( offsetof(struct remote_ob_post_result_request, id) == 16 );
++C_ASSERT( offsetof(struct remote_ob_post_result_request, generation) == 24 );
++C_ASSERT( offsetof(struct remote_ob_post_result_request, status) == 28 );
++C_ASSERT( sizeof(struct remote_ob_post_result_request) == 32 );
++C_ASSERT( offsetof(struct get_remote_ob_result_request, id) == 16 );
++C_ASSERT( sizeof(struct get_remote_ob_result_request) == 24 );
++C_ASSERT( sizeof(struct get_remote_ob_result_reply) == 8 );
++C_ASSERT( offsetof(struct cancel_remote_ob_result_request, id) == 16 );
++C_ASSERT( sizeof(struct cancel_remote_ob_result_request) == 24 );
++C_ASSERT( offsetof(struct remote_ob_thread_process_request, thread) == 12 );
++C_ASSERT( sizeof(struct remote_ob_thread_process_request) == 16 );
++C_ASSERT( offsetof(struct remote_ob_thread_process_reply, process) == 8 );
++C_ASSERT( sizeof(struct remote_ob_thread_process_reply) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 03b6692..a913d51 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3044,6 +3044,7 @@ static void dump_get_kernel_object_handle_request( const struct get_kernel_objec
+     fprintf( stderr, " manager=%04x", req->manager );
+     dump_uint64( ", user_ptr=", &req->user_ptr );
+     fprintf( stderr, ", access=%08x", req->access );
++    fprintf( stderr, ", ob_local=%08x", req->ob_local );
+ }
+ 
+ static void dump_get_kernel_object_handle_reply( const struct get_kernel_object_handle_reply *req )
+@@ -3636,6 +3637,94 @@ static void dump_get_lifecycle_result_reply( const struct get_lifecycle_result_r
+     fprintf( stderr, " status=%08x", req->status );
+ }
+ 
++static void dump_remote_ob_pending_request( const struct remote_ob_pending_request *req )
++{
++}
++
++static void dump_remote_ob_pending_reply( const struct remote_ob_pending_reply *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", event=%04x", req->event );
++}
++
++static void dump_set_remote_ob_interest_request( const struct set_remote_ob_interest_request *req )
++{
++    fprintf( stderr, " mask=%08x", req->mask );
++}
++
++static void dump_begin_remote_ob_request( const struct begin_remote_ob_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++}
++
++static void dump_begin_remote_ob_reply( const struct begin_remote_ob_reply *req )
++{
++    fprintf( stderr, " ob_kind=%08x", req->ob_kind );
++    fprintf( stderr, ", ob_operation=%08x", req->ob_operation );
++    fprintf( stderr, ", ob_original=%08x", req->ob_original );
++    fprintf( stderr, ", ob_desired=%08x", req->ob_desired );
++    fprintf( stderr, ", ob_attributes=%08x", req->ob_attributes );
++}
++
++static void dump_remote_ob_metadata_request( const struct remote_ob_metadata_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++    fprintf( stderr, ", role=%08x", req->role );
++}
++
++static void dump_remote_ob_metadata_reply( const struct remote_ob_metadata_reply *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++}
++
++static void dump_remote_ob_pre_result_request( const struct remote_ob_pre_result_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++    fprintf( stderr, ", access=%08x", req->access );
++    fprintf( stderr, ", status=%08x", req->status );
++}
++
++static void dump_remote_ob_pre_result_reply( const struct remote_ob_pre_result_reply *req )
++{
++    fprintf( stderr, " status=%08x", req->status );
++    fprintf( stderr, ", granted=%08x", req->granted );
++}
++
++static void dump_remote_ob_post_result_request( const struct remote_ob_post_result_request *req )
++{
++    dump_uint64( " id=", &req->id );
++    fprintf( stderr, ", generation=%08x", req->generation );
++    fprintf( stderr, ", status=%08x", req->status );
++}
++
++static void dump_get_remote_ob_result_request( const struct get_remote_ob_result_request *req )
++{
++    dump_uint64( " id=", &req->id );
++}
++
++static void dump_get_remote_ob_result_reply( const struct get_remote_ob_result_reply *req )
++{
++    dump_varargs_bytes( " result=", cur_size );
++}
++
++static void dump_cancel_remote_ob_result_request( const struct cancel_remote_ob_result_request *req )
++{
++    dump_uint64( " id=", &req->id );
++}
++
++static void dump_remote_ob_thread_process_request( const struct remote_ob_thread_process_request *req )
++{
++    fprintf( stderr, " thread=%04x", req->thread );
++}
++
++static void dump_remote_ob_thread_process_reply( const struct remote_ob_thread_process_reply *req )
++{
++    fprintf( stderr, " process=%04x", req->process );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3958,6 +4047,15 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_begin_lifecycle_callback_request,
+     (dump_func)dump_ack_lifecycle_request,
+     (dump_func)dump_get_lifecycle_result_request,
++    (dump_func)dump_remote_ob_pending_request,
++    (dump_func)dump_set_remote_ob_interest_request,
++    (dump_func)dump_begin_remote_ob_request,
++    (dump_func)dump_remote_ob_metadata_request,
++    (dump_func)dump_remote_ob_pre_result_request,
++    (dump_func)dump_remote_ob_post_result_request,
++    (dump_func)dump_get_remote_ob_result_request,
++    (dump_func)dump_cancel_remote_ob_result_request,
++    (dump_func)dump_remote_ob_thread_process_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4280,6 +4378,15 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     NULL,
+     NULL,
+     (dump_func)dump_get_lifecycle_result_reply,
++    (dump_func)dump_remote_ob_pending_reply,
++    NULL,
++    (dump_func)dump_begin_remote_ob_reply,
++    (dump_func)dump_remote_ob_metadata_reply,
++    (dump_func)dump_remote_ob_pre_result_reply,
++    NULL,
++    (dump_func)dump_get_remote_ob_result_reply,
++    NULL,
++    (dump_func)dump_remote_ob_thread_process_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4602,6 +4709,15 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "begin_lifecycle_callback",
+     "ack_lifecycle",
+     "get_lifecycle_result",
++    "remote_ob_pending",
++    "set_remote_ob_interest",
++    "begin_remote_ob",
++    "remote_ob_metadata",
++    "remote_ob_pre_result",
++    "remote_ob_post_result",
++    "get_remote_ob_result",
++    "cancel_remote_ob_result",
++    "remote_ob_thread_process",
+ };
+ 
+ static const struct
+@@ -4751,6 +4867,7 @@ static const struct
+     { "USER_APC",                    STATUS_USER_APC },
+     { "USER_MAPPED_FILE",            STATUS_USER_MAPPED_FILE },
+     { "VOLUME_DISMOUNTED",           STATUS_VOLUME_DISMOUNTED },
++    { "WINE_OB_PENDING",             STATUS_WINE_OB_PENDING },
+     { "WSAEACCES",                   0xc0010000 | WSAEACCES },
+     { "WSAEADDRINUSE",               0xc0010000 | WSAEADDRINUSE },
+     { "WSAEADDRNOTAVAIL",            0xc0010000 | WSAEADDRNOTAVAIL },
+diff --git a/server/thread.c b/server/thread.c
+index 4e3013e..0d303eb 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -57,6 +57,7 @@
+ #include "process.h"
+ #include "thread.h"
+ #include "lifecycle.h"
++#include "remote_ob.h"
+ #include "request.h"
+ #include "user.h"
+ #include "security.h"
+@@ -1701,6 +1702,12 @@ DECL_HANDLER(new_thread)
+ 
+     if ((thread = create_thread( request_fd, process, params.sd )))
+     {
++        if(req->flags & WINE_LIFECYCLE_WORKER)
++        {
++            if(current->process!=lifecycle_owner() || process!=lifecycle_owner())
++            {set_error(STATUS_ACCESS_DENIED);kill_thread(thread,1);goto done;}
++            thread->lifecycle_internal=1;
++        }
+         thread->system_regs = current->system_regs;
+         if (req->flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) thread->suspend++;
+         thread->is_system = req->is_system;
+@@ -2029,8 +2036,12 @@ DECL_HANDLER(select)
+         apc->executed = 1;
+         if (apc->result.type == APC_CREATE_THREAD)  /* transfer the handle to the caller process */
+         {
+-            obj_handle_t handle = duplicate_handle( current->process, apc->result.create_thread.handle,
+-                                                    apc->caller->process, 0, 0, DUPLICATE_SAME_ACCESS );
++            obj_handle_t handle=0;
++            if(apc->call.type==APC_CREATE_THREAD && apc->result.create_thread.pid==current->process->id)
++                handle=remote_ob_apc_transfer(current->process,apc->result.create_thread.handle,
++                                              apc->caller->process,2,apc->result.create_thread.tid);
++            if(!handle && !apc->result.create_thread.status)
++                apc->result.create_thread.status=get_error()?get_error():STATUS_OBJECT_TYPE_MISMATCH;
+             close_handle( current->process, apc->result.create_thread.handle );
+             apc->result.create_thread.handle = handle;
+             clear_error();  /* ignore errors from the above calls */
+@@ -2164,8 +2175,8 @@ DECL_HANDLER(queue_apc)
+         if (process && process != current->process)
+         {
+             /* duplicate the destination process handle into the target process */
+-            obj_handle_t handle = duplicate_handle( current->process, apc->call.dup_handle.dst_process,
+-                                                    process, 0, 0, DUPLICATE_SAME_ACCESS );
++            obj_handle_t handle=remote_ob_apc_transfer(current->process,apc->call.dup_handle.dst_process,
++                                                       process,1,0);
+             if (handle) apc->call.dup_handle.dst_process = handle;
+             else
+             {
+diff --git a/server/trace.c b/server/trace.c
+index b6c2f27..ec87158 100644
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -56,6 +56,7 @@
+ #include "tcpmib.h"
+ #include "file.h"
+ #include "request.h"
++#include "wine/lifecycle.h"
+ #include "security.h"
+ #include "unicode.h"
+ #include "request_trace.h"

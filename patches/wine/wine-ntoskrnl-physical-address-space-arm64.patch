@@ -1,0 +1,591 @@
+ntoskrnl: Give the driver host a physical address space.
+
+A driver host cannot learn the host machine's physical addresses. Each page a
+driver asks about gets a page frame, which it keeps for as long as the page is
+committed. MmGetPhysicalAddress, the MDL routines and mappings of MDL pages use
+these frames.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index e579e5b..74a055e 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -40,6 +40,9 @@ static PEPROCESS remote_ob_process_metadata(HANDLE id);
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ 
++static BOOL fill_mdl_frames( MDL *mdl );
++static BOOL unmap_frames( void *base );
++
+ BOOLEAN KdDebuggerEnabled = FALSE;
+ ULONG InitSafeBootMode = 0;
+ /* ULONG on Windows, with the build in the low word and 0xF in the top nibble
+@@ -1854,6 +1857,8 @@ PMDL WINAPI IoAllocateMdl( PVOID va, ULONG length, BOOLEAN secondary, BOOLEAN ch
+ void WINAPI IoFreeMdl(PMDL mdl)
+ {
+     TRACE("%p\n", mdl);
++    /* a second view the caller left mapped goes with the MDL */
++    if (mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA) unmap_frames( mdl->MappedSystemVa );
+     HeapFree(GetProcessHeap(), 0, mdl);
+ }
+ 
+@@ -1943,6 +1948,8 @@ PIRP WINAPI IoBuildDeviceIoControlRequest( ULONG code, PDEVICE_OBJECT device,
+             return NULL;
+         }
+ 
++        /* probed and locked by the I/O manager, as on Windows */
++        if (fill_mdl_frames( mdl )) mdl->MdlFlags |= MDL_PAGES_LOCKED;
+         mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+         mdl->MappedSystemVa = out_buff;
+         break;
+@@ -1989,6 +1996,8 @@ PIRP WINAPI IoBuildAsynchronousFsdRequest(ULONG majorfunc, DEVICE_OBJECT *device
+             return NULL;
+         }
+ 
++        /* probed and locked by the I/O manager, as on Windows */
++        if (fill_mdl_frames( mdl )) mdl->MdlFlags |= MDL_PAGES_LOCKED;
+         mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+         mdl->MappedSystemVa = buffer;
+     }
+@@ -3646,10 +3655,12 @@ PMDL WINAPI MmAllocatePagesForMdl(PHYSICAL_ADDRESS lowaddress, PHYSICAL_ADDRESS
+ /***********************************************************************
+  *           MmBuildMdlForNonPagedPool   (NTOSKRNL.EXE.@)
+  */
+-void WINAPI MmBuildMdlForNonPagedPool(MDL *mdl)
++void WINAPI MmBuildMdlForNonPagedPool( MDL *mdl )
+ {
+-    TRACE("%p\n", mdl);
++    TRACE( "%p\n", mdl );
+ 
++    /* nonpaged pool is resident and already mapped: its MDL maps to itself */
++    fill_mdl_frames( mdl );
+     mdl->MdlFlags |= MDL_SOURCE_IS_NONPAGED_POOL;
+     mdl->MappedSystemVa = (char *)mdl->StartVa + mdl->ByteOffset;
+ }
+@@ -3694,53 +3705,248 @@ BOOLEAN WINAPI MmIsAddressValid(PVOID VirtualAddress)
+     return !IsBadReadPtr(VirtualAddress, 1);
+ }
+ 
++/* Physical memory. A driver host cannot learn the host machine's physical
++ * addresses, so it keeps its own physical address space with Windows' rules:
++ * each page of the host's memory a driver asks about is given a page frame,
++ * the same one for as long as the page stays committed; the frames lie in the
++ * RAM MmGetPhysicalMemoryRanges reports; and mapping a frame again
++ * (MmMapLockedPages*, MmMapIoSpace) gives a second view of the same memory at
++ * another address, writable, while the first view keeps its protection. */
++
++#define PHYS_FIRST_PFN 0x1000  /* the first 16 MiB are left to firmware and legacy DMA, as on a PC */
++
++struct phys_page
++{
++    struct wine_rb_entry entry;
++    ULONG_PTR            page;   /* virtual address of the page */
++    PFN_NUMBER           pfn;
++};
++
++static int phys_page_compare( const void *key, const struct wine_rb_entry *entry )
++{
++    ULONG_PTR page = *(const ULONG_PTR *)key;
++    const struct phys_page *p = WINE_RB_ENTRY_VALUE( entry, const struct phys_page, entry );
++    return page < p->page ? -1 : page > p->page ? 1 : 0;
++}
++
++static struct wine_rb_tree phys_pages = { phys_page_compare };
++static ULONG_PTR *phys_frames;           /* page of each frame, from PHYS_FIRST_PFN */
++static SIZE_T phys_frame_count, phys_frame_capacity;
++static PFN_NUMBER phys_highest_pfn;      /* exclusive */
++
++static CRITICAL_SECTION phys_cs;
++static CRITICAL_SECTION_DEBUG phys_cs_debug =
++{
++    0, 0, &phys_cs,
++    { &phys_cs_debug.ProcessLocksList, &phys_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": phys_cs") }
++};
++static CRITICAL_SECTION phys_cs = { &phys_cs_debug, -1, 0, 0, 0, 0 };
++
++/* the end of RAM, as a frame number */
++static PFN_NUMBER phys_ram_end(void)
++{
++    if (!phys_highest_pfn)
++    {
++        MEMORYSTATUSEX status = { sizeof(status) };
++        ULONGLONG total = GlobalMemoryStatusEx( &status ) ? status.ullTotalPhys : 0;
++        phys_highest_pfn = max( total >> PAGE_SHIFT, PHYS_FIRST_PFN + 0x40000 );  /* at least 1 GiB */
++    }
++    return phys_highest_pfn;
++}
++
++static BOOL page_committed( ULONG_PTR page )
++{
++    MEMORY_BASIC_INFORMATION info;
++
++    if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)page, MemoryBasicInformation, &info, sizeof(info), NULL ))
++        return FALSE;
++    return info.State == MEM_COMMIT;
++}
++
++/* the frame of a committed page, given one if it has none; 0 if it has none to give */
++static PFN_NUMBER page_frame( ULONG_PTR page )
++{
++    struct wine_rb_entry *entry;
++    struct phys_page *p;
++    PFN_NUMBER pfn = 0;
++
++    if (!page_committed( page )) return 0;
++
++    EnterCriticalSection( &phys_cs );
++    if ((entry = wine_rb_get( &phys_pages, &page )))
++        pfn = WINE_RB_ENTRY_VALUE( entry, struct phys_page, entry )->pfn;
++    else if (PHYS_FIRST_PFN + phys_frame_count < phys_ram_end() && (p = malloc( sizeof(*p) )))
++    {
++        if (phys_frame_count == phys_frame_capacity)
++        {
++            SIZE_T capacity = max( 1024, phys_frame_capacity * 2 );
++            ULONG_PTR *frames = realloc( phys_frames, capacity * sizeof(*frames) );
++            if (!frames)
++            {
++                free( p );
++                LeaveCriticalSection( &phys_cs );
++                return 0;
++            }
++            phys_frames = frames;
++            phys_frame_capacity = capacity;
++        }
++        p->page = page;
++        p->pfn  = pfn = PHYS_FIRST_PFN + phys_frame_count;
++        phys_frames[phys_frame_count++] = page;
++        wine_rb_put( &phys_pages, &page, &p->entry );
++    }
++    LeaveCriticalSection( &phys_cs );
++    return pfn;
++}
++
++/* the page of a frame, while it is still committed; 0 if none */
++static ULONG_PTR frame_page( PFN_NUMBER pfn )
++{
++    ULONG_PTR page = 0;
++
++    EnterCriticalSection( &phys_cs );
++    if (pfn >= PHYS_FIRST_PFN && pfn - PHYS_FIRST_PFN < phys_frame_count)
++        page = phys_frames[pfn - PHYS_FIRST_PFN];
++    LeaveCriticalSection( &phys_cs );
++    return page && page_committed( page ) ? page : 0;
++}
++
++/***********************************************************************
++ *           ExRaiseStatus   (NTOSKRNL.EXE.@)
++ */
++void WINAPI ExRaiseStatus( NTSTATUS status )
++{
++    TRACE( "%#lx\n", status );
++    RtlRaiseStatus( status );
++}
++
+ /***********************************************************************
+  *           MmGetPhysicalAddress   (NTOSKRNL.EXE.@)
+  */
+-PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress(void *virtual_address)
++PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress( void *virtual_address )
+ {
+     PHYSICAL_ADDRESS ret;
+-    FIXME("(%p): semi-stub\n", virtual_address);
+-    ret.QuadPart = (ULONG_PTR)virtual_address;
++    PFN_NUMBER pfn = page_frame( (ULONG_PTR)PAGE_ALIGN( virtual_address ) );
++
++    ret.QuadPart = pfn ? ((ULONGLONG)pfn << PAGE_SHIFT) | BYTE_OFFSET( virtual_address ) : 0;
++    TRACE( "%p -> %s\n", virtual_address, wine_dbgstr_longlong( ret.QuadPart ) );
++    return ret;
++}
++
++/***********************************************************************
++ *           MmGetVirtualForPhysical   (NTOSKRNL.EXE.@)
++ */
++void * WINAPI MmGetVirtualForPhysical( PHYSICAL_ADDRESS address )
++{
++    ULONG_PTR page = frame_page( address.QuadPart >> PAGE_SHIFT );
++    void *ret = page ? (char *)page + BYTE_OFFSET( address.QuadPart ) : NULL;
++
++    TRACE( "%s -> %p\n", wine_dbgstr_longlong( address.QuadPart ), ret );
+     return ret;
+ }
+ 
+ /***********************************************************************
+  *           MmGetPhysicalMemoryRanges   (NTOSKRNL.EXE.@)
+  */
+-PHYSICAL_MEMORY_RANGE * WINAPI MmGetPhysicalMemoryRanges(void)
++PPHYSICAL_MEMORY_RANGE WINAPI MmGetPhysicalMemoryRanges(void)
+ {
+-    SYSTEM_BASIC_INFORMATION info;
+     PHYSICAL_MEMORY_RANGE *ranges;
+-    NTSTATUS status;
+ 
+-    TRACE( "()\n" );
++    TRACE( "\n" );
++
++    if (!(ranges = ExAllocatePool( NonPagedPool, 2 * sizeof(*ranges) ))) return NULL;
++    ranges[0].BaseAddress.QuadPart = (ULONGLONG)PHYS_FIRST_PFN << PAGE_SHIFT;
++    ranges[0].NumberOfBytes.QuadPart = (ULONGLONG)(phys_ram_end() - PHYS_FIRST_PFN) << PAGE_SHIFT;
++    ranges[1].BaseAddress.QuadPart = 0;
++    ranges[1].NumberOfBytes.QuadPart = 0;
++    return ranges;
++}
++
++/* Second views made by MmMapLockedPages*, so that unmapping frees them. */
++struct phys_view
++{
++    struct list entry;
++    void       *base;     /* page aligned */
++    SIZE_T      size;
++};
++
++static struct list phys_views = LIST_INIT( phys_views );
+ 
+-    if ((status = NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL )))
++static void *map_frames( const PFN_NUMBER *pfns, ULONG count )
++{
++    struct remap_pages_params params;
++    struct phys_view *view;
++    SIZE_T size = (SIZE_T)count << PAGE_SHIFT;
++    void *base = NULL;
++    ULONG i;
++
++    if (!(view = malloc( sizeof(*view) ))) return NULL;
++    if (NtAllocateVirtualMemory( NtCurrentProcess(), &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
+     {
+-        WARN( "failed to query system information, status %#lx\n", status );
++        free( view );
+         return NULL;
+     }
++    for (i = 0; i < count; i++)
++    {
++        ULONG_PTR page = frame_page( pfns[i] );
++        NTSTATUS status = STATUS_INVALID_PARAMETER;
+ 
+-    if (!(ranges = ExAllocatePool( NonPagedPool, 2 * sizeof(*ranges) )))
+-        return NULL;
++        if (page)
++        {
++            params.dst  = (ULONG_PTR)base + ((ULONG_PTR)i << PAGE_SHIFT);
++            params.src  = page;
++            params.size = PAGE_SIZE;
++            status = WINE_UNIX_CALL( unix_remap_pages, &params );
++        }
++        if (status)
++        {
++            WARN( "frame %#Ix of %p not mapped, status %#lx\n", (ULONG_PTR)pfns[i], base, status );
++            size = 0;
++            NtFreeVirtualMemory( NtCurrentProcess(), &base, &size, MEM_RELEASE );
++            free( view );
++            return NULL;
++        }
++    }
++    view->base = base;
++    view->size = size;
++    EnterCriticalSection( &phys_cs );
++    list_add_tail( &phys_views, &view->entry );
++    LeaveCriticalSection( &phys_cs );
++    return base;
++}
+ 
+-    /* FIXME: Windows returns actual hardware ranges, we report the correct size but in one range */
+-    ranges[0].BaseAddress.QuadPart = (ULONGLONG)info.MmLowestPhysicalPage * info.PageSize;
+-    ranges[0].NumberOfBytes.QuadPart = (ULONGLONG)info.MmNumberOfPhysicalPages * info.PageSize;
+-    memset( &ranges[1], 0, sizeof(ranges[1]) );
++/* free a second view; FALSE if base is none */
++static BOOL unmap_frames( void *base )
++{
++    struct phys_view *view;
++    SIZE_T size = 0;
+ 
+-    return ranges;
++    base = PAGE_ALIGN( base );
++    EnterCriticalSection( &phys_cs );
++    LIST_FOR_EACH_ENTRY( view, &phys_views, struct phys_view, entry )
++    {
++        if (view->base != base) continue;
++        list_remove( &view->entry );
++        LeaveCriticalSection( &phys_cs );
++        NtFreeVirtualMemory( NtCurrentProcess(), &base, &size, MEM_RELEASE );
++        free( view );
++        return TRUE;
++    }
++    LeaveCriticalSection( &phys_cs );
++    return FALSE;
+ }
+ 
+-/***********************************************************************
+- *           MmGetVirtualForPhysical   (NTOSKRNL.EXE.@)
+- */
+-void *WINAPI MmGetVirtualForPhysical(PHYSICAL_ADDRESS addr)
++/* fill an MDL's frame numbers; FALSE if a page has no frame */
++static BOOL fill_mdl_frames( MDL *mdl )
+ {
+-    ULONG_PTR ret = addr.QuadPart;
+-    FIXME("(%s): semi-stub\n", wine_dbgstr_longlong(addr.QuadPart));
+-    return (void *)ret;
++    ULONG_PTR start = (ULONG_PTR)mdl->StartVa;
++    ULONG i, count = ADDRESS_AND_SIZE_TO_SPAN_PAGES( (char *)mdl->StartVa + mdl->ByteOffset, mdl->ByteCount );
++    PFN_NUMBER *pfns = MmGetMdlPfnArray( mdl );
++
++    for (i = 0; i < count; i++)
++        if (!(pfns[i] = page_frame( start + ((ULONG_PTR)i << PAGE_SHIFT) ))) return FALSE;
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+@@ -3756,10 +3962,24 @@ VOID WINAPI MmLockPagableSectionByHandle(PVOID ImageSectionHandle)
+  */
+ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
+ {
++    void *base;
++
+     TRACE( "%p %u\n", mdl, mode );
+ 
++    if (mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)) return mdl->MappedSystemVa;
++
++    /* locked pages are mapped again, as a second view of their frames; an
++     * MDL whose frames were never filled maps to the memory it describes */
++    if (mdl->MdlFlags & MDL_PAGES_LOCKED)
++    {
++        if (!(base = map_frames( MmGetMdlPfnArray( mdl ),
++                                 ADDRESS_AND_SIZE_TO_SPAN_PAGES( (char *)mdl->StartVa + mdl->ByteOffset,
++                                                                 mdl->ByteCount ) )))
++            return NULL;
++        mdl->MappedSystemVa = (char *)base + mdl->ByteOffset;
++    }
++    else mdl->MappedSystemVa = (char *)mdl->StartVa + mdl->ByteOffset;
+     mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+-    mdl->MappedSystemVa = (char *)mdl->StartVa + mdl->ByteOffset;
+     return mdl->MappedSystemVa;
+ }
+ 
+@@ -3784,7 +4004,12 @@ void WINAPI MmUnmapLockedPages( void *base, MDL *mdl )
+ {
+     TRACE( "%p %p\n", base, mdl );
+ 
+-    mdl->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
++    unmap_frames( base );
++    if (mdl->MappedSystemVa == base)
++    {
++        mdl->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
++        mdl->MappedSystemVa = NULL;
++    }
+ }
+ 
+ /***********************************************************************
+@@ -3808,11 +4033,19 @@ PVOID WINAPI MmPageEntireDriver(PVOID AddrInSection)
+ /***********************************************************************
+  *           MmProbeAndLockPages  (NTOSKRNL.EXE.@)
+  */
+-void WINAPI MmProbeAndLockPages(PMDLX MemoryDescriptorList, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Operation)
++void WINAPI MmProbeAndLockPages( PMDLX mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operation )
+ {
+-    TRACE("(%p, %u, %u)\n", MemoryDescriptorList, AccessMode, Operation);
++    const char *start = (const char *)mdl->StartVa + mdl->ByteOffset;
+ 
+-    MemoryDescriptorList->MdlFlags |= MDL_PAGES_LOCKED;
++    TRACE( "%p (%p+%#lx) %u %u\n", mdl, start, mdl->ByteCount, mode, operation );
++
++    /* pages a caller may not read, or (for its own memory) not write, are refused as on Windows */
++    if (mdl->ByteCount && (IsBadReadPtr( start, mdl->ByteCount ) ||
++        (mode == UserMode && operation != IoReadAccess && IsBadWritePtr( (void *)start, mdl->ByteCount ))))
++        ExRaiseStatus( STATUS_ACCESS_VIOLATION );
++    if (!fill_mdl_frames( mdl )) ExRaiseStatus( STATUS_ACCESS_VIOLATION );
++    mdl->MdlFlags |= MDL_PAGES_LOCKED;
++    if (mode == UserMode) mdl->Process = (struct _EPROCESS *)IoGetCurrentProcess();
+ }
+ 
+ 
+@@ -3828,11 +4061,17 @@ void WINAPI MmResetDriverPaging(PVOID AddrInSection)
+ /***********************************************************************
+  *           MmUnlockPages  (NTOSKRNL.EXE.@)
+  */
+-void WINAPI  MmUnlockPages(PMDLX MemoryDescriptorList)
++void WINAPI MmUnlockPages( PMDLX mdl )
+ {
+-    TRACE("(%p)\n", MemoryDescriptorList);
++    TRACE( "%p\n", mdl );
+ 
+-    MemoryDescriptorList->MdlFlags &= ~MDL_PAGES_LOCKED;
++    /* an MDL still mapped to system space loses that mapping with its lock */
++    if ((mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA) && unmap_frames( mdl->MappedSystemVa ))
++    {
++        mdl->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
++        mdl->MappedSystemVa = NULL;
++    }
++    mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+ }
+ 
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 18bc1bd..1a5ce92 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -203,7 +203,7 @@
+ @ stub ExRaiseDatatypeMisalignment
+ @ stub ExRaiseException
+ @ stub ExRaiseHardError
+-@ stub ExRaiseStatus
++@ stdcall ExRaiseStatus(long)
+ @ stdcall ExRegisterCallback(ptr ptr ptr)
+ @ stub ExReinitializeResourceLite
+ @ stdcall ExReleaseResourceForThreadLite(ptr long)
+@@ -760,8 +760,10 @@
+ @ stub MmFreePagesFromMdl
+ @ stdcall MmGetPhysicalAddress(ptr)
+ @ stdcall MmGetPhysicalMemoryRanges()
++
+ @ stdcall MmGetSystemRoutineAddress(ptr)
+ @ stdcall MmGetVirtualForPhysical(int64)
++
+ @ stub MmGrowKernelStack
+ @ extern MmHighestUserAddress
+ @ stdcall MmIsAddressValid(ptr)
+diff --git a/dlls/ntoskrnl.exe/unixlib.c b/dlls/ntoskrnl.exe/unixlib.c
+index d94cefe..95920b0 100644
+--- a/dlls/ntoskrnl.exe/unixlib.c
++++ b/dlls/ntoskrnl.exe/unixlib.c
+@@ -28,6 +28,8 @@
+ #ifdef __APPLE__
+ # include <CoreFoundation/CoreFoundation.h>
+ # include <IOKit/IOKitLib.h>
++# include <mach/mach.h>
++# include <mach/mach_vm.h>
+ #endif
+ 
+ #include "ntstatus.h"
+@@ -180,9 +182,36 @@ static NTSTATUS pci_get_host_devices( void *args )
+ 
+ #endif  /* __APPLE__ */
+ 
++/* A second view of the same pages: what Windows gives a driver that maps a
++ * physical page again (MmMapLockedPages, MmMapIoSpace). */
++static NTSTATUS remap_pages( void *args )
++{
++#ifdef __APPLE__
++    struct remap_pages_params *params = args;
++    mach_vm_address_t dst = params->dst;
++    vm_prot_t cur_prot, max_prot;
++    kern_return_t ret;
++
++    ret = mach_vm_remap( mach_task_self(), &dst, params->size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                         mach_task_self(), params->src, FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE );
++    if (ret != KERN_SUCCESS) return STATUS_CONFLICTING_ADDRESSES;
++    if (dst != params->dst)
++    {
++        mach_vm_deallocate( mach_task_self(), dst, params->size );
++        return STATUS_CONFLICTING_ADDRESSES;
++    }
++    if (mach_vm_protect( mach_task_self(), dst, params->size, FALSE, VM_PROT_READ | VM_PROT_WRITE ) != KERN_SUCCESS)
++        return STATUS_ACCESS_DENIED;
++    return STATUS_SUCCESS;
++#else
++    return STATUS_NOT_SUPPORTED;
++#endif
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     pci_get_host_devices,
++    remap_pages,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -193,6 +222,7 @@ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ {
+     pci_get_host_devices,
++    remap_pages,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+diff --git a/dlls/ntoskrnl.exe/unixlib.h b/dlls/ntoskrnl.exe/unixlib.h
+index 6649ad9..63ae25b 100644
+--- a/dlls/ntoskrnl.exe/unixlib.h
++++ b/dlls/ntoskrnl.exe/unixlib.h
+@@ -42,9 +42,19 @@ struct pci_get_host_devices_params
+     ULONG   count;     /* out: devices found, may exceed capacity */
+ };
+ 
++/* Map the pages at src again at dst, sharing them, read-write. dst must be
++ * reserved by the caller; the mapping replaces what is there. */
++struct remap_pages_params
++{
++    ULONG64 dst;
++    ULONG64 src;
++    ULONG64 size;
++};
++
+ enum ntoskrnl_unix_funcs
+ {
+     unix_pci_get_host_devices,
++    unix_remap_pages,
+     unix_funcs_count
+ };
+ 
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index bdc137e..6841795 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -146,12 +146,6 @@ typedef struct _FILE_VALID_DATA_LENGTH_INFORMATION
+   LARGE_INTEGER ValidDataLength;
+ } FILE_VALID_DATA_LENGTH_INFORMATION, *PFILE_VALID_DATA_LENGTH_INFORMATION;
+ 
+-typedef struct _PHYSICAL_MEMORY_RANGE
+-{
+-    PHYSICAL_ADDRESS BaseAddress;
+-    LARGE_INTEGER    NumberOfBytes;
+-} PHYSICAL_MEMORY_RANGE, *PPHYSICAL_MEMORY_RANGE;
+-
+ typedef struct _PROCESS_ACCESS_TOKEN
+ {
+     HANDLE Token;
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 547d688..5855552 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -37,6 +37,7 @@
+ 
+ #define BYTE_OFFSET(va) ((ULONG)((ULONG_PTR)(va) & (PAGE_SIZE - 1)))
+ #define PAGE_ALIGN(va)  ((PVOID)((ULONG_PTR)(va) & ~(PAGE_SIZE - 1)))
++
+ #define ADDRESS_AND_SIZE_TO_SPAN_PAGES(va, length) \
+     ((BYTE_OFFSET(va) + ((SIZE_T)(length)) + (PAGE_SIZE - 1)) >> PAGE_SHIFT)
+ 
+@@ -1328,7 +1329,15 @@ typedef struct _MDL {
+ } MDL, *PMDL;
+ 
+ typedef MDL *PMDLX;
+-typedef ULONG PFN_NUMBER, *PPFN_NUMBER;
++typedef ULONG_PTR PFN_NUMBER, *PPFN_NUMBER;  /* ULONG_PTR on Windows: 8 bytes per frame on x64 */
++
++#define MmGetMdlPfnArray(mdl) ((PPFN_NUMBER)((mdl) + 1))
++
++typedef struct _PHYSICAL_MEMORY_RANGE
++{
++    PHYSICAL_ADDRESS BaseAddress;
++    LARGE_INTEGER    NumberOfBytes;
++} PHYSICAL_MEMORY_RANGE, *PPHYSICAL_MEMORY_RANGE;
+ 
+ static inline void MmInitializeMdl(MDL *mdl, void *va, SIZE_T length)
+ {
+@@ -2110,6 +2119,10 @@ void      WINAPI MmFreeNonCachedMemory(PVOID,SIZE_T);
+ PVOID     WINAPI MmAllocateNonCachedMemory(SIZE_T) __WINE_ALLOC_SIZE(1) __WINE_DEALLOC(MmFreeNonCachedMemory) __WINE_MALLOC;
+ PMDL      WINAPI MmAllocatePagesForMdl(PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,PHYSICAL_ADDRESS,SIZE_T);
+ void      WINAPI MmBuildMdlForNonPagedPool(MDL*);
++PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress(void*);
++void *    WINAPI MmGetVirtualForPhysical(PHYSICAL_ADDRESS);
++PPHYSICAL_MEMORY_RANGE WINAPI MmGetPhysicalMemoryRanges(void);
++void      WINAPI ExRaiseStatus(NTSTATUS);
+ typedef struct _MM_COPY_ADDRESS
+ {
+     union
+@@ -2123,6 +2136,8 @@ typedef struct _MM_COPY_ADDRESS
+ #define MM_COPY_MEMORY_VIRTUAL  0x2
+ 
+ NTSTATUS  WINAPI MmCopyMemory(void*,MM_COPY_ADDRESS,SIZE_T,ULONG,SIZE_T*);
++PVOID     WINAPI MmMapIoSpace(PHYSICAL_ADDRESS,SIZE_T,MEMORY_CACHING_TYPE);
++void      WINAPI MmUnmapIoSpace(PVOID,SIZE_T);
+ NTSTATUS  WINAPI MmCopyVirtualMemory(PEPROCESS,void*,PEPROCESS,void*,SIZE_T,KPROCESSOR_MODE,SIZE_T*);
+ void *    WINAPI MmGetSystemRoutineAddress(UNICODE_STRING*);
+ PVOID     WINAPI MmMapLockedPages(MDL*,KPROCESSOR_MODE);

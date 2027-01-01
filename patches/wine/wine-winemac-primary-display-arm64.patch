@@ -1,0 +1,1830 @@
+winemac.drv, win32u: Let the user choose Windows' primary monitor.
+
+Full-screen programs open on the primary monitor, which was always the display
+with the Mac's menu bar. WINE_PRIMARY_DISPLAY_FILE names a file with a line
+"display=<UUID>" (CGDisplayCreateUUIDFromDisplayID), and that display is the
+primary one, at (0,0), for every program of the environment. The Mac's settings
+do not change. Without the variable or the file, with "display=" or with a
+display that is not connected, it is the Mac's main display. The Darwin
+notification com.exevery.primary-display makes running programs read the file
+again.
+
+- Positions on the screen are converted with the place of that display
+  (cgrect_screen_*, cgpoint_screen_*): windows, pointer, clipping, input method,
+  status items, monitors. Sizes and rectangles within a window are not.
+- Adapter and monitor list, device caps, gamma, the resolution a program sets
+  and the display limit of a canvas are the chosen display's.
+- On a change windows, pointer and clipping go along. A window in native full
+  screen leaves full screen, moves and enters it again. The desktop's thread
+  fits windows into the new monitor, and takes those whose monitor is gone to
+  the primary one.
+- macOS announces a change of displays in several steps, and a TV is gone for a
+  second or two when it changes its input. With the variable set, Windows hears
+  of it once, half a second after the last step, and a chosen display is given
+  two seconds to come back (six after the Mac wakes). After that the main
+  display takes over and the choice is given up, recorded in "<file>.given-up"
+  for all programs, until the file has a new version or the notification comes.
+  Displays are told apart by UUID, as their number changes.
+- The decisions are in primary_display.h, which does not call macOS.
+- win32u drops the settings it kept for a display (position and emulated
+  resolution) when the display has another place or is not connected.
+
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -21,6 +21,7 @@
+ #import <AppKit/AppKit.h>
+ 
+ #include "macdrv_cocoa.h"
++#include "primary_display.h"
+ 
+ /* Internal notification sent on NSApp for display configuration changes. The
+    userInfo contains the two keys, NSNumbers for the effected CGDirectDisplayID
+@@ -61,6 +62,9 @@
+     BOOL inputSourceIsInputMethod;
+     uint32_t pressedKeyCodes[128 / 32];
+ 
++    struct primary_display_state primaryDisplay;
++    BOOL clipReleased;
++    unsigned int displaysSettleSerial;
+     CGFloat primaryScreenHeight;
+     BOOL primaryScreenHeightValid;
+     NSMutableData* screenFrameCGRects;
+@@ -128,6 +132,8 @@
+ @property (readonly, nonatomic) BOOL areDisplaysCaptured;
+ @property (readonly, nonatomic) BOOL temporarilyIgnoreResignEventsForDialog;
+ 
++/* The chosen primary display went away or moved, and may be back in a moment. */
++@property (readonly, nonatomic) BOOL displaysUnsettled;
+ @property (readonly) BOOL clippingCursor;
+ @property (nonatomic) NSTimeInterval lastSetCursorPositionTime;
+ 
+@@ -167,6 +173,9 @@
+     - (void) postGamepadMouseMoveX:(int)x y:(int)y;
+     - (WineWindow*) rawMouseTargetWindow;
+     - (void) adjustWindowLevels;
++    - (void) displaysChanging;
++    - (NSScreen*) primaryScreen;            /* Windows' primary monitor */
++    - (NSScreen*) chosenPrimaryScreen;      /* the same, or nil when it is the Mac's main display */
+     - (void) prepareToMiniaturize;
+     - (void) updateFullscreenPresentation:(BOOL)active;
+     - (void) updateCursorLocationAssistance;
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -30,6 +30,7 @@
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+ #include <dlfcn.h>
++#include <notify.h>
+ #include <os/lock.h>
+ #include <sys/stat.h>
+ 
+@@ -137,9 +138,181 @@
+                             options:(NSApplicationActivationOptions)options;
+ 
+ @end
++#endif
++
++
++/* Which display is Windows' primary monitor
++ *
++ * That is the Mac's main display, unless WINE_PRIMARY_DISPLAY_FILE names a file
++ * with a line "display=<UUID>", as CGDisplayCreateUUIDFromDisplayID gives it,
++ * of a display that is connected.  The file belongs to the Windows environment:
++ * all its programs share one desktop.  Whoever writes it, with a rename, posts
++ * the Darwin notification below.  Nothing about the Mac's own display settings
++ * changes.
++ *
++ * When the chosen display goes away and does not come back in a moment, the
++ * main one takes its place, and the choice is given up: the display is not used
++ * again before the file is written or the notification posted anew.  That is
++ * recorded in a file next to the first one, so that every program of the
++ * environment agrees. */
++#define PRIMARY_DISPLAY_NOTIFICATION "com.exevery.primary-display"
++
++CGPoint primary_display_origin;                 /* main thread only */
++
++static os_unfair_lock primary_display_lock = OS_UNFAIR_LOCK_INIT;
++static CGDirectDisplayID primary_display;       /* 0: the Mac's main one */
++
++
++static const char *primary_display_file(void)
++{
++    const char *path = getenv("WINE_PRIMARY_DISPLAY_FILE");
++    return path && *path ? path : NULL;
++}
++
++/* The choice in the file and which version of the file it is from. */
++static void read_primary_display_file(const char *path, char uuid[37], char version[96])
++{
++    char line[256];
++    struct stat st;
++    FILE *file;
++
++    uuid[0] = version[0] = 0;
++    if (!(file = fopen(path, "r"))) return;
++    if (!fstat(fileno(file), &st))
++        snprintf(version, 96, "%llu %lld.%09ld", (unsigned long long)st.st_ino,
++                 (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
++    while (fgets(line, sizeof(line), file) && !primary_display_parse(line, uuid)) {}
++    fclose(file);
++}
++
++static BOOL primary_display_given_up(const char *path, const char *version)
++{
++    char name[PATH_MAX], record[96];
++    BOOL ret = FALSE;
++    FILE *file;
++
++    if (snprintf(name, sizeof(name), "%s.given-up", path) >= sizeof(name)) return FALSE;
++    if (!(file = fopen(name, "r"))) return FALSE;
++    if (fgets(record, sizeof(record), file)) ret = primary_display_same_version(record, version);
++    fclose(file);
++    return ret;
++}
++
++/* version is what read_primary_display saw: a choice made since then stands.
++   Without one, nothing is given up any more. */
++static void give_up_primary_display(const char *version)
++{
++    const char *path = primary_display_file();
++    char name[PATH_MAX], temp[PATH_MAX];
++    FILE *file;
++
++    if (!path || snprintf(name, sizeof(name), "%s.given-up", path) >= sizeof(name)) return;
++    if (!version)
++    {
++        unlink(name);
++        return;
++    }
++    if (!version[0] || primary_display_given_up(path, version)) return;
++    if (snprintf(temp, sizeof(temp), "%s.%d", name, getpid()) >= sizeof(temp)) return;
++    if (!(file = fopen(temp, "w"))) return;
++    fprintf(file, "%s\n", version);
++    if (fclose(file) || rename(temp, name)) unlink(temp);
++}
++
++static unsigned int get_connected_displays(struct primary_display_info *infos, unsigned int max)
++{
++    CGDirectDisplayID displays[32];
++    uint32_t count = 0, i;
++
++    if (CGGetOnlineDisplayList(MIN(max, 32), displays, &count) != kCGErrorSuccess) return 0;
++    for (i = 0; i < count; i++)
++    {
++        CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(displays[i]);
++        CFStringRef string = uuid ? CFUUIDCreateString(NULL, uuid) : NULL;
++
++        infos[i].id = displays[i];
++        infos[i].mirrors = CGDisplayMirrorsDisplay(displays[i]);
++        infos[i].main = CGDisplayIsMain(displays[i]);
++        infos[i].bounds = CGDisplayBounds(displays[i]);
++        if (!string || !CFStringGetCString(string, infos[i].uuid, sizeof(infos[i].uuid), kCFStringEncodingASCII))
++            infos[i].uuid[0] = 0;
++        if (string) CFRelease(string);
++        if (uuid) CFRelease(uuid);
++    }
++#ifdef PRIMARY_DISPLAY_TEST
++    {
++        /* Displays that a test takes away: every UUID in the file. */
++        const char *path = getenv("WINE_PRIMARY_DISPLAY_TEST_GONE");
++        char gone[1024] = "";
++        FILE *file = path ? fopen(path, "r") : NULL;
++        unsigned int left = 0;
++        if (file)
++        {
++            gone[fread(gone, 1, sizeof(gone) - 1, file)] = 0;
++            fclose(file);
++        }
++        for (i = 0; i < count; i++)
++            if (!infos[i].uuid[0] || !strstr(gone, infos[i].uuid)) infos[left++] = infos[i];
++        count = left;
++    }
+ #endif
++    return count;
++}
++
++static struct primary_display_choice read_primary_display(char version[96])
++{
++    struct primary_display_choice choice = { 0 };
++    struct primary_display_info displays[32];
++    const char *path;
++    char uuid[37];
++
++    if (!(path = primary_display_file())) return choice;
++    read_primary_display_file(path, uuid, version);
++    if (!uuid[0]) return choice;
++    return primary_display_choose(displays, get_connected_displays(displays, 32), uuid,
++                                  primary_display_given_up(path, version));
++}
++
++
++/***********************************************************************
++ *              macdrv_read_primary_display
++ *
++ * The display that is Windows' primary monitor, or 0 when it is the Mac's
++ * main display, and where it is in Quartz's coordinates.  For any thread: it
++ * looks at the file, so that a thread that tells Windows about the displays
++ * does so with the choice made last and the displays there are.
++ */
++CGDirectDisplayID macdrv_read_primary_display(CGPoint *origin)
++{
++    char version[96];
++    struct primary_display_choice choice = read_primary_display(version);
++
++    /* Not waited for: the caller can hold locks of win32u. */
++    if (choice.display != macdrv_primary_display_id())
++        OnMainThreadAsync(^{
++            [[WineApplicationController sharedController] displaysChanging];
++        });
++    if (origin) *origin = choice.origin;
++    return choice.display;
++}
++
++
++/***********************************************************************
++ *              macdrv_primary_display_id
++ *
++ * The same display as this program uses it at the moment.
++ */
++CGDirectDisplayID macdrv_primary_display_id(void)
++{
++    CGDirectDisplayID display;
+ 
++    os_unfair_lock_lock(&primary_display_lock);
++    display = primary_display;
++    os_unfair_lock_unlock(&primary_display_lock);
++    return display;
++}
+ 
++
+ /***********************************************************************
+  *              WineLocalizedString
+  *
+@@ -289,6 +462,8 @@
+             windowsBeingDragged = [[NSMutableSet alloc] init];
+ 
+             mouselook_clip = CGRectInfinite;
++
++            [self initPrimaryDisplay];
+ 
+             if (!requests || !requestsManipQueue || !eventQueues || !eventQueuesLock ||
+                 !keyWindows || !originalDisplayModes || !latentDisplayModes ||
+@@ -707,7 +882,205 @@
+         // that getting the screen height each time is not prohibitively expensive.
+         rect->origin.y = NSMaxY([[NSScreen screens][0] frame]) - NSMaxY(*rect);
+     }
++
++    - (void) initPrimaryDisplay
++    {
++        struct primary_display_choice choice;
++        char version[96];
+ 
++        primaryDisplay.effective = CGMainDisplayID();
++        if (!primary_display_file()) return;
++
++        /* Before the first window. */
++        choice = read_primary_display(version);
++        primary_display_settle(&primaryDisplay, &choice, CGMainDisplayID());
++        primary_display = choice.display;
++        primary_display_origin = choice.origin;
++        if (choice.missing)     /* given up only if it stays away */
++            dispatch_async(dispatch_get_main_queue(), ^{ [self displaysChanging]; });
++
++        {
++            int token;
++
++            notify_register_dispatch(PRIMARY_DISPLAY_NOTIFICATION, &token, dispatch_get_main_queue(), ^(int t){
++                give_up_primary_display(NULL);
++                [self settleDisplaysNow];
++            });
++#ifdef PRIMARY_DISPLAY_TEST
++            notify_register_dispatch(PRIMARY_DISPLAY_NOTIFICATION ".test", &token, dispatch_get_main_queue(), ^(int t){
++                [self cgDisplay:0 wasReconfiguredWithFlags:0];
++            });
++#endif
++        }
++        [[[NSWorkspace sharedWorkspace] notificationCenter]
++            addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:[NSOperationQueue mainQueue]
++                    usingBlock:^(NSNotification* note){
++            primaryDisplay.woke = [[NSProcessInfo processInfo] systemUptime];
++            [self displaysChanging];
++        }];
++    }
++
++    - (NSScreen*) screenOfDisplay:(CGDirectDisplayID)display
++    {
++        for (NSScreen* screen in [NSScreen screens])
++            if ([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue] == display)
++                return screen;
++        return nil;
++    }
++
++    - (NSScreen*) chosenPrimaryScreen
++    {
++        return primary_display ? [self screenOfDisplay:primary_display] : nil;
++    }
++
++    - (NSScreen*) primaryScreen
++    {
++        return primary_display ? [self screenOfDisplay:primary_display] : [[NSScreen screens] firstObject];
++    }
++
++    /* macOS says that something about the displays changed, or is changing: one
++       change comes in several steps, and a TV that changes its input or mode is
++       gone for a second or two.  Windows and the windows hear of it when it has
++       settled.  Until then Windows does not learn where macOS puts the windows
++       of a chosen display that is away, or they would stay there when it comes
++       back.  Only the pointer is not kept on a display that is gone. */
++    - (void) displaysChanging
++    {
++        char version[96];
++        struct primary_display_choice choice = read_primary_display(version);
++        double wait;
++        unsigned int serial = ++displaysSettleSerial;
++
++        wait = primary_display_changing(&primaryDisplay, &choice, [[NSProcessInfo processInfo] systemUptime]);
++
++        if (self.clippingCursor)
++        {
++            CGRect rect = clipCursorHandler.cursorClipRect;
++            uint32_t count = 0;
++
++            if ((choice.missing && primary_display) ||
++                CGGetDisplaysWithRect(rect, 0, NULL, &count) != kCGErrorSuccess || !count)
++            {
++                clipReleased = TRUE;
++                [self setMouselookClipRect:CGRectInfinite];
++                [self stopClippingCursor];
++            }
++        }
++
++        [self settleDisplaysAfter:wait serial:serial];
++    }
++
++    - (BOOL) displaysUnsettled
++    {
++        return primaryDisplay.unsettled;
++    }
++
++    - (void) settleDisplaysAfter:(double)wait serial:(unsigned int)serial
++    {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++            double left;
++
++            if (serial != displaysSettleSerial) return;
++            /* Asleep, or the lid is closed with nothing else connected: wait for
++               NSWorkspaceScreensDidWakeNotification. */
++            if (primaryDisplay.missing_since && CGDisplayIsAsleep(CGMainDisplayID())) return;
++            left = primary_display_wait([[NSProcessInfo processInfo] systemUptime], primaryDisplay.last_change,
++                                        primaryDisplay.missing_since, primaryDisplay.woke);
++            if (left > 0.01) [self settleDisplaysAfter:left serial:serial];
++            else [self settleDisplaysNow];
++        });
++    }
++
++    - (void) settleDisplaysNow
++    {
++        char version[96];
++        struct primary_display_choice choice = read_primary_display(version);
++        CGDirectDisplayID old = primaryDisplay.effective;
++        struct primary_display_action action = primary_display_settle(&primaryDisplay, &choice, CGMainDisplayID());
++        NSWindow* window;
++
++        displaysSettleSerial++;
++        if (action.give_up) give_up_primary_display(version);
++        [self dropModesOfMissingDisplays];
++
++        if (action.changed)
++        {
++            [self primaryDisplayChanged:&action from:old];
++            return;
++        }
++
++        if (action.put_back)
++            for (window in [NSApp windows])
++                if ([window isKindOfClass:[WineWindow class]])
++                    [(WineWindow*)window primaryDisplayMovedBy:CGPointZero];
++        [self sendDisplaysChanged:FALSE];
++    }
++
++    /* A mode that was set on a display is not for whichever gets its id next. */
++    - (void) dropModesOfMissingDisplays
++    {
++        BOOL captured = [originalDisplayModes count] > 0;
++
++        for (NSNumber* display in [[originalDisplayModes allKeys] arrayByAddingObjectsFromArray:[latentDisplayModes allKeys]])
++        {
++            if (CGDisplayIsOnline([display unsignedIntValue])) continue;
++            [originalDisplayModes removeObjectForKey:display];
++            [latentDisplayModes removeObjectForKey:display];
++            [self reportLatentMode:NULL forDisplay:display];
++        }
++        if (captured && ![originalDisplayModes count] && !displaysCapturedForFullscreen)
++            CGReleaseAllDisplays();
++    }
++
++    /* When Windows' primary monitor becomes another display, its coordinates
++       get another origin on the screen.  A window keeps the ones it has, which
++       takes it along, and so do the pointer and the rectangle it is clipped to.
++       The thread of the desktop window then puts right what that is wrong for
++       (macdrv_displays_changed). */
++    - (void) primaryDisplayChanged:(const struct primary_display_action*)action from:(CGDirectDisplayID)old
++    {
++        CGPoint delta = action->delta;
++        BOOL moved = action->moved;
++        CGRect bounds = CGDisplayBounds(primaryDisplay.effective), oldBounds = CGDisplayBounds(old);
++        CGPoint pointer;
++        NSWindow* window;
++
++        os_unfair_lock_lock(&primary_display_lock);
++        primary_display = primaryDisplay.display;
++        os_unfair_lock_unlock(&primary_display_lock);
++        primary_display_origin = primaryDisplay.origin;
++        primaryScreenHeightValid = FALSE;
++
++        if (self.clippingCursor)
++        {
++            CGRect clip = CGRectIntersection(CGRectOffset(clipCursorHandler.cursorClipRect, delta.x, delta.y),
++                                             bounds);
++            clipReleased = TRUE;    /* Windows is to set it for the new display */
++            if (CGRectIsEmpty(clip)) [self stopClippingCursor];
++            else [self startClippingCursor:clip];
++        }
++        else if (moved && [NSApp isActive] && [self wineWindowUnderPoint:[NSEvent mouseLocation]])
++        {
++            pointer = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
++            if (CGDisplayIsOnline(old) && CGRectContainsPoint(oldBounds, pointer))
++            {
++                pointer.x = fmax(CGRectGetMinX(bounds), fmin(pointer.x + delta.x, CGRectGetMaxX(bounds) - 1));
++                pointer.y = fmax(CGRectGetMinY(bounds), fmin(pointer.y + delta.y, CGRectGetMaxY(bounds) - 1));
++                [self setCursorPosition:pointer];
++            }
++        }
++
++        [self sendDisplaysChanged:FALSE primaryMoved:moved by:delta];
++        for (window in [NSApp windows])
++            if ([window isKindOfClass:[WineWindow class]])
++                [(WineWindow*)window primaryDisplayMovedBy:delta];
++
++        [self adjustWindowLevels];
++        forceNextMouseMoveAbsolute = TRUE;
++        [self reassertCursorSoon];
++        [self updateMouselook];
++    }
++
+     - (WineWindow*) frontWineWindow
+     {
+         NSNumber* windowNumber;
+@@ -996,12 +1369,24 @@
+     }
+ 
+     - (void) sendDisplaysChanged:(BOOL)activating
++    {
++        [self sendDisplaysChanged:activating primaryMoved:FALSE by:CGPointZero];
++    }
++
++    - (void) sendDisplaysChanged:(BOOL)activating primaryMoved:(BOOL)moved by:(CGPoint)delta
+     {
+         macdrv_event* event;
+         WineEventQueue* queue;
+ 
+         event = macdrv_create_event(DISPLAYS_CHANGED, nil);
+         event->displays_changed.activating = activating;
++        delta = cgpoint_win_from_mac(delta);
++        event->displays_changed.primary_moved = moved;
++        event->displays_changed.dx = delta.x;
++        event->displays_changed.dy = delta.y;
++        event->displays_changed.settled = !activating && primary_display_file();
++        event->displays_changed.clip_again = clipReleased;
++        if (!activating) clipReleased = FALSE;
+ 
+         [eventQueuesLock lock];
+ 
+@@ -1910,7 +2295,7 @@
+             return;
+         }
+ 
+-        position = cgpoint_win_from_mac([self pointerLocation:NSPointToCGPoint([self flippedMouseLocation:location])]);
++        position = cgpoint_screen_win_from_mac([self pointerLocation:NSPointToCGPoint([self flippedMouseLocation:location])]);
+         position = macdrv_v1_canvas_point(window, position, FALSE);
+ 
+         mouselookWindow = [window retain];
+@@ -1940,7 +2325,7 @@
+         // Show the pointer where the client left its cursor.  Not when we
+         // lost activation: the user is going somewhere else.
+         if ([NSApp isActive] && [window isVisible])
+-            [self setCursorPosition:cgpoint_mac_from_win(macdrv_v1_canvas_point(window, CGPointMake(position.x + 0.5, position.y + 0.5), TRUE))];
++            [self setCursorPosition:cgpoint_screen_mac_from_win(macdrv_v1_canvas_point(window, CGPointMake(position.x + 0.5, position.y + 0.5), TRUE))];
+ 
+         TRACE("mouselook off for %p at (%g,%g)\n", window, position.x, position.y);
+         [window release];
+@@ -2036,7 +2421,7 @@
+     {
+         NSPoint location = [NSEvent mouseLocation];
+ 
+-        *position = cgpoint_win_from_mac([self pointerLocation:NSPointToCGPoint([self flippedMouseLocation:location])]);
++        *position = cgpoint_screen_win_from_mac([self pointerLocation:NSPointToCGPoint([self flippedMouseLocation:location])]);
+         if (mouseCaptureWindow) return mouseCaptureWindow;
+         if (mouselookWindow) return mouselookWindow;
+         return [self wineWindowUnderPoint:location];
+@@ -2113,8 +2498,8 @@
+ 
+         /* The pointer is seen: it moves, but not off the displays. */
+         position = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
+-        position = cgpoint_win_from_mac([self pointerLocation:position]);
+-        position = cgpoint_mac_from_win(CGPointMake(position.x + x, position.y + y));
++        position = cgpoint_screen_win_from_mac([self pointerLocation:position]);
++        position = cgpoint_screen_mac_from_win(CGPointMake(position.x + x, position.y + y));
+         {
+             CGDirectDisplayID display;
+             uint32_t count = 0;
+@@ -2374,7 +2759,7 @@
+             {
+                 if (self.clippingCursor)
+                     [clipCursorHandler clipCursorLocation:&point];
+-                point = cgpoint_win_from_mac([self pointerLocation:point]);
++                point = cgpoint_screen_win_from_mac([self pointerLocation:point]);
+ 
+                 event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, targetWindow);
+                 event->mouse_moved.x = floor(point.x);
+@@ -2533,7 +2918,7 @@
+             {
+                 macdrv_event* event;
+ 
+-                pt = cgpoint_win_from_mac([self pointerLocation:pt]);
++                pt = cgpoint_screen_win_from_mac([self pointerLocation:pt]);
+ 
+                 event = macdrv_create_event(MOUSE_BUTTON, window);
+                 event->mouse_button.button = [theEvent buttonNumber];
+@@ -2617,7 +3002,7 @@
+                 double x, y;
+                 BOOL continuous = FALSE;
+ 
+-                pt = cgpoint_win_from_mac([self pointerLocation:pt]);
++                pt = cgpoint_screen_win_from_mac([self pointerLocation:pt]);
+ 
+                 event = macdrv_create_event(MOUSE_SCROLL, window);
+                 event->mouse_scroll.x = floor(pt.x);
+@@ -3212,7 +3597,10 @@
+         NSDictionary *userInfo;
+ 
+         primaryScreenHeightValid = FALSE;
+-        [self sendDisplaysChanged:FALSE];
++        if (primary_display_file())
++            [self displaysChanging];
++        else
++            [self sendDisplaysChanged:FALSE];
+         [self adjustWindowLevels];
+ 
+         /* When the display configuration changes, the cursor position may jump.
+@@ -3246,6 +3634,15 @@
+         });
+     }
+ 
++    /* The list of screens follows the callback above, sometimes later.  Until
++       the chosen display is in it Windows has no monitor there. */
++    - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
++    {
++        if (!primary_display_file()) return;
++        primaryScreenHeightValid = FALSE;
++        [self displaysChanging];
++    }
++
+     - (void)applicationDidFinishLaunching:(NSNotification *)notification
+     {
+         CGDisplayRegisterReconfigurationCallback(DisplayReconfigCallback, NULL);
+@@ -3698,7 +4095,7 @@
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         CGPoint location = NSPointToCGPoint([controller flippedMouseLocation:[NSEvent mouseLocation]]);
+         location = [controller pointerLocation:location];
+-        *pos = macdrv_v1_canvas_point((WineWindow *)NSApp.keyWindow, cgpoint_win_from_mac(location), FALSE);
++        *pos = macdrv_v1_canvas_point((WineWindow *)NSApp.keyWindow, cgpoint_screen_win_from_mac(location), FALSE);
+         ret = TRUE;
+     });
+ 
+@@ -3727,7 +4124,7 @@
+         }
+         // Aim for the middle of the pixel, so rounding on the way back stays in it.
+         physical = macdrv_v1_canvas_point((WineWindow *)NSApp.keyWindow, CGPointMake(pos.x + 0.5, pos.y + 0.5), TRUE);
+-        ret = [controller setCursorPosition:cgpoint_mac_from_win(physical)];
++        ret = [controller setCursorPosition:cgpoint_screen_mac_from_win(physical)];
+         if (ret)
+             [controller noteClientWarp];
+     });
+@@ -3784,7 +4181,7 @@
+         CGRect rect = macdrv_v1_canvas_clip(r);
+ 
+         if (!CGRectIsInfinite(rect))
+-            rect = cgrect_mac_from_win(rect);
++            rect = cgrect_screen_mac_from_win(rect);
+ 
+         if (!CGRectIsInfinite(rect))
+         {
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -487,8 +487,11 @@
+     int primary_index = 0;
+     int adapter_count = 0;
+     int ret = -1;
++    CGDirectDisplayID primary = macdrv_read_primary_display(NULL);
+     uint32_t i;
+ 
++    if (!primary) primary = CGMainDisplayID();
++
+     if (CGGetOnlineDisplayList(sizeof(display_ids) / sizeof(display_ids[0]), display_ids, &display_id_count)
+         != kCGErrorSuccess)
+         return -1;
+@@ -519,7 +522,7 @@
+             adapters[adapter_count].id = display_ids[i];
+             adapters[adapter_count].state_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP;
+ 
+-            if (CGDisplayIsMain(display_ids[i]))
++            if (display_ids[i] == primary)
+             {
+                 adapters[adapter_count].state_flags |= DISPLAY_DEVICE_PRIMARY_DEVICE;
+                 primary_index = adapter_count;
+@@ -883,6 +886,8 @@
+     uint32_t display_id_count, vendor_number, model_number, serial_number;
+     NSArray<NSScreen *> *screens = [NSScreen screens];
+     NSRect primary_frame;
++    CGPoint origin;
++    CGDirectDisplayID primary = macdrv_read_primary_display(&origin);
+     int primary_index = 0;
+     int monitor_count = 0;
+     int capacity;
+@@ -933,12 +938,14 @@
+                     monitors = realloc_monitors;
+                 }
+ 
+-                if (j == 0)
++                if (primary ? screen_displayID == primary : j == 0)
+                     primary_index = monitor_count;
+ 
+                 monitors[monitor_count].id = display_ids[i];
+-                monitors[monitor_count].rc_monitor = cgrect_win_from_mac(convert_display_rect(screen.frame, primary_frame));
+-                monitors[monitor_count].rc_work = cgrect_win_from_mac(convert_display_rect(screen.visibleFrame, primary_frame));
++                monitors[monitor_count].rc_monitor = cgrect_win_from_mac(
++                    CGRectOffset(convert_display_rect(screen.frame, primary_frame), -origin.x, -origin.y));
++                monitors[monitor_count].rc_work = cgrect_win_from_mac(
++                    CGRectOffset(convert_display_rect(screen.visibleFrame, primary_frame), -origin.x, -origin.y));
+ 
+                 vendor_number = CGDisplayVendorNumber(monitors[monitor_count].id);
+                 model_number = CGDisplayModelNumber(monitors[monitor_count].id);
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -390,7 +390,7 @@
+     {
+         MacDrvEvent* event;
+ 
+-        pos = cgpoint_win_from_mac(pos);
++        pos = cgpoint_screen_win_from_mac(pos);
+ 
+         [eventsLock lock];
+ 
+--- a/dlls/winemac.drv/cocoa_status_item.m
++++ b/dlls/winemac.drv/cocoa_status_item.m
+@@ -116,7 +116,7 @@
+         NSUInteger typeMask = NSEventMaskFromType([nsevent type]);
+         CGPoint point = CGEventGetLocation([nsevent CGEvent]);
+ 
+-        point = cgpoint_win_from_mac(point);
++        point = cgpoint_screen_win_from_mac(point);
+ 
+         event = macdrv_create_event(STATUS_ITEM_MOUSE_BUTTON, nil);
+         event->status_item_mouse_button.item = self;
+@@ -177,7 +177,7 @@
+         macdrv_event* event;
+         CGPoint point = CGEventGetLocation([nsevent CGEvent]);
+ 
+-        point = cgpoint_win_from_mac(point);
++        point = cgpoint_screen_win_from_mac(point);
+ 
+         event = macdrv_create_event(STATUS_ITEM_MOUSE_MOVE, nil);
+         event->status_item_mouse_move.item = self;
+--- a/dlls/winemac.drv/cocoa_v1.m
++++ b/dlls/winemac.drv/cocoa_v1.m
+@@ -816,7 +816,7 @@
+     NSView *root = window.contentView;
+     NSRect frame = [window contentRectForFrameRect:window.frame];
+     [[WineApplicationController sharedController] flipRect:&frame];
+-    state->physical = cgrect_win_from_mac(NSRectToCGRect(frame));
++    state->physical = cgrect_screen_win_from_mac(NSRectToCGRect(frame));
+     double retina = retina_on ? 2.0 : 1.0;
+     double width = root.frame.size.width, height = root.frame.size.height;
+     NSSize logical = NSMakeSize(state->pixels.width/retina, state->pixels.height/retina);
+@@ -899,7 +899,8 @@
+ void macdrv_v1_canvas_transition(WineWindow *window, BOOL entering) {
+     OWCanvas *state = canvas(window);
+     if (!state) return;
+-    if (!state->transitioning) state->requested = entering;
++    /* On its way to another display a canvas leaves full screen to come back. */
++    if (!state->transitioning && !window.movingFullScreen) state->requested = entering;
+     state->transitioning = YES;
+     state->retryPending = NO;
+     if (state->covering) {
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -79,6 +79,9 @@
+     BOOL exitingFullScreen;
+     NSRect nonFullscreenFrame;
+     NSTimeInterval enteredFullScreenTime;
++    BOOL fullScreenOnPrimary;       /* its Space is on Windows' primary monitor */
++    BOOL fullScreenMovePending;     /* and has to follow it */
++    BOOL movingFullScreen;
+ 
+     int draggingPhase;
+     NSPoint dragStartPosition;
+@@ -109,6 +112,8 @@
+ /* Set on the main thread when the window is being destroyed. From then on
+    the references that events and queries hold may be the last ones. */
+ @property (readonly, nonatomic) BOOL closing;
++/* In native full screen and on its way to another display. */
++@property (readonly, nonatomic) BOOL movingFullScreen;
+ @property (readonly, nonatomic) NSRect wine_fractionalFrame;
+ 
+ /* Whether this window, when ordered in and not miniaturized, would appear to
+@@ -118,6 +123,7 @@
+ 
+     - (NSInteger) minimumLevelForActive:(BOOL)active;
+     - (void) updateFullscreen;
++    - (void) primaryDisplayMovedBy:(CGPoint)delta;
+     - (BOOL) coversMenuBarScreen;
+ 
+     - (void) postKeyEvent:(NSEvent *)theEvent;
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1127,7 +1127,7 @@
+ 
+         if ([window isKindOfClass:[WineWindow class]])
+             [window getImeCompositionRect:&rect];
+-        ret = NSRectFromCGRect(cgrect_mac_from_win(rect));
++        ret = NSRectFromCGRect(cgrect_screen_mac_from_win(rect));
+ 
+         [[WineApplicationController sharedController] flipRect:&ret];
+         return ret;
+@@ -1298,7 +1298,7 @@
+     static WineWindow* keyLostToUndoneMinimize;
+ 
+     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, miniaturizing, closing, latentParentWindow, hwnd, queue;
+-    @synthesize drawnSinceShown;
++    @synthesize drawnSinceShown, movingFullScreen;
+     @synthesize shapeChangedSinceLastDraw;
+     @synthesize usePerPixelAlpha;
+     @synthesize ime_update, commandDone;
+@@ -1455,7 +1455,7 @@
+     {
+         NSUInteger style = [self styleMask];
+ 
+-        if (macdrv_v1_canvas_requested(self) || enteringFullScreen || exitingFullScreen || (behavior & NSWindowCollectionBehaviorParticipatesInCycle &&
++        if (macdrv_v1_canvas_requested(self) || enteringFullScreen || exitingFullScreen || movingFullScreen || (behavior & NSWindowCollectionBehaviorParticipatesInCycle &&
+             style & NSWindowStyleMaskResizable && !(style & NSWindowStyleMaskUtilityWindow) && !maximized &&
+             !(self.parentWindow || self.latentParentWindow)))
+         {
+@@ -2263,7 +2263,13 @@
+         NSScreen* screen = [[NSScreen screens] firstObject];
+         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+ 
+-        return screen && fullscreen && ![self isShaped] && screen_covered_by_rect(contentRect, @[screen]);
++        if (!screen || !fullscreen || [self isShaped]) return NO;
++        if (screen_covered_by_rect(contentRect, @[screen])) return YES;
++        /* With a Space for each display every display has a menu bar, and the
++           Dock comes to the one the pointer is on.  The display chosen for
++           Windows is where games are played. */
++        screen = [[WineApplicationController sharedController] chosenPrimaryScreen];
++        return screen && screen_covered_by_rect(contentRect, @[screen]);
+     }
+ 
+     - (void) updateFullscreen
+@@ -2613,6 +2619,9 @@
+     {
+         macdrv_event* event;
+         NSUInteger style = self.styleMask;
++
++        /* Windows is told when the window is where it is going to stay. */
++        if (movingFullScreen || [[WineApplicationController sharedController] displaysUnsettled]) return;
+ 
+         if (isFullscreen)
+             style |= NSWindowStyleMaskFullScreen;
+@@ -2626,7 +2635,7 @@
+                                forWindow:self];
+ 
+         event = macdrv_create_event(WINDOW_FRAME_CHANGED, self);
+-        event->window_frame_changed.frame = macdrv_v1_canvas_frame(self, cgrect_win_from_mac(NSRectToCGRect(frame)));
++        event->window_frame_changed.frame = macdrv_v1_canvas_frame(self, cgrect_screen_win_from_mac(NSRectToCGRect(frame)));
+         event->window_frame_changed.fullscreen = isFullscreen;
+         event->window_frame_changed.in_resize = resizing;
+         event->window_frame_changed.skip_size_move_loop = skipSizeMove;
+@@ -2980,7 +2989,7 @@
+ 
+                     event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
+                     event->window_restore_requested.keep_frame = true;
+-                    event->window_restore_requested.frame = cgrect_win_from_mac(NSRectToCGRect(frame));
++                    event->window_restore_requested.frame = cgrect_screen_win_from_mac(NSRectToCGRect(frame));
+                     [queue postEvent:event];
+                     macdrv_release_event(event);
+ 
+@@ -3385,20 +3394,97 @@
+         if (!maximized)
+         {
+             macdrv_event* event = macdrv_create_event(WINDOW_RESIZE_ENDED, self);
++            [queue postEvent:event];
++            macdrv_release_event(event);
++        }
++    }
++
++    - (void) stopMovingFullScreen
++    {
++        if (!movingFullScreen) return;
++        movingFullScreen = FALSE;
++        [self windowDidResize:nil];
++    }
++
++    - (void) noteFullScreenDisplay
++    {
++        WineApplicationController* controller = [WineApplicationController sharedController];
++        if (!controller.displaysUnsettled && !movingFullScreen)
++            fullScreenOnPrimary = [self.screen isEqual:[controller primaryScreen]];
++    }
++
++    /* A window in native full screen stays in the Space of its display.  It
++       leaves full screen, goes to Windows' primary display and enters it
++       there. */
++    - (void) moveFullScreenToPrimaryDisplay
++    {
++        NSScreen* target = [[WineApplicationController sharedController] primaryScreen];
++        NSRect work;
++
++        if (!fullScreenMovePending || enteringFullScreen || exitingFullScreen || movingFullScreen) return;
++        fullScreenMovePending = FALSE;
++        if (self.closing || !([self styleMask] & NSWindowStyleMaskFullScreen)) return;
++        if (!target || [self.screen isEqual:target])
++        {
++            /* macOS took it there with the Space of a display that is gone. */
++            [self windowDidResize:nil];
++            return;
++        }
++
++        work = target.visibleFrame;
++        nonFullscreenFrame.origin.x = MAX(NSMinX(work), MIN(NSMinX(nonFullscreenFrame), NSMaxX(work) - NSWidth(nonFullscreenFrame)));
++        nonFullscreenFrame.origin.y = MIN(NSMaxY(work) - NSHeight(nonFullscreenFrame), MAX(NSMinY(work), NSMinY(nonFullscreenFrame)));
++        movingFullScreen = TRUE;
++        [super toggleFullScreen:nil];
++
++        /* AppKit can refuse without a word. */
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++            if (!enteringFullScreen && !exitingFullScreen) [self stopMovingFullScreen];
++        });
++    }
++
++    /* Windows' primary monitor is another display now, delta away for Quartz,
++       or macOS moved the windows and the displays are what they were.  A window
++       keeps its place for Windows and is put there on the screen. */
++    - (void) primaryDisplayMovedBy:(CGPoint)delta
++    {
++        if (!([self styleMask] & NSWindowStyleMaskFullScreen) && !enteringFullScreen && !exitingFullScreen)
++        {
++            macdrv_event* event = macdrv_create_event(REASSERT_WINDOW_POSITION, self);
+             [queue postEvent:event];
+             macdrv_release_event(event);
++            return;
+         }
++
++        nonFullscreenFrame.origin.x += delta.x;
++        nonFullscreenFrame.origin.y -= delta.y;
++        if (fullScreenOnPrimary)
++        {
++            fullScreenMovePending = TRUE;
++            [self moveFullScreenToPrimaryDisplay];
++        }
++        else
++            [self windowDidResize:nil];
+     }
+ 
+     - (void) windowDidEnterFullScreen:(NSNotification*)notification
+     {
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
++        if (movingFullScreen)
++        {
++            movingFullScreen = FALSE;
++            [self windowDidResize:nil];
++        }
++        [self noteFullScreenDisplay];
+         macdrv_v1_canvas_layout(self);
+         macdrv_v1_canvas_report(self);
+         macdrv_v1_canvas_settled(self);
+         if (pendingOrderOut)
+             [self doOrderOut];
++        else
++            /* The primary display may have changed on the way in. */
++            [self moveFullScreenToPrimaryDisplay];
+     }
+ 
+     - (void) windowDidExitFullScreen:(NSNotification*)notification
+@@ -3412,13 +3498,25 @@
+         /* AppKit dropped the full-screen presentation options, bit included. */
+         [[WineApplicationController sharedController] updateCursorLocationAssistance];
+         if (pendingOrderOut)
++        {
++            movingFullScreen = FALSE;
+             [self doOrderOut];
++        }
++        /* A canvas asked for full screen again above. */
++        else if (movingFullScreen && !macdrv_v1_canvas_requested(self))
++        {
++            if ([self collectionBehavior] & NSWindowCollectionBehaviorFullScreenPrimary)
++                [super toggleFullScreen:nil];
++            else
++                [self stopMovingFullScreen];
++        }
+     }
+ 
+     - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
+     {
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = 0;
++        [self stopMovingFullScreen];
+         macdrv_v1_canvas_transition(self, FALSE);
+         macdrv_v1_canvas_failed(self);
+         macdrv_v1_canvas_restore(self);
+@@ -3431,6 +3529,8 @@
+         macdrv_v1_canvas_transition(self, TRUE);
+         macdrv_v1_canvas_failed(self);
+         exitingFullScreen = FALSE;
++        movingFullScreen = FALSE;
++        fullScreenMovePending = FALSE;
+         [self windowDidResize:nil];
+         if (pendingOrderOut)
+             [self doOrderOut];
+@@ -3591,6 +3691,7 @@
+     - (void) windowWillEnterFullScreen:(NSNotification*)notification
+     {
+         enteringFullScreen = TRUE;
++        [self noteFullScreenDisplay];
+         macdrv_v1_canvas_transition(self, TRUE);
+         nonFullscreenFrame = self.wine_fractionalFrame;
+     }
+@@ -3641,13 +3742,13 @@
+             query = macdrv_create_query();
+             query->type = QUERY_RESIZE_SIZE;
+             query->window = [self retain];
+-            query->resize_size.rect = cgrect_win_from_mac(NSRectToCGRect(rect));
++            query->resize_size.rect = cgrect_screen_win_from_mac(NSRectToCGRect(rect));
+             query->resize_size.from_left = resizingFromLeft;
+             query->resize_size.from_top = resizingFromTop;
+ 
+             if ([self.queue query:query timeout:0.1])
+             {
+-                rect = NSRectFromCGRect(cgrect_mac_from_win(query->resize_size.rect));
++                rect = NSRectFromCGRect(cgrect_screen_mac_from_win(query->resize_size.rect));
+                 rect = [self frameRectForContentRect:rect];
+                 /* A size Windows left alone stays as AppKit proposed it. */
+                 if (NSWidth(rect) != NSWidth(proposed))
+@@ -3683,7 +3784,7 @@
+ 
+             event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
+             event->window_restore_requested.keep_frame = true;
+-            event->window_restore_requested.frame = cgrect_win_from_mac(NSRectToCGRect(frame));
++            event->window_restore_requested.frame = cgrect_screen_win_from_mac(NSRectToCGRect(frame));
+             [queue postEvent:event];
+             macdrv_release_event(event);
+         }
+@@ -3850,7 +3951,7 @@
+ 
+     OnMainThread(^{
+         window = [[WineWindow createWindowWithFeatures:wf
+-                                           windowFrame:NSRectFromCGRect(cgrect_mac_from_win(frame))
++                                           windowFrame:NSRectFromCGRect(cgrect_screen_mac_from_win(frame))
+                                                   hwnd:hwnd
+                                                  queue:queue] retain];
+     });
+@@ -4002,7 +4103,7 @@
+ 
+     NSRect frame = [window contentRectForFrameRect:[window wine_fractionalFrame]];
+     [[WineApplicationController sharedController] flipRect:&frame];
+-    CGPoint origin = cgrect_win_from_mac(NSRectToCGRect(frame)).origin;
++    CGPoint origin = cgrect_screen_win_from_mac(NSRectToCGRect(frame)).origin;
+     CGFloat factor = to_physical ? scale : 1 / scale;
+     return CGPointMake(origin.x + (point.x - origin.x) * factor,
+                        origin.y + (point.y - origin.y) * factor);
+@@ -4014,9 +4115,10 @@
+         BOOL wasZoomed = window.windowZoom > 100;
+         window.windowZoom = zoom;
+         if (macdrv_v1_canvas_active(window)) macdrv_v1_canvas_layout(window);
++        else if (window.movingFullScreen) return;
+         else
+         {
+-            [window setFrameFromWine:NSRectFromCGRect(cgrect_mac_from_win(*new_frame))];
++            [window setFrameFromWine:NSRectFromCGRect(cgrect_screen_mac_from_win(*new_frame))];
+             if (zoom > 100 || wasZoomed) [window layoutWindowZoom];
+         }
+     });
+@@ -4037,7 +4139,7 @@
+ 
+         frame = [window contentRectForFrameRect:[window wine_fractionalFrame]];
+         [[WineApplicationController sharedController] flipRect:&frame];
+-        *out_frame = macdrv_v1_canvas_frame(window, cgrect_win_from_mac(NSRectToCGRect(frame)));
++        *out_frame = macdrv_v1_canvas_frame(window, cgrect_screen_win_from_mac(NSRectToCGRect(frame)));
+         ret = TRUE;
+     });
+ 
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -29,6 +29,7 @@
+ #include <sys/sysctl.h>
+ 
+ #include "macdrv.h"
++#include "primary_display.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(display);
+ 
+@@ -159,10 +160,31 @@
+ }
+ 
+ 
+-static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID)
++/* The name of the key with the initial mode of a display.  A display that was
++   chosen as the primary one can have been plugged in at any time, and has its
++   key by UUID, as its number may be another display's next time. */
++static BOOL get_display_key_name(CGDirectDisplayID displayID, char *name, size_t size)
+ {
++    CFStringRef string;
++    CFUUIDRef uuid;
++    BOOL chosen = displayID == macdrv_primary_display_id();
++
++    snprintf(name, size, "Display 0x%08x", CGDisplayUnitNumber(displayID));
++    if (!chosen || !(uuid = CGDisplayCreateUUIDFromDisplayID(displayID))) return FALSE;
++    if ((string = CFUUIDCreateString(NULL, uuid)))
++    {
++        strcpy(name, "Display ");
++        chosen = CFStringGetCString(string, name + 8, size - 8, kCFStringEncodingASCII);
++        CFRelease(string);
++    }
++    CFRelease(uuid);
++    return chosen && string;
++}
++
++
++static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID, const char *display_key_name)
++{
+     BOOL ret = FALSE;
+-    char display_key_name[19];
+     HKEY display_hkey;
+     CGDisplayModeRef display_mode;
+     UNICODE_STRING str = RTL_CONSTANT_STRING(pixelencodingW);
+@@ -171,7 +193,6 @@
+     size_t len;
+     WCHAR* buf = NULL;
+ 
+-    snprintf(display_key_name, sizeof(display_key_name), "Display 0x%08x", CGDisplayUnitNumber(displayID));
+     /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn */
+     if (!(display_hkey = reg_create_ascii_key(parent_hkey, display_key_name, REG_OPTION_VOLATILE, NULL)))
+         return FALSE;
+@@ -230,6 +251,7 @@
+     DWORD disposition;
+     struct macdrv_monitor *monitors = NULL;
+     int num_monitors = 0, i;
++    char name[19];
+ 
+     if (inited_original_display_mode)
+         return;
+@@ -260,7 +282,8 @@
+     {
+         if (CGDisplayMirrorsDisplay(monitors[i].id) != kCGNullDirectDisplay)
+             continue;
+-        if (!write_display_settings(parent_hkey, monitors[i].id))
++        snprintf(name, sizeof(name), "Display 0x%08x", CGDisplayUnitNumber(monitors[i].id));
++        if (!write_display_settings(parent_hkey, monitors[i].id, name))
+             goto fail;
+     }
+ 
+@@ -305,10 +328,11 @@
+ static struct display_mode_descriptor* create_original_display_mode_descriptor(CGDirectDisplayID displayID)
+ {
+     static const char display_key_format[] =
+-        "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode\\Display 0x%08x";
++        "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode\\%s";
+     struct display_mode_descriptor* ret = NULL;
+     struct display_mode_descriptor* desc;
+-    char display_key[sizeof(display_key_format) + 10];
++    char name[48], display_key[sizeof(display_key_format) + sizeof(name)];
++    BOOL chosen;
+     WCHAR nameW[ARRAYSIZE(display_key)];
+     char buffer[4096];
+     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
+@@ -317,11 +341,23 @@
+ 
+     init_original_display_mode();
+ 
+-    snprintf(display_key, sizeof(display_key), display_key_format, CGDisplayUnitNumber(displayID));
++    chosen = get_display_key_name(displayID, name, sizeof(name));
++    snprintf(display_key, sizeof(display_key), display_key_format, name);
+     /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn */
+     if (!(hkey = reg_open_key(NULL, nameW, asciiz_to_unicode(nameW, display_key) - sizeof(WCHAR))))
+-        return NULL;
++    {
++        HKEY parent;
+ 
++        if (!chosen) return NULL;
++        snprintf(display_key, sizeof(display_key), display_key_format, "");
++        display_key[strlen(display_key) - 1] = 0;
++        if (!(parent = reg_open_key(NULL, nameW, asciiz_to_unicode(nameW, display_key) - sizeof(WCHAR)))) return NULL;
++        write_display_settings(parent, displayID, name);
++        hkey = reg_open_key(parent, nameW, asciiz_to_unicode(nameW, name) - sizeof(WCHAR));
++        NtClose(parent);
++        if (!hkey) return NULL;
++    }
++
+     desc = malloc(sizeof(*desc));
+     desc->pixel_encoding = NULL;
+ 
+@@ -682,8 +718,8 @@
+ {
+     if (retina_enabled)
+     {
+-        struct display_mode_descriptor* desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
+-        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
++        struct display_mode_descriptor* desc = create_original_display_mode_descriptor(primary_display_id());
++        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(primary_display_id());
+         BOOL new_value = display_mode_matches_descriptor(mode, desc);
+ 
+         CGDisplayModeRelease(mode);
+@@ -773,14 +809,14 @@
+ 
+     init_original_display_mode();
+ 
+-    /* TODO: support displays other than the main one */
+-    display_modes = copy_display_modes(CGMainDisplayID(), FALSE);
++    /* TODO: support displays other than the primary one */
++    display_modes = copy_display_modes(primary_display_id(), FALSE);
+     if (!display_modes)
+         return DISP_CHANGE_FAILED;
+ 
+     bpp = get_default_bpp();
+ 
+-    desc = create_original_display_mode_descriptor(CGMainDisplayID());
++    desc = create_original_display_mode_descriptor(primary_display_id());
+ 
+     for (mode = displays; mode->dmSize && !ret; mode = NEXT_DEVMODEW(mode))
+     {
+@@ -810,7 +846,7 @@
+                 bpp, mode->dmDisplayFrequency);
+             ret = DISP_CHANGE_BADMODE;
+         }
+-        else if (!macdrv_set_display_mode(CGMainDisplayID(), best_display_mode))
++        else if (!macdrv_set_display_mode(primary_display_id(), best_display_mode))
+         {
+             WARN("Failed to set display mode\n");
+             ret = DISP_CHANGE_FAILED;
+@@ -966,15 +1002,15 @@
+ 
+     TRACE("dev %p ramp %p\n", dev, ramp);
+ 
+-    /* TODO: support displays other than the main one */
+-    mac_entries = CGDisplayGammaTableCapacity(CGMainDisplayID());
++    /* TODO: support displays other than the primary one */
++    mac_entries = CGDisplayGammaTableCapacity(primary_display_id());
+     red = malloc(mac_entries * sizeof(red[0]) * 3);
+     if (!red)
+         goto done;
+     green = red + mac_entries;
+     blue = green + mac_entries;
+ 
+-    err = CGGetDisplayTransferByTable(CGMainDisplayID(), mac_entries, red, green,
++    err = CGGetDisplayTransferByTable(primary_display_id(), mac_entries, red, green,
+                                       blue, &mac_entries);
+     if (err != kCGErrorSuccess)
+     {
+@@ -1059,8 +1095,8 @@
+         blue[i]     = r->blue[i] / 65535.0;
+     }
+ 
+-    /* TODO: support displays other than the main one */
+-    err = CGSetDisplayTransferByTable(CGMainDisplayID(), win_entries, red, green, blue);
++    /* TODO: support displays other than the primary one */
++    err = CGSetDisplayTransferByTable(primary_display_id(), win_entries, red, green, blue);
+     if (err != kCGErrorSuccess)
+         WARN("failed to set display gamma table: %d\n", err);
+ 
+@@ -1069,6 +1105,112 @@
+     return (err == kCGErrorSuccess);
+ }
+ 
++/* A window as it was before the primary monitor became another display. */
++struct moved_window
++{
++    HWND hwnd;
++    struct primary_display_window state;
++};
++
++static struct moved_window *list_windows_to_place(UINT *count)
++{
++    struct moved_window *windows;
++    MONITORINFO info = {.cbSize = sizeof(info)};
++    ULONG size = 256, i;
++    HMONITOR monitor;
++    NTSTATUS status;
++    HWND *list;
++    RECT rect;
++
++    *count = 0;
++    for (;;)
++    {
++        if (!(list = malloc(size * sizeof(*list)))) return NULL;
++        status = NtUserBuildHwndList(0, 0, FALSE, TRUE, 0, size, list, &size);
++        if (!status) break;
++        free(list);
++        if (status != STATUS_BUFFER_TOO_SMALL) return NULL;
++    }
++    if (!(windows = calloc(size, sizeof(*windows))))
++    {
++        free(list);
++        return NULL;
++    }
++    for (i = 0; i + 1 < size; i++)  /* without the HWND_BOTTOM at the end */
++    {
++        struct moved_window *window = &windows[*count];
++        UINT style = NtUserGetWindowLongW(list[i], GWL_STYLE);
++
++        if (!(style & WS_VISIBLE) || (style & (WS_MINIMIZE | WS_CHILD))) continue;
++        if (!NtUserGetWindowRect(list[i], &rect, NtUserGetWinMonitorDpi(list[i], MDT_DEFAULT))) continue;
++        window->hwnd = list[i];
++        window->state.rect = cgrect_from_rect(rect);
++        window->state.maximized = !!(style & WS_MAXIMIZE);
++        window->state.caption = (style & WS_CAPTION) == WS_CAPTION;
++        if ((monitor = NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONULL)) &&
++            NtUserGetMonitorInfo(monitor, &info))
++        {
++            window->state.on_primary = !!(info.dwFlags & MONITORINFOF_PRIMARY);
++            window->state.monitor = cgrect_from_rect(info.rcMonitor);
++        }
++        (*count)++;
++    }
++    free(list);
++    return windows;
++}
++
++/* The displays changed.  If moved, Windows sees another one as its primary
++   monitor, whose corner was at dx,dy before: see primary_display_place.  In any
++   case a window whose monitor is gone goes to the primary one. */
++static void place_windows(struct moved_window *windows, UINT count, BOOL moved, int dx, int dy)
++{
++    RECT primary = NtUserGetPrimaryMonitorRect(), work = primary, rect;
++    MONITORINFO info = {.cbSize = sizeof(info)};
++    HMONITOR monitor;
++    CGPoint point;
++    BOOL lost;
++    UINT i;
++
++    if ((monitor = NtUserMonitorFromRect(&primary, MONITOR_DEFAULTTOPRIMARY)) && NtUserGetMonitorInfo(monitor, &info))
++        work = info.rcWork;
++
++    for (i = 0; i < count; i++)
++    {
++        const struct primary_display_window *state = &windows[i].state;
++        HWND hwnd = windows[i].hwnd;
++        UINT style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
++
++        if (moved) NtUserPostMessage(hwnd, WM_DISPLAYCHANGE, 32,
++                          MAKELPARAM(primary.right - primary.left, primary.bottom - primary.top));
++        if (!(style & WS_VISIBLE) || (style & WS_MINIMIZE) || CGRectIsEmpty(state->monitor)) continue;
++
++        point = state->rect.origin;
++        if (moved) switch (primary_display_place(state, CGPointMake(dx, dy), cgrect_from_rect(work), &point))
++        {
++        case PRIMARY_DISPLAY_LEAVE:
++            continue;
++        case PRIMARY_DISPLAY_MAXIMIZE:
++            NtUserPostMessage(hwnd, WM_WINE_UPDATEWINDOWSTATE, 1, 0);
++            continue;
++        case PRIMARY_DISPLAY_COVER:
++            NtUserPostMessage(hwnd, WM_WINE_UPDATEWINDOWSTATE, 2, 0);
++            continue;
++        case PRIMARY_DISPLAY_MOVE:
++            break;
++        }
++
++        rect = rect_from_cgrect((CGRect){ point, state->rect.size });
++        lost = !NtUserMonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
++        if (lost) point = primary_display_fit(cgrect_from_rect(rect), cgrect_from_rect(work));
++        TRACE("%p %s to %d,%d\n", hwnd, wine_dbgstr_cgrect(state->rect), (int)point.x, (int)point.y);
++        if (!CGPointEqualToPoint(point, state->rect.origin))
++            NtUserSetWindowPos(hwnd, 0, point.x, point.y, 0, 0,
++                               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
++        if (lost && (state->maximized || (!state->caption && CGRectContainsRect(state->rect, state->monitor))))
++            NtUserPostMessage(hwnd, WM_WINE_UPDATEWINDOWSTATE, state->maximized ? 1 : 2, 0);
++    }
++}
++
+ /***********************************************************************
+  *              macdrv_displays_changed
+  *
+@@ -1077,15 +1219,36 @@
+ void macdrv_displays_changed(const macdrv_event *event)
+ {
+     HWND hwnd = NtUserGetDesktopWindow();
++    BOOL primary_moved = event->displays_changed.primary_moved;
++    struct moved_window *windows = NULL;
++    UINT context, count = 0;
+ 
++    if (primary_moved) macdrv_reset_device_metrics();
++
+     /* A system display change will get delivered to all GUI-attached threads,
+        so the desktop-window-owning thread will get it and all others should
+        ignore it.  A synthesized display change event due to activation
+        will only get delivered to the activated process.  So, it needs to
+        process it (by sending it to the desktop window). */
+-    if (event->displays_changed.activating ||
+-        NtUserGetWindowThread(hwnd, NULL) == GetCurrentThreadId())
+-        NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
++    if (!event->displays_changed.activating &&
++        NtUserGetWindowThread(hwnd, NULL) != GetCurrentThreadId())
++        return;
++
++    context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE_V2);
++    if (primary_moved || event->displays_changed.settled) windows = list_windows_to_place(&count);
++    NtUserSetThreadDpiAwarenessContext(context);
++
++    NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
++
++    if (windows)
++    {
++        context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE_V2);
++        place_windows(windows, count, primary_moved, event->displays_changed.dx, event->displays_changed.dy);
++        NtUserSetThreadDpiAwarenessContext(context);
++        free(windows);
++    }
++    if (primary_moved || event->displays_changed.clip_again)
++        NtUserPostMessage(NtUserGetForegroundWindow(), WM_WINE_CLIPCURSOR, 0, 0);
+ }
+ 
+ UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)
+--- a/dlls/winemac.drv/gdi.c
++++ b/dlls/winemac.drv/gdi.c
+@@ -59,6 +59,7 @@
+ {
+     CGDirectDisplayID displayIDs[32];
+     uint32_t count, i;
++    CGPoint origin;
+ 
+     desktop_rect = CGRectNull;
+     if (CGGetOnlineDisplayList(ARRAY_SIZE(displayIDs), displayIDs, &count) != kCGErrorSuccess ||
+@@ -70,7 +71,8 @@
+ 
+     for (i = 0; i < count; i++)
+         desktop_rect = CGRectUnion(desktop_rect, CGDisplayBounds(displayIDs[i]));
+-    desktop_rect = cgrect_win_from_mac(desktop_rect);
++    macdrv_read_primary_display(&origin);
++    desktop_rect = cgrect_win_from_mac(CGRectOffset(desktop_rect, -origin.x, -origin.y));
+ }
+ 
+ 
+@@ -107,8 +109,7 @@
+  */
+ static void device_init(void)
+ {
+-    CGDirectDisplayID mainDisplay = CGMainDisplayID();
+-    CGSize size_mm = CGDisplayScreenSize(mainDisplay);
++    CGSize size_mm = CGDisplayScreenSize(primary_display_id());
+ 
+     check_retina_status();
+ 
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -158,7 +158,14 @@
+ extern CGRect macdrv_get_desktop_rect(void);
+ extern void macdrv_reset_device_metrics(void);
+ 
++/* The display that is Windows' primary monitor. */
++static inline CGDirectDisplayID primary_display_id(void)
++{
++    CGDirectDisplayID display = macdrv_primary_display_id();
++    return display ? display : CGMainDisplayID();
++}
+ 
++
+ /**************************************************************************
+  * Mac USER driver
+  */
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -201,8 +201,50 @@
+     }
+ 
+     return point;
++}
++
++/* Positions on the screen.  Windows has its primary monitor's top-left corner
++   at (0,0), and Quartz that of the display with the menu bar.  They are the
++   same display unless the user chose another one for this Windows environment
++   (see WINE_PRIMARY_DISPLAY_FILE in cocoa_app.m): then this is where the
++   chosen one is for Quartz, in points, and everything that is a place on the
++   screen goes through the functions below.  Sizes, and rectangles within a
++   window or view, use the ones above.  Main thread only; other threads ask
++   macdrv_read_primary_display. */
++extern CGPoint primary_display_origin;
++
++static inline CGPoint cgpoint_screen_mac_from_win(CGPoint point)
++{
++    point = cgpoint_mac_from_win(point);
++    point.x += primary_display_origin.x;
++    point.y += primary_display_origin.y;
++    return point;
++}
++
++static inline CGPoint cgpoint_screen_win_from_mac(CGPoint point)
++{
++    point.x -= primary_display_origin.x;
++    point.y -= primary_display_origin.y;
++    return cgpoint_win_from_mac(point);
++}
++
++static inline CGRect cgrect_screen_mac_from_win(CGRect rect)
++{
++    rect = cgrect_mac_from_win(rect);
++    rect.origin.x += primary_display_origin.x;
++    rect.origin.y += primary_display_origin.y;
++    return rect;
++}
++
++static inline CGRect cgrect_screen_win_from_mac(CGRect rect)
++{
++    rect.origin.x -= primary_display_origin.x;
++    rect.origin.y -= primary_display_origin.y;
++    return cgrect_win_from_mac(rect);
+ }
+ 
++extern CGDirectDisplayID macdrv_read_primary_display(CGPoint *origin);
++extern CGDirectDisplayID macdrv_primary_display_id(void);
+ extern int macdrv_start_cocoa_app(unsigned long long tickcount);
+ extern void macdrv_window_rejected_focus(const struct macdrv_event *event);
+ extern void macdrv_beep(void);
+@@ -363,6 +405,10 @@
+         }                                           client_surface_presented;
+         struct {
+             bool activating;
++            bool primary_moved;     /* Windows' primary monitor is another display, */
++            int dx, dy;             /* which was here, in pixels from the old one */
++            bool settled;           /* macOS may have taken windows off a display */
++            bool clip_again;        /* the pointer was released meanwhile */
+         }                                           displays_changed;
+         struct {
+             unsigned int    vkey;
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -131,7 +131,20 @@
+     UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE_V2);
+     RECT raw = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
+     RECT virtual = NtUserGetVirtualScreenRect(MDT_DEFAULT);
++    CGDirectDisplayID display = macdrv_primary_display_id();
+ 
++    /* A canvas is on the primary monitor, and only that one can be smaller for
++       Windows than it is.  With a second display next to it the two rectangles
++       above do not belong to it. */
++    if (display)
++    {
++        CGRect bounds = cgrect_win_from_mac(CGDisplayBounds(display));
++
++        bounds.origin = CGPointZero;
++        raw = rect_from_cgrect(bounds);
++        virtual = NtUserGetPrimaryMonitorRect();
++    }
++
+     NtUserSetThreadDpiAwarenessContext(context);
+     if (EqualRect(&raw, &last_raw) && EqualRect(&virtual, &last_virtual)) return;
+     last_raw = raw;
+--- /dev/null
++++ b/dlls/winemac.drv/primary_display.h
+@@ -0,0 +1,237 @@
++/*
++ * MACDRV: which display is Windows' primary monitor
++ *
++ * Only the decisions, from the lists of displays given to it, without a call
++ * into macOS.  cocoa_app.m asks macOS and acts.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_MACDRV_PRIMARY_DISPLAY_H
++#define __WINE_MACDRV_PRIMARY_DISPLAY_H
++
++#include <CoreGraphics/CoreGraphics.h>
++#include <math.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <strings.h>
++
++/* A display that is connected.  The id can be another one the next time it is
++   plugged in; the UUID stays. */
++struct primary_display_info
++{
++    CGDirectDisplayID id;
++    CGDirectDisplayID mirrors;  /* the display it shows the picture of, or 0 */
++    bool main;
++    CGRect bounds;              /* in Quartz coordinates, in points */
++    char uuid[37];
++};
++
++struct primary_display_choice
++{
++    CGDirectDisplayID display;  /* 0: the Mac's main display */
++    CGPoint origin;
++    bool missing;               /* one is named that is not connected */
++};
++
++/* Seconds.  macOS announces one change in several steps. */
++#define PRIMARY_DISPLAY_QUIET 0.5
++/* A TV that changes its input or mode is gone for a second or two. */
++#define PRIMARY_DISPLAY_LOSS 2.0
++/* After the Mac wakes, displays come back one after the other. */
++#define PRIMARY_DISPLAY_WAKE 6.0
++
++
++/* The UUID that a line of the file names; false for any other line, and an
++   empty string for "display=" or something that is no UUID. */
++static inline bool primary_display_parse(const char *line, char uuid[37])
++{
++    size_t length;
++
++    if (strncmp(line, "display=", 8)) return false;
++    line += 8;
++    length = strcspn(line, " \t\r\n");
++    uuid[0] = 0;
++    if (length == 36 && strspn(line, "0123456789abcdefABCDEF-") >= 36)
++    {
++        memcpy(uuid, line, 36);
++        uuid[36] = 0;
++    }
++    return true;
++}
++
++
++/* given_up: this choice was dropped when its display went away.  It takes a
++   new choice, not the display coming back, to use it again. */
++static inline struct primary_display_choice primary_display_choose(const struct primary_display_info *displays,
++                                                                   unsigned int count, const char *uuid,
++                                                                   bool given_up)
++{
++    struct primary_display_choice choice = { 0, { 0, 0 }, false };
++    const struct primary_display_info *found = NULL;
++    unsigned int i;
++
++    if (!uuid[0] || given_up) return choice;
++
++    for (i = 0; i < count && !found; i++)
++        if (!strcasecmp(displays[i].uuid, uuid)) found = &displays[i];
++
++    /* Of displays that show the same, the one the others follow counts. */
++    if (found && found->mirrors)
++    {
++        CGDirectDisplayID master = found->mirrors;
++        for (i = 0, found = NULL; i < count && !found; i++)
++            if (displays[i].id == master) found = &displays[i];
++    }
++
++    if (!found || CGRectIsEmpty(found->bounds))
++        choice.missing = true;
++    else if (!found->main)
++    {
++        choice.display = found->id;
++        choice.origin = found->bounds.origin;
++    }
++    return choice;
++}
++
++
++/* How long to wait before acting on the displays as they are, 0 for not at
++   all.  Times are in seconds on one clock, 0 when it did not happen. */
++static inline double primary_display_wait(double now, double last_change, double missing_since, double woke)
++{
++    double until = last_change ? last_change + PRIMARY_DISPLAY_QUIET : now;
++
++    if (missing_since)
++    {
++        until = fmax(until, missing_since + PRIMARY_DISPLAY_LOSS);
++        if (woke) until = fmax(until, woke + PRIMARY_DISPLAY_WAKE);
++    }
++    return until > now ? until - now : 0;
++}
++
++
++/* What one program knows and is waiting for. */
++struct primary_display_state
++{
++    CGDirectDisplayID display;      /* 0: the Mac's main display */
++    CGDirectDisplayID effective;    /* the same, with the main display's id */
++    CGPoint origin;
++    bool unsettled;                 /* the chosen one went away or moved, and may be back in a moment */
++    double last_change, missing_since, woke;
++};
++
++/* Something about the displays changed or is changing.  Returns how long to
++   wait before primary_display_settle. */
++static inline double primary_display_changing(struct primary_display_state *state,
++                                              const struct primary_display_choice *choice, double now)
++{
++    state->last_change = now;
++    if (!choice->missing) state->missing_since = 0;
++    else if (!state->missing_since) state->missing_since = now;
++
++    if (state->display && (choice->display != state->display || !CGPointEqualToPoint(choice->origin, state->origin)))
++        state->unsettled = true;
++    return primary_display_wait(now, state->last_change, state->missing_since, state->woke);
++}
++
++struct primary_display_action
++{
++    bool give_up;       /* the choice, until it is made anew */
++    bool changed;       /* another display or another place: everything goes along */
++    bool moved;         /* another display is the primary one for Windows */
++    bool put_back;      /* nothing changed, but macOS may have moved the windows */
++    CGPoint delta;      /* from the old origin to the new one */
++};
++
++/* The displays are as they are going to stay. */
++static inline struct primary_display_action primary_display_settle(struct primary_display_state *state,
++                                                                   const struct primary_display_choice *choice,
++                                                                   CGDirectDisplayID main)
++{
++    struct primary_display_action action = { 0 };
++    CGDirectDisplayID effective = choice->display ? choice->display : main;
++
++    action.give_up = choice->missing;
++    action.delta.x = choice->origin.x - state->origin.x;
++    action.delta.y = choice->origin.y - state->origin.y;
++    action.changed = choice->display != state->display || action.delta.x || action.delta.y;
++    action.moved = effective != state->effective && (choice->display || state->display);
++    action.put_back = state->unsettled && !action.changed;
++
++    state->display = choice->display;
++    state->effective = effective;
++    state->origin = choice->origin;
++    state->unsettled = false;
++    state->missing_since = 0;
++    return action;
++}
++
++
++/* What becomes of a window when the primary monitor is another display, whose
++   corner was at delta before, in Windows' coordinates. */
++struct primary_display_window
++{
++    CGRect rect;
++    CGRect monitor;             /* the one it was on, empty for none */
++    bool on_primary, maximized, caption;
++};
++
++enum primary_display_place
++{
++    PRIMARY_DISPLAY_LEAVE,      /* it was on no monitor */
++    PRIMARY_DISPLAY_MOVE,       /* to the point returned, which can be where it is */
++    PRIMARY_DISPLAY_MAXIMIZE,   /* fit it to the new monitor */
++    PRIMARY_DISPLAY_COVER,      /* it covered its monitor, and covers the new one */
++};
++
++/* It fits into work, or its top left corner does. */
++static inline CGPoint primary_display_fit(CGRect rect, CGRect work)
++{
++    return CGPointMake(fmax(CGRectGetMinX(work), fmin(rect.origin.x, CGRectGetMaxX(work) - rect.size.width)),
++                       fmax(CGRectGetMinY(work), fmin(rect.origin.y, CGRectGetMaxY(work) - rect.size.height)));
++}
++
++/* A window that was on the primary monitor is on the new one, with the
++   coordinates it had, and has to fit there.  One that was elsewhere stays where
++   it is on the screen, which has other coordinates now. */
++static inline enum primary_display_place primary_display_place(const struct primary_display_window *window,
++                                                               CGPoint delta, CGRect work, CGPoint *point)
++{
++    *point = window->rect.origin;
++    if (CGRectIsEmpty(window->monitor)) return PRIMARY_DISPLAY_LEAVE;
++    if (!window->on_primary)
++    {
++        point->x -= delta.x;
++        point->y -= delta.y;
++        return PRIMARY_DISPLAY_MOVE;
++    }
++    if (window->maximized) return PRIMARY_DISPLAY_MAXIMIZE;
++    if (!window->caption && CGRectContainsRect(window->rect, window->monitor)) return PRIMARY_DISPLAY_COVER;
++    *point = primary_display_fit(window->rect, work);
++    return PRIMARY_DISPLAY_MOVE;
++}
++
++
++/* Which version of the file a choice was dropped from is kept next to it, for
++   every program of the Windows environment and those started later. */
++static inline bool primary_display_same_version(const char *record, const char *version)
++{
++    return version[0] && !strncmp(record, version, strlen(version)) &&
++           (!record[strlen(version)] || record[strlen(version)] == '\n');
++}
++
++#endif /* __WINE_MACDRV_PRIMARY_DISPLAY_H */
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -86,6 +86,8 @@
+ static const WCHAR mode_countW[] = {'M','o','d','e','C','o','u','n','t',0};
+ static const WCHAR dpiW[] = {'D','p','i',0};
+ static const WCHAR depthW[] = {'D','e','p','t','h',0};
++static const WCHAR currentW[] = {'C','u','r','r','e','n','t',0};
++static const WCHAR registryW[] = {'R','e','g','i','s','t','r','y',0};
+ static const WCHAR physicalW[] = {'P','h','y','s','i','c','a','l',0};
+ 
+ static const char  guid_devclass_displayA[] = "{4D36E968-E325-11CE-BFC1-08002BE10318}";
+@@ -2419,7 +2421,7 @@
+     DEVMODEW dummy, physical, maximum, detached = *current, virtual, *virtual_modes = NULL;
+     const DEVMODEW *initial = current;
+     UINT virtual_count, modes_count = host_modes_count;
+-    BOOL limit_changed = FALSE;
++    BOOL limit_changed = FALSE, moved = FALSE;
+     const DEVMODEW *modes = host_modes;
+     struct source *source;
+ 
+@@ -2459,7 +2461,12 @@
+ 
+         initial = maximum.dmPelsWidth != physical.dmPelsWidth || maximum.dmPelsHeight != physical.dmPelsHeight
+                   ? &maximum : current;
+-        if (limit_changed || !read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual )
++        /* The host put the display elsewhere on the desktop, as when another one becomes the
++         * primary: the settings kept from before are for a desktop that is gone. */
++        moved = read_source_mode( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &dummy ) &&
++                (dummy.dmPosition.x != physical.dmPosition.x || dummy.dmPosition.y != physical.dmPosition.y);
++        if (limit_changed || moved
++            || !read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual )
+             || (initial == &maximum
+                 && (virtual.dmPelsWidth > maximum.dmPelsWidth || virtual.dmPelsHeight > maximum.dmPelsHeight)))
+             virtual = maximum;
+@@ -2474,7 +2481,8 @@
+         }
+     }
+ 
+-    if (limit_changed || current == &detached || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy )
++    if (limit_changed || moved || current == &detached
++        || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy )
+         || (initial == &maximum
+             && (dummy.dmPelsWidth > maximum.dmPelsWidth || dummy.dmPelsHeight > maximum.dmPelsHeight)))
+         write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, current );
+@@ -3094,9 +3102,50 @@
+     return status;
+ }
+ 
++/* Settings of a display that is not connected any more are not for the next time it is, or for
++ * another one with the same id: a program that wants a resolution there sets it again. */
++static void forget_absent_sources(void)
++{
++    char buffer[4096], path[MAX_PATH];
++    KEY_BASIC_INFORMATION *key = (void *)buffer;
++    struct source *source;
++    HKEY hkey, subkey;
++    struct gpu *gpu;
++    DWORD size, i;
++
++    LIST_FOR_EACH_ENTRY( gpu, &gpus, struct gpu, entry )
++    {
++        snprintf( path, sizeof(path), "%s\\%s\\Video\\%s\\Sources", config_keyA,
++                  control_keyA + strlen( "\\Registry\\Machine" ), gpu->guid );
++        if (!(hkey = reg_open_ascii_key( NULL, path ))) continue;
++        for (i = 0; !NtEnumerateKey( hkey, i, KeyBasicInformation, key, sizeof(buffer), &size ); i++)
++        {
++            BOOL present = FALSE;
++
++            LIST_FOR_EACH_ENTRY( source, &sources, struct source, entry )
++            {
++                const char *name = strrchr( source->path, '\\' ) + 1;
++                UINT j, len = key->NameLength / sizeof(WCHAR);
++
++                if (source->gpu != gpu || strlen( name ) != len) continue;
++                for (j = 0; j < len && key->Name[j] == (unsigned char)name[j]; j++) {}
++                if ((present = j == len)) break;
++            }
++            if (present || !(subkey = reg_open_key( hkey, key->Name, key->NameLength ))) continue;
++            reg_delete_value( subkey, currentW );
++            reg_delete_value( subkey, registryW );
++            reg_delete_value( subkey, physicalW );
++            NtClose( subkey );
++        }
++        NtClose( hkey );
++    }
++}
++
+ static void commit_display_devices( struct device_manager_ctx *ctx )
+ {
+     struct gpu_info *gpu, *next;
++
++    forget_absent_sources();
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( gpu, next, &ctx->vulkan_gpus, struct gpu_info, entry )
+     {

@@ -1,0 +1,575 @@
+netprofm: Report network changes.
+
+Sinks could be registered but were never called, and the state of the networks
+stayed that of the moment the manager was made. Address, interface and gateway
+changes now renew it, and the sinks hear of the difference. The event interfaces
+have no proxies, so a sink of a single-threaded apartment is called through a
+window of its thread. The declarations of the notification functions are added.
+
+diff --git a/dlls/netprofm/Makefile.in b/dlls/netprofm/Makefile.in
+index 488a79c..10f7975 100644
+--- a/dlls/netprofm/Makefile.in
++++ b/dlls/netprofm/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = netprofm.dll
+-IMPORTS   = iphlpapi
++IMPORTS   = iphlpapi ole32 user32
+ 
+ SOURCES = \
+ 	list.c \
+diff --git a/dlls/netprofm/list.c b/dlls/netprofm/list.c
+index 197e350..c1cfb33 100644
+--- a/dlls/netprofm/list.c
++++ b/dlls/netprofm/list.c
+@@ -32,6 +32,7 @@
+ #include "ocidl.h"
+ #include "netlistmgr.h"
+ #include "olectl.h"
++#include "winuser.h"
+ 
+ #include "wine/debug.h"
+ #include "wine/list.h"
+@@ -77,6 +78,7 @@ struct connection_point
+ 
+ struct list_manager
+ {
++    struct list         entry;      /* in list_managers */
+     INetworkListManager INetworkListManager_iface;
+     INetworkCostManager INetworkCostManager_iface;
+     IConnectionPointContainer IConnectionPointContainer_iface;
+@@ -92,10 +94,42 @@ struct list_manager
+ struct sink_entry
+ {
+     struct list entry;
++    LONG refs;
+     DWORD cookie;
+     IUnknown *unk;
++    HWND hwnd;                      /* of a sink in a single-threaded apartment, on its thread */
++};
++
++enum event_type
++{
++    EVENT_CONNECTIVITY,             /* of the machine */
++    EVENT_NETWORK_ADDED,
++    EVENT_NETWORK_CONNECTIVITY,
++    EVENT_CONNECTION_CONNECTIVITY,
++};
++
++struct event
++{
++    struct list entry;
++    enum event_type type;
++    struct sink_entry *sink;
++    GUID id;
++    NLM_CONNECTIVITY connectivity;
+ };
+ 
++/* The managers, their networks and their sinks. No sink is called with it held. */
++static CRITICAL_SECTION managers_cs;
++static CRITICAL_SECTION_DEBUG managers_cs_debug =
++{
++    0, 0, &managers_cs, { &managers_cs_debug.ProcessLocksList, &managers_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": managers_cs") }
++};
++static CRITICAL_SECTION managers_cs = { &managers_cs_debug, -1, 0, 0, 0, 0 };
++static struct list list_managers = LIST_INIT( list_managers );
++
++#define WM_SINK_EVENT   (WM_USER + 1)
++#define WM_SINK_REMOVED (WM_USER + 2)
++
+ static inline struct list_manager *impl_from_IConnectionPointContainer(IConnectionPointContainer *iface)
+ {
+     return CONTAINING_RECORD(iface, struct list_manager, IConnectionPointContainer_iface);
+@@ -179,6 +213,99 @@ static HRESULT WINAPI connection_point_GetConnectionPointContainer(
+     return S_OK;
+ }
+ 
++static void sink_entry_release( struct sink_entry *sink )
++{
++    if (InterlockedDecrement( &sink->refs )) return;
++    if (sink->unk) IUnknown_Release( sink->unk );
++    free( sink );
++}
++
++static void free_event( struct event *event )
++{
++    sink_entry_release( event->sink );
++    free( event );
++}
++
++static void call_sink( const struct event *event )
++{
++    IUnknown *unk = event->sink->unk;
++
++    TRACE( "sink %p type %u id %s connectivity %#x\n", unk, event->type, debugstr_guid(&event->id), event->connectivity );
++
++    switch (event->type)
++    {
++    case EVENT_CONNECTIVITY:
++        INetworkListManagerEvents_ConnectivityChanged( (INetworkListManagerEvents *)unk, event->connectivity );
++        break;
++    case EVENT_NETWORK_ADDED:
++        INetworkEvents_NetworkAdded( (INetworkEvents *)unk, event->id );
++        break;
++    case EVENT_NETWORK_CONNECTIVITY:
++        INetworkEvents_NetworkConnectivityChanged( (INetworkEvents *)unk, event->id, event->connectivity );
++        break;
++    case EVENT_CONNECTION_CONNECTIVITY:
++        INetworkConnectionEvents_NetworkConnectionConnectivityChanged( (INetworkConnectionEvents *)unk,
++                                                                       event->id, event->connectivity );
++        break;
++    }
++}
++
++static LRESULT CALLBACK sink_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct sink_entry *sink;
++    struct event *event;
++    MSG queued;
++
++    switch (msg)
++    {
++    case WM_SINK_EVENT:
++        event = (struct event *)lparam;
++        /* it may have been removed since */
++        if (GetWindowLongPtrW( hwnd, GWLP_USERDATA )) call_sink( event );
++        free_event( event );
++        return 0;
++    case WM_SINK_REMOVED:
++        /* the reference to the sink goes on its own thread */
++        sink = (struct sink_entry *)SetWindowLongPtrW( hwnd, GWLP_USERDATA, 0 );
++        while (PeekMessageW( &queued, hwnd, WM_SINK_EVENT, WM_SINK_EVENT, PM_REMOVE ))
++            free_event( (struct event *)queued.lParam );
++        if (sink)
++        {
++            IUnknown_Release( sink->unk );
++            sink->unk = NULL;
++            sink_entry_release( sink );
++        }
++        DestroyWindow( hwnd );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++/* There is no proxy for the event interfaces, so a sink of a single-threaded
++ * apartment is called from a window of its thread. */
++static HWND create_sink_window( struct sink_entry *sink )
++{
++    static const WCHAR class_name[] = L"__wine_netprofm_sink";
++    WNDCLASSW class = { .lpfnWndProc = sink_wndproc, .lpszClassName = class_name };
++    HWND hwnd;
++
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                        (const WCHAR *)sink_wndproc, &class.hInstance );
++    RegisterClassW( &class );
++    if ((hwnd = CreateWindowW( class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, class.hInstance, NULL )))
++        SetWindowLongPtrW( hwnd, GWLP_USERDATA, (LONG_PTR)sink );
++    return hwnd;
++}
++
++/* gives up the reference of the list */
++static void remove_sink( struct sink_entry *sink )
++{
++    if (!sink->hwnd) sink_entry_release( sink );
++    else if (GetWindowThreadProcessId( sink->hwnd, NULL ) == GetCurrentThreadId())
++        SendMessageW( sink->hwnd, WM_SINK_REMOVED, 0, 0 );
++    else PostMessageW( sink->hwnd, WM_SINK_REMOVED, 0, 0 );
++}
++
+ static HRESULT WINAPI connection_point_Advise(
+     IConnectionPoint *iface,
+     IUnknown *sink,
+@@ -186,10 +313,12 @@ static HRESULT WINAPI connection_point_Advise(
+ {
+     struct connection_point *cp = impl_from_IConnectionPoint( iface );
+     struct sink_entry *sink_entry;
++    APTTYPE type;
++    APTTYPEQUALIFIER qualifier;
+     IUnknown *unk;
+     HRESULT hr;
+ 
+-    FIXME( "%p, %p, %p - semi-stub\n", cp, sink, cookie );
++    TRACE( "%p, %p, %p\n", cp, sink, cookie );
+ 
+     if (!sink || !cookie)
+         return E_POINTER;
+@@ -201,7 +330,7 @@ static HRESULT WINAPI connection_point_Advise(
+         return CONNECT_E_CANNOTCONNECT;
+     }
+ 
+-    sink_entry = malloc( sizeof(*sink_entry) );
++    sink_entry = calloc( 1, sizeof(*sink_entry) );
+     if (!sink_entry)
+     {
+         IUnknown_Release( unk );
+@@ -209,18 +338,21 @@ static HRESULT WINAPI connection_point_Advise(
+     }
+ 
+     sink_entry->unk = unk;
++    sink_entry->refs = 1;
++    if (SUCCEEDED(CoGetApartmentType( &type, &qualifier )) && (type == APTTYPE_STA || type == APTTYPE_MAINSTA) &&
++        !(sink_entry->hwnd = create_sink_window( sink_entry )))
++    {
++        sink_entry_release( sink_entry );
++        return E_FAIL;
++    }
++
++    EnterCriticalSection( &managers_cs );
+     *cookie = sink_entry->cookie = ++cp->cookie;
+     list_add_tail( &cp->sinks, &sink_entry->entry );
++    LeaveCriticalSection( &managers_cs );
+     return S_OK;
+ }
+ 
+-static void sink_entry_release( struct sink_entry *entry )
+-{
+-    list_remove( &entry->entry );
+-    IUnknown_Release( entry->unk );
+-    free( entry );
+-}
+-
+ static HRESULT WINAPI connection_point_Unadvise(
+     IConnectionPoint *iface,
+     DWORD cookie )
+@@ -230,12 +362,16 @@ static HRESULT WINAPI connection_point_Unadvise(
+ 
+     TRACE( "%p, %ld\n", cp, cookie );
+ 
++    EnterCriticalSection( &managers_cs );
+     LIST_FOR_EACH_ENTRY( iter, &cp->sinks, struct sink_entry, entry )
+     {
+         if (iter->cookie != cookie) continue;
+-        sink_entry_release( iter );
++        list_remove( &iter->entry );
++        LeaveCriticalSection( &managers_cs );
++        remove_sink( iter );
+         return S_OK;
+     }
++    LeaveCriticalSection( &managers_cs );
+ 
+     WARN( "invalid cookie\n" );
+     return CONNECT_E_NOCONNECTION;
+@@ -277,8 +413,15 @@ static void connection_point_init(
+ 
+ static void connection_point_release( struct connection_point *cp )
+ {
++    struct sink_entry *sink;
++
++    /* the manager is gone from the list, so nobody else sees the sinks */
+     while (!list_empty( &cp->sinks ))
+-        sink_entry_release( LIST_ENTRY( list_head( &cp->sinks ), struct sink_entry, entry ) );
++    {
++        sink = LIST_ENTRY( list_head( &cp->sinks ), struct sink_entry, entry );
++        list_remove( &sink->entry );
++        remove_sink( sink );
++    }
+ }
+ 
+ static inline struct network *impl_from_INetwork(
+@@ -1156,6 +1299,10 @@ static ULONG WINAPI list_manager_Release(
+ 
+         TRACE( "destroying %p\n", mgr );
+ 
++        EnterCriticalSection( &managers_cs );
++        list_remove( &mgr->entry );
++        LeaveCriticalSection( &managers_cs );
++
+         connection_point_release( &mgr->events_cp );
+         connection_point_release( &mgr->conn_mgr_cp );
+         connection_point_release( &mgr->cost_mgr_cp );
+@@ -1841,76 +1988,213 @@ static BOOL has_ipv4_gateway_address( const IP_ADAPTER_ADDRESSES *aa )
+     return FALSE;
+ }
+ 
++/* Puts an event for every sink of a connection point in the list */
++static void queue_events( struct connection_point *cp, struct list *events, enum event_type type,
++                          const GUID *id, NLM_CONNECTIVITY connectivity )
++{
++    struct sink_entry *sink;
++    struct event *event;
++
++    LIST_FOR_EACH_ENTRY( sink, &cp->sinks, struct sink_entry, entry )
++    {
++        if (!(event = calloc( 1, sizeof(*event) ))) return;
++        event->type = type;
++        event->sink = sink;
++        if (id) event->id = *id;
++        event->connectivity = connectivity;
++        InterlockedIncrement( &sink->refs );
++        list_add_tail( events, &event->entry );
++    }
++}
++
++static void send_events( struct list *events )
++{
++    struct event *event, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( event, next, events, struct event, entry )
++    {
++        list_remove( &event->entry );
++        if (event->sink->hwnd)
++        {
++            if (!PostMessageW( event->sink->hwnd, WM_SINK_EVENT, 0, (LPARAM)event )) free_event( event );
++            continue;
++        }
++        call_sink( event );
++        free_event( event );
++    }
++}
++
++static void set_connectivity( struct network *network, struct connection *connection, const IP_ADAPTER_ADDRESSES *aa )
++{
++    BOOL has_local = FALSE, has_global = FALSE, has_v4 = FALSE, has_v4_gateway = FALSE;
++
++    if (aa)
++    {
++        has_ipv6_address( aa, &has_local, &has_global );
++        has_v4 = has_ipv4_address( aa );
++        has_v4_gateway = has_ipv4_gateway_address( aa );
++    }
++    network->connected_v6 = connection->connected_v6 = has_local || has_global ? VARIANT_TRUE : VARIANT_FALSE;
++    network->connected_to_internet_v6 = connection->connected_to_internet_v6 = has_global ? VARIANT_TRUE : VARIANT_FALSE;
++    network->connected_v4 = connection->connected_v4 = has_v4 ? VARIANT_TRUE : VARIANT_FALSE;
++    network->connected_to_internet_v4 = connection->connected_to_internet_v4 = has_v4_gateway ? VARIANT_TRUE : VARIANT_FALSE;
++}
++
++/* The entries go to the end of the lists and stay in them, since enumerators keep
++ * pointers to them. */
++static struct network *add_network( struct list_manager *mgr, const GUID *id, const IP_ADAPTER_ADDRESSES *aa )
++{
++    struct network *network;
++    struct connection *connection;
++
++    /* assume a one-to-one mapping between networks and connections */
++    if (!(network = create_network( id ))) return NULL;
++    if (!(connection = create_connection( id )))
++    {
++        free( network );
++        return NULL;
++    }
++
++    set_connectivity( network, connection, aa );
++
++    network->mgr = &mgr->INetworkListManager_iface;
++    connection->network = &network->INetwork_iface;
++    INetwork_AddRef( connection->network );
++
++    list_add_tail( &mgr->networks, &network->entry );
++    list_add_tail( &mgr->connections, &connection->entry );
++    return network;
++}
++
++static BOOL get_adapter_id( const IP_ADAPTER_ADDRESSES *aa, GUID *id )
++{
++    NET_LUID luid;
++
++    if (!wcscmp( aa->FriendlyName, L"lo" )) return FALSE;
++    memset( id, 0, sizeof(*id) );
++    ConvertInterfaceIndexToLuid( aa->IfIndex, &luid );
++    ConvertInterfaceLuidToGuid( &luid, id );
++    return TRUE;
++}
++
+ static void init_networks( struct list_manager *mgr )
+ {
+-    BOOL has_local, has_global;
+     IP_ADAPTER_ADDRESSES *buf, *aa;
+     GUID id;
+ 
+-    FIXME( "no support for detecting network changes\n" );
+-
+     list_init( &mgr->networks );
+     list_init( &mgr->connections );
+ 
+     if (!(buf = get_network_adapters())) return;
+ 
+-    memset( &id, 0, sizeof(id) );
+     for (aa = buf; aa; aa = aa->Next)
+     {
+-        struct network *network;
+-        struct connection *connection;
+-        NET_LUID luid;
++        if (!get_adapter_id( aa, &id )) continue;
++        if (!add_network( mgr, &id, aa )) break;
++    }
++    free( buf );
++}
+ 
+-        if (!wcscmp( aa->FriendlyName, L"lo" )) continue;
++static void update_networks( struct list_manager *mgr, const IP_ADAPTER_ADDRESSES *adapters, struct list *events )
++{
++    NLM_CONNECTIVITY before, after, all_before, all_after;
++    const IP_ADAPTER_ADDRESSES *aa;
++    struct connection *connection;
++    struct network *network;
++    GUID id;
+ 
+-        ConvertInterfaceIndexToLuid(aa->IfIndex, &luid);
+-        ConvertInterfaceLuidToGuid(&luid, &id);
++    INetworkListManager_GetConnectivity( &mgr->INetworkListManager_iface, &all_before );
+ 
+-        /* assume a one-to-one mapping between networks and connections */
+-        if (!(network = create_network( &id ))) goto done;
+-        if (!(connection = create_connection( &id )))
+-        {
+-            INetwork_Release( &network->INetwork_iface );
+-            goto done;
+-        }
++    LIST_FOR_EACH_ENTRY( connection, &mgr->connections, struct connection, entry )
++    {
++        network = impl_from_INetwork( connection->network );
++        for (aa = adapters; aa; aa = aa->Next)
++            if (get_adapter_id( aa, &id ) && IsEqualGUID( &id, &network->id )) break;
++
++        INetwork_GetConnectivity( connection->network, &before );
++        set_connectivity( network, connection, aa );
++        INetwork_GetConnectivity( connection->network, &after );
++        if (before == after) continue;
++        queue_events( &mgr->events_cp, events, EVENT_NETWORK_CONNECTIVITY, &network->id, after );
++        queue_events( &mgr->conn_mgr_cp, events, EVENT_CONNECTION_CONNECTIVITY, &connection->id, after );
++    }
+ 
+-        has_ipv6_address( aa, &has_local, &has_global );
+-        if (has_local || has_global)
+-        {
+-            network->connected_v6 = VARIANT_TRUE;
+-            connection->connected_v6 = VARIANT_TRUE;
+-        }
+-        if (has_global)
+-        {
+-            network->connected_to_internet_v6 = VARIANT_TRUE;
+-            connection->connected_to_internet_v6 = VARIANT_TRUE;
+-        }
+-        if (has_ipv4_address( aa ))
+-        {
+-            network->connected_v4 = VARIANT_TRUE;
+-            connection->connected_v4 = VARIANT_TRUE;
+-        }
+-        if (has_ipv4_gateway_address( aa ))
+-        {
+-            network->connected_to_internet_v4 = VARIANT_TRUE;
+-            connection->connected_to_internet_v4 = VARIANT_TRUE;
+-        }
++    for (aa = adapters; aa; aa = aa->Next)
++    {
++        BOOL found = FALSE;
++
++        if (!get_adapter_id( aa, &id )) continue;
++        LIST_FOR_EACH_ENTRY( network, &mgr->networks, struct network, entry )
++            if ((found = IsEqualGUID( &id, &network->id ))) break;
++        if (found || !(network = add_network( mgr, &id, aa ))) continue;
++
++        INetwork_GetConnectivity( &network->INetwork_iface, &after );
++        queue_events( &mgr->events_cp, events, EVENT_NETWORK_ADDED, &id, after );
++        if (after == NLM_CONNECTIVITY_DISCONNECTED) continue;
++        queue_events( &mgr->events_cp, events, EVENT_NETWORK_CONNECTIVITY, &id, after );
++        queue_events( &mgr->conn_mgr_cp, events, EVENT_CONNECTION_CONNECTIVITY, &id, after );
++    }
++
++    INetworkListManager_GetConnectivity( &mgr->INetworkListManager_iface, &all_after );
++    if (all_before != all_after)
++        queue_events( &mgr->list_mgr_cp, events, EVENT_CONNECTIVITY, NULL, all_after );
++}
+ 
+-        network->mgr = &mgr->INetworkListManager_iface;
+-        INetworkListManager_AddRef( network->mgr );
+-        connection->network = &network->INetwork_iface;
+-        INetwork_AddRef( connection->network );
++static void addresses_changed(void)
++{
++    struct list events = LIST_INIT( events );
++    IP_ADAPTER_ADDRESSES *adapters;
++    struct list_manager *mgr;
+ 
+-        list_add_tail( &mgr->networks, &network->entry );
+-        list_add_tail( &mgr->connections, &connection->entry );
++    EnterCriticalSection( &managers_cs );
++    /* read with the lock held, or an older state could replace a newer one */
++    if (!list_empty( &list_managers ) && (adapters = get_network_adapters()))
++    {
++        LIST_FOR_EACH_ENTRY( mgr, &list_managers, struct list_manager, entry )
++            update_networks( mgr, adapters, &events );
++        free( adapters );
+     }
++    LeaveCriticalSection( &managers_cs );
++    send_events( &events );
++}
+ 
+-done:
+-    free( buf );
++static void WINAPI unicast_changed( void *context, MIB_UNICASTIPADDRESS_ROW *row, MIB_NOTIFICATION_TYPE type )
++{
++    addresses_changed();
++}
++
++static void WINAPI interface_changed( void *context, MIB_IPINTERFACE_ROW *row, MIB_NOTIFICATION_TYPE type )
++{
++    addresses_changed();
++}
++
++static void WINAPI route_changed( void *context, MIB_IPFORWARD_ROW2 *row, MIB_NOTIFICATION_TYPE type )
++{
++    /* only a gateway decides whether an interface leads to the internet */
++    if (!row || !row->DestinationPrefix.PrefixLength) addresses_changed();
++}
++
++/* Asks for changes once for the process. They are never cancelled, for that would
++ * have to wait for a callback, which can be what releases the last manager. */
++static BOOL WINAPI register_changes( INIT_ONCE *once, void *param, void **context )
++{
++    HMODULE module;
++    HANDLE handle;
++
++    GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                        (const WCHAR *)register_changes, &module );
++    if (NotifyUnicastIpAddressChange( AF_UNSPEC, unicast_changed, NULL, FALSE, &handle ))
++        WARN( "no notification of address changes\n" );
++    if (NotifyIpInterfaceChange( AF_UNSPEC, interface_changed, NULL, FALSE, &handle ))
++        WARN( "no notification of interface changes\n" );
++    if (NotifyRouteChange2( AF_INET, route_changed, NULL, FALSE, &handle ))
++        WARN( "no notification of route changes\n" );
++    return TRUE;
+ }
+ 
+ HRESULT list_manager_create( void **obj )
+ {
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+     struct list_manager *mgr;
+ 
+     TRACE( "%p\n", obj );
+@@ -1919,7 +2203,6 @@ HRESULT list_manager_create( void **obj )
+     mgr->INetworkListManager_iface.lpVtbl = &list_manager_vtbl;
+     mgr->INetworkCostManager_iface.lpVtbl = &cost_manager_vtbl;
+     mgr->IConnectionPointContainer_iface.lpVtbl = &cpc_vtbl;
+-    init_networks( mgr );
+     mgr->refs = 1;
+ 
+     connection_point_init( &mgr->list_mgr_cp, &IID_INetworkListManagerEvents,
+@@ -1931,6 +2214,12 @@ HRESULT list_manager_create( void **obj )
+     connection_point_init( &mgr->events_cp, &IID_INetworkEvents,
+                            &mgr->IConnectionPointContainer_iface );
+ 
++    InitOnceExecuteOnce( &once, register_changes, NULL, NULL );
++    EnterCriticalSection( &managers_cs );
++    init_networks( mgr );
++    list_add_tail( &list_managers, &mgr->entry );
++    LeaveCriticalSection( &managers_cs );
++
+     *obj = &mgr->INetworkListManager_iface;
+     TRACE( "returning iface %p\n", *obj );
+     return S_OK;
+diff --git a/include/netioapi.h b/include/netioapi.h
+index 9994e5b..e9cc705 100644
+--- a/include/netioapi.h
++++ b/include/netioapi.h
+@@ -285,6 +285,9 @@ IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetIpNetEntry2(MIB_IPNET_ROW2*);
+ IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetIpNetTable2(ADDRESS_FAMILY,MIB_IPNET_TABLE2**);
+ IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetUnicastIpAddressEntry(MIB_UNICASTIPADDRESS_ROW*);
+ IPHLPAPI_DLL_LINKAGE DWORD WINAPI GetUnicastIpAddressTable(ADDRESS_FAMILY,MIB_UNICASTIPADDRESS_TABLE**);
++IPHLPAPI_DLL_LINKAGE DWORD WINAPI NotifyIpInterfaceChange(ADDRESS_FAMILY,PIPINTERFACE_CHANGE_CALLBACK,void*,BOOLEAN,HANDLE*);
++IPHLPAPI_DLL_LINKAGE DWORD WINAPI NotifyRouteChange2(ADDRESS_FAMILY,PIPFORWARD_CHANGE_CALLBACK,void*,BOOLEAN,HANDLE*);
++IPHLPAPI_DLL_LINKAGE DWORD WINAPI NotifyUnicastIpAddressChange(ADDRESS_FAMILY,PUNICAST_IPADDRESS_CHANGE_CALLBACK,void*,BOOLEAN,HANDLE*);
+ IPHLPAPI_DLL_LINKAGE DWORD WINAPI SetCurrentThreadCompartmentId(NET_IF_COMPARTMENT_ID);
+ IPHLPAPI_DLL_LINKAGE PCHAR WINAPI if_indextoname(NET_IFINDEX,PCHAR);
+ IPHLPAPI_DLL_LINKAGE NET_IFINDEX WINAPI if_nametoindex(PCSTR);

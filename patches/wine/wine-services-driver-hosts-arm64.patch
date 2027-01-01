@@ -1,0 +1,1346 @@
+services.exe, wineserver: only services.exe makes driver hosts, and they are protected
+
+Any program could load ntoskrnl.exe, call itself a driver host and answer for
+network filters, or end a real one. The first process of a session that asks is
+the service controller; only a process that it makes for that may host drivers,
+and it has the mark from its creation. As with Windows' System process nobody
+else gets the right to end, suspend or change these processes or their threads,
+whatever his privileges are.
+
+So a restart of Windows cannot end services.exe either. wineboot asks the server
+for that, which accepts it from Wine's own wineboot only, by the file and not by
+its path, and tells services.exe. Another one is refused and starts the ordinary
+services again that it has ended.
+It ends the services and drivers, and starts its own successor when the new
+session wants one or when wineboot has ended. The role passes on once the
+successor runs and only has to read the services and open its pipe, and the
+server alone decides whether it comes in time. If three of them
+fail, the services.exe that the new session has started takes over, which has
+waited for that; it must be Wine's own too. All waits end with the process that
+they are for. wineboot started by an x64 program could not start the new session,
+as it asked for x64 programs; it runs as an ARM64 one now. The keys of the
+input drivers are still there after a restart, which is no error any more.
+
+A service that is deleted while it runs is marked in the registry too, and its
+key is deleted when the services are read the next time. The mark was only in
+memory, so the service was back if the session ended before the service did.
+
+Stored network filters have to outlast the end of a driver host, so services.exe
+starts their engine again when no driver host has it any more. Each start in a row waits longer,
+up to a minute, whether the engine has run, has failed or never got so far. It
+has a mark of its own, since it depends on the network part of the kernel
+functions and not on that for system drivers. Renews the generated request
+files.
+
+--- a/dlls/ntoskrnl.exe/input_drivers.h
++++ b/dlls/ntoskrnl.exe/input_drivers.h
+@@ -137,7 +137,9 @@
+         RegCloseKey( key );
+         swprintf( buffer, ARRAY_SIZE(buffer), L"\\Driver\\%s", input_driver_names[i] );
+         RtlInitUnicodeString( &name, buffer );
+-        if ((status = IoCreateDriver( &name, init_driver )))
++        status = IoCreateDriver( &name, init_driver );
++        /* where Windows was restarted the keys are still there, and the services have started some of them */
++        if (status && status != STATUS_OBJECT_NAME_COLLISION)
+         {
+             WARN( "%s not started: %#lx\n", debugstr_us(&name), status );
+             return;
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -8307,6 +8307,35 @@
+ struct put_net_decisions_reply
+ {
+     struct reply_header __header;
++};
++
++
++
++struct set_driver_host_request
++{
++    struct request_header __header;
++    int          role;
++    obj_handle_t event;
++
++    char __pad_20[4];
++};
++struct set_driver_host_reply
++{
++    struct reply_header __header;
++    obj_handle_t process;
++    char __pad_12[4];
++};
++enum driver_host_role
++{
++    DRIVER_ROLE_CONTROLLER,
++    DRIVER_ROLE_NEXT_NONE,
++    DRIVER_ROLE_NEXT_HOST,
++    DRIVER_ROLE_NEXT_SUCCESSOR,
++    DRIVER_ROLE_SUCCESSOR,
++    DRIVER_ROLE_WITHDRAW,
++    DRIVER_ROLE_RESTART,
++    DRIVER_ROLE_ENDED,
++    DRIVER_ROLE_NET_ENGINE
+ };
+ 
+ 
+@@ -8739,6 +8768,7 @@
+     REQ_set_net_answered,
+     REQ_get_net_answered,
+     REQ_put_net_decisions,
++    REQ_set_driver_host,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -9173,6 +9203,7 @@
+     struct set_net_answered_request set_net_answered_request;
+     struct get_net_answered_request get_net_answered_request;
+     struct put_net_decisions_request put_net_decisions_request;
++    struct set_driver_host_request set_driver_host_request;
+ };
+ union generic_reply
+ {
+@@ -9605,6 +9636,7 @@
+     struct set_net_answered_reply set_net_answered_reply;
+     struct get_net_answered_reply get_net_answered_reply;
+     struct put_net_decisions_reply put_net_decisions_reply;
++    struct set_driver_host_reply set_driver_host_reply;
+ };
+ 
+ #define SERVER_PROTOCOL_VERSION 1012
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -746,7 +746,9 @@
+     service_lock(service->service_entry);
+ 
+     if (!is_marked_for_delete(service->service_entry))
+-        err = mark_for_delete(service->service_entry);
++    {
++        if (!(err = mark_for_delete(service->service_entry))) save_delete_mark(service->service_entry);
++    }
+     else
+         err = ERROR_SERVICE_MARKED_FOR_DELETE;
+ 
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -31,6 +31,7 @@
+ #include <setupapi.h>
+ 
+ #include "wine/debug.h"
++#include "wine/server.h"
+ #include "svcctl.h"
+ 
+ #include "services.h"
+@@ -159,6 +160,8 @@
+         entry->delayed_autostart = TRUE;
+     if (load_reg_dword(hKey, L"ExeveryKernel", &value) == 0 && value == 1)
+         entry->exevery_kernel = TRUE;
++    if (load_reg_dword(hKey, L"ExeveryNetwork", &value) == 0 && value == 1)
++        entry->exevery_network = TRUE;
+ 
+     WINE_TRACE("Image path           = %s\n", wine_dbgstr_w(entry->config.lpBinaryPathName) );
+     WINE_TRACE("Group                = %s\n", wine_dbgstr_w(entry->config.lpLoadOrderGroup) );
+@@ -282,6 +285,8 @@
+ {
+     int err;
+     service->db = db;
++    /* a key without a service may be left; its mark is not for the new one */
++    RegDeleteKeyValueW(db->root_key, service->name, L"DeleteFlag");
+     if ((err = save_service_config(service)) != ERROR_SUCCESS)
+     {
+         WINE_ERR("Couldn't store service configuration: error %u\n", err);
+@@ -290,6 +295,17 @@
+ 
+     list_add_tail(&db->services, &service->entry);
+     return ERROR_SUCCESS;
++}
++
++/* A running service that is to be deleted is only gone after a restart, so its key has to say it: the session may end
++ * at any time. */
++void save_delete_mark(struct service_entry *service)
++{
++    HKEY key = open_service_key(service, KEY_SET_VALUE);
++
++    if (!key || reg_set_dword_value(key, L"DeleteFlag", 1))
++        WINE_WARN("%s may come back in the next session\n", wine_dbgstr_w(service->name));
++    if (key) RegCloseKey(key);
+ }
+ 
+ static void scmdatabase_remove_service(struct scmdatabase *db, struct service_entry *service)
+@@ -576,7 +592,8 @@
+ 
+ static void scmdatabase_autostart_services(struct scmdatabase *db)
+ {
+-    BOOL system_drivers = exevery_kernel_part( L"drivers" ) && exevery_kernel_part( L"system" );
++    BOOL drivers = exevery_kernel_part( L"drivers" ), system_drivers = drivers && exevery_kernel_part( L"system" );
++    BOOL network = drivers && exevery_kernel_part( L"network" );
+     struct service_entry **services_list;
+     unsigned int i = 0;
+     unsigned int size = 32;
+@@ -596,6 +613,7 @@
+     LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
+     {
+         if (service->exevery_kernel && !system_drivers) continue;
++        if (service->exevery_network && !network) continue;
+         if (service->config.dwStartType == SERVICE_BOOT_START ||
+             service->config.dwStartType == SERVICE_SYSTEM_START ||
+             service->config.dwStartType == SERVICE_AUTO_START ||
+@@ -833,6 +851,7 @@
+     {
+         WCHAR szName[MAX_SERVICE_NAME];
+         struct service_entry *entry;
++        DWORD deleted = 0;
+         HKEY hServiceKey;
+ 
+         err = RegEnumKeyW(db->root_key, i, szName, MAX_SERVICE_NAME);
+@@ -853,8 +872,16 @@
+         err = RegOpenKeyExW(db->root_key, szName, 0, KEY_READ, &hServiceKey);
+         if (err == ERROR_SUCCESS)
+         {
++            load_reg_dword(hServiceKey, L"DeleteFlag", &deleted);
+             err = load_service_config(hServiceKey, entry);
+             RegCloseKey(hServiceKey);
++        }
++        if (deleted)
++        {
++            WINE_TRACE("%s was deleted while it ran\n", wine_dbgstr_w(szName));
++            free_service_entry(entry);
++            if (!RegDeleteTreeW(db->root_key, szName)) i--;     /* the next one has its place */
++            continue;
+         }
+ 
+         if (err != ERROR_SUCCESS)
+@@ -1139,6 +1166,8 @@
+         if (winedevice_entry->machine != machine) continue;
+         if (!winedevice_entry->config.lpBinaryPathName) continue;
+         if (lstrcmpW(winedevice_entry->config.lpBinaryPathName, path)) continue;
++        /* it may have ended without anybody having noticed yet */
++        if (!WaitForSingleObject(winedevice_entry->process->process, 0)) continue;
+ 
+         return grab_process(winedevice_entry->process);
+     }
+@@ -1166,6 +1195,7 @@
+ 
+     (*entry)->is_wow64                  = is_wow64;
+     (*entry)->machine                   = machine;
++    (*entry)->driver_host               = TRUE;
+     (*entry)->config.dwServiceType      = SERVICE_WIN32_OWN_PROCESS;
+     (*entry)->config.dwStartType        = SERVICE_DEMAND_START;
+     (*entry)->status.dwServiceType      = (*entry)->config.dwServiceType;
+@@ -1231,6 +1261,49 @@
+ fail:
+     RtlDestroyEnvironment( env );
+     return NULL;
++}
++
++/* The process entry may be gone before the process is. The database is locked. */
++struct driver_host
++{
++    struct list entry;
++    DWORD pid;
++};
++static struct list driver_hosts = LIST_INIT(driver_hosts);
++
++static BOOL forget_driver_host( DWORD pid )
++{
++    struct driver_host *host;
++
++    LIST_FOR_EACH_ENTRY(host, &driver_hosts, struct driver_host, entry)
++    {
++        if (host->pid != pid) continue;
++        list_remove( &host->entry );
++        free( host );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* Drivers run only in processes that the service controller has made for them. */
++static NTSTATUS set_role( int role, HANDLE event, HANDLE *process )
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ( set_driver_host )
++    {
++        req->role  = role;
++        req->event = wine_server_obj_handle( event );
++        status = wine_server_call( req );
++        if (process) *process = wine_server_ptr_handle( reply->process );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++static NTSTATUS set_driver_host( int role )
++{
++    return set_role( role, NULL, NULL );
+ }
+ 
+ static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
+@@ -1394,8 +1467,11 @@
+     service_entry->process = grab_process(process);
+     service_entry->shared_process = *shared_process = FALSE;
+     process->use_count++;
++    process->driver_host = service_entry->driver_host;
+     service_unlock(service_entry);
+ 
++    if (process->driver_host && set_driver_host( DRIVER_ROLE_NEXT_HOST ))
++        WINE_ERR("Could not let the process host drivers.\n");
+     if (service_entry->machine)
+     {
+         /* a driver host for a driver of another machine (x64 on ARM64) */
+@@ -1424,6 +1500,7 @@
+     else
+         r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, child_env, NULL, &si, &pi);
+     err = r ? ERROR_SUCCESS : GetLastError();
++    if (process->driver_host) set_driver_host( DRIVER_ROLE_NEXT_NONE );
+     RtlDestroyEnvironment( child_env );
+     free(path);
+     if (!r)
+@@ -1437,6 +1514,18 @@
+ 
+     process->process_id = pi.dwProcessId;
+     process->process = pi.hProcess;
++    if (process->driver_host)
++    {
++        struct driver_host *host = malloc( sizeof(*host) );
++
++        if (host)
++        {
++            host->pid = pi.dwProcessId;
++            scmdatabase_lock( service_entry->db );
++            list_add_tail( &driver_hosts, &host->entry );
++            scmdatabase_unlock( service_entry->db );
++        }
++    }
+     CloseHandle( pi.hThread );
+ 
+     *new_process = process;
+@@ -1674,9 +1763,125 @@
+     return list;
+ }
+ 
++/* The stored network filters hold as long as the session: their driver is started
++ * again after every end of a driver host, whoever has loaded it there. It may
++ * have become a service only in this session, so the registry says whether. */
++static struct service_entry *get_network_filter_service( struct scmdatabase *db )
++{
++    static const WCHAR name[] = L"fwpkclnt";
++    struct service_entry *entry, *found;
++    DWORD start = SERVICE_DISABLED, mark = 0;
++    HKEY key;
++
++    if (!exevery_kernel_part( L"drivers" ) || !exevery_kernel_part( L"network" )) return NULL;
++    if (RegOpenKeyExW( db->root_key, name, 0, KEY_READ, &key )) return NULL;
++    if (load_reg_dword( key, L"ExeveryNetwork", &mark ) || mark != 1 || load_reg_dword( key, L"Start", &start ) ||
++        start != SERVICE_BOOT_START || service_create( name, &entry ))
++    {
++        RegCloseKey( key );
++        return NULL;
++    }
++    scmdatabase_lock( db );
++    if ((found = scmdatabase_find_service( db, name )))
++    {
++        found = grab_service( found );
++        free_service_entry( entry );
++    }
++    else if (!load_service_config( key, entry ) && validate_service_config( entry ))
++    {
++        entry->status.dwServiceType = entry->config.dwServiceType;
++        entry->db = db;
++        list_add_tail( &db->services, &entry->entry );
++        found = entry;
++    }
++    else free_service_entry( entry );
++    scmdatabase_unlock( db );
++    RegCloseKey( key );
++    return found;
++}
++
++/* its path is one of the kernel's */
++static BOOL is_driver_file_missing( struct service_entry *service )
++{
++    FILE_BASIC_INFORMATION info;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    WCHAR *path;
++    DWORD err;
++
++    service_lock( service );
++    if (get_service_binary_path( service, &path )) path = NULL;
++    service_unlock( service );
++    if (!path) return FALSE;
++    RtlInitUnicodeString( &name, path );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    err = RtlNtStatusToDosError( NtQueryAttributesFile( &attr, &info ) );
++    free( path );
++    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
++}
++
++static HANDLE network_filters_event;    /* set when a driver host has ended or their engine has not started */
++
++/* Starts their engine if it does not run. One that always fails, or ends its host before it has started, must not
++ * keep the Mac busy: whatever the reason is, each start in a row waits longer. Only one thread calls this. */
++static void run_network_filters(void)
++{
++    static ULONGLONG last;
++    static DWORD delay;
++    struct service_entry *service = get_network_filter_service( active_database );
++    BOOL runs;
++    DWORD err;
++
++    if (!service) return;
++    if (!set_driver_host( DRIVER_ROLE_NET_ENGINE ))     /* also where a driver has loaded it, and not this process */
++    {
++        release_service( service );
++        return;
++    }
++    service_lock( service );
++    runs = service->status.dwCurrentState == SERVICE_RUNNING && service->process &&
++           WaitForSingleObject( service->process->process, 0 ) == WAIT_TIMEOUT;
++    service_unlock( service );
++    if (runs)
++    {
++        release_service( service );
++        return;
++    }
++    if (last && GetTickCount64() - last > 300000) delay = 0;
++    if (delay && !WaitForSingleObject( exit_event, delay ))
++    {
++        release_service( service );
++        return;
++    }
++    scmdatabase_lock_startup( active_database, INFINITE );
++    err = service_start( service, 0, NULL );
++    scmdatabase_unlock_startup( active_database );
++    if (err && is_driver_file_missing( service )) WINE_WARN( "the stored network filters have no driver\n" );
++    else
++    {
++        delay = delay ? min( delay * 2, 60000 ) : 500;
++        last = GetTickCount64();
++        if (err && err != ERROR_SERVICE_ALREADY_RUNNING)
++        {
++            WINE_WARN( "the stored network filters do not start: %lu\n", err );
++            if (err != ERROR_SERVICE_DISABLED && err != ERROR_SERVICE_MARKED_FOR_DELETE) SetEvent( network_filters_event );
++        }
++    }
++    release_service( service );
++}
++
++static DWORD WINAPI network_filters_proc( void *arg )
++{
++    HANDLE events[2] = { exit_event, network_filters_event };
++
++    while (WaitForMultipleObjects( 2, events, FALSE, INFINITE ) == WAIT_OBJECT_0 + 1) run_network_filters();
++    return 0;
++}
++
+ static DWORD WINAPI process_monitor_thread_proc( void *arg )
+ {
+     struct service_entry **restart;
++    BOOL network;
+     HANDLE thread;
+     struct scmdatabase *db = active_database;
+     struct service_entry *service;
+@@ -1695,6 +1900,7 @@
+         WINE_TRACE("pid %04lx exited.\n", pid);
+         scmdatabase_lock(db);
+         restart = get_drivers_to_restart(db, pid);
++        network = forget_driver_host(pid);
+         LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
+         {
+             if (service->status.dwCurrentState != SERVICE_RUNNING || !service->process
+@@ -1717,6 +1923,7 @@
+             service_failed(service);
+         }
+         scmdatabase_unlock(db);
++        if (network) SetEvent( network_filters_event );
+         if (!restart) continue;
+         WINE_WARN("driver host %04lx ended with a driver of others, starting the runtime's again\n", pid);
+         if ((thread = CreateThread(NULL, 0, restart_drivers_proc, restart, 0, NULL))) CloseHandle(thread);
+@@ -1725,13 +1932,114 @@
+     return 0;
+ }
+ 
++/* The service controller cannot be ended from outside, so when Windows is restarted wineboot has it end what it has
++ * started. When the new session wants its services, it starts its own successor: only it can say who that is. The new
++ * session's own services.exe, which the server refuses, waits for that, and takes over if there is none. */
++static HANDLE restart_event;            /* set by the server, for both */
++
++/* whether one more services.exe has got so far that it is the controller now */
++static BOOL start_successor(void)
++{
++    HANDLE self, events[2];
++    WCHAR line[80];
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    BOOL ret;
++
++    DuplicateHandle( GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &self, SYNCHRONIZE, TRUE, 0 );
++    events[0] = CreateEventW( NULL, TRUE, FALSE, NULL );
++    SetHandleInformation( events[0], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT );
++    swprintf( line, ARRAY_SIZE(line), L"C:\\windows\\system32\\services.exe --after %Iu %Iu", (ULONG_PTR)self, (ULONG_PTR)events[0] );
++    set_driver_host( DRIVER_ROLE_NEXT_SUCCESSOR );
++    ret = CreateProcessW( NULL, line, NULL, NULL, TRUE, DETACHED_PROCESS, NULL, NULL, &si, &pi );
++    set_driver_host( DRIVER_ROLE_NEXT_NONE );
++    if (ret)
++    {
++        events[1] = pi.hProcess;
++        /* the server decides whether it has come too late */
++        if ((ret = !WaitForMultipleObjects( 2, events, FALSE, 30000 ) || set_driver_host( DRIVER_ROLE_WITHDRAW ))) WINE_TRACE( "%04lx takes over\n", pi.dwProcessId );
++        else
++        {
++            WINE_WARN( "%04lx does not take over\n", pi.dwProcessId );
++            TerminateProcess( pi.hProcess, 1 );
++            WaitForSingleObject( pi.hProcess, INFINITE );
++        }
++        CloseHandle( pi.hProcess );
++        CloseHandle( pi.hThread );
++    }
++    else WINE_WARN( "error %lu\n", GetLastError() );
++    CloseHandle( events[0] );
++    CloseHandle( self );
++    return ret;
++}
++
++static DWORD restart_controller( HANDLE started_event )
++{
++    HANDLE events[3] = { exit_event, restart_event };
++    ULONGLONG start;
++    unsigned int i;
++
++    ResetEvent( started_event );
++    scmdatabase_lock_startup( active_database, INFINITE );  /* for good */
++    scmdatabase_wait_terminate( active_database );
++    if (!set_role( DRIVER_ROLE_ENDED, NULL, &events[2] ))
++    {
++        /* the services are missed if wineboot ends early or takes too long */
++        if (WaitForMultipleObjects( 3, events, FALSE, 60000 ) == WAIT_OBJECT_0) return 0;
++    }
++    /* one that hangs is not tried again: somebody may wait to take over */
++    for (i = 0, start = GetTickCount64(); i < 3 && GetTickCount64() - start < 30000; i++)
++    {
++        if (start_successor()) return 0;
++        if (!WaitForSingleObject( exit_event, 500 << i )) return 0;
++    }
++    WINE_ERR( "The services could not be started again.\n" );
++    return ERROR_SERVICE_NOT_ACTIVE;
++}
++
++/* 0 if this process is the service controller. There may be one, and when Windows is restarted it goes. */
++static DWORD become_controller( HANDLE started_event )
++{
++    HANDLE events[2] = { started_event };
++    BOOL waited = FALSE;
++
++    while (set_role( DRIVER_ROLE_CONTROLLER, restart_event, &events[1] ))
++    {
++        if (!events[1])
++        {
++            WINE_ERR( "The service controller of this session has ended.\n" );
++            return ERROR_SERVICE_NOT_ACTIVE;
++        }
++        if (!WaitForSingleObject( started_event, 0 ))
++        {
++            if (!waited) WINE_ERR( "There is a service controller already.\n" );
++            return ERROR_SERVICE_ALREADY_RUNNING;
++        }
++        waited = TRUE;
++        WaitForMultipleObjects( 2, events, FALSE, INFINITE );
++        CloseHandle( events[1] );
++    }
++    return 0;
++}
++
+ int __cdecl main(int argc, char *argv[])
+ {
+     static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
+     JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limit;
+     JOBOBJECT_ASSOCIATE_COMPLETION_PORT port_info;
+-    HANDLE started_event, process_monitor_thread;
++    HANDLE started_event, process_monitor_thread, network_filters_thread, events[2], predecessor = NULL, taken_event = NULL;
+     DWORD err;
++
++    started_event = CreateEventW(NULL, TRUE, FALSE, svcctl_started_event);
++    restart_event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if (argc == 4 && !strcmp(argv[1], "--after"))
++    {
++        predecessor = (HANDLE)(ULONG_PTR)_strtoui64(argv[2], NULL, 10);
++        taken_event = (HANDLE)(ULONG_PTR)_strtoui64(argv[3], NULL, 10);
++        /* anybody can start a program with these arguments */
++        if (set_driver_host(DRIVER_ROLE_NEXT_NONE)) return ERROR_ACCESS_DENIED;
++    }
++    else if ((err = become_controller(started_event))) return err;
+ 
+     job_object = CreateJobObjectW(NULL, NULL);
+     job_limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+@@ -1750,8 +2058,6 @@
+         return GetLastError();
+     }
+ 
+-    started_event = CreateEventW(NULL, TRUE, FALSE, svcctl_started_event);
+-
+     err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\ServiceCurrent", 0,
+         NULL, REG_OPTION_VOLATILE, KEY_SET_VALUE | KEY_QUERY_VALUE, NULL,
+         &service_current_key, NULL);
+@@ -1762,14 +2068,30 @@
+     err = scmdatabase_create(&active_database);
+     if (err != ERROR_SUCCESS)
+         return err;
++    if (predecessor)
++    {
++        if (set_role(DRIVER_ROLE_SUCCESSOR, restart_event, NULL)) return ERROR_ACCESS_DENIED;
++        SetEvent(taken_event);
++        WaitForSingleObject(predecessor, INFINITE);     /* it has the pipe of this one, and may still add a service */
++    }
+     if ((err = scmdatabase_load_services(active_database)) != ERROR_SUCCESS)
+         return err;
++    /* what the network filters have decided for a session that has ended */
++    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\fwpkclnt\\Session");
+     if ((err = RPC_Init()) == ERROR_SUCCESS)
+     {
++        network_filters_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+         scmdatabase_autostart_services(active_database);
++        run_network_filters();      /* a driver may have ended their host already */
++        network_filters_thread = CreateThread(NULL, 0, network_filters_proc, NULL, 0, NULL);
+         process_monitor_thread = CreateThread(NULL, 0, process_monitor_thread_proc, NULL, 0, NULL);
+         SetEvent(started_event);
+-        WaitForSingleObject(exit_event, INFINITE);
++        events[0] = exit_event;
++        events[1] = restart_event;
++        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
++        {
++            return restart_controller(started_event);
++        }
+         PostQueuedCompletionStatus(job_completion_port, 0, 0, NULL);
+         WaitForSingleObject(process_monitor_thread, INFINITE);
+         scmdatabase_lock(active_database);    /* no failure action is added from here on */
+@@ -1780,6 +2102,7 @@
+             CloseThreadpoolCleanupGroup(failure_cleanup);
+         }
+         scmdatabase_wait_terminate(active_database);
++        WaitForSingleObject(network_filters_thread, INFINITE);
+         if (delayed_autostart_cleanup)
+         {
+             CloseThreadpoolCleanupGroupMembers(delayed_autostart_cleanup, TRUE, NULL);
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -43,6 +43,7 @@
+     HANDLE control_mutex;
+     HANDLE control_pipe;
+     HANDLE overlapped_event;
++    BOOL driver_host;
+     BOOL other_drivers;              /* a driver host that ran a driver which is not the runtime's */
+ };
+ 
+@@ -68,6 +69,8 @@
+     BOOL builtin_driver;             /* its image, last started, is one of the runtime's */
+     BOOL delayed_autostart;
+     BOOL exevery_kernel;             /* registered by our kernel compatibility, and off with it */
++    BOOL exevery_network;            /* the same for its network filters */
++    BOOL driver_host;                /* its process is one */
+     DWORD failure_count;             /* how often it failed, for its failure actions */
+     ULONGLONG last_failure;
+     struct list handles;
+@@ -93,6 +96,7 @@
+ BOOL validate_service_name(LPCWSTR name);
+ BOOL validate_service_config(struct service_entry *entry);
+ DWORD save_service_config(struct service_entry *entry);
++void save_delete_mark(struct service_entry *service);
+ void free_service_entry(struct service_entry *entry);
+ struct service_entry *grab_service(struct service_entry *service);
+ void release_service(struct service_entry *service);
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -72,6 +72,7 @@
+ #include <wine/list.h>
+ #include <wine/asm.h>
+ #include <wine/debug.h>
++#include <wine/server.h>
+ 
+ #include <shlobj.h>
+ #include <shobjidl.h>
+@@ -1564,7 +1565,11 @@
+     STARTUPINFOEXW si = { .StartupInfo.cb = sizeof(si) };
+     SIZE_T size = 1024;
+     BOOL ret;
++#ifdef __arm64ec__
++    USHORT machine = IMAGE_FILE_MACHINE_ARM64;  /* what an x64 program does not see */
++#else
+     USHORT machine = machines[0].Machine;
++#endif
+ 
+     si.lpAttributeList = list = malloc( size );
+     InitializeProcThreadAttributeList( list, 1, 0, &size );
+@@ -1762,6 +1767,84 @@
+     CloseHandle(pi.hProcess);
+     CloseHandle(wait_handles[0]);
+     return TRUE;
++}
++
++/* The services that ran and start by themselves. A list of names, with an empty one at the end. */
++static WCHAR *get_running_services(void)
++{
++    SC_HANDLE manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE );
++    ENUM_SERVICE_STATUS_PROCESSW *services = NULL;
++    DWORD size = 0, count = 0, i, len = 0;
++    WCHAR *names = NULL;
++
++    if (!manager) return NULL;
++    EnumServicesStatusExW( manager, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &size, &count, NULL, NULL );
++    size += 4096;   /* one more may start */
++    if ((services = malloc( size )) && (names = malloc( size )) &&
++        EnumServicesStatusExW( manager, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, (BYTE *)services, size, &size, &count, NULL, NULL ))
++    {
++        for (i = 0; i < count; i++)
++        {
++            DWORD start = 0, start_size = sizeof(start);
++            WCHAR key[300];
++
++            swprintf( key, ARRAY_SIZE(key), L"System\\CurrentControlSet\\Services\\%s", services[i].lpServiceName );
++            if (RegGetValueW( HKEY_LOCAL_MACHINE, key, L"Start", RRF_RT_REG_DWORD, NULL, &start, &start_size ) || start != SERVICE_AUTO_START) continue;
++            lstrcpyW( names + len, services[i].lpServiceName );
++            len += lstrlenW( names + len ) + 1;
++        }
++    }
++    if (names) names[len] = 0;
++    free( services );
++    CloseServiceHandle( manager );
++    return names;
++}
++
++static void start_services_again( WCHAR *names )
++{
++    SC_HANDLE manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ), service;
++    ULONGLONG end = GetTickCount64() + 5000;
++    const WCHAR *name;
++
++    for (name = names; manager && name && *name; name += lstrlenW( name ) + 1)
++    {
++        BOOL ret;
++
++        if (!(service = OpenServiceW( manager, name, SERVICE_START ))) continue;
++        /* its process has ended, but the service controller may not have seen that yet */
++        while (!(ret = StartServiceW( service, 0, NULL )) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING && GetTickCount64() < end)
++            Sleep( 50 );
++        if (!ret) WINE_WARN( "%s does not start again: %lu\n", wine_dbgstr_w(name), GetLastError() );
++        CloseServiceHandle( service );
++    }
++    if (manager) CloseServiceHandle( manager );
++    free( names );
++}
++
++/* Nobody can end the service controller and the driver hosts from outside. It starts its services again with the new
++ * session. FALSE if it does not know this wineboot: then it and the drivers run on, and only the services' own
++ * processes end with all others. */
++static BOOL end_services(void)
++{
++    HANDLE wait[2] = { CreateEventW( NULL, TRUE, FALSE, NULL ), NULL };
++    NTSTATUS status;
++
++    SERVER_START_REQ( set_driver_host )
++    {
++        req->role  = DRIVER_ROLE_RESTART;
++        req->event = wine_server_obj_handle( wait[0] );
++        status = wine_server_call( req );
++        wait[1] = wine_server_ptr_handle( reply->process );
++    }
++    SERVER_END_REQ;
++    if (!status)
++    {
++        if (WaitForMultipleObjects( 2, wait, FALSE, 60000 ) == WAIT_TIMEOUT) WINE_WARN( "the services do not end\n" );
++        CloseHandle( wait[1] );
++    }
++    CloseHandle( wait[0] );
++    if (status == STATUS_ACCESS_DENIED) WINE_ERR( "not the system's wineboot.exe, the drivers are not restarted\n" );
++    return status != STATUS_ACCESS_DENIED;
+ }
+ 
+ /* The processes that start a Windows session: smss.exe starts csrss.exe, wininit.exe, which starts the services,
+@@ -1892,6 +1975,10 @@
+         return FALSE;
+     /* the services leave it out as well */
+     size = sizeof(mark);
++    if (!RegGetValueW( HKEY_LOCAL_MACHINE, key, L"ExeveryNetwork", RRF_RT_REG_DWORD, NULL, &mark, &size ) && mark == 1)
++        return exevery_kernel_part( L"drivers" ) && exevery_kernel_part( L"network" );
++    size = sizeof(mark);
++    mark = 0;
+     return RegGetValueW( HKEY_LOCAL_MACHINE, key, L"ExeveryKernel", RRF_RT_REG_DWORD, NULL, &mark, &size ) || mark != 1 ||
+            (exevery_kernel_part( L"drivers" ) && exevery_kernel_part( L"system" ));
+ }
+@@ -2305,7 +2392,11 @@
+     if (NtQuerySystemInformationEx( SystemSupportedProcessorArchitectures, &process, sizeof(process),
+                                     machines, sizeof(machines), NULL )) machines[0].Machine = 0;
+ 
+-    if (IsWow64Process( GetCurrentProcess(), &is_wow64 ) && is_wow64)
++    if (!IsWow64Process( GetCurrentProcess(), &is_wow64 )) is_wow64 = FALSE;
++#ifdef __arm64ec__
++    is_wow64 = TRUE;    /* started by an x64 program: the session's own programs are ARM64 ones */
++#endif
++    if (is_wow64)
+     {
+         PROCESS_INFORMATION pi;
+         WCHAR filename[MAX_PATH];
+@@ -2323,7 +2414,7 @@
+             GetExitCodeProcess( pi.hProcess, &exit_code );
+             ExitProcess( exit_code );
+         }
+-        else WINE_ERR( "failed to restart 64-bit %s, err %ld\n", wine_dbgstr_w(filename), GetLastError() );
++        else WINE_ERR( "failed to restart native %s, err %ld\n", wine_dbgstr_w(filename), GetLastError() );
+         Wow64RevertWow64FsRedirection( redir );
+     }
+ 
+@@ -2369,7 +2460,14 @@
+         else if (!shutdown_close_windows( force )) return 1;
+     }
+ 
+-    if (kill) kill_processes( shutdown );
++    if (kill)
++    {
++        WCHAR *services = NULL;
++
++        if (!shutdown && !restart && !end_services()) services = get_running_services();
++        kill_processes( shutdown );
++        if (services) start_services_again( services );
++    }
+ 
+     if (shutdown) return 0;
+ 
+--- a/server/device.c
++++ b/server/device.c
+@@ -1109,9 +1109,14 @@
+ /* create a device manager */
+ DECL_HANDLER(create_device_manager)
+ {
+-    struct device_manager *manager = create_device_manager();
+-
+-    if (manager)
++    struct device_manager *manager;
++
++    if (!current->process->may_host_drivers)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return;
++    }
++    if ((manager = create_device_manager()))
+     {
+         /* Only ntoskrnl's driver hosts create a device manager; each stands in
+          * for Windows' System process from here on. */
+--- a/server/file.h
++++ b/server/file.h
+@@ -182,6 +182,8 @@
+ extern void free_map_addr( client_ptr_t base, mem_size_t size );
+ extern struct memory_view *find_mapped_view( struct process *process, client_ptr_t base );
+ extern struct memory_view *get_exe_view( struct process *process );
++extern int is_exe_of_wine( struct process *process, const char *name );
++extern char *get_library_dir(void);
+ extern int process_has_file_view( struct process *process, struct fd *file );
+ extern struct file *get_view_file( const struct memory_view *view, unsigned int access, unsigned int sharing );
+ extern const struct pe_image_info *get_view_image_info( const struct memory_view *view, client_ptr_t *base );
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -266,16 +266,33 @@
+     return alloc_entry( process->handles, obj, access );
+ }
+ 
++/* Refuses what nobody may do with a protected process; whoever asks for all he can get gets the rest. */
++static int check_protected_access( struct process *process, struct object *obj, unsigned int *access, unsigned int *denied )
++{
++    if (!(*denied = get_protected_access( process, obj ))) return 1;
++    if (map_obj_access( obj, *access & ~MAXIMUM_ALLOWED ) & *denied)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return 0;
++    }
++    if ((*access & MAXIMUM_ALLOWED) && ob_interested( obj, 1 ))     /* a driver sees what it is about */
++        *access = map_obj_access( obj, GENERIC_ALL ) & ~*denied;
++    return 1;
++}
++
+ /* allocate a handle for an object, incrementing its refcount */
+ /* return the handle, or 0 on error */
+ obj_handle_t alloc_handle_no_access_check( struct process *process, void *ptr, unsigned int access, unsigned int attr )
+ {
+     struct object *obj = ptr;
++    unsigned int denied;
++
++    if (!check_protected_access( process, obj, &access, &denied )) return 0;
+     if(ob_interested(obj,1))
+         return ob_stage(process,obj,map_obj_access(obj,access)&~RESERVED_ALL,attr,0,NULL,0,0,0);
+     if (access & MAXIMUM_ALLOWED) access = GENERIC_ALL;
+     access = map_obj_access( obj, access ) & ~RESERVED_ALL;
+-    return alloc_handle_entry( process, ptr, access, attr );
++    return alloc_handle_entry( process, ptr, access & ~denied, attr );
+ }
+ 
+ /* allocate a handle for an object, checking the dacl allows the process to */
+@@ -284,7 +301,9 @@
+ obj_handle_t alloc_handle( struct process *process, void *ptr, unsigned int access, unsigned int attr )
+ {
+     struct object *obj = ptr;
+-
++    unsigned int denied;
++
++    if (!check_protected_access( process, obj, &access, &denied )) return 0;
+     if(ob_interested(obj,1))
+         return ob_stage(process,obj,map_obj_access(obj,access)&~RESERVED_ALL,attr,1,NULL,0,0,0);
+     if (!(access = map_obj_access( obj, access ) & ~RESERVED_ALL))
+@@ -293,7 +312,7 @@
+         return 0;
+     }
+     if (!check_object_access( NULL, obj, &access )) return 0;
+-    return alloc_handle_entry( process, ptr, access, attr );
++    return alloc_handle_entry( process, ptr, access & ~denied, attr );
+ }
+ 
+ /* allocate a global handle for an object, incrementing its refcount */
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -424,6 +424,33 @@
+ struct memory_view *get_exe_view( struct process *process )
+ {
+     return LIST_ENTRY( list_head( &process->views ), struct memory_view, entry );
++}
++
++/* Whether a process runs this program of Wine: the file itself, since a path can be written in many ways and a file
++ * with the same name can be anywhere. */
++int is_exe_of_wine( struct process *process, const char *name )
++{
++    struct list *ptr = list_head( &process->views );
++    const struct memory_view *view;
++    struct stat exe, builtin;
++    const char *arch;
++    char *path;
++    int ret;
++
++    if (!ptr || !get_library_dir()) return 0;
++    view = LIST_ENTRY( ptr, struct memory_view, entry );
++    if (!view->fd || (view->image.image_charact & IMAGE_FILE_DLL)) return 0;
++    switch (view->image.machine)
++    {
++    case IMAGE_FILE_MACHINE_ARM64: arch = "aarch64"; break;
++    case IMAGE_FILE_MACHINE_AMD64: arch = "x86_64"; break;
++    default: return 0;
++    }
++    if (fstat( get_unix_fd( view->fd ), &exe )) return 0;
++    if (asprintf( &path, "%s/%s-windows/%s", get_library_dir(), arch, name ) == -1) return 0;
++    ret = !stat( path, &builtin ) && builtin.st_dev == exe.st_dev && builtin.st_ino == exe.st_ino;
++    free( path );
++    return ret;
+ }
+ 
+ /* add a view to the process list */
+--- a/server/net_filter.h
++++ b/server/net_filter.h
+@@ -1175,6 +1175,7 @@
+         set_error( STATUS_ACCESS_DENIED );
+         return;
+     }
++    current->process->has_net_engine = 1;
+     if (!host && !req->mask) return;
+     if (!host)
+     {
+--- a/server/process.c
++++ b/server/process.c
+@@ -77,6 +77,15 @@
+ static int running_processes, user_processes;
+ static struct event *shutdown_event;           /* signaled when shutdown starts */
+ static struct timeout_user *shutdown_timeout;  /* timeout for server shutdown */
++/* The first to say so, before any program of the session runs, is the service controller. */
++/* RESTARTING: it ends the services, as Windows is restarted. LOST: it has ended then without a successor. */
++static enum { SERVICE_CONTROLLER_NONE, SERVICE_CONTROLLER_RUNNING, SERVICE_CONTROLLER_RESTARTING,
++              SERVICE_CONTROLLER_LOST, SERVICE_CONTROLLER_ENDED } service_controller;
++static struct process *controller;         /* no reference, reset when it dies */
++static struct process *successor;          /* the same: who may take the role over */
++static struct event *controller_event;
++static struct process *restarter;          /* the wineboot that restarts Windows */
++static struct event *restarter_event;
+ static int shutdown_stage;  /* current stage in the shutdown process */
+ 
+ static const WCHAR process_name[] = {'P','r','o','c','e','s','s'};
+@@ -681,6 +690,14 @@
+     close_master_socket( 2 * -TICKS_PER_SEC );  /* for SIGKILL timeouts */
+ }
+ 
++static void forget_restarter(void)
++{
++    if (restarter) release_object( restarter );
++    if (restarter_event) release_object( restarter_event );
++    restarter = NULL;
++    restarter_event = NULL;
++}
++
+ /* final cleanup once we are sure a process is really dead */
+ static void process_died( struct process *process )
+ {
+@@ -692,6 +709,15 @@
+         if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
+             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+     }
++    if (process == successor) successor = NULL;
++    if (process == controller)
++    {
++        service_controller = service_controller == SERVICE_CONTROLLER_RESTARTING ? SERVICE_CONTROLLER_LOST : SERVICE_CONTROLLER_ENDED;
++        controller = NULL;
++        forget_restarter();
++    }
++    /* the next program begins another session */
++    if (!user_processes && !controller) service_controller = SERVICE_CONTROLLER_NONE;
+     release_object( process );
+     if (!--running_processes && shutdown_stage) close_master_socket( 0 );
+ }
+@@ -755,6 +781,10 @@
+     process->running_threads = 0;
+     process->user_threads    = 0;
+     process->is_driver_host  = 0;
++    process->is_controller   = 0;
++    process->may_host_drivers = 0;
++    process->has_net_engine  = 0;
++    process->driver_parent   = NULL;
+     process->priority        = PROCESS_PRIOCLASS_NORMAL;
+     process->base_priority   = 8;
+     process->disable_boost   = 0;
+@@ -876,6 +906,7 @@
+ 
+     assert( !process->sigkill_timeout );  /* timeout should hold a reference to the process */
+ 
++    if (process == successor) successor = NULL;    /* its creation has failed */
+     close_process_handles( process );
+     set_process_startup_state( process, STARTUP_ABORTED );
+ 
+@@ -890,6 +921,7 @@
+     if (process->work_section) release_object( process->work_section );
+     if (process->id) free_ptid( process->id );
+     if (process->token) release_object( process->token );
++    if (process->driver_parent) release_object( process->driver_parent );
+     if (process->sync) release_object( process->sync );
+     list_remove( &process->rawinput_entry );
+     free( process->rawinput_devices );
+@@ -1539,6 +1571,15 @@
+                                     handles, req->handles_size / sizeof(*handles), token )))
+         goto done;
+ 
++    /* before anybody can open it */
++    if (current->child_role == DRIVER_ROLE_NEXT_HOST) process->may_host_drivers = 1;
++    if (current->child_role == DRIVER_ROLE_NEXT_SUCCESSOR)
++    {
++        process->is_controller = 2;
++        successor = process;
++    }
++    current->child_role = DRIVER_ROLE_NEXT_NONE;
++    if (parent->may_host_drivers) process->driver_parent = (struct process *)grab_object( parent );
+     process->machine = req->machine;
+     process->startup_info = (struct startup_info *)grab_object( info );
+     set_initial_image( process, info->data );
+@@ -1661,6 +1702,7 @@
+     while (ptr)
+     {
+         process = LIST_ENTRY( ptr, struct process, entry );
++        clear_error();
+         if ((reply->handle = alloc_handle( current->process, process, req->access, req->attributes ))) return;
+         ptr = req->flags ? list_prev( &process_list, &process->entry )
+                          : list_next( &process_list, &process->entry );
+@@ -1723,6 +1765,130 @@
+     if (process->debug_obj) set_process_debug_flag( process, 1 );
+ }
+ 
++
++/* What a process may not do with another, whatever its privileges are: nobody
++ * ends or changes Windows' System process and its service controller from
++ * outside. A driver host may, and so may the debugger that one has started; what
++ * the service controller has started are ordinary programs. */
++unsigned int get_protected_access( struct process *process, struct object *obj )
++{
++    const struct type_descr *type = obj->ops->type;
++    struct process *target;
++
++    if (type == &process_type) target = (struct process *)obj;
++    else if (type == &thread_type) target = ((struct thread *)obj)->process;
++    else return 0;
++    if (!target->is_controller && !target->may_host_drivers) return 0;
++    if (process == target || process->is_driver_host || process->is_controller) return 0;
++    if (process->driver_parent == target) return 0;
++    if (type == &thread_type)
++        return THREAD_TERMINATE | THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT | THREAD_SET_INFORMATION |
++               THREAD_SET_THREAD_TOKEN | THREAD_IMPERSONATE | THREAD_DIRECT_IMPERSONATION;
++    return PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_CREATE_THREAD | PROCESS_CREATE_PROCESS | PROCESS_DUP_HANDLE |
++           PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA;
++}
++
++/* a host that is about to be gone does not count, or nobody would start the engine again */
++static int is_net_engine_running(void)
++{
++    struct process *process;
++
++    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
++        if (process->has_net_engine && process->running_threads && !process->is_terminating) return 1;
++    return 0;
++}
++
++static void set_controller( struct process *process, struct event *event )
++{
++    if (controller_event) release_object( controller_event );
++    controller_event = (struct event *)grab_object( event );
++    controller = process;
++    process->is_controller = 1;
++    service_controller = SERVICE_CONTROLLER_RUNNING;
++    forget_restarter();
++}
++
++/* Drivers run only where the service controller wants them to. */
++DECL_HANDLER(set_driver_host)
++{
++    struct process *process = current->process;
++    struct event *event = NULL;
++
++    if (req->event && !(event = get_event_obj( process, req->event, EVENT_MODIFY_STATE ))) return;
++
++    switch (req->role)
++    {
++    case DRIVER_ROLE_CONTROLLER:
++        if (!event) set_error( STATUS_INVALID_PARAMETER );
++        /* the first of a session, or where a restart has left none only what is the controller in every session */
++        else if (service_controller == SERVICE_CONTROLLER_NONE ||
++                 (service_controller == SERVICE_CONTROLLER_LOST && is_exe_of_wine( process, "services.exe" )))
++            set_controller( process, event );
++        else
++        {
++            if (controller) reply->process = alloc_handle_no_access_check( process, controller, SYNCHRONIZE, 0 );
++            /* the new session wants its services */
++            if (service_controller == SERVICE_CONTROLLER_RESTARTING) set_event( controller_event );
++            set_error( STATUS_ACCESS_DENIED );
++        }
++        break;
++
++    case DRIVER_ROLE_SUCCESSOR:
++        if (!event) set_error( STATUS_INVALID_PARAMETER );
++        else if (process == successor && (service_controller == SERVICE_CONTROLLER_RESTARTING ||
++                                             service_controller == SERVICE_CONTROLLER_LOST))
++        {
++            successor = NULL;
++            set_controller( process, event );
++        }
++        else set_error( STATUS_ACCESS_DENIED );
++        break;
++
++    case DRIVER_ROLE_WITHDRAW:
++        if (process == controller) successor = NULL;
++        else set_error( STATUS_ACCESS_DENIED );
++        break;
++
++    case DRIVER_ROLE_NET_ENGINE:
++        if (!process->is_controller) set_error( STATUS_ACCESS_DENIED );
++        else if (!is_net_engine_running()) set_error( STATUS_NOT_FOUND );
++        break;
++
++    case DRIVER_ROLE_RESTART:
++        /* a program that wants this can restart Windows; it cannot end the drivers and leave the rest as it is */
++        if (!event) set_error( STATUS_INVALID_PARAMETER );
++        else if (service_controller != SERVICE_CONTROLLER_RUNNING) set_error( STATUS_DEVICE_NOT_READY );
++        else if (!is_exe_of_wine( process, "wineboot.exe" )) set_error( STATUS_ACCESS_DENIED );
++        else if ((reply->process = alloc_handle_no_access_check( process, controller, SYNCHRONIZE, 0 )))
++        {
++            restarter = (struct process *)grab_object( process );
++            restarter_event = (struct event *)grab_object( event );
++            service_controller = SERVICE_CONTROLLER_RESTARTING;
++            set_event( controller_event );
++        }
++        break;
++
++    case DRIVER_ROLE_ENDED:
++        if (process != controller || !restarter) set_error( STATUS_ACCESS_DENIED );
++        else if ((reply->process = alloc_handle_no_access_check( process, restarter, SYNCHRONIZE, 0 ))) set_event( restarter_event );
++        break;
++
++    case DRIVER_ROLE_NEXT_NONE:
++        if (process->is_controller) current->child_role = req->role;
++        else set_error( STATUS_ACCESS_DENIED );
++        break;
++
++    case DRIVER_ROLE_NEXT_HOST:
++    case DRIVER_ROLE_NEXT_SUCCESSOR:
++        if (process == controller) current->child_role = req->role;
++        else set_error( STATUS_ACCESS_DENIED );
++        break;
++
++    default:
++        set_error( STATUS_INVALID_PARAMETER );
++    }
++    if (event) release_object( event );
++}
+ 
+ /* open a handle to a process or thread, which the debug privilege allows whatever its descriptor says */
+ obj_handle_t open_with_debug_privilege( void *obj, unsigned int access, unsigned int attributes )
+--- a/server/process.h
++++ b/server/process.h
+@@ -105,9 +105,15 @@
+     int                  view_width;      /* size of that view, 0 for none */
+     int                  view_height;
+     int                  is_driver_host;  /* ntoskrnl driver host, presented as Windows' System process */
++    int                  is_controller;   /* 1: the service controller, see set_driver_host; 2: may become its successor */
++    int                  may_host_drivers; /* started by it to be a driver host */
++    int                  has_net_engine;  /* a driver host with the engine of the network filters */
++    struct process      *driver_parent;   /* the driver host that has started it; its id could be used again */
+ };
+ 
+ /* process functions */
++
++extern unsigned int get_protected_access( struct process *process, struct object *obj );
+ 
+ extern unsigned int alloc_ptid( void *ptr );
+ extern void free_ptid( unsigned int id );
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -5640,3 +5640,25 @@
+     unsigned int id;          /* of the question */
+     VARARG(decisions,bytes);  /* struct wine_net_decision */
+ @END
++
++
++/* Say who makes driver hosts: the service controller, and a process has its mark from the start */
++@REQ(set_driver_host)
++    int          role;        /* see below */
++    obj_handle_t event;       /* CONTROLLER, SUCCESSOR: set when there is a restart, and when the new session wants its services */
++                              /* RESTART: set when all services have ended */
++@REPLY
++    obj_handle_t process;     /* to wait for: CONTROLLER if refused, RESTART: the present one; ENDED: who restarts */
++@END
++enum driver_host_role
++{
++    DRIVER_ROLE_CONTROLLER,       /* the current process is the service controller */
++    DRIVER_ROLE_NEXT_NONE,        /* what the current thread creates next is nothing special */
++    DRIVER_ROLE_NEXT_HOST,        /* it hosts drivers */
++    DRIVER_ROLE_NEXT_SUCCESSOR,   /* it may become the service controller in place of this one */
++    DRIVER_ROLE_SUCCESSOR,        /* and now it does */
++    DRIVER_ROLE_WITHDRAW,         /* or it may not any more; fails if it has */
++    DRIVER_ROLE_RESTART,          /* the current process, wineboot, restarts Windows */
++    DRIVER_ROLE_ENDED,            /* the controller has ended all services for that */
++    DRIVER_ROLE_NET_ENGINE        /* fails if no driver host has the engine of the network filters */
++};
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -434,6 +434,7 @@
+ DECL_HANDLER(set_net_answered);
+ DECL_HANDLER(get_net_answered);
+ DECL_HANDLER(put_net_decisions);
++DECL_HANDLER(set_driver_host);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -865,6 +866,7 @@
+     (req_handler)req_set_net_answered,
+     (req_handler)req_get_net_answered,
+     (req_handler)req_put_net_decisions,
++    (req_handler)req_set_driver_host,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -3232,3 +3234,8 @@
+ C_ASSERT( sizeof(struct get_net_answered_reply) == 16 );
+ C_ASSERT( offsetof(struct put_net_decisions_request, id) == 12 );
+ C_ASSERT( sizeof(struct put_net_decisions_request) == 16 );
++C_ASSERT( offsetof(struct set_driver_host_request, role) == 12 );
++C_ASSERT( offsetof(struct set_driver_host_request, event) == 16 );
++C_ASSERT( sizeof(struct set_driver_host_request) == 24 );
++C_ASSERT( offsetof(struct set_driver_host_reply, process) == 8 );
++C_ASSERT( sizeof(struct set_driver_host_reply) == 16 );
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -4798,6 +4798,17 @@
+ {
+     fprintf( stderr, " id=%08x", req->id );
+     dump_varargs_bytes( ", decisions=", cur_size );
++}
++
++static void dump_set_driver_host_request( const struct set_driver_host_request *req )
++{
++    fprintf( stderr, " role=%d", req->role );
++    fprintf( stderr, ", event=%04x", req->event );
++}
++
++static void dump_set_driver_host_reply( const struct set_driver_host_reply *req )
++{
++    fprintf( stderr, " process=%04x", req->process );
+ }
+ 
+ typedef void (*dump_func)( const void *req );
+@@ -5231,6 +5242,7 @@
+     (dump_func)dump_set_net_answered_request,
+     (dump_func)dump_get_net_answered_request,
+     (dump_func)dump_put_net_decisions_request,
++    (dump_func)dump_set_driver_host_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -5662,6 +5674,7 @@
+     NULL,
+     (dump_func)dump_get_net_answered_reply,
+     NULL,
++    (dump_func)dump_set_driver_host_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -6093,6 +6106,7 @@
+     "set_net_answered",
+     "get_net_answered",
+     "put_net_decisions",
++    "set_driver_host",
+ };
+ 
+ static const struct
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -396,6 +396,7 @@
+     thread->dbg_hidden      = 0;
+     thread->bypass_proc_suspend = 0;
+     thread->is_system       = 0;
++    thread->child_role      = DRIVER_ROLE_NEXT_NONE;
+     thread->desktop_users   = 0;
+     thread->token           = NULL;
+     thread->desc            = NULL;
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -99,6 +99,7 @@
+     bool                   is_system;     /* system thread (kernel mode only) */
+     bool                   dbg_hidden;    /* hidden from debugger */
+     bool                   bypass_proc_suspend; /* will still run if the process is suspended */
++    unsigned char          child_role;    /* of the next process it creates, see set_driver_host */
+     obj_handle_t           desktop;       /* desktop handle */
+     int                    desktop_users; /* number of objects using the thread desktop */
+     timeout_t              creation_time; /* Thread creation time */
+--- a/server/unicode.c
++++ b/server/unicode.c
+@@ -324,6 +324,26 @@
+     return ret;
+ }
+ 
++/* the directory with the folders of the builtin dlls and programs, if the server is installed */
++static char *library_dir;
++
++char *get_library_dir(void)
++{
++    return library_dir;
++}
++
++static void init_library_dir( const char *nls_dir )
++{
++    static const char tail[] = "/share/wine/nls";
++    size_t len = nls_dir ? strlen( nls_dir ) : 0;
++    char *path;
++
++    if (len < strlen( tail ) || strcmp( nls_dir + len - strlen( tail ), tail )) return;
++    if (asprintf( &path, "%.*s/lib/wine", (int)(len - strlen( tail )), nls_dir ) == -1) return;
++    library_dir = realpath( path, NULL );   /* the server changes its directory later */
++    free( path );
++}
++
+ /* load the case mapping table */
+ struct fd *load_intl_file(void)
+ {
+@@ -339,6 +359,7 @@
+     mode_t mode = 0600;
+ 
+     nls_dirs[0] = get_nls_dir();
++    init_library_dir( nls_dirs[0] );
+     for (i = 0; i < ARRAY_SIZE( nls_dirs ); i++)
+     {
+         if (!nls_dirs[i]) continue;

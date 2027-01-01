@@ -1,0 +1,1129 @@
+winebus.sys, winemac.drv, win32u: Use a game controller as keyboard and mouse.
+
+A control may be a key, a mouse button or the wheel, and a stick the mouse
+pointer or four keys, for programs without controller support. winebus reads the
+controllers and works out what is held and how the pointer moves. A small file
+mapped beside EXEVERY_GAMEPAD_LAYOUT carries that to the Mac driver of the
+program in front, which sends it like keyboard and mouse input and releases
+everything when another application comes to the front. The driver writes the
+name of the program in front there as well; a section "game <exe>" of the layout
+file replaces the rest for that program.
+
+Such a key is not passed to an input method, which would take letters away from
+the program. win32u recognizes it by its extra information.
+
+Rumble lasts until the program changes it, as on Windows, and stops when the
+program that was in front ends. HID cut it off after a second.
+
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -36,6 +36,7 @@
+ #include "dde.h"
+ #include "immdev.h"
+ #include "wine/debug.h"
++#include "wine/gamepad_desktop.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msg);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+@@ -2530,7 +2531,7 @@
+  *
+  * returns TRUE if the contents of 'msg' should be passed to the application
+  */
+-static BOOL process_keyboard_message( MSG *msg, UINT hw_id, HWND hwnd_filter,
++static BOOL process_keyboard_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, HWND hwnd_filter,
+                                       UINT first, UINT last, BOOL remove )
+ {
+     EVENTMSG event;
+@@ -2602,7 +2603,8 @@
+     }
+     msg->pt = point_phys_to_win_dpi( msg->hwnd, msg->pt );
+ 
+-    if (remove && (msg->message == WM_KEYDOWN || msg->message == WM_KEYUP))
++    /* a game controller's key is that key, whatever the input method is doing */
++    if (remove && extra_info != PAD_KEY_EXTRA_INFO && (msg->message == WM_KEYDOWN || msg->message == WM_KEYUP))
+         if (ImmProcessKey( msg->hwnd, NtUserGetKeyboardLayout(0), msg->wParam, msg->lParam, 0 ))
+             msg->wParam = VK_PROCESSKEY;
+ 
+@@ -2942,7 +2944,7 @@
+     if (msg->message == WM_INPUT || msg->message == WM_INPUT_DEVICE_CHANGE)
+         ret = process_rawinput_message( msg, hw_id, msg_data );
+     else if (is_keyboard_message( msg->message ))
+-        ret = process_keyboard_message( msg, hw_id, hwnd_filter, first, last, remove );
++        ret = process_keyboard_message( msg, hw_id, msg_data->info, hwnd_filter, first, last, remove );
+     else if (is_mouse_message( msg->message ))
+         ret = process_mouse_message( msg, hw_id, msg_data->info, hwnd_filter, first, last, remove );
+     else if (msg->message >= WM_POINTERUPDATE && msg->message <= WM_POINTERLEAVE)
+@@ -3216,7 +3218,7 @@
+                 *msg = info.msg;
+                 thread_info->message_pos   = MAKELONG( info.msg.pt.x, info.msg.pt.y );
+                 thread_info->message_time  = info.msg.time;
+-                thread_info->message_extra = msg_data->hardware.info;
++                thread_info->message_extra = msg_data->hardware.info == PAD_KEY_EXTRA_INFO ? 0 : msg_data->hardware.info;
+                 if (buffer != buffer_init) free( buffer );
+                 call_hooks( WH_GETMESSAGE, HC_ACTION, flags & PM_REMOVE, (LPARAM)msg, sizeof(*msg) );
+                 return 1;
+diff --color -urN a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -32,6 +32,8 @@
+ #include <unistd.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
++#include <errno.h>
++#include <signal.h>
+ #include <dlfcn.h>
+ #ifdef HAVE_SDL_H
+ # include <SDL.h>
+@@ -152,6 +154,9 @@
+     LONG effect_flags;
+     int axis_offset;
+     struct pad_state pad; /* the controls as the player holds them */
++    USHORT rumble[4];
++    UINT rumble_ticks; /* when it was last started, for renewing it */
++    BOOL rumbling;
+ };
+ 
+ static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
+@@ -406,6 +411,9 @@
+ 
+ static const char *layout_path;
+ static struct pad_layout layout;
++static struct pad_desktop *desktop;
++static void update_desktop(void);
++static BOOL front_program_lives(void);
+ static void read_controller_state(struct sdl_device *impl);
+ static void set_report_from_layout(struct sdl_device *impl);
+ 
+@@ -468,16 +476,31 @@
+ {
+     struct sdl_device *impl = impl_from_unix_device(iface);
+ 
+-    pSDL_JoystickClose(impl->sdl_joystick);
+-    if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
+-    if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+-
++    /* The main loop renews the rumble of the devices it finds here. */
+     pthread_mutex_lock(&sdl_cs);
+     impl->started = FALSE;
+     list_remove(&impl->unix_device.entry);
++    update_desktop();
+     pthread_mutex_unlock(&sdl_cs);
++
++    pSDL_JoystickClose(impl->sdl_joystick);
++    if (impl->sdl_controller) pSDL_GameControllerClose(impl->sdl_controller);
++    if (impl->sdl_haptic) pSDL_HapticClose(impl->sdl_haptic);
+ }
+ 
++#define RUMBLE_MS 20000
++static pthread_mutex_t rumble_cs = PTHREAD_MUTEX_INITIALIZER;
++
++/* Called with rumble_cs held. */
++static void sdl_joystick_rumble(struct sdl_device *impl, const USHORT *rumble, UINT duration_ms)
++{
++    UINT strength = layout_path && impl->sdl_controller ? layout.rumble : 100;
++
++    pSDL_JoystickRumble(impl->sdl_joystick, rumble[0] * strength / 100, rumble[1] * strength / 100, duration_ms);
++    if (pSDL_JoystickRumbleTriggers)
++        pSDL_JoystickRumbleTriggers(impl->sdl_joystick, rumble[2] * strength / 100, rumble[3] * strength / 100, duration_ms);
++}
++
+ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duration_ms,
+                                          USHORT rumble_intensity, USHORT buzz_intensity,
+                                          USHORT left_intensity, USHORT right_intensity)
+@@ -489,20 +512,19 @@
+ 
+     if (!(impl->effect_support & EFFECT_SUPPORT_HAPTICS)) return STATUS_NOT_SUPPORTED;
+ 
+-    if (layout_path && impl->sdl_controller)
+-    {
+-        int strength = layout.rumble;
+-        rumble_intensity = rumble_intensity * strength / 100;
+-        buzz_intensity = buzz_intensity * strength / 100;
+-        left_intensity = left_intensity * strength / 100;
+-        right_intensity = right_intensity * strength / 100;
+-    }
+-
+     if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
+     {
+-        pSDL_JoystickRumble(impl->sdl_joystick, rumble_intensity, buzz_intensity, duration_ms);
+-        if (pSDL_JoystickRumbleTriggers)
+-            pSDL_JoystickRumbleTriggers(impl->sdl_joystick, left_intensity, right_intensity, duration_ms);
++        /* A game sets a motor once and leaves it on as long as it likes.  It is
++           renewed for as long as the program in front runs. */
++        pthread_mutex_lock(&rumble_cs);
++        impl->rumble[0] = rumble_intensity;
++        impl->rumble[1] = buzz_intensity;
++        impl->rumble[2] = left_intensity;
++        impl->rumble[3] = right_intensity;
++        impl->rumble_ticks = pSDL_GetTicks();
++        impl->rumbling = front_program_lives();
++        sdl_joystick_rumble(impl, impl->rumble, impl->rumbling ? RUMBLE_MS : duration_ms);
++        pthread_mutex_unlock(&rumble_cs);
+     }
+     else if (impl->effect_support & SDL_HAPTIC_LEFTRIGHT)
+     {
+@@ -537,9 +559,11 @@
+ 
+     if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
+     {
+-        pSDL_JoystickRumble(impl->sdl_joystick, 0, 0, 0);
+-        if (pSDL_JoystickRumbleTriggers)
+-            pSDL_JoystickRumbleTriggers(impl->sdl_joystick, 0, 0, 0);
++        pthread_mutex_lock(&rumble_cs);
++        impl->rumbling = FALSE;
++        memset(impl->rumble, 0, sizeof(impl->rumble));
++        sdl_joystick_rumble(impl, impl->rumble, 0);
++        pthread_mutex_unlock(&rumble_cs);
+     }
+     else if (impl->effect_support & SDL_HAPTIC_LEFTRIGHT)
+         pSDL_HapticStopAll(impl->sdl_haptic);
+@@ -831,18 +855,19 @@
+ static void load_layout(void)
+ {
+     struct pad_layout next;
+-    char line[128];
++    char exe[sizeof(desktop->front_exe)] = "";
+     FILE *file;
+ 
++    if (desktop) memcpy(exe, desktop->front_exe, sizeof(exe) - 1);
+     pad_layout_reset(&next);
+     if ((file = fopen(layout_path, "r")))
+     {
+-        while (fgets(line, sizeof(line), file)) pad_layout_parse_line(&next, line);
++        pad_layout_load(&next, file, exe);
+         fclose(file);
+     }
+     layout = next;
+-    TRACE("layout %s: dead zones %d %d, rumble %d\n", debugstr_a(layout_path), layout.deadzone[0],
+-          layout.deadzone[1], layout.rumble);
++    TRACE("layout %s for %s: dead zones %d %d, rumble %d\n", debugstr_a(layout_path), debugstr_a(exe),
++          layout.deadzone[0], layout.deadzone[1], layout.rumble);
+ }
+ 
+ static void set_report_from_layout(struct sdl_device *impl)
+@@ -860,6 +885,33 @@
+         hid_device_set_abs_axis(iface, i, i == PAD_LY || i == PAD_RY ? -out.axis[i] - 1 : out.axis[i]);
+ }
+ 
++/* What all controllers together do as a keyboard and mouse.  Called with
++ * sdl_cs held. */
++static void update_desktop(void)
++{
++    struct pad_desktop_state state = { 0 };
++    struct sdl_device *impl;
++
++    if (!desktop) return;
++    if (pad_layout_uses_desktop(&layout))
++    {
++        LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
++        {
++            if (!impl->sdl_controller || !impl->started) continue;
++            state.enabled = 1;
++            pad_layout_desktop(&layout, &impl->pad, &state);
++        }
++    }
++    pad_desktop_write(desktop, &state);
++}
++
++/* The program in front when the rumble was asked for still runs. */
++static BOOL front_program_lives(void)
++{
++    int pid = desktop ? __atomic_load_n(&desktop->front_pid, __ATOMIC_SEQ_CST) : 0;
++    return pid > 0 && (!kill(pid, 0) || errno == EPERM);
++}
++
+ static void read_controller_state(struct sdl_device *impl)
+ {
+     int i;
+@@ -874,6 +926,8 @@
+ {
+     static struct timespec last_time;
+     static UINT last_ticks = 0;
++    static unsigned int last_front;
++    unsigned int front = 0;
+     static off_t last_size;
+     static ino_t last_ino;
+     struct sdl_device *impl;
+@@ -882,12 +936,18 @@
+ 
+     if (!layout_path) return;
+     ticks = pSDL_GetTicks();
+-    if (ticks - last_ticks < 250) return;
++    if (desktop)
++    {
++        __atomic_store_n(&desktop->beat, pad_desktop_now(), __ATOMIC_SEQ_CST);
++        front = __atomic_load_n(&desktop->front_seq, __ATOMIC_SEQ_CST);
++    }
++    if (front == last_front && ticks - last_ticks < 250) return;
+     last_ticks = ticks;
+ 
+     if (stat(layout_path, &st)) memset(&st, 0, sizeof(st));
+-    if (st.st_ino == last_ino && st.st_size == last_size && st.st_mtimespec.tv_sec == last_time.tv_sec &&
++    if (front == last_front && st.st_ino == last_ino && st.st_size == last_size && st.st_mtimespec.tv_sec == last_time.tv_sec &&
+         st.st_mtimespec.tv_nsec == last_time.tv_nsec) return;
++    last_front = front;
+     last_ino = st.st_ino;
+     last_size = st.st_size;
+     last_time = st.st_mtimespec;
+@@ -901,6 +961,7 @@
+         set_report_from_layout(impl);
+         bus_event_queue_input_report(&event_queue, &impl->unix_device, state->report_buf, state->report_len);
+     }
++    update_desktop();
+     pthread_mutex_unlock(&sdl_cs);
+ }
+ 
+@@ -915,7 +976,18 @@
+ 
+     pthread_mutex_lock(&sdl_cs);
+     LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
++    {
+         check_device_effects_state(impl);
++        if (!impl->rumbling) continue;
++        if (!front_program_lives()) sdl_device_haptics_stop(&impl->unix_device);
++        else if (ticks - impl->rumble_ticks > RUMBLE_MS / 2)
++        {
++            pthread_mutex_lock(&rumble_cs);
++            if (impl->rumbling) sdl_joystick_rumble(impl, impl->rumble, RUMBLE_MS);
++            impl->rumble_ticks = ticks;
++            pthread_mutex_unlock(&rumble_cs);
++        }
++    }
+     pthread_mutex_unlock(&sdl_cs);
+ }
+ 
+@@ -984,6 +1056,7 @@
+         else if (event->cbutton.button < PAD_BUTTON_COUNT) impl->pad.button[event->cbutton.button] = !!event->cbutton.state;
+         set_report_from_layout(impl);
+         bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++        update_desktop();
+         check_device_effects_state(impl);
+         return FALSE;
+     }
+@@ -1293,7 +1366,11 @@
+     pSDL_GameControllerEventState(SDL_ENABLE);
+ 
+     if ((layout_path = getenv("EXEVERY_GAMEPAD_LAYOUT")) && !*layout_path) layout_path = NULL;
+-    if (layout_path) load_layout();
++    if (layout_path)
++    {
++        desktop = pad_desktop_map(layout_path);
++        load_layout();
++    }
+ 
+     /* Process mappings */
+     if (pSDL_GameControllerAddMapping)
+@@ -1333,7 +1410,8 @@
+         check_layout_file();
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+         if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
+-        else check_all_devices_effects_state();
++        /* also while a stick that is never still keeps the events coming */
++        check_all_devices_effects_state();
+     } while (event.type != quit_event);
+ 
+     TRACE("SDL main loop exiting\n");
+diff --color -urN a/dlls/winebus.sys/gamepad_layout.h b/dlls/winebus.sys/gamepad_layout.h
+--- a/dlls/winebus.sys/gamepad_layout.h
++++ b/dlls/winebus.sys/gamepad_layout.h
+@@ -25,7 +25,10 @@
+ #include <math.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <strings.h>
+ 
++#include "wine/gamepad_desktop.h"
++
+ /* Buttons in SDL_GameControllerButton order, then the triggers as controls. */
+ enum pad_control
+ {
+@@ -38,6 +41,10 @@
+ /* SDL_GameControllerAxis order */
+ enum pad_axis { PAD_LX, PAD_LY, PAD_RX, PAD_RY, PAD_LTRIGGER, PAD_RTRIGGER, PAD_AXIS_COUNT };
+ 
++enum pad_stick_mode { PAD_STICK_PAD, PAD_STICK_MOUSE, PAD_STICK_KEYS };
++
++#define PAD_MOUSE_SPEED 1600     /* pixels a second, stick fully pushed, at 100 percent */
++#define PAD_STICK_KEY_DOWN 13107 /* a stick acting as keys presses them from 40 % */
+ #define PAD_TRIGGER_PRESSED 9830 /* a trigger acting as a button is down from 30 % */
+ 
+ struct pad_layout
+@@ -49,6 +56,10 @@
+     int swap_sticks;
+     int trigger_deadzone;           /* percent */
+     int rumble;                     /* percent */
++    unsigned int key[PAD_CONTROL_COUNT]; /* a control that is a key instead, see gamepad_desktop.h */
++    int stick_mode[2];              /* enum pad_stick_mode */
++    int mouse_speed[2];             /* percent */
++    unsigned int stick_key[2][4];   /* up, down, left, right */
+ };
+ 
+ struct pad_state
+@@ -71,6 +82,7 @@
+     for (i = 0; i < PAD_CONTROL_COUNT; i++) layout->target[i] = i;
+     layout->curve[0] = layout->curve[1] = 100;
+     layout->rumble = 100;
++    layout->mouse_speed[0] = layout->mouse_speed[1] = 100;
+ }
+ 
+ static inline int pad_control_from_name(const char *name)
+@@ -90,7 +102,8 @@
+ static inline void pad_layout_parse_line(struct pad_layout *layout, const char *line)
+ {
+     char key[24], first[16], second[16];
+-    int left, right, from, to;
++    int left, right, from, to, speed;
++    unsigned int vkey[4], scan[4];
+ 
+     if (sscanf(line, "button %15s %15s", first, second) == 2)
+     {
+@@ -99,6 +112,29 @@
+         if (from >= 0 && from < PAD_CONTROL_COUNT && to >= 0) layout->target[from] = to;
+         return;
+     }
++    if (sscanf(line, "key %15s %x:%x", first, vkey, scan) == 3)
++    {
++        if ((from = pad_control_from_name(first)) >= 0 && from < PAD_CONTROL_COUNT)
++            layout->key[from] = (vkey[0] & 0xffff) | scan[0] << 16;
++        return;
++    }
++    if (sscanf(line, "stick %15s %15s", first, second) == 2)
++    {
++        int stick = !strcmp(first, "right");
++        if (!strcmp(second, "mouse") && sscanf(line, "stick %*s %*s %d", &speed) == 1)
++        {
++            layout->stick_mode[stick] = PAD_STICK_MOUSE;
++            layout->mouse_speed[stick] = pad_clamp(speed, 10, 500);
++        }
++        else if (!strcmp(second, "keys") &&
++                 sscanf(line, "stick %*s %*s %x:%x %x:%x %x:%x %x:%x", &vkey[0], &scan[0], &vkey[1], &scan[1],
++                        &vkey[2], &scan[2], &vkey[3], &scan[3]) == 8)
++        {
++            layout->stick_mode[stick] = PAD_STICK_KEYS;
++            for (to = 0; to < 4; to++) layout->stick_key[stick][to] = (vkey[to] & 0xffff) | scan[to] << 16;
++        }
++        return;
++    }
+     switch (sscanf(line, "%23s %d %d", key, &left, &right))
+     {
+     case 3:
+@@ -126,6 +162,34 @@
+     }
+ }
+ 
++/* The layout for the program exe: the lines under its "game" line, which
++ * replace the ones before the first such line, or else those. */
++static inline void pad_layout_load(struct pad_layout *layout, FILE *file, const char *exe)
++{
++    char line[256];
++    int use = 1;
++
++    pad_layout_reset(layout);
++    while (fgets(line, sizeof(line), file))
++    {
++        if (!strncmp(line, "game ", 5))
++        {
++            line[strcspn(line, "\r\n")] = 0;
++            use = !strcasecmp(line + 5, exe);
++            if (use) pad_layout_reset(layout);
++        }
++        else if (use) pad_layout_parse_line(layout, line);
++    }
++}
++
++static inline int pad_layout_uses_desktop(const struct pad_layout *layout)
++{
++    int i;
++
++    for (i = 0; i < PAD_CONTROL_COUNT; i++) if (layout->key[i]) return 1;
++    return layout->stick_mode[0] || layout->stick_mode[1];
++}
++
+ static inline void pad_layout_stick(const struct pad_layout *layout, int stick, int *x, int *y)
+ {
+     double length, reach, dead = layout->deadzone[stick] / 100.0, scale;
+@@ -161,16 +225,22 @@
+     int i, to, value, left = layout->swap_sticks ? PAD_RX : PAD_LX, right = layout->swap_sticks ? PAD_LX : PAD_RX;
+ 
+     memset(out, 0, sizeof(*out));
+-    out->axis[left] = in->axis[PAD_LX];
+-    out->axis[left + 1] = in->axis[PAD_LY];
+-    pad_layout_stick(layout, 0, &out->axis[left], &out->axis[left + 1]);
+-    out->axis[right] = in->axis[PAD_RX];
+-    out->axis[right + 1] = in->axis[PAD_RY];
+-    pad_layout_stick(layout, 1, &out->axis[right], &out->axis[right + 1]);
++    if (layout->stick_mode[0] == PAD_STICK_PAD)
++    {
++        out->axis[left] = in->axis[PAD_LX];
++        out->axis[left + 1] = in->axis[PAD_LY];
++        pad_layout_stick(layout, 0, &out->axis[left], &out->axis[left + 1]);
++    }
++    if (layout->stick_mode[1] == PAD_STICK_PAD)
++    {
++        out->axis[right] = in->axis[PAD_RX];
++        out->axis[right + 1] = in->axis[PAD_RY];
++        pad_layout_stick(layout, 1, &out->axis[right], &out->axis[right + 1]);
++    }
+ 
+     for (i = 0; i < PAD_CONTROL_COUNT; i++)
+     {
+-        if ((to = layout->target[i]) == PAD_NONE) continue;
++        if (layout->key[i] || (to = layout->target[i]) == PAD_NONE) continue;
+         if (i < PAD_BUTTON_COUNT) value = in->button[i] ? 32767 : 0;
+         else value = pad_layout_trigger(layout, in->axis[PAD_LTRIGGER + i - PAD_LT]);
+ 
+@@ -180,6 +250,45 @@
+             if (value > *axis) *axis = value;
+         }
+         else if (i < PAD_BUTTON_COUNT ? value : value >= PAD_TRIGGER_PRESSED) out->button[to] = 1;
++    }
++}
++
++static inline void pad_desktop_hold(struct pad_desktop_state *desktop, unsigned int key)
++{
++    unsigned int i;
++
++    for (i = 0; i < desktop->key_count; i++) if (desktop->keys[i] == key) return;
++    if (key && desktop->key_count < PAD_DESKTOP_KEYS) desktop->keys[desktop->key_count++] = key;
++}
++
++/* Adds what this controller does as a keyboard and mouse. */
++static inline void pad_layout_desktop(const struct pad_layout *layout, const struct pad_state *in,
++                                      struct pad_desktop_state *desktop)
++{
++    int i, x, y;
++
++    for (i = 0; i < PAD_CONTROL_COUNT; i++)
++    {
++        if (i < PAD_BUTTON_COUNT ? !in->button[i]
++            : pad_layout_trigger(layout, in->axis[PAD_LTRIGGER + i - PAD_LT]) < PAD_TRIGGER_PRESSED) continue;
++        pad_desktop_hold(desktop, layout->key[i]);
++    }
++    for (i = 0; i < 2; i++)
++    {
++        if (layout->stick_mode[i] == PAD_STICK_PAD) continue;
++        x = in->axis[i ? PAD_RX : PAD_LX];
++        y = in->axis[i ? PAD_RY : PAD_LY];
++        pad_layout_stick(layout, i, &x, &y);
++        if (layout->stick_mode[i] == PAD_STICK_MOUSE)
++        {
++            desktop->mouse_x += (long long)x * PAD_MOUSE_SPEED * layout->mouse_speed[i] / (100 * 32767);
++            desktop->mouse_y += (long long)y * PAD_MOUSE_SPEED * layout->mouse_speed[i] / (100 * 32767);
++            continue;
++        }
++        if (y < -PAD_STICK_KEY_DOWN) pad_desktop_hold(desktop, layout->stick_key[i][0]);
++        if (y > PAD_STICK_KEY_DOWN) pad_desktop_hold(desktop, layout->stick_key[i][1]);
++        if (x < -PAD_STICK_KEY_DOWN) pad_desktop_hold(desktop, layout->stick_key[i][2]);
++        if (x > PAD_STICK_KEY_DOWN) pad_desktop_hold(desktop, layout->stick_key[i][3]);
+     }
+ }
+ 
+diff --color -urN a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -23,6 +23,7 @@
+ 	cocoa_cursorclipping.m \
+ 	cocoa_display.m \
+ 	cocoa_event.m \
++	cocoa_gamepad.m \
+ 	cocoa_gcmouse.m \
+ 	cocoa_main.m \
+ 	cocoa_opengl.m \
+diff --color -urN a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -161,6 +161,10 @@
+     - (NSPoint) flippedMouseLocation:(NSPoint)point;
+ 
+     - (WineWindow*) frontWineWindow;
++    - (void) postGamepadKey:(unsigned int)key pressed:(BOOL)pressed;
++    - (void) postGamepadMouseButton:(int)button pressed:(BOOL)pressed;
++    - (void) postGamepadScroll:(int)amount;
++    - (void) postGamepadMouseMoveX:(int)x y:(int)y;
+     - (WineWindow*) rawMouseTargetWindow;
+     - (void) adjustWindowLevels;
+     - (void) prepareToMiniaturize;
+@@ -188,3 +192,5 @@
+ void OnMainThreadAsync(dispatch_block_t block);
+ 
+ void macdrv_start_gcmouse(void);
++void macdrv_gamepad_activate(void);
++void macdrv_gamepad_deactivate(void);
+diff --color -urN a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2005,6 +2005,140 @@
+         os_unfair_lock_unlock(&mouselook_lock);
+     }
+ 
++    /* Input from a game controller acting as keyboard and mouse, see
++       cocoa_gamepad.m. */
++    - (void) postGamepadEvent:(macdrv_event*)event window:(WineWindow*)window
++    {
++        [window.queue postEvent:event];
++        macdrv_release_event(event);
++    }
++
++    - (unsigned long) ticksNow
++    {
++        return [self ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
++    }
++
++    - (void) postGamepadKey:(unsigned int)key pressed:(BOOL)pressed
++    {
++        WineWindow* window = [[NSApp keyWindow] isKindOfClass:[WineWindow class]] ?
++                             (WineWindow*)[NSApp keyWindow] : [self frontWineWindow];
++        macdrv_event* event;
++
++        if (!window) return;
++        event = macdrv_create_event(pressed ? KEY_PRESS : KEY_RELEASE, window);
++        event->key.gamepad_key = key;
++        event->key.time_ms = [self ticksNow];
++        [self postGamepadEvent:event window:window];
++    }
++
++    /* Where the pointer is for Windows, and the window that gets it. */
++    - (WineWindow*) gamepadPointerWindow:(CGPoint*)position
++    {
++        NSPoint location = [NSEvent mouseLocation];
++
++        *position = cgpoint_win_from_mac([self pointerLocation:NSPointToCGPoint([self flippedMouseLocation:location])]);
++        if (mouseCaptureWindow) return mouseCaptureWindow;
++        if (mouselookWindow) return mouselookWindow;
++        return [self wineWindowUnderPoint:location];
++    }
++
++    - (void) postGamepadMouseButton:(int)button pressed:(BOOL)pressed
++    {
++        static WineWindow* pressedWindows[5];
++        CGPoint position;
++        WineWindow* window = [self gamepadPointerWindow:&position];
++        macdrv_event* event;
++
++        if (button < 0 || button >= 5) return;
++        /* The release goes where the press went. */
++        if (pressed)
++        {
++            if (!window) return;
++            [pressedWindows[button] release];
++            pressedWindows[button] = [window retain];
++        }
++        else if (!(window = pressedWindows[button])) return;
++
++        event = macdrv_create_event(MOUSE_BUTTON, window);
++        event->mouse_button.button = button;
++        event->mouse_button.pressed = pressed;
++        event->mouse_button.x = floor(position.x);
++        event->mouse_button.y = floor(position.y);
++        event->mouse_button.time_ms = [self ticksNow];
++        event->mouse_button.no_move = mouselookWindow != nil;
++        [self postGamepadEvent:event window:window];
++        if (!pressed)
++        {
++            [pressedWindows[button] release];
++            pressedWindows[button] = nil;
++        }
++    }
++
++    - (void) postGamepadScroll:(int)amount
++    {
++        CGPoint position;
++        WineWindow* window = [self gamepadPointerWindow:&position];
++        macdrv_event* event;
++
++        if (!window) return;
++        event = macdrv_create_event(MOUSE_SCROLL, window);
++        event->mouse_scroll.y_scroll = amount;
++        event->mouse_scroll.x = floor(position.x);
++        event->mouse_scroll.y = floor(position.y);
++        event->mouse_scroll.time_ms = [self ticksNow];
++        event->mouse_scroll.no_move = mouselookWindow != nil;
++        [self postGamepadEvent:event window:window];
++    }
++
++    /* x and y are pixels, as Windows counts them. */
++    - (void) postGamepadMouseMoveX:(int)x y:(int)y
++    {
++        WineWindow* window = mouseCaptureWindow ? mouseCaptureWindow : mouselookWindow;
++        macdrv_event* event;
++        CGPoint position;
++
++        if ([windowsBeingDragged count]) return;
++        if (mouselookWindow)
++        {
++            event = macdrv_create_event(MOUSE_MOVED_RELATIVE, window);
++            event->mouse_moved.x = x;
++            event->mouse_moved.y = y;
++            event->mouse_moved.time_ms = [self ticksNow];
++            [self postGamepadEvent:event window:window];
++            os_unfair_lock_lock(&mouselook_lock);
++            mouselook_move_position(x, y);
++            os_unfair_lock_unlock(&mouselook_lock);
++            return;
++        }
++
++        /* The pointer is seen: it moves, but not off the displays. */
++        position = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
++        position = cgpoint_win_from_mac([self pointerLocation:position]);
++        position = cgpoint_mac_from_win(CGPointMake(position.x + x, position.y + y));
++        {
++            CGDirectDisplayID display;
++            uint32_t count = 0;
++            if (CGGetDisplaysWithPoint(position, 1, &display, &count) || !count)
++            {
++                CGRect bounds;
++                CGPoint from = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
++                if (CGGetDisplaysWithPoint(from, 1, &display, &count) || !count) display = CGMainDisplayID();
++                bounds = CGDisplayBounds(display);
++                position.x = MAX(CGRectGetMinX(bounds), MIN(position.x, CGRectGetMaxX(bounds) - 1));
++                position.y = MAX(CGRectGetMinY(bounds), MIN(position.y, CGRectGetMaxY(bounds) - 1));
++            }
++        }
++        [self setCursorPosition:position];
++
++        window = [self gamepadPointerWindow:&position];
++        if (!window) return;
++        event = macdrv_create_event(MOUSE_MOVED_ABSOLUTE, window);
++        event->mouse_moved.x = floor(position.x);
++        event->mouse_moved.y = floor(position.y);
++        event->mouse_moved.time_ms = [self ticksNow];
++        [self postGamepadEvent:event window:window];
++    }
++
+     - (BOOL) isKeyPressed:(uint16_t)keyCode
+     {
+         int bits = sizeof(pressedKeyCodes[0]) * 8;
+@@ -3145,6 +3279,7 @@
+         /* Raw mouse input only goes to the foreground, so a process that is
+            never active does not need GameController. */
+         macdrv_start_gcmouse();
++        macdrv_gamepad_activate();
+ 
+         if (beenActive)
+             [self unminimizeWindowIfNoneVisible];
+@@ -3209,6 +3344,7 @@
+ 
+     - (void)applicationDidResignActive:(NSNotification *)notification
+     {
++        macdrv_gamepad_deactivate();
+         [stationaryCursorTimer invalidate];
+         [stationaryCursorTimer release];
+         stationaryCursorTimer = nil;
+diff --color -urN a/dlls/winemac.drv/cocoa_gamepad.m b/dlls/winemac.drv/cocoa_gamepad.m
+--- /dev/null
++++ b/dlls/winemac.drv/cocoa_gamepad.m
+@@ -0,0 +1,189 @@
++/*
++ * MACDRV Cocoa: a game controller as keyboard and mouse
++ *
++ * Copyright 2026 Exevery
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * winebus.sys reads the controllers and works out, by the user's layout, which
++ * keys they hold and how they move the mouse (wine/gamepad_desktop.h).  The
++ * process in front sends that here, as if it came from a keyboard and mouse.
++ * This process's name tells winebus.sys whose layout to use.
++ */
++
++#include "config.h"
++
++#import "cocoa_app.h"
++#include "macdrv_cocoa.h"
++#include "wine/gamepad_desktop.h"
++
++#define PAD_IDLE_MS   250   /* nothing to do: no controller, or it stays a controller */
++#define PAD_ACTIVE_MS 8
++#define PAD_REPEAT_DELAY_MS 500
++#define PAD_REPEAT_MS 33
++
++char macdrv_program_name[128];
++
++static struct pad_desktop* pad_desktop;
++static dispatch_source_t pad_timer;
++static BOOL pad_enabled;
++static struct pad_desktop_state pad_held;   /* what was sent as held down */
++static uint64_t pad_last_ms, pad_repeat_at;
++static unsigned int pad_repeat_key;
++static double pad_remainder_x, pad_remainder_y;
++
++
++static BOOL pad_holds(const struct pad_desktop_state* state, unsigned int key)
++{
++    unsigned int i;
++    for (i = 0; i < state->key_count; i++) if (state->keys[i] == key) return TRUE;
++    return FALSE;
++}
++
++static void pad_send(unsigned int key, BOOL down)
++{
++    WineApplicationController* controller = [WineApplicationController sharedController];
++
++    switch (key)
++    {
++    case 1: [controller postGamepadMouseButton:0 pressed:down]; break;
++    case 2: [controller postGamepadMouseButton:1 pressed:down]; break;
++    case 4: [controller postGamepadMouseButton:2 pressed:down]; break;
++    case 5: [controller postGamepadMouseButton:3 pressed:down]; break;
++    case 6: [controller postGamepadMouseButton:4 pressed:down]; break;
++    case PAD_WHEEL_UP:   if (down) [controller postGamepadScroll:120]; break;
++    case PAD_WHEEL_DOWN: if (down) [controller postGamepadScroll:-120]; break;
++    default: [controller postGamepadKey:key pressed:down]; break;
++    }
++}
++
++static BOOL pad_repeats(unsigned int key)
++{
++    return key > 6;
++}
++
++/* Sends what changed between what is held and state. */
++static void pad_hold(const struct pad_desktop_state* state, uint64_t now)
++{
++    struct pad_desktop_state before = pad_held;
++    unsigned int i;
++
++    pad_held = *state;
++    for (i = 0; i < before.key_count; i++)
++    {
++        if (pad_holds(state, before.keys[i])) continue;
++        pad_send(before.keys[i], FALSE);
++        if (pad_repeat_key == before.keys[i]) pad_repeat_key = 0;
++    }
++    for (i = 0; i < state->key_count; i++)
++    {
++        if (pad_holds(&before, state->keys[i])) continue;
++        pad_send(state->keys[i], TRUE);
++        if (pad_repeats(state->keys[i]))
++        {
++            pad_repeat_key = state->keys[i];
++            pad_repeat_at = now + PAD_REPEAT_DELAY_MS;
++        }
++    }
++    if (pad_repeat_key && now >= pad_repeat_at)
++    {
++        pad_send(pad_repeat_key, TRUE);
++        pad_repeat_at = now + PAD_REPEAT_MS;
++    }
++}
++
++static void pad_set_timer(BOOL enabled)
++{
++    uint64_t interval = (enabled ? PAD_ACTIVE_MS : PAD_IDLE_MS) * NSEC_PER_MSEC;
++
++    pad_enabled = enabled;
++    dispatch_source_set_timer(pad_timer, dispatch_time(DISPATCH_TIME_NOW, interval), interval, interval / 8);
++}
++
++static void pad_poll(void)
++{
++    struct pad_desktop_state state;
++    uint64_t now = pad_desktop_now(), elapsed = now - pad_last_ms;
++    int x, y;
++
++    if (!pad_desktop_read(pad_desktop, &state)) return;
++    pad_last_ms = now;
++    if (!state.enabled) memset(&state, 0, sizeof(state));
++    if (state.enabled != pad_enabled) pad_set_timer(state.enabled);
++    pad_hold(&state, now);
++
++    if (!state.mouse_x && !state.mouse_y)
++    {
++        pad_remainder_x = pad_remainder_y = 0;
++        return;
++    }
++    if (elapsed > 50) elapsed = 50;
++    pad_remainder_x += state.mouse_x * (double)elapsed / 1000;
++    pad_remainder_y += state.mouse_y * (double)elapsed / 1000;
++    x = pad_remainder_x;
++    y = pad_remainder_y;
++    if (!x && !y) return;
++    pad_remainder_x -= x;
++    pad_remainder_y -= y;
++    [[WineApplicationController sharedController] postGamepadMouseMoveX:x y:y];
++}
++
++
++/***********************************************************************
++ *              macdrv_gamepad_activate
++ *
++ * This process came to the front.  Run on the main thread.
++ */
++void macdrv_gamepad_activate(void)
++{
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{ pad_desktop = pad_desktop_map(getenv("EXEVERY_GAMEPAD_LAYOUT")); });
++    if (!pad_desktop) return;
++
++    if (pad_desktop->front_pid != getpid() || strcmp(pad_desktop->front_exe, macdrv_program_name))
++    {
++        memcpy(pad_desktop->front_exe, macdrv_program_name, sizeof(macdrv_program_name));
++        __atomic_store_n(&pad_desktop->front_pid, getpid(), __ATOMIC_SEQ_CST);
++        __atomic_add_fetch(&pad_desktop->front_seq, 1, __ATOMIC_SEQ_CST);
++    }
++    if (pad_timer) return;
++
++    pad_last_ms = pad_desktop_now();
++    pad_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++    dispatch_source_set_event_handler(pad_timer, ^{ pad_poll(); });
++    pad_set_timer(FALSE);
++    dispatch_resume(pad_timer);
++}
++
++
++/***********************************************************************
++ *              macdrv_gamepad_deactivate
++ *
++ * Another application came to the front: let go of everything.
++ */
++void macdrv_gamepad_deactivate(void)
++{
++    struct pad_desktop_state none = { 0 };
++
++    if (!pad_timer) return;
++    dispatch_source_cancel(pad_timer);
++    dispatch_release(pad_timer);
++    pad_timer = NULL;
++    pad_hold(&none, pad_desktop_now());
++    pad_repeat_key = 0;
++}
+diff --color -urN a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -30,6 +30,7 @@
+ 
+ #include "config.h"
+ #include "macdrv.h"
++#include "wine/gamepad_desktop.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(keyboard);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+@@ -922,7 +923,7 @@
+ /***********************************************************************
+  *              macdrv_send_keyboard_input
+  */
+-static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned int flags, unsigned int time)
++static void send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned int flags, unsigned int time, ULONG_PTR info)
+ {
+     INPUT input;
+ 
+@@ -933,12 +934,17 @@
+     input.ki.wScan          = scan;
+     input.ki.dwFlags        = flags;
+     input.ki.time           = time;
+-    input.ki.dwExtraInfo    = 0;
++    input.ki.dwExtraInfo    = info;
+ 
+     NtUserSendHardwareInput(hwnd, 0, &input, 0);
+ }
+ 
++static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned int flags, unsigned int time)
++{
++    send_keyboard_input(hwnd, vkey, scan, flags, time, 0);
++}
+ 
++
+ /***********************************************************************
+  *           update_modifier_state
+  */
+@@ -1164,6 +1170,17 @@
+     struct macdrv_thread_data *thread_data = macdrv_thread_data();
+     WORD vkey, scan;
+     DWORD flags;
++
++    if (event->key.gamepad_key)
++    {
++        TRACE_(key)("win %p/%p gamepad key %#x %s\n", hwnd, event->window, event->key.gamepad_key,
++                    event->type == KEY_PRESS ? "press" : "release");
++        send_keyboard_input(hwnd, event->key.gamepad_key & 0xffff, (event->key.gamepad_key >> 16) & 0xff,
++                            (event->type == KEY_RELEASE ? KEYEVENTF_KEYUP : 0) |
++                            (event->key.gamepad_key & 0x1000000 ? KEYEVENTF_EXTENDEDKEY : 0),
++                            event->key.time_ms, PAD_KEY_EXTRA_INFO);
++        return;
++    }
+ 
+     TRACE_(key)("win %p/%p key %s keycode %hu modifiers 0x%08llx\n",
+                 hwnd, event->window, (event->type == KEY_PRESS ? "press" : "release"),
+diff --color -urN a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -373,6 +373,7 @@
+             CGKeyCode                   keycode;
+             CGEventFlags                modifiers;
+             unsigned long               time_ms;
++            unsigned int                gamepad_key;    /* a controller's: vkey, scan code << 16 */
+         }                                           key;
+         struct {
+             CFDataRef                   uchr;
+@@ -499,6 +500,7 @@
+                                    unsigned int keycode, unsigned int modifiers);
+ extern void macdrv_unregister_hot_key(WineEventQueue *queue, unsigned int vkey, unsigned int mod_flags);
+ extern bool macdrv_gcmouse_covers_movement(unsigned long time);
++extern char macdrv_program_name[128];
+ 
+ 
+ /* window */
+diff --color -urN a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -466,6 +466,8 @@
+     if ((p = wcsrchr(appname, '\\'))) appname = p + 1;
+     len = lstrlenW(appname);
+     setup_mouselook(appname);
++    for (int n = 0; appname[n] && n < sizeof(macdrv_program_name) - 1; n++)
++        macdrv_program_name[n] = appname[n] < 0x80 ? (char)appname[n] : '?';
+ 
+     if (len && len < MAX_PATH)
+     {
+diff --color -urN a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1126,6 +1126,7 @@
+ 	wine/fil_data.idl \
+ 	wine/exevery_display_limit.h \
+ 	wine/file_filter.h \
++	wine/gamepad_desktop.h \
+ 	wine/gdi_driver.h \
+ 	wine/glu.h \
+ 	wine/hid.h \
+diff --color -urN a/include/wine/gamepad_desktop.h b/include/wine/gamepad_desktop.h
+--- /dev/null
++++ b/include/wine/gamepad_desktop.h
+@@ -0,0 +1,122 @@
++/*
++ * What a game controller does as a keyboard and mouse, shared between
++ * winebus.sys, which reads the controllers, and the Mac driver of the program
++ * in front, which sends the input.  A small file mapped by both.
++ *
++ * Copyright 2026 Exevery
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_GAMEPAD_DESKTOP_H
++#define __WINE_GAMEPAD_DESKTOP_H
++
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++#define PAD_DESKTOP_VERSION 1
++#define PAD_DESKTOP_KEYS 24
++#define PAD_DESKTOP_STALE_MS 500 /* winebus is gone: nothing is held */
++
++/* A key is its virtual key with the scan code (0x100: extended) in the high
++ * word.  The mouse buttons are their virtual keys without a scan code. */
++#define PAD_WHEEL_UP   0x100
++#define PAD_WHEEL_DOWN 0x101
++
++/* dwExtraInfo of such a key, on its way to win32u: it means that key, whatever
++ * the input method would make of it.  The program does not get to see it. */
++#define PAD_KEY_EXTRA_INFO 0x50414431
++
++struct pad_desktop_state
++{
++    int enabled;                    /* a controller is there and the layout has a use for this */
++    unsigned int key_count;
++    unsigned int keys[PAD_DESKTOP_KEYS]; /* held down */
++    int mouse_x, mouse_y;           /* pixels a second */
++};
++
++struct pad_desktop
++{
++    unsigned int version;
++    /* written by the Mac driver of the program that comes to the front */
++    unsigned int front_seq;
++    int front_pid;
++    char front_exe[128];            /* file name, ASCII, others as '?' */
++    /* written by winebus */
++    unsigned int seq;               /* odd while being written */
++    uint64_t beat;                  /* when winebus last ran, ms */
++    struct pad_desktop_state state;
++};
++
++static inline uint64_t pad_desktop_now(void)
++{
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
++}
++
++/* The mapping beside the layout file, or NULL. */
++static inline struct pad_desktop *pad_desktop_map(const char *layout_path)
++{
++    struct pad_desktop *desktop;
++    char path[1024];
++    int fd;
++
++    if (!layout_path || !*layout_path) return NULL;
++    if (snprintf(path, sizeof(path), "%s.state", layout_path) >= (int)sizeof(path)) return NULL;
++    if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) < 0) return NULL;
++    if (ftruncate(fd, sizeof(*desktop)))
++    {
++        close(fd);
++        return NULL;
++    }
++    desktop = mmap(NULL, sizeof(*desktop), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (desktop == MAP_FAILED) return NULL;
++    desktop->version = PAD_DESKTOP_VERSION;
++    return desktop;
++}
++
++static inline void pad_desktop_write(struct pad_desktop *desktop, const struct pad_desktop_state *state)
++{
++    if (!memcmp(&desktop->state, state, sizeof(*state))) return;
++    __atomic_add_fetch(&desktop->seq, 1, __ATOMIC_SEQ_CST);
++    memcpy(&desktop->state, state, sizeof(*state));
++    __atomic_add_fetch(&desktop->seq, 1, __ATOMIC_SEQ_CST);
++}
++
++/* FALSE when it was being written; what was read before still holds then. */
++static inline int pad_desktop_read(struct pad_desktop *desktop, struct pad_desktop_state *state)
++{
++    uint64_t now = pad_desktop_now(), beat = __atomic_load_n(&desktop->beat, __ATOMIC_SEQ_CST);
++    unsigned int seq = __atomic_load_n(&desktop->seq, __ATOMIC_SEQ_CST);
++
++    if (beat > now + PAD_DESKTOP_STALE_MS || now > beat + PAD_DESKTOP_STALE_MS)
++    {
++        memset(state, 0, sizeof(*state));
++        return 1;
++    }
++    if (seq & 1) return 0;
++    memcpy(state, &desktop->state, sizeof(*state));
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    if (seq != __atomic_load_n(&desktop->seq, __ATOMIC_SEQ_CST)) return 0;
++    if (state->key_count > PAD_DESKTOP_KEYS) state->key_count = PAD_DESKTOP_KEYS;
++    return 1;
++}
++
++#endif /* __WINE_GAMEPAD_DESKTOP_H */

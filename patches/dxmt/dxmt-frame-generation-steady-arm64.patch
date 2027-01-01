@@ -1,0 +1,337 @@
+winemetal: Keep frame generation steady through slow moments and failures.
+
+Needs dxmt-overlay-steps-stay-arm64.patch.
+
+The overlay is told the multiple the policy holds (render interface v15), not
+the count of the last frame, which goes back and forth wherever a game frame is
+no whole number of refreshes.
+
+An interpolation that did not come back within a quarter of a second threw the
+whole pool away, leaked it, and the next frame made another with smaller tiles,
+at once: on a Mac short of memory that made it worse until no tile size was
+left and frame generation was off for good. The pool now stays. The game's own
+frames go on through it, it takes no new call before the late one is back, and
+the policy says when to try again. It is made anew after three failures in a
+row, or when a call is out for ten seconds; only an error from a size that
+never worked still goes to the next size at once. A pool that could not be made
+is tried again after half a minute.
+
+A frame that goes to the layer directly because no stand-in came free is no
+longer followed by the older ones the worker still had.
+
+--- a/src/winemetal/unix/exevery_render_abi.h
++++ b/src/winemetal/unix/exevery_render_abi.h
+@@ -22,6 +22,7 @@
+   int multiplier;
+   int model_multiplier;
+   int requested;
++  int shown_multiplier; /* to tell the user: held, where `multiplier` is this frame's count */
+   double frame_interval;
+   double display_interval;
+   double present_interval;
+@@ -131,6 +132,7 @@
+   struct exevery_fg_decision (*fg_decide)(struct exevery_fg_policy *, double dt, double after,
+                                          double now, unsigned refresh, int built_multiplier);
+   enum exevery_fg_activity (*fg_account)(struct exevery_fg_policy *, double cost, double now);
++  enum exevery_fg_activity (*fg_fail)(struct exevery_fg_policy *, double now);
+   enum exevery_fg_plan_result (*fg_plan)(struct exevery_fg_request, unsigned attempt, int width, int height,
+                                         struct exevery_fg_plan *);
+   /* New pipelines are retained and released by the caller. */
+@@ -156,7 +158,7 @@
+   void (*overlay_present)(CALayer *, CGImageRef, CGRect);
+ };
+ 
+-typedef const struct exevery_render_api *(*exevery_render_api_v14_fn)(void);
++typedef const struct exevery_render_api *(*exevery_render_api_v15_fn)(void);
+ typedef void (*exevery_capture_present_v1_fn)(id<MTLCommandBuffer>, id drawable, NSString *directory);
+ #endif
+ 
+--- a/src/winemetal/unix/frame_generation.c
++++ b/src/winemetal/unix/frame_generation.c
+@@ -57,10 +57,11 @@
+     void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+     if (!module)
+       return;
+-    exevery_render_api_v14_fn get = (exevery_render_api_v14_fn)dlsym(module, "exevery_render_api_v14");
++    exevery_render_api_v15_fn get = (exevery_render_api_v15_fn)dlsym(module, "exevery_render_api_v15");
+     const struct exevery_render_api *candidate = get ? get() : NULL;
+     if (candidate && candidate->fg_create && candidate->fg_destroy && candidate->fg_set_multiplier &&
+-        candidate->fg_decide && candidate->fg_account && candidate->fg_plan && candidate->fg_pipelines &&
++        candidate->fg_decide && candidate->fg_account && candidate->fg_fail && candidate->fg_plan &&
++        candidate->fg_pipelines &&
+         candidate->fg_compose && candidate->fg_detail_create && candidate->fg_detail_destroy &&
+         candidate->fg_detail_input && candidate->fg_detail_match && candidate->fg_detail_draw &&
+         candidate->overlay_draw && candidate->overlay_present)
+@@ -88,6 +89,16 @@
+ #define FG_HIDDEN __attribute__((visibility("hidden")))
+ #define FG_SLOTS 4
+ #define FG_MAX_INSERTED 3
++/* A pool that failed this often in a row is made anew, and so is one whose
++   call has not come back for FG_STUCK seconds: a session answers in
++   milliseconds, and a Mac short of memory takes seconds to catch up. What such
++   a call holds is lost, so FG_MOST_LOST of them end it for the layer. */
++#define FG_MOST_FAILURES 3
++#define FG_STUCK 10.0
++#define FG_MOST_LOST 3
++/* A pool that could not be made is tried again after this: it asks for a
++   hundred megabytes and for seconds of the model's time. */
++#define FG_SETUP_RETRY 30.0
+ 
+ /* ---------------------------------------------------------------- config */
+ 
+@@ -314,6 +325,10 @@
+   VTFrameProcessor *proc[EXEVERY_FG_PLAN_CAPACITY];
+   int session_frames;
+   int built_m; /* the multiplier it was built for: its inserted-frame buffers */
++  /* worker-only state */
++  bool worked;        /* it has made a frame, so the model takes this size */
++  int failures;       /* in a row */
++  double stuck_since; /* a call that did not come back may still write here */
+ }
+ @end
+ 
+@@ -407,22 +422,26 @@
+   unsigned requested;  /* guarded by lock */
+   atomic_uint refresh;
+   /* A size and multiplier whose pool could not be built: not tried again until
+-     either changes, rather than on every frame. Guarded by lock. */
++     either changes or fail_until, rather than on every frame. Guarded by lock. */
+   int fail_w, fail_h, fail_m;
++  double fail_until;
+   MTLPixelFormat fail_format;
+   MTLPixelFormat want_format;
+   atomic_uint attempt;
++  atomic_int worked_attempt; /* the tile size a pool has worked with, or -1 */
+   unsigned setup; /* guarded by lock: the newest pool build; older results are dropped */
+   atomic_bool disabled;         /* the model cannot run here at all */
+   atomic_int pending;    /* rendered frames waiting for the worker */
+   atomic_bool direct_present;
+   _Atomic double limit_due; /* the game's next frame may not come before this */
++  _Atomic double overtaken; /* a frame went to the layer directly then */
+   double direct_done;    /* worker only */
+   /* worker-only state */
+   DXMTFGPool *prev_pool;
+   int prev_slot;
+   double prev_done;
+   struct exevery_fg_policy *policy;
++  int lost; /* pools given up with a call still out */
+   double chain_at; /* when the next game frame's first inserted frame is due */
+   id<MTLCommandBuffer> last_cb; /* our last copy/compose; the queue runs in order */
+   int64_t frame_no;
+@@ -521,7 +540,11 @@
+     enum exevery_fg_plan_result result = fg_render_api->fg_plan(request, p->attempt, w, h, &p->plan);
+     if (result != EXEVERY_FG_PLANNED) {
+       [p release];
+-      if (result == EXEVERY_FG_NO_MORE_PLANS) {
++      if (result == EXEVERY_FG_NO_MORE_PLANS && atomic_load(&st->worked_attempt) >= 0) {
++        /* The model takes this size: it was something else, such as memory. */
++        atomic_store(&st->attempt, (unsigned)atomic_load(&st->worked_attempt));
++        fg_log("could not start frame interpolation now");
++      } else if (result == EXEVERY_FG_NO_MORE_PLANS) {
+         atomic_store(&st->disabled, true);
+         fg_log("frame interpolation is unavailable");
+       } else {
+@@ -623,6 +646,7 @@
+       st->fail_h = h;
+       st->fail_m = request.multiplier;
+       st->fail_format = format;
++      st->fail_until = fg_now() + FG_SETUP_RETRY;
+     }
+   }
+   /* A replacement that failed leaves the running pool in place. */
+@@ -693,6 +717,7 @@
+     }
+     atomic_init(&st->refresh, 60);
+     atomic_init(&st->disabled, false);
++    atomic_init(&st->worked_attempt, -1);
+     atomic_init(&st->direct_present, false);
+     st->layer = layer;
+     st->device = [layer.device retain];
+@@ -814,7 +839,7 @@
+     struct exevery_fg_request request = atomic_load_explicit(&st->pool_request, memory_order_acquire);
+     DXMTFGPool *p = st->pool;
+     bool failed = !st->setting_up && st->fail_w == w && st->fail_h == h && st->fail_format == format &&
+-                  st->fail_m == (int)request.multiplier;
++                  st->fail_m == (int)request.multiplier && fg_now() < st->fail_until;
+     bool wanted = st->setting_up && st->want_w == w && st->want_h == h && st->want_format == format &&
+                   fg_same_request(st->want_request, request);
+     if (!p || p->width != w || p->height != h || p->format != format) {
+@@ -838,6 +863,9 @@
+     /* The game waits here when the worker is behind, as it would in a real
+        nextDrawable when the display is. */
+     if (dispatch_semaphore_wait(p->free_slots, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2))) {
++      /* This frame goes ahead of those the worker still has: they are not
++         shown after it. */
++      atomic_store(&st->overtaken, fg_now());
+       [p release];
+       return nil;
+     }
+@@ -1253,6 +1281,55 @@
+   }
+ }
+ 
++static void
++fg_report_activity(enum exevery_fg_activity activity) {
++  if (activity == EXEVERY_FG_KEEP)
++    return;
++  atomic_store(&fg_too_slow, activity == EXEVERY_FG_PAUSED);
++  fg_log(activity == EXEVERY_FG_PAUSED ? "frame interpolation paused" : "frame interpolation resumed");
++}
++
++/* The layer gets a new pool with the next frame. `refused`: with smaller tiles. */
++static void
++fg_give_up_pool(DXMTFGLayer *st, DXMTFGPool *p, bool refused) {
++  int worked = atomic_load(&st->worked_attempt);
++  if (refused && !p->plan.has_next && worked < 0)
++    atomic_store(&st->disabled, true);
++  pthread_mutex_lock(&st->lock);
++  bool current = st->pool == p;
++  if (refused && p->plan.has_next) {
++    atomic_store(&st->attempt, p->attempt + 1);
++  } else if (refused && worked >= 0) {
++    /* It did work here before: this size again later. */
++    atomic_store(&st->attempt, (unsigned)worked);
++    st->fail_w = p->width;
++    st->fail_h = p->height;
++    st->fail_m = p->built_m;
++    st->fail_format = p->format;
++    st->fail_until = fg_now() + FG_SETUP_RETRY;
++  }
++  if (current) {
++    st->pool = nil;
++    st->setting_up = false;
++    st->setup++; /* one made to replace it comes too late */
++  }
++  pthread_mutex_unlock(&st->lock);
++  if (current)
++    [p release];
++}
++
++/* Whether a pool is past waiting for. */
++static void
++fg_check_pool(DXMTFGLayer *st, DXMTFGPool *p, double now) {
++  bool lost = p->stuck_since > 0 && now - p->stuck_since > FG_STUCK;
++  if (!lost && (p->stuck_since > 0 || p->failures < FG_MOST_FAILURES))
++    return;
++  fg_log("making the frame interpolation sessions anew");
++  if (lost && ++st->lost >= FG_MOST_LOST)
++    atomic_store(&st->disabled, true);
++  fg_give_up_pool(st, p, !p->worked && !lost);
++}
++
+ /* Interpolates every tile between prev and cur at phases k/m, all tiles at
+    once. */
+ static bool
+@@ -1295,39 +1372,47 @@
+     }
+   }
+   bool timed_out = dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4)) != 0;
+-  dispatch_release(group);
+   long code = atomic_load(&failure);
+-  if (!timed_out && !code)
++  if (timed_out) {
++    /* It may still write to this pool, which takes no other call and is not
++       freed until it is back. */
++    p->stuck_since = fg_now();
++    [st retain];
++    [p retain];
++    dispatch_group_notify(group, st->worker, ^{
++      p->stuck_since = 0;
++      [p release];
++      [st release];
++    });
++  }
++  dispatch_release(group);
++  if (!timed_out && !code) {
++    p->worked = true;
++    p->failures = 0;
++    atomic_store(&st->worked_attempt, (int)p->attempt);
+     return true;
++  }
+   fg_log("frame interpolation failed: %s %ld", timed_out ? "timed out" : "error", code);
+-  if (timed_out || code == VTFrameProcessorUnknownError || code == VTFrameProcessorUnsupportedResolution ||
+-      code == VTFrameProcessorInitializationFailed) {
+-    /* A timed-out call may still write to this pool. */
+-    st->attempt = p->attempt + 1;
+-    pthread_mutex_lock(&st->lock);
+-    DXMTFGPool *cur_pool = st->pool;
+-    st->pool = nil;
+-    st->setting_up = false;
+-    pthread_mutex_unlock(&st->lock);
+-    if (timed_out)
+-      [cur_pool retain]; /* leaked on purpose: a late completion may still write into it */
+-    [cur_pool release];
+-    if (!p->plan.has_next)
+-      atomic_store(&st->disabled, true);
++  if (!timed_out && !p->worked &&
++      (code == VTFrameProcessorUnknownError || code == VTFrameProcessorUnsupportedResolution ||
++       code == VTFrameProcessorInitializationFailed)) {
++    /* The model refuses this tile size: the next one, at once. */
++    fg_give_up_pool(st, p, true);
++    return false;
+   }
++  /* Anything else passes: the game's own frames go on through this pool, and
++     the model gets another try after a wait. */
++  p->failures++;
++  fg_report_activity(fg_render_api->fg_fail(st->policy, fg_now()));
+   return false;
+ }
+ 
+ static void
+-fg_report_activity(enum exevery_fg_activity activity) {
+-  if (activity == EXEVERY_FG_KEEP)
+-    return;
+-  atomic_store(&fg_too_slow, activity == EXEVERY_FG_PAUSED);
+-  fg_log(activity == EXEVERY_FG_PAUSED ? "frame interpolation paused" : "frame interpolation resumed");
+-}
+-
+-static void
+ fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after, double called) {
++  if (called < atomic_load(&st->overtaken)) {
++    fg_free_slot(p, slot);
++    return;
++  }
+   pthread_mutex_lock(&st->lock);
+   bool current = st->pool == p;
+   bool replaced = !current && st->pool && st->pool->width == p->width && st->pool->height == p->height &&
+@@ -1363,7 +1448,7 @@
+   bool behind = atomic_load(&st->pending) > 0;
+   int before = st->inserted_n;
+   bool can = st->prev_pool == p && st->prev_slot >= 0 && decision.frame_interval > 0 &&
+-             decision.model_multiplier >= 2 && !behind;
++             decision.model_multiplier >= 2 && !behind && !p->stuck_since;
+   dispatch_group_t reading = can ? dispatch_group_create() : NULL;
+   if (@available(macOS 26.0, *)) {
+     if (can) {
+@@ -1410,11 +1495,11 @@
+   }
+   /* The model's plan can be skipped, or a drawable may be unavailable.
+      Report only frames actually submitted by this serial worker. */
+-  dxmt_overlay_note_frame_generation(decision.requested, 1 + (st->inserted_n - before));
++  dxmt_overlay_note_frame_generation(decision.requested, st->inserted_n > before ? decision.shown_multiplier : 1);
+   if (st->t_n >= 120) {
+-    fg_log("x%d: interval %.2f ms (%.1f fps), interpolate %.2f ms (extra conversion GPU %.2f ms), %d inserted, %d real, %d "
++    fg_log("x%d (held x%d): interval %.2f ms (%.1f fps), interpolate %.2f ms (extra conversion GPU %.2f ms), %d inserted, %d real, %d "
+            "skipped",
+-           m, decision.frame_interval * 1000, decision.frame_interval > 0 ? 1 / decision.frame_interval : 0, st->t_interp_sum / st->t_n * 1000,
++           m, decision.shown_multiplier, decision.frame_interval * 1000, decision.frame_interval > 0 ? 1 / decision.frame_interval : 0, st->t_interp_sum / st->t_n * 1000,
+            st->t_gpu_sum / st->t_n * 1000, st->inserted_n, st->real_n, st->skipped_n);
+     st->t_interp_sum = st->t_gpu_sum = 0;
+     st->t_n = st->inserted_n = st->real_n = st->skipped_n = 0;
+@@ -1437,6 +1522,16 @@
+   }
+   st->prev_slot = slot;
+   st->prev_done = done;
++
++  fg_check_pool(st, p, fg_now());
++  pthread_mutex_lock(&st->lock);
++  current = st->pool == p;
++  pthread_mutex_unlock(&st->lock);
++  if (!current) {
++    /* Given up, or replaced meanwhile: its memory is not kept for a next frame. */
++    fg_drop_previous(st);
++    return;
++  }
+ 
+   if (decision.direct_present) {
+     @synchronized(p) {

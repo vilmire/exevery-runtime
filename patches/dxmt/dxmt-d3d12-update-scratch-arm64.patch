@@ -1,0 +1,167 @@
+Report scratch memory for updates that Metal needs none for.
+
+Metal may need no scratch memory to refit, and UpdateScratchDataSizeInBytes was
+then 0. An application cannot make a buffer of that size, and its update was
+dropped for the missing scratch address. The smallest buffer is reported when
+updates are allowed, and an update that needs no scratch memory runs without
+it.
+
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index e8e6a6e..ebf5049 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -4755,17 +4755,21 @@ public:
+     allocator_->Retain(Dst);
+     allocator_->Retain(Src);
+ 
+-    uint64_t ScratchOffset;
++    uint64_t ScratchSize = Update ? Sizes.refit_scratch_buffer_size : Sizes.build_scratch_buffer_size;
++    uint64_t ScratchOffset = 0;
++    WMT::Buffer ScratchBuffer{};
+     auto Scratch = device_->LookupBufferByVA(pDesc->ScratchAccelerationStructureData, &ScratchOffset);
+-    if (!Scratch) {
++    if (Scratch) {
++      ScratchBuffer = Scratch->buffer();
++    } else if (ScratchSize) {
+       ERR("D3D12CommandList: BuildRaytracingAccelerationStructure: scratch address is in no buffer");
+       return;
++    } else {
++      ScratchOffset = 0; // Metal may need none to refit
+     }
+-    WMT::Buffer ScratchBuffer = Scratch->buffer();
+     /* Metal writes past the end of a scratch buffer that is too small, into
+        whatever is there: another resource, or nothing (a GPU page fault) */
+-    uint64_t ScratchSize = Update ? Sizes.refit_scratch_buffer_size : Sizes.build_scratch_buffer_size;
+-    if (ScratchOffset > Scratch->length() || ScratchSize > Scratch->length() - ScratchOffset) {
++    if (Scratch && (ScratchOffset > Scratch->length() || ScratchSize > Scratch->length() - ScratchOffset)) {
+       static std::atomic<bool> Warned = false;
+       if (!Warned.exchange(true))
+         WARN("D3D12CommandList: BuildRaytracingAccelerationStructure: needs ", ScratchSize,
+diff --git a/src/d3d12/d3d12_raytracing.cpp b/src/d3d12/d3d12_raytracing.cpp
+index 5d7e915..2b75a3e 100644
+--- a/src/d3d12/d3d12_raytracing.cpp
++++ b/src/d3d12/d3d12_raytracing.cpp
+@@ -259,6 +259,10 @@ D3D12RaytracingHelper::PrebuildInfo(
+   out.ResultDataMaxSizeInBytes = AlignSize(sizes.acceleration_structure_size) + kPlacementPadding;
+   out.ScratchDataSizeInBytes = AlignSize(sizes.build_scratch_buffer_size);
+   out.UpdateScratchDataSizeInBytes = AlignSize(sizes.refit_scratch_buffer_size);
++  /* Metal may need no scratch memory to refit. An application makes a buffer of
++     the size it is told, and there is no buffer of 0 bytes. */
++  if (inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE)
++    out.UpdateScratchDataSizeInBytes = std::max<uint64_t>(out.UpdateScratchDataSizeInBytes, 256);
+ }
+ 
+ void
+diff --git a/tools/as_sizes.mm b/tools/as_sizes.mm
+index 8647d04..9e327b4 100644
+--- a/tools/as_sizes.mm
++++ b/tools/as_sizes.mm
+@@ -1,12 +1,14 @@
+ /* What Metal says acceleration structures need, for the descriptor DXMT used
+    to ask about (an index type without an index buffer, no vertex or instance
+-   buffer) and for the one it builds. Creates a device and small buffers only:
++   buffer), for the one it asks about now ("placeholder": 256 byte buffers) and
++   for the one it builds ("real": buffers of the full length, at an offset). Creates a device and small buffers only:
+    no command queue, no command buffer, nothing runs on the GPU.
+ 
+      clang++ -std=c++20 -fobjc-arc tools/as_sizes.mm -framework Metal -framework Foundation -o as_sizes */
+ #import <Metal/Metal.h>
+ #include <initializer_list>
+ #include <cstdio>
++#include <cstring>
+ 
+ int main() {
+   @autoreleasepool {
+@@ -23,9 +25,9 @@ int main() {
+     };
+     /* usage: 0 none, 1 refit, 2 prefer fast build, as D3D12RaytracingHelper::Translate sets it */
+     for (unsigned usage : {0u, 1u, 2u}) {
+-      for (unsigned n : {2u, 32u, 512u, 8192u, 65522u}) {
+-        const char *variants[] = {"no-buffers", "index-only", "vertex-only", "built"};
+-        for (int v = 0; v < 4; v++) {
++      for (unsigned n : {2u, 32u, 512u, 8192u, 65522u, 65536u}) {
++        const char *variants[] = {"no-buffers", "index-only", "vertex-only", "placeholder", "real"};
++        for (int v = 0; v < 5; v++) {
+           auto g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+           g.vertexFormat = MTLAttributeFormatFloat3;
+           g.vertexStride = 32;
+@@ -36,14 +38,65 @@ int main() {
+             g.indexBuffer = any;
+           if (v & 2)
+             g.vertexBuffer = any;
++          if (v == 4) {
++            g.indexBuffer = [dev newBufferWithLength:n * 12ul + 256 options:MTLResourceStorageModePrivate];
++            g.indexBufferOffset = 256;
++            g.vertexBuffer = [dev newBufferWithLength:n * 96ul + 512 options:MTLResourceStorageModePrivate];
++            g.vertexBufferOffset = 512;
++          }
+           auto d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+           d.geometryDescriptors = @[ g ];
+           d.usage = (MTLAccelerationStructureUsage)usage;
+           print("blas", n, usage, variants[v], d);
+         }
+       }
++      /* the other geometry a build can have: 16 bit indices, a transform, none
++         of either, boxes, and several geometries in one structure */
++      for (unsigned n : {512u, 8192u}) {
++        for (const char *kind : {"idx16", "transform", "unindexed", "boxes", "multi"}) {
++          for (int real = 0; real < 2; real++) {
++            auto buffer = [&](NSUInteger length) {
++              return real ? [dev newBufferWithLength:length + 256 options:MTLResourceStorageModePrivate] : any;
++            };
++            NSUInteger at = real ? 256 : 0;
++            NSMutableArray *geometries = [NSMutableArray array];
++            for (int i = 0; i < (!strcmp(kind, "multi") ? 5 : 1); i++) {
++              if (!strcmp(kind, "boxes")) {
++                auto b = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
++                b.boundingBoxBuffer = buffer(n * 24ul);
++                b.boundingBoxBufferOffset = at;
++                b.boundingBoxStride = 24;
++                b.boundingBoxCount = n;
++                [geometries addObject:b];
++                continue;
++              }
++              auto t = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
++              t.vertexFormat = MTLAttributeFormatFloat3;
++              t.vertexStride = 12;
++              t.vertexBuffer = buffer(n * 36ul);
++              t.vertexBufferOffset = at;
++              t.triangleCount = n;
++              if (strcmp(kind, "unindexed")) {
++                t.indexType = !strcmp(kind, "idx16") || i % 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
++                t.indexBuffer = buffer(n * 12ul);
++                t.indexBufferOffset = at;
++              }
++              if (!strcmp(kind, "transform") || i == 3) {
++                t.transformationMatrixBuffer = buffer(48);
++                t.transformationMatrixBufferOffset = at;
++                t.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
++              }
++              [geometries addObject:t];
++            }
++            auto d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
++            d.geometryDescriptors = geometries;
++            d.usage = (MTLAccelerationStructureUsage)usage;
++            print(kind, n, usage, real ? "real" : "placeholder", d);
++          }
++        }
++      }
+       for (unsigned n : {128u, 512u, 2048u, 8192u}) {
+-        for (int v = 0; v < 2; v++) {
++        for (int v = 0; v < 3; v++) {
+           auto d = [MTLInstanceAccelerationStructureDescriptor descriptor];
+           d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+           d.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+@@ -51,7 +104,11 @@ int main() {
+           d.usage = (MTLAccelerationStructureUsage)usage;
+           if (v)
+             d.instanceDescriptorBuffer = any;
+-          print("tlas", n, usage, v ? "built" : "no-buffers", d);
++          if (v == 2) {
++            d.instanceDescriptorBuffer = [dev newBufferWithLength:n * d.instanceDescriptorStride + 256 options:MTLResourceStorageModePrivate];
++            d.instanceDescriptorBufferOffset = 256;
++          }
++          print("tlas", n, usage, v == 2 ? "real" : v ? "placeholder" : "no-buffers", d);
+         }
+       }
+     }

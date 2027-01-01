@@ -1,0 +1,516 @@
+winemac.drv: Use a Latin layout under input methods and release held keys on focus loss.
+
+Build the key tables from the most recently used Latin layout when the
+selected input method brings a layout that types another script. Input
+methods on top of a Latin layout, and plain layouts, are used as they are.
+
+Release the keys that are down before the focus is reported lost, and
+deliver a key-up that arrives without a Wine window. The modifier state
+is kept per process instead of per window, and is read from the keyboard
+when a window becomes key.
+
+License: LGPL-2.1-or-later
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index 0ae74f6..8f3cca0 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -58,9 +58,12 @@ @interface WineApplicationController : NSObject <NSApplicationDelegate>
+     TISInputSourceRef lastKeyboardInputSource;
+     TISInputSourceRef lastKeyboardLayoutInputSource;
+     CGEventSourceKeyboardType keyboardType;
+-    NSEvent* lastFlagsChanged;
+     BOOL inputSourceIsInputMethod;
+-    uint32_t pressedKeyCodes[128 / 32];
++
++    /* What Windows was told is down. */
++    NSUInteger lastModifierFlags;
++    uint32_t pressedKeyCodes[256 / 32];
++    WineEventQueue* lastKeyQueue;   /* not retained, only compared */
+ 
+     struct primary_display_state primaryDisplay;
+     BOOL clipReleased;
+@@ -128,7 +131,8 @@ @interface WineApplicationController : NSObject <NSApplicationDelegate>
+ }
+ 
+ @property (nonatomic) CGEventSourceKeyboardType keyboardType;
+-@property (readonly, copy, nonatomic) NSEvent* lastFlagsChanged;
++@property (nonatomic) NSUInteger lastModifierFlags;
++@property (assign, nonatomic) WineEventQueue* lastKeyQueue;
+ @property (readonly, nonatomic) BOOL areDisplaysCaptured;
+ @property (readonly, nonatomic) BOOL temporarilyIgnoreResignEventsForDialog;
+ 
+@@ -148,6 +152,7 @@ - (void) unregisterEventQueue:(WineEventQueue*)queue;
+ 
+     - (void) computeEventTimeAdjustmentFromTicks:(unsigned long long)tickcount uptime:(uint64_t)uptime_ns;
+     - (double) ticksForEventTime:(NSTimeInterval)eventTime;
++    - (unsigned long) ticksNow;
+ 
+     - (void) invalidateGotFocusEvents;
+     - (void) windowGotFocus:(WineWindow*)window;
+@@ -158,6 +163,7 @@ - (void) windowGotFocus:(WineWindow*)window requested:(BOOL)requested;
+     - (BOOL) waitUntilQueryDone:(bool*)done timeout:(NSDate*)timeout processEvents:(BOOL)processEvents;
+ 
+     - (void) noteKey:(uint16_t)keyCode pressed:(BOOL)pressed;
++    - (void) releasePressedKeys:(WineEventQueue*)queue;
+ 
+     - (void) window:(WineWindow*)window isBeingDragged:(BOOL)dragged;
+     - (void) windowWillOrderOut:(WineWindow*)window;
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 8477538..e4eb776 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -348,7 +348,6 @@ - (void) setWineController:(WineApplicationController*)newController
+ 
+ @interface WineApplicationController ()
+ 
+-@property (readwrite, copy, nonatomic) NSEvent* lastFlagsChanged;
+ @property (copy, nonatomic) NSArray* cursorFrames;
+ @property (retain, nonatomic) NSTimer* cursorTimer;
+ @property (retain, nonatomic) NSCursor* cursor;
+@@ -366,7 +365,7 @@ - (void) applicationDidBecomeActive:(NSNotification *)notification;
+ 
+ @implementation WineApplicationController
+ 
+-    @synthesize keyboardType, lastFlagsChanged;
++    @synthesize keyboardType, lastModifierFlags, lastKeyQueue;
+     @synthesize temporarilyIgnoreResignEventsForDialog;
+     @synthesize applicationIcon;
+     @synthesize cursorFrames, cursorTimer, cursor;
+@@ -723,6 +722,57 @@ static BOOL EqualInputSource(TISInputSourceRef source1, TISInputSourceRef source
+         return CFEqual(source1, source2);
+     }
+ 
++    /* Whether the keys type Latin letters without a modifier.  Layouts for
++       Latin scripts can lack a few, so most of them are enough. */
++    static BOOL LayoutHasLatinLetters(CFDataRef uchr, CGEventSourceKeyboardType type)
++    {
++        const UCKeyboardLayout* layout = (const UCKeyboardLayout*)CFDataGetBytePtr(uchr);
++        uint32_t letters = 0;
++        int keyCode;
++
++        for (keyCode = 0; keyCode < 128; keyCode++)
++        {
++            UInt32 deadKeyState = 0;
++            UniCharCount len = 0;
++            UniChar str[4];
++
++            if (UCKeyTranslate(layout, keyCode, kUCKeyActionDown, 0, type, kUCKeyTranslateNoDeadKeysMask,
++                               &deadKeyState, sizeof(str) / sizeof(str[0]), &len, str) == noErr &&
++                len == 1 && str[0] >= 'a' && str[0] <= 'z')
++                letters |= 1u << (str[0] - 'a');
++        }
++
++        return __builtin_popcount(letters) > 13;
++    }
++
++    /* The layout the key tables are made from.  On Windows an input method
++       sits on top of a layout with Latin letters.  One here can bring a
++       layout that types its own script; the Latin layout used last then takes
++       its place.  The input method does not use the tables, it is given Mac
++       key codes. */
++    static TISInputSourceRef CopyKeyboardLayout(TISInputSourceRef inputSource, CGEventSourceKeyboardType type)
++    {
++        TISInputSourceRef layout = TISCopyCurrentKeyboardLayoutInputSource(), latin;
++        CFDataRef uchr;
++
++        if (!inputSource ||
++            CFEqual(TISGetInputSourceProperty(inputSource, kTISPropertyInputSourceType), kTISTypeKeyboardLayout))
++            return layout;
++
++        uchr = layout ? TISGetInputSourceProperty(layout, kTISPropertyUnicodeKeyLayoutData) : NULL;
++        if (uchr && LayoutHasLatinLetters(uchr, type)) return layout;
++
++        latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
++        if (!latin) return layout;
++        if (!TISGetInputSourceProperty(latin, kTISPropertyUnicodeKeyLayoutData))
++        {
++            CFRelease(latin);
++            return layout;
++        }
++        if (layout) CFRelease(layout);
++        return latin;
++    }
++
+     - (void) keyboardSelectionDidChange:(BOOL)force
+     {
+         TISInputSourceRef inputSource, inputSourceLayout;
+@@ -735,7 +785,7 @@ - (void) keyboardSelectionDidChange:(BOOL)force
+         }
+ 
+         inputSource = TISCopyCurrentKeyboardInputSource();
+-        inputSourceLayout = TISCopyCurrentKeyboardLayoutInputSource();
++        inputSourceLayout = CopyKeyboardLayout(inputSource, self.keyboardType);
+         if (!force && EqualInputSource(inputSource, lastKeyboardInputSource) &&
+             EqualInputSource(inputSourceLayout, lastKeyboardLayoutInputSource))
+         {
+@@ -2514,6 +2564,46 @@ - (void) noteKey:(uint16_t)keyCode pressed:(BOOL)pressed
+             pressedKeyCodes[index] &= ~mask;
+     }
+ 
++    /* The event has no window: it must outlive one that is being destroyed,
++       and Windows gives the key to whatever has the focus. */
++    - (void) postKeyRelease:(uint16_t)keyCode
++                  modifiers:(NSUInteger)modifiers
++                  focusLost:(BOOL)focusLost
++                      queue:(WineEventQueue*)queue
++    {
++        macdrv_event* event = macdrv_create_event(KEY_RELEASE, nil);
++
++        event->key.keycode    = keyCode;
++        event->key.modifiers  = modifiers;
++        event->key.time_ms    = [self ticksNow];
++        event->key.focus_lost = focusLost;
++
++        [eventQueuesLock lock];
++        /* Without the queue that got the press, any will do. */
++        if (!queue) queue = lastKeyQueue;
++        if ([eventQueues indexOfObjectIdenticalTo:queue] == NSNotFound) queue = [eventQueues firstObject];
++        [queue postEvent:event];
++        [eventQueuesLock unlock];
++
++        macdrv_release_event(event);
++        [self noteKey:keyCode pressed:FALSE];
++    }
++
++    /* The focus is going away, and the releases with it.  Release what is
++       down now; a key-up that does arrive later finds nothing to release.
++       The queue is the one that is told of the lost focus. */
++    - (void) releasePressedKeys:(WineEventQueue*)queue
++    {
++        int keyCode;
++
++        lastModifierFlags &= NSEventModifierFlagCapsLock;
++        for (keyCode = 0; keyCode < sizeof(pressedKeyCodes) * 8; keyCode++)
++        {
++            if ([self isKeyPressed:keyCode])
++                [self postKeyRelease:keyCode modifiers:lastModifierFlags focusLost:YES queue:queue];
++        }
++    }
++
+     - (void) window:(WineWindow*)window isBeingDragged:(BOOL)dragged
+     {
+         if (dragged)
+@@ -3065,10 +3155,8 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
+         BOOL ret = FALSE;
+         NSEventType type = [anEvent type];
+ 
+-        if (type == NSEventTypeFlagsChanged)
+-            self.lastFlagsChanged = anEvent;
+-        else if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
+-                 type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged)
++        if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
++            type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged)
+         {
+             [self handleMouseMove:anEvent];
+             ret = mouseCaptureWindow && ![windowsBeingDragged count];
+@@ -3105,6 +3193,8 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
+                 [self noteKey:keyCode pressed:FALSE];
+                 if ([window isKindOfClass:[WineWindow class]])
+                     [window postKeyEvent:anEvent];
++                else
++                    [self postKeyRelease:keyCode modifiers:lastModifierFlags focusLost:NO queue:nil];
+             }
+         }
+ 
+@@ -3650,6 +3740,9 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+         }
+         [self updateCursor:lastTargetWindow != nil];
+         [self updateCursorLocationAssistance];
++
++        if ([[NSApp keyWindow] isKindOfClass:[WineWindow class]])
++            [(WineWindow*)[NSApp keyWindow] syncModifiers];
+     }
+ 
+     - (void) postAppDeactivated
+@@ -3678,6 +3771,7 @@ - (void)applicationDidResignActive:(NSNotification *)notification
+         displayLimitTimer = nil;
+         [self updateMouselook];
+         [self invalidateGotFocusEvents];
++        [self releasePressedKeys:nil];
+ 
+         if (!temporarilyIgnoreResignEventsForDialog)
+             [self postAppDeactivated];
+@@ -3856,9 +3950,11 @@ void macdrv_get_input_source_info(CFDataRef* uchr, CGEventSourceKeyboardType* ke
+         *input_source = NULL;
+ 
+     OnMainThread(^{
+-        TISInputSourceRef inputSourceLayout;
++        CGEventSourceKeyboardType type = [WineApplicationController sharedController].keyboardType;
++        TISInputSourceRef inputSource, inputSourceLayout;
+ 
+-        inputSourceLayout = TISCopyCurrentKeyboardLayoutInputSource();
++        inputSource = TISCopyCurrentKeyboardInputSource();
++        inputSourceLayout = CopyKeyboardLayout(inputSource, type);
+         if (inputSourceLayout)
+         {
+             CFDataRef data = TISGetInputSourceProperty(inputSourceLayout,
+@@ -3866,11 +3962,12 @@ void macdrv_get_input_source_info(CFDataRef* uchr, CGEventSourceKeyboardType* ke
+             *uchr = CFDataCreateCopy(NULL, data);
+             CFRelease(inputSourceLayout);
+ 
+-            *keyboard_type = [WineApplicationController sharedController].keyboardType;
++            *keyboard_type = type;
+             *is_iso = (KBGetLayoutType(*keyboard_type) == kKeyboardISO);
+-            if (input_source)
+-                *input_source = TISCopyCurrentKeyboardInputSource();
++            if (input_source && inputSource)
++                *input_source = (TISInputSourceRef)CFRetain(inputSource);
+         }
++        if (inputSource) CFRelease(inputSource);
+     });
+ }
+ 
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+index c544ffb..33a5f3c 100644
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -323,6 +323,9 @@ - (MacDrvEvent*) getEventMatchingMask:(macdrv_event_mask)mask
+                     InterlockedDecrementNoFence(&event->event->deliver) >= 0)
+                 {
+                     ret = event;
++                    /* ProcessEvents stops after this one. */
++                    if (event->event->type == KEY_RELEASE && event->event->key.focus_lost && [events count])
++                        [self signalEventAvailable];
+                     break;
+                 }
+             }
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index a474869..d12ec00 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -54,8 +54,6 @@ @interface WineWindow : NSPanel <NSWindowDelegate>
+ 
+     BOOL usePerPixelAlpha;
+ 
+-    NSUInteger lastModifierFlags;
+-
+     NSRect frameAtResizeStart;
+     BOOL resizingFromLeft, resizingFromTop;
+     BOOL adjustingToScreen;
+@@ -127,6 +125,7 @@ - (void) primaryDisplayMovedBy:(CGPoint)delta;
+     - (BOOL) coversMenuBarScreen;
+ 
+     - (void) postKeyEvent:(NSEvent *)theEvent;
++    - (void) syncModifiers;
+     - (void) postBroughtForwardEvent;
+ 
+     - (WineWindow*) ancestorWineWindow;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 3de6768..a8995c7 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -2662,7 +2662,7 @@ - (void) postKey:(uint16_t)keyCode
+         event = macdrv_create_event(pressed ? KEY_PRESS : KEY_RELEASE, self);
+         event->key.keycode   = keyCode;
+         event->key.modifiers = modifiers;
+-        event->key.time_ms   = [controller ticksForEventTime:[theEvent timestamp]];
++        event->key.time_ms   = theEvent ? [controller ticksForEventTime:[theEvent timestamp]] : [controller ticksNow];
+ 
+         if ((cgevent = [theEvent CGEvent]))
+             controller.keyboardType = CGEventGetIntegerValueField(cgevent, kCGKeyboardEventKeyboardType);
+@@ -2672,6 +2672,7 @@ - (void) postKey:(uint16_t)keyCode
+         macdrv_release_event(event);
+ 
+         [controller noteKey:keyCode pressed:pressed];
++        if (pressed) controller.lastKeyQueue = queue;
+     }
+ 
+     - (void) postKeyEvent:(NSEvent *)theEvent
+@@ -3318,7 +3319,8 @@ - (void) keyDown:(NSEvent *)theEvent
+         [self postKeyEvent:theEvent];
+     }
+ 
+-    - (void) flagsChanged:(NSEvent *)theEvent
++    /* theEvent is nil when the flags are the keyboard's current state. */
++    - (void) updateModifiers:(NSUInteger)modifierFlags event:(NSEvent*)theEvent
+     {
+         static const struct {
+             NSUInteger  mask;
+@@ -3337,12 +3339,13 @@ - (void) flagsChanged:(NSEvent *)theEvent
+             { WINE_DEVICERWINKEYMASK,   MACDRV_KEYCODE_RIGHT_WIN },
+         };
+ 
+-        NSUInteger modifierFlags = adjusted_modifiers_for_settings([theEvent modifierFlags]);
++        WineApplicationController* controller = [WineApplicationController sharedController];
+         NSUInteger changed;
+         int i, last_changed;
+ 
++        modifierFlags = adjusted_modifiers_for_settings(modifierFlags);
+         fix_device_modifiers_by_generic(&modifierFlags);
+-        changed = modifierFlags ^ lastModifierFlags;
++        changed = modifierFlags ^ controller.lastModifierFlags;
+ 
+         last_changed = -1;
+         for (i = 0; i < sizeof(modifiers)/sizeof(modifiers[0]); i++)
+@@ -3359,11 +3362,12 @@ - (void) flagsChanged:(NSEvent *)theEvent
+                     allowKeyRepeats = NO;
+ 
+                 if (i == last_changed)
+-                    lastModifierFlags = modifierFlags;
++                    controller.lastModifierFlags = modifierFlags;
+                 else
+                 {
+-                    lastModifierFlags ^= modifiers[i].mask;
+-                    fix_generic_modifiers_by_device(&lastModifierFlags);
++                    NSUInteger flags = controller.lastModifierFlags ^ modifiers[i].mask;
++                    fix_generic_modifiers_by_device(&flags);
++                    controller.lastModifierFlags = flags;
+                 }
+ 
+                 // Caps lock generates one event for each press-release action.
+@@ -3372,19 +3376,31 @@ - (void) flagsChanged:(NSEvent *)theEvent
+                 {
+                     [self postKey:modifiers[i].keycode
+                           pressed:TRUE
+-                        modifiers:lastModifierFlags
+-                            event:(NSEvent*)theEvent];
++                        modifiers:controller.lastModifierFlags
++                            event:theEvent];
+                     pressed = FALSE;
+                 }
+ 
+                 [self postKey:modifiers[i].keycode
+                       pressed:pressed
+-                    modifiers:lastModifierFlags
+-                        event:(NSEvent*)theEvent];
++                    modifiers:controller.lastModifierFlags
++                        event:theEvent];
+             }
+         }
+     }
+ 
++    - (void) flagsChanged:(NSEvent *)theEvent
++    {
++        [self updateModifiers:[theEvent modifierFlags] event:theEvent];
++    }
++
++    /* Modifiers go down and up unseen while another application or a system
++       panel has the keyboard. */
++    - (void) syncModifiers
++    {
++        [self updateModifiers:CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) event:nil];
++    }
++
+     - (void) applicationWillHide
+     {
+         savedVisibleState = [self isVisible];
+@@ -3423,9 +3439,10 @@ - (NSSize) window:(NSWindow*)window willUseFullScreenContentSize:(NSSize)propose
+     - (void)windowDidBecomeKey:(NSNotification *)notification
+     {
+         WineApplicationController* controller = [WineApplicationController sharedController];
+-        NSEvent* event = [controller lastFlagsChanged];
+-        if (event)
+-            [self flagsChanged:event];
++
++        /* Otherwise the activation does this. */
++        if ([NSApp isActive])
++            [self syncModifiers];
+ 
+         /* AppKit makes the next window key right after the window it takes
+            the key status from (see windowDidResignKey:). */
+@@ -3688,10 +3705,16 @@ - (void)windowDidMove:(NSNotification *)notification
+ 
+     - (void)windowDidResignKey:(NSNotification *)notification
+     {
++        WineApplicationController* controller = [WineApplicationController sharedController];
+         macdrv_event* event;
+ 
++        /* Another window of this process gets the keyboard, and the releases. */
+         if (causing_becomeKeyWindow) return;
+-        if ([[WineApplicationController sharedController] temporarilyIgnoreResignEventsForDialog]) return;
++        if ([controller temporarilyIgnoreResignEventsForDialog])
++        {
++            [controller releasePressedKeys:queue];
++            return;
++        }
+         /* AppKit finishes a minimize that Windows has undone already: the
+            window is miniaturized when it loses the key status.  The window
+            keeps the foreground, and windowDidMiniaturize: restores it, which
+@@ -3703,6 +3726,7 @@ - (void)windowDidResignKey:(NSNotification *)notification
+             return;
+         }
+ 
++        [controller releasePressedKeys:queue];
+         macdrv_v1_canvas_focus(self, FALSE);
+         event = macdrv_create_event(WINDOW_LOST_FOCUS, self);
+         [queue postEvent:event];
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+index c155fd7..08259cd 100644
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -481,6 +481,7 @@ BOOL macdrv_ProcessEvents(DWORD mask)
+     struct macdrv_thread_data *data = macdrv_thread_data();
+     macdrv_event_mask event_mask = get_event_mask(mask);
+     macdrv_event *event;
++    BOOL stop = FALSE;
+     int count = 0;
+ 
+     TRACE("mask %x\n", mask);
+@@ -493,10 +494,13 @@ BOOL macdrv_ProcessEvents(DWORD mask)
+         data->current_event->type != WINDOW_DRAG_BEGIN)
+         event_mask = 0;  /* don't process nested events */
+ 
+-    while (macdrv_copy_event_from_queue(data->queue, event_mask, &event))
++    while (!stop && macdrv_copy_event_from_queue(data->queue, event_mask, &event))
+     {
+         count++;
+         macdrv_handle_event(event);
++        /* Let the program get the key release before the event that takes the
++         * focus away: without a focus window the message would be dropped. */
++        stop = event->type == KEY_RELEASE && event->key.focus_lost;
+         macdrv_release_event(event);
+     }
+ 
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 7f3a18c..ca94cb5 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -1186,6 +1186,15 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
+                 hwnd, event->window, (event->type == KEY_PRESS ? "press" : "release"),
+                 event->key.keycode, event->key.modifiers);
+ 
++    if (event->key.focus_lost)
++    {
++        HWND active = get_active_window();
++
++        /* Losing the focus cancels modes; do it early, or releasing Alt alone
++         * would open the menu. */
++        if (active && active == NtUserGetForegroundWindow()) send_message(active, WM_CANCELMODE, 0, 0);
++    }
++
+     thread_data->last_modifiers = event->key.modifiers;
+ 
+     if (event->key.keycode < ARRAY_SIZE(thread_data->keyc2vkey))
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index afa72e9..2251020 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -422,6 +422,7 @@ static inline CGRect cgrect_screen_win_from_mac(CGRect rect)
+             CGEventFlags                modifiers;
+             unsigned long               time_ms;
+             unsigned int                gamepad_key;    /* a controller's: vkey, scan code << 16 */
++            bool                        focus_lost;     /* released because the focus goes away */
+         }                                           key;
+         struct {
+             CFDataRef                   uchr;
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 2b59b00..9b4c12b 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -721,6 +721,15 @@ void macdrv_ThreadDetach(void)
+ 
+     if (data)
+     {
++        macdrv_event_mask key_events = event_mask_for_type(KEY_PRESS) | event_mask_for_type(KEY_RELEASE);
++        macdrv_event *event;
++
++        /* The key state outlives the thread, so its last releases still count. */
++        while (macdrv_copy_event_from_queue(data->queue, key_events, &event))
++        {
++            macdrv_handle_event(event);
++            macdrv_release_event(event);
++        }
+         macdrv_destroy_event_queue(data->queue);
+         if (data->keyboard_layout_uchr)
+             CFRelease(data->keyboard_layout_uchr);

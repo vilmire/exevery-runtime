@@ -1,0 +1,190 @@
+Leave frame generation's path while nothing is inserted.
+
+A program that holds the display's rate alone gets no inserted frames, yet its
+frames still went through the interpolation model, which only delayed them. The
+frame policy can now ask for direct presents: the layer gives out its own
+drawables, their completion times are measured, and interpolation resumes when
+the policy asks for it.
+
+diff --git a/src/winemetal/unix/exevery_render_abi.h b/src/winemetal/unix/exevery_render_abi.h
+--- a/src/winemetal/unix/exevery_render_abi.h
++++ b/src/winemetal/unix/exevery_render_abi.h
+@@ -25,6 +25,7 @@
+   double display_interval;
+   double present_interval;
+   enum exevery_fg_activity activity;
++  bool direct_present;
+ };
+
+ enum exevery_fg_plan_result { EXEVERY_FG_PLANNED, EXEVERY_FG_NO_PLAN, EXEVERY_FG_NO_MORE_PLANS };
+@@ -90,7 +91,7 @@
+   CGContextRef (*overlay_draw)(const struct exevery_overlay_panel *);
+ };
+
+-typedef const struct exevery_render_api *(*exevery_render_api_v2_fn)(void);
++typedef const struct exevery_render_api *(*exevery_render_api_v3_fn)(void);
+ typedef void (*exevery_capture_present_v1_fn)(id<MTLCommandBuffer>, id drawable, NSString *directory);
+ #endif
+
+diff --git a/src/winemetal/unix/frame_generation.c b/src/winemetal/unix/frame_generation.c
+--- a/src/winemetal/unix/frame_generation.c
++++ b/src/winemetal/unix/frame_generation.c
+@@ -57,7 +57,7 @@
+     void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+     if (!module)
+       return;
+-    exevery_render_api_v2_fn get = (exevery_render_api_v2_fn)dlsym(module, "exevery_render_api_v2");
++    exevery_render_api_v3_fn get = (exevery_render_api_v3_fn)dlsym(module, "exevery_render_api_v3");
+     const struct exevery_render_api *candidate = get ? get() : NULL;
+     if (candidate && candidate->fg_create && candidate->fg_destroy && candidate->fg_set_multiplier &&
+         candidate->fg_decide && candidate->fg_account && candidate->fg_plan && candidate->fg_pipelines &&
+@@ -353,6 +353,8 @@
+   unsigned attempt;
+   atomic_bool disabled;         /* the model cannot run here at all */
+   atomic_int pending;    /* rendered frames waiting for the worker */
++  atomic_bool direct_present;
++  double direct_done;    /* worker only */
+   /* worker-only state */
+   DXMTFGPool *prev_pool;
+   int prev_slot;
+@@ -589,6 +591,7 @@
+     }
+     atomic_init(&st->refresh, 60);
+     atomic_init(&st->disabled, false);
++    atomic_init(&st->direct_present, false);
+     st->layer = layer;
+     st->device = [layer.device retain];
+     st->queue = [st->device newCommandQueue];
+@@ -686,12 +689,13 @@
+     MTLPixelFormat format = layer.pixelFormat;
+     pthread_mutex_lock(&st->lock);
+     if (st->requested != (unsigned)m) {
++      atomic_store(&st->direct_present, false);
+       st->requested = m;
+       fg_render_api->fg_set_multiplier(st->policy, m);
+       atomic_store(&fg_too_slow, false);
+       fg_log("now x%d", m);
+     }
+-    if (w < 64 || h < 64 || !fg_format_supported(format)) {
++    if (atomic_load(&st->direct_present) || w < 64 || h < 64 || !fg_format_supported(format)) {
+       pthread_mutex_unlock(&st->lock);
+       return nil;
+     }
+@@ -723,7 +727,7 @@
+     int slot = -1;
+     @synchronized(p) {
+       static int next;
+-      for (int i = 0; i < FG_SLOTS; i++) {
++      for (int i = 0; !atomic_load(&st->direct_present) && i < FG_SLOTS; i++) {
+         int s = (next + i) % FG_SLOTS;
+         if (!p->busy[s]) {
+           slot = s;
+@@ -751,6 +755,41 @@
+ }
+
+ static void fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after, double called);
++
++static char fg_native_key;
++
++void
++dxmt_fg_track_native_drawable(CAMetalLayer *layer, id drawable) {
++  if (!drawable || !atomic_load(&fg_multiplier))
++    return;
++  DXMTFGLayer *st = objc_getAssociatedObject(layer, &fg_layer_key);
++  if (st && atomic_load(&st->direct_present))
++    objc_setAssociatedObject(drawable, &fg_native_key, st, OBJC_ASSOCIATION_RETAIN);
++}
++
++static void
++fg_watch_native_completion(id<MTLCommandBuffer> cmdbuf, id drawable, double after) {
++  DXMTFGLayer *st = [objc_getAssociatedObject(drawable, &fg_native_key) retain];
++  if (!st)
++    return;
++  objc_setAssociatedObject(drawable, &fg_native_key, nil, OBJC_ASSOCIATION_RETAIN);
++  [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++    double done = fg_now();
++    dispatch_async(st->worker, ^{
++      if (atomic_load(&st->direct_present) && done > st->direct_done) {
++        double dt = st->direct_done ? done - st->direct_done : 0;
++        st->direct_done = done;
++        struct exevery_fg_decision decision = fg_render_api->fg_decide(st->policy, dt, after, done,
++            atomic_load_explicit(&st->refresh, memory_order_relaxed), 1);
++        if (!decision.direct_present) {
++          atomic_store(&st->direct_present, false);
++          fg_log("resuming interpolation after direct presents");
++        }
++      }
++      [st release];
++    });
++  }];
++}
+ static void fg_encode_input(DXMTFGPool *p, id<MTLCommandBuffer> cb, int slot);
+
+ bool
+@@ -759,6 +798,8 @@
+   if (![drawable isKindOfClass:[DXMTFGDrawable class]]) {
+     fg_init_config();
+     fg_watch_presented(drawable, 'n', fg_now());
++    if (atomic_load(&fg_multiplier))
++      fg_watch_native_completion(cmdbuf, drawable, after);
+     dxmt_overlay_draw(cmdbuf, [(id<CAMetalDrawable>)drawable texture], drawable);
+     return false;
+   }
+@@ -1035,4 +1076,28 @@
+   }
+   st->prev_slot = slot;
+   st->prev_done = done;
+-}
++
++  if (decision.direct_present) {
++    @synchronized(p) {
++      /* A drawable already handed to the game must keep its normal order.
++         The next slot reservation checks the flag under this same lock. */
++      for (int i = 0; i < FG_SLOTS; i++)
++        if (i != slot && p->busy[i])
++          return;
++      if (st->last_cb) {
++        [st->last_cb waitUntilCompleted];
++        [st->last_cb release];
++        st->last_cb = nil;
++      }
++      st->direct_done = done;
++      st->prev_done = 0;
++      st->prev_slot = -1;
++      [st->prev_pool release];
++      st->prev_pool = nil;
++      p->busy[slot] = false;
++      dispatch_semaphore_signal(p->free_slots);
++      atomic_store(&st->direct_present, true);
++      fg_log("presenting native frames directly");
++    }
++  }
++}
+diff --git a/src/winemetal/unix/frame_generation.h b/src/winemetal/unix/frame_generation.h
+--- a/src/winemetal/unix/frame_generation.h
++++ b/src/winemetal/unix/frame_generation.h
+@@ -23,6 +23,7 @@
+
+ /* A stand-in drawable for the layer, or nil: present the normal way. */
+ __attribute__((visibility("hidden"))) id dxmt_fg_next_drawable(CAMetalLayer *layer);
++__attribute__((visibility("hidden"))) void dxmt_fg_track_native_drawable(CAMetalLayer *layer, id drawable);
+
+ /* True when the drawable was a stand-in and the present is ours. For any
+    other drawable it records the present for DXMT_PRESENT_STATS and returns
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1776,8 +1776,11 @@
+   @autoreleasepool {
+     remote_layer_update((CAMetalLayer *)params->handle);
+     drawable = dxmt_fg_next_drawable((CAMetalLayer *)params->handle);
+-    if (!drawable)
+-      drawable = [(CAMetalLayer *)params->handle nextDrawable];
++    if (!drawable) {
++      CAMetalLayer *layer = (CAMetalLayer *)params->handle;
++      drawable = [layer nextDrawable];
++      dxmt_fg_track_native_drawable(layer, drawable);
++    }
+     [drawable retain];
+   }
+   params->ret = (obj_handle_t)[drawable autorelease];

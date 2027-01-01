@@ -1,0 +1,205 @@
+Keep the direct way to the display, and measure it.
+
+macOS never shows a layer of the format RGB10A2 directly, which many games ask
+for; one of BGR10A2 it does. The layer takes the second for the first. That was
+a refresh more for every frame.
+
+A game that presents at the refresh rate has its layer marked as not opaque, to
+see whether it can go faster. Frames of frame generation did not end that, so the
+window server went on composing the picture.
+
+The status for the app now has the time from the end of rendering to the display
+and whether the layer is opaque; while Apple's display is on also what the layer,
+those around it and its window are set to. That display makes room while the app
+shows something to click on.
+
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -44,7 +44,11 @@
+   source_format_ = format;
+   should_invalidated |= sample_count_ != sample_count;
+   sample_count_ = sample_count;
+-  layer_props_.pixel_format = Forget_sRGB(format);
++  /* Every frame is drawn into the drawable, so the layer's format is ours to
++     choose. macOS never shows one with red in the low bits directly: it takes
++     the way through the window server, a refresh later. */
++  auto plain = Forget_sRGB(format);
++  layer_props_.pixel_format = plain == WMTPixelFormatRGB10A2Unorm ? WMTPixelFormatBGR10A2Unorm : plain;
+   layer_props_.drawable_height = height;
+   layer_props_.drawable_width = width;
+   colorspace_ = colorspace;
+--- a/src/winemetal/unix/frame_generation.c
++++ b/src/winemetal/unix/frame_generation.c
+@@ -1054,9 +1054,26 @@
+   });
+ }
+ 
++static char present_rate_key;
++
++/* Frame generation presents in step with the display: a layer that was released
++   for the game's own frames before it began goes to the display directly again. */
+ static void
++present_rate_over(CAMetalLayer *layer) {
++  DXMTPresentRate *r = objc_getAssociatedObject(layer, &present_rate_key);
++  if (!r)
++    return;
++  pthread_mutex_lock(&r->lock);
++  bool released = r->released;
++  r->released = false;
++  r->steady = r->frames = 0;
++  pthread_mutex_unlock(&r->lock);
++  if (released)
++    present_set_opaque(layer, true);
++}
++
++static void
+ present_note_rate(id<MTLCommandBuffer> cmdbuf, id<MTLTexture> target, CAMetalLayer *layer, double after) {
+-  static char key;
+   static atomic_int off = -1;
+   int is_off = atomic_load(&off);
+   if (is_off < 0) {
+@@ -1066,7 +1083,7 @@
+   unsigned refresh = main_display_refresh();
+   if (is_off || !refresh || !layer)
+     return;
+-  DXMTPresentRate *r = objc_getAssociatedObject(layer, &key);
++  DXMTPresentRate *r = objc_getAssociatedObject(layer, &present_rate_key);
+   bool free_running = after * refresh < 0.95 && !layer.displaySyncEnabled;
+   if (!r) {
+     if (!free_running)
+@@ -1074,7 +1091,7 @@
+     r = [[DXMTPresentRate alloc] init];
+     pthread_mutex_init(&r->lock, NULL);
+     r->retry_after = 30;
+-    objc_setAssociatedObject(layer, &key, r, OBJC_ASSOCIATION_RETAIN);
++    objc_setAssociatedObject(layer, &present_rate_key, r, OBJC_ASSOCIATION_RETAIN);
+     [r release];
+   }
+   double now = fg_now();
+@@ -1168,6 +1185,7 @@
+   DXMTFGPool *p = [d->pool retain];
+   int slot = d->slot;
+   DXMTFGLayer *st = [p->owner retain];
++  present_rate_over(st->layer);
+   fg_hold_to_limit(st, after);
+   /* Convert the input on the same command buffer as the game render. */
+   fg_encode_input(p, cmdbuf, slot);
+--- a/src/winemetal/unix/stats_overlay.c
++++ b/src/winemetal/unix/stats_overlay.c
+@@ -2098,7 +2098,8 @@
+ /* Shows Apple's Metal HUD on the layer `drawable` goes to in OV_DETAIL, or
+    always when the app's setting says so, and hides it otherwise. It is told only when that changes for the layer: the
+    last value is kept on the layer itself, so each layer (a game can present
+-   to more than one) is set once per change of state. The HUD sits top right;
++   to more than one) is set once per change of state. It lies over everything in
++   the frame, so it makes room while the app shows something to click on. The HUD sits top right;
+    when the panel is there, it moves to the top left (`margin` from the
+    edges of the picture at x, y, in drawable pixels). */
+ static void
+@@ -2111,7 +2112,7 @@
+   CAMetalLayer *layer = ((id<CAMetalDrawable>)drawable).layer;
+   if (!layer || ![layer respondsToSelector:@selector(setDeveloperHUDProperties:)])
+     return;
+-  int want = !show && !atomic_load(&ov_hud_on) ? 0 : atomic_load(&ov_corner) == OV_TOP_RIGHT ? 2 : 1;
++  int want = (!show && !atomic_load(&ov_hud_on)) || dxmt_surfaces_open() ? 0 : atomic_load(&ov_corner) == OV_TOP_RIGHT ? 2 : 1;
+   NSNumber *had = objc_getAssociatedObject(layer, &key);
+   if (had && had.intValue == want)
+     return;
+@@ -2213,6 +2214,61 @@
+   atomic_store_explicit(&ov_latency_state, status, memory_order_relaxed);
+ }
+ 
++/* From the end of a frame's rendering to the display, in tenths of a
++   millisecond. The way through the window server takes a refresh more than the
++   direct one, whatever the state of the window says. */
++static atomic_uint ov_to_display;
++
++static void
++ov_note_to_display(double rendered, double presented) {
++  double ms = (presented - rendered) * 1000;
++  if (rendered <= 0 || presented <= 0 || ms <= 0 || ms > 500)
++    return;
++  unsigned had = atomic_load_explicit(&ov_to_display, memory_order_relaxed);
++  atomic_store_explicit(&ov_to_display, (unsigned)(had ? had + (ms * 10 - had) / 16 : ms * 10), memory_order_relaxed);
++}
++
++/* What decides whether macOS shows the layer directly: the layer, those around it
++   and its window. Read on the main thread and only while Apple's display is on;
++   the next status has it. */
++static char ov_layer_facts[2048];
++static pthread_mutex_t ov_layer_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void
++ov_note_layer(CAMetalLayer *layer) {
++  [layer retain];
++  dispatch_async(dispatch_get_main_queue(), ^{
++    char text[sizeof(ov_layer_facts)];
++    size_t n = 0;
++#define ADD(...) do { if (n < sizeof(text)) n += snprintf(text + n, sizeof(text) - n, __VA_ARGS__); } while (0)
++    CFStringRef name = layer.colorspace ? CGColorSpaceGetName(layer.colorspace) : NULL;
++    ADD("{\"format\":%u,\"colorspace\":\"%s\",\"edr\":%d,\"framebuffer_only\":%d,\"sync\":%d,\"transaction\":%d,\"drawables\":%u,"
++        "\"scale\":%.3f,\"chain\":[", (unsigned)layer.pixelFormat, name ? ((NSString *)name).UTF8String : "",
++        layer.wantsExtendedDynamicRangeContent, layer.framebufferOnly, layer.displaySyncEnabled, layer.presentsWithTransaction,
++        (unsigned)layer.maximumDrawableCount, layer.contentsScale);
++    NSView *view = nil;
++    for (CALayer *l = layer; l; l = l.superlayer) {
++      if (!view && [(id)l.delegate isKindOfClass:[NSView class]])
++        view = (NSView *)l.delegate;
++      ADD("%s{\"class\":\"%s\",\"opaque\":%d,\"opacity\":%.2f,\"frame\":[%.2f,%.2f,%.2f,%.2f],\"sublayers\":%u,\"radius\":%.1f,"
++          "\"clips\":%d,\"mask\":%d,\"filters\":%u,\"gravity\":\"%s\",\"filter\":\"%s\"}", l == layer ? "" : ",",
++          object_getClassName(l), l.opaque, l.opacity, l.frame.origin.x, l.frame.origin.y, l.frame.size.width, l.frame.size.height,
++          (unsigned)l.sublayers.count, l.cornerRadius, l.masksToBounds, l.mask != nil, (unsigned)(l.filters.count + l.backgroundFilters.count),
++          l.contentsGravity.UTF8String, l.magnificationFilter.UTF8String);
++    }
++    NSWindow *w = view.window;
++    ADD("],\"window\":{\"class\":\"%s\",\"opaque\":%d,\"alpha\":%.2f,\"level\":%ld,\"style\":%lu,\"behavior\":%lu,\"shadow\":%d}}",
++        w ? object_getClassName(w) : "", w.opaque, w.alphaValue, (long)w.level, (unsigned long)w.styleMask,
++        (unsigned long)w.collectionBehavior, w.hasShadow);
++#undef ADD
++    pthread_mutex_lock(&ov_layer_lock);
++    if (n < sizeof(text))
++      memcpy(ov_layer_facts, text, n + 1);
++    pthread_mutex_unlock(&ov_layer_lock);
++    [layer release];
++  });
++}
++
+ /* One small, atomic heartbeat per presenting process. The settings UI
+    can read it even when the user keeps the overlay hidden. */
+ static void
+@@ -2239,6 +2295,11 @@
+   bool show_rates = ov_rates_available(rates, now);
+   struct ov_fg_info fg = ov_fg_status();
+   uint64_t focused_at = atomic_load(&ov_focused_at);
++  CAMetalLayer *layer = [drawable respondsToSelector:@selector(layer)] ? ((id<CAMetalDrawable>)drawable).layer : nil;
++  bool opaque = layer.opaque, facts = layer && (atomic_load(&ov_hud_on) || atomic_load(&ov_state) == OV_DETAIL);
++  if (facts)
++    ov_note_layer(layer);
++  unsigned over = (unsigned)layer.sublayers.count, to_display = atomic_load_explicit(&ov_to_display, memory_order_relaxed);
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+     const char *config = getenv("DXMT_OVERLAY_CONFIG");
+     const char *slash = config ? strrchr(config, '/') : NULL;
+@@ -2261,6 +2322,15 @@
+             width, height, method, (unsigned long long)focused_at);
+     fprintf(file, ",\"fg_state\":\"%s\",\"fg_multiplier\":%d", fg.state, fg.multiplier);
+     ov_write_latency(file);
++    if (to_display)
++      fprintf(file, ",\"to_display_tenths_ms\":%u", to_display);
++    fprintf(file, ",\"layer\":{\"opaque\":%s,\"over\":%u}", opaque ? "true" : "false", over);
++    if (facts) {
++      pthread_mutex_lock(&ov_layer_lock);
++      if (ov_layer_facts[0])
++        fprintf(file, ",\"direct\":%s", ov_layer_facts);
++      pthread_mutex_unlock(&ov_layer_lock);
++    }
+     if (show_rates) {
+       fprintf(file, ",\"render_fps\":%u,\"display_fps\":%u", rates.rendered, rates.shown);
+       if (rates.graph_id) {
+@@ -2347,6 +2417,7 @@
+   if (panel)
+     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+       ov_frame_shown(d.presentedTime);
++      ov_note_to_display(cmdbuf.GPUEndTime, d.presentedTime);
+     }];
+   /* One drawing thread at a time: DXMT's encoder thread, or frame
+      generation's worker. Its own pool: DXMT's thread may have none, and

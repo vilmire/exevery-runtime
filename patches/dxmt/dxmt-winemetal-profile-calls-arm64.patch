@@ -1,0 +1,521 @@
+Count and time unix calls, and sample any encoder's GPU time.
+
+For the Direct3D 12 frame profiler. WMTProfileEnableCalls() makes every unix
+call counted and timed; without it a call tests one global. WMTProfile() reads
+the clock of the GPU's timestamps and has the next encoder of a thread sample
+its stages into a counter sample buffer. The existing calls do not change.
+
+diff --git a/src/nativemetal/meson.build b/src/nativemetal/meson.build
+index 2c037f8..5e2d037 100644
+--- a/src/nativemetal/meson.build
++++ b/src/nativemetal/meson.build
+@@ -1,5 +1,6 @@
+ winemetal_src = [
+   '../winemetal/winemetal_thunks.c',
++  '../winemetal/winemetal_profile.c',
+   '../winemetal/unix/winemetal_unix.c',
+   '../winemetal/unix/cache.c',
+ ]
+diff --git a/src/winemetal/airconv_thunks.c b/src/winemetal/airconv_thunks.c
+index 37f475c..678c305 100644
+--- a/src/winemetal/airconv_thunks.c
++++ b/src/winemetal/airconv_thunks.c
+@@ -1,6 +1,7 @@
+ #define WIN_EXPORT
+ #include "wineunixlib.h"
+ #include "airconv_thunks.h"
++#include "winemetal_profile.h"
+ 
+ AIRCONV_API int
+ SM50Initialize(
+diff --git a/src/winemetal/airconv_thunks.h b/src/winemetal/airconv_thunks.h
+index 7d04a1b..cd3e7e6 100644
+--- a/src/winemetal/airconv_thunks.h
++++ b/src/winemetal/airconv_thunks.h
+@@ -239,6 +239,6 @@ struct sm50_get_arguments_info_params32 {
+ 
+ COMPATIBLE_STRUCT32(sm50_get_arguments_info_params, 16)
+ 
+-#define UNIX_CALL(code, params) WINE_UNIX_CALL(unix_##code, params)
++#define UNIX_CALL(code, params) WMT_PROFILED_UNIX_CALL(unix_##code, params)
+ 
+ #endif
+\ No newline at end of file
+diff --git a/src/winemetal/meson.build b/src/winemetal/meson.build
+index cbe3e0e..7d27430 100644
+--- a/src/winemetal/meson.build
++++ b/src/winemetal/meson.build
+@@ -1,7 +1,8 @@
+ winemetal_src = [
+   'main.c',
+   'airconv_thunks.c',
+-  'winemetal_thunks.c'
++  'winemetal_thunks.c',
++  'winemetal_profile.c',
+ ]
+ 
+ winemetal_ld_args = []
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 6d96cd3..2af1671 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -12,6 +12,7 @@
+ #include "objc/objc-runtime.h"
+ #include <bootstrap.h>
+ #include <mach/mach_port.h>
++#include <mach/mach_time.h>
+ #include <os/lock.h>
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+@@ -518,9 +519,55 @@ _MTLDevice_newComputePipelineState(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/* DXMT_D3D12_PROFILE: the samples the next encoder of this thread takes.
++   `profile_used` stays 0, and nothing here runs, without the profiler. */
++static int profile_used;
++static __thread id<MTLCounterSampleBuffer> profile_samples;
++static __thread uint32_t profile_index;
++
++static bool
++profile_take_samples(id<MTLCounterSampleBuffer> *buffer, uint32_t *index) {
++  if (__builtin_expect(!profile_used, 1) || !profile_samples)
++    return false;
++  *buffer = profile_samples;
++  *index = profile_index;
++  profile_samples = nil;
++  return true;
++}
++
++static NTSTATUS
++_WMTProfile(void *obj) {
++  struct WMTProfileCallInfo *call = obj;
++  switch (call->op) {
++  case WMTProfileClock: {
++    mach_timebase_info_data_t timebase;
++    mach_timebase_info(&timebase);
++    call->ret = (uint64_t)((__uint128_t)mach_absolute_time() * timebase.numer / timebase.denom);
++    break;
++  }
++  case WMTProfileArmSamples:
++    profile_used = 1;
++    profile_samples = (id<MTLCounterSampleBuffer>)call->sample_buffer;
++    profile_index = call->index;
++    break;
++  }
++  return STATUS_SUCCESS;
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
++  id<MTLCounterSampleBuffer> samples;
++  uint32_t index;
++  if (profile_take_samples(&samples, &index)) {
++    MTLBlitPassDescriptor *pass = [[MTLBlitPassDescriptor alloc] init];
++    pass.sampleBufferAttachments[0].sampleBuffer = samples;
++    pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = index;
++    pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = index + 1;
++    params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoderWithDescriptor:pass];
++    [pass release];
++    return STATUS_SUCCESS;
++  }
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
+   return STATUS_SUCCESS;
+ }
+@@ -528,6 +575,18 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
+ static NTSTATUS
+ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
++  id<MTLCounterSampleBuffer> samples;
++  uint32_t index;
++  if (profile_take_samples(&samples, &index)) {
++    MTLComputePassDescriptor *pass = [[MTLComputePassDescriptor alloc] init];
++    pass.dispatchType = params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
++    pass.sampleBufferAttachments[0].sampleBuffer = samples;
++    pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = index;
++    pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = index + 1;
++    params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle computeCommandEncoderWithDescriptor:pass];
++    [pass release];
++    return STATUS_SUCCESS;
++  }
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
+       computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+   return STATUS_SUCCESS;
+@@ -586,6 +645,16 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+     descriptor.tileHeight = info->tile_height;
+   }
+ 
++  id<MTLCounterSampleBuffer> samples;
++  uint32_t index;
++  if (profile_take_samples(&samples, &index)) {
++    descriptor.sampleBufferAttachments[0].sampleBuffer = samples;
++    descriptor.sampleBufferAttachments[0].startOfVertexSampleIndex = index;
++    descriptor.sampleBufferAttachments[0].endOfVertexSampleIndex = index + 1;
++    descriptor.sampleBufferAttachments[0].startOfFragmentSampleIndex = index + 2;
++    descriptor.sampleBufferAttachments[0].endOfFragmentSampleIndex = index + 3;
++  }
++
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+ 
+   [descriptor release];
+@@ -4298,6 +4367,18 @@ _MTLDevice_heapAccelerationStructureSizeAndAlign(void *obj) {
+ static NTSTATUS
+ _MTLCommandBuffer_accelerationStructureCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
++  id<MTLCounterSampleBuffer> samples;
++  uint32_t index;
++  if (profile_take_samples(&samples, &index)) {
++    MTLAccelerationStructurePassDescriptor *pass = [[MTLAccelerationStructurePassDescriptor alloc] init];
++    pass.sampleBufferAttachments[0].sampleBuffer = samples;
++    pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = index;
++    pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = index + 1;
++    params->ret =
++        (obj_handle_t)[(id<MTLCommandBuffer>)params->handle accelerationStructureCommandEncoderWithDescriptor:pass];
++    [pass release];
++    return STATUS_SUCCESS;
++  }
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle accelerationStructureCommandEncoder];
+   return STATUS_SUCCESS;
+ }
+@@ -4523,6 +4604,7 @@ const void *__wine_unix_call_funcs[] = {
+     &thunk_SM50GetLibraryExports,
+     &_MTLHeap_newAccelerationStructure,
+     &_MTLDevice_heapAccelerationStructureSizeAndAlign,
++    &_WMTProfile,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -4683,5 +4765,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &thunk32_SM50GetLibraryExports,
+     &_MTLHeap_newAccelerationStructure,
+     &_MTLDevice_heapAccelerationStructureSizeAndAlign,
++    &_WMTProfile,
+ };
+ #endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 0207194..88ef383 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2374,4 +2374,50 @@ struct wmtcmd_as_fence_op {
+ WINEMETAL_API void
+ MTLAccelerationStructureCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
+ 
++/* DXMT_D3D12_PROFILE (d3d12_profile.hpp) */
++
++enum WMTProfileOp : uint32_t {
++  WMTProfileClock = 0,     /* ret: mach_absolute_time in nanoseconds, the clock of GPU timestamps */
++  WMTProfileArmSamples = 1, /* the next encoder this thread makes samples into `sample_buffer` from `index` on */
++};
++
++struct WMTProfileCallInfo {
++  enum WMTProfileOp op;
++  uint32_t index;
++  obj_handle_t sample_buffer;
++  uint64_t ret;
++};
++
++STATIC_ASSERT(sizeof(struct WMTProfileCallInfo) == 24);
++
++WINEMETAL_API void WMTProfile(struct WMTProfileCallInfo *call);
++
++/* A render encoder writes vertex start, vertex end, fragment start, fragment
++   end; any other writes start, end. */
++#define WMT_PROFILE_SAMPLES_PER_ENCODER 4
++
++/* Counts and times every unix call this module makes, from the call that
++   enables it on; those of the calling thread not, if `ignore_this_thread`. Read returns the totals of call `code` since then, and its
++   name; false past the last code. Ticks are WMTProfileTicks(). */
++WINEMETAL_API void WMTProfileEnableCalls(bool ignore_this_thread);
++WINEMETAL_API bool WMTProfileReadCalls(uint32_t code, uint64_t *count, uint64_t *ticks, const char **name);
++
++#if defined(__aarch64__) || defined(__arm64ec__)
++static inline uint64_t
++WMTProfileTicks(void) {
++  uint64_t v;
++  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
++  return v;
++}
++static inline uint64_t
++WMTProfileTickFrequency(void) {
++  uint64_t v;
++  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
++  return v;
++}
++#else
++WINEMETAL_API uint64_t WMTProfileTicks(void);
++WINEMETAL_API uint64_t WMTProfileTickFrequency(void);
++#endif
++
+ #endif
+diff --git a/src/winemetal/winemetal_profile.c b/src/winemetal/winemetal_profile.c
+new file mode 100644
+index 0000000..70a0ec3
+--- /dev/null
++++ b/src/winemetal/winemetal_profile.c
+@@ -0,0 +1,224 @@
++#ifdef _WIN32
++#define WINEMETAL_API __declspec(dllexport)
++#else
++#define WINEMETAL_API
++#endif
++
++#include "winemetal_profile.h"
++#include <windows.h>
++
++/* In the order of __wine_unix_call_funcs (unix/winemetal_unix.c) */
++static const char *const call_names[] = {
++    "NSObject_retain",
++    "NSObject_release",
++    "NSArray_object",
++    "NSArray_count",
++    "MTLCopyAllDevices",
++    "MTLDevice_recommendedMaxWorkingSetSize",
++    "MTLDevice_currentAllocatedSize",
++    "MTLDevice_name",
++    "NSString_getCString",
++    "MTLDevice_newCommandQueue",
++    "NSAutoreleasePool_alloc_init",
++    "MTLCommandQueue_commandBuffer",
++    "MTLCommandBuffer_commit",
++    "MTLCommandBuffer_waitUntilCompleted",
++    "MTLCommandBuffer_status",
++    "MTLDevice_newSharedEvent",
++    "MTLSharedEvent_signaledValue",
++    "MTLCommandBuffer_encodeSignalEvent",
++    "MTLDevice_newBuffer",
++    "MTLDevice_newSamplerState",
++    "MTLDevice_newDepthStencilState",
++    "MTLDevice_newTexture",
++    "MTLBuffer_newTexture",
++    "MTLTexture_newTextureView",
++    "MTLDevice_minimumLinearTextureAlignmentForPixelFormat",
++    "MTLDevice_newLibrary",
++    "MTLLibrary_newFunction",
++    "NSString_lengthOfBytesUsingEncoding",
++    "NSObject_description",
++    "MTLDevice_newComputePipelineState",
++    "MTLCommandBuffer_blitCommandEncoder",
++    "MTLCommandBuffer_computeCommandEncoder",
++    "MTLCommandBuffer_renderCommandEncoder",
++    "MTLCommandEncoder_endEncoding",
++    "MTLDevice_newRenderPipelineState",
++    "MTLDevice_newMeshRenderPipelineState",
++    "MTLBlitCommandEncoder_encodeCommands",
++    "MTLComputeCommandEncoder_encodeCommands",
++    "MTLRenderCommandEncoder_encodeCommands",
++    "MTLTexture_pixelFormat",
++    "MTLTexture_width",
++    "MTLTexture_height",
++    "MTLTexture_depth",
++    "MTLTexture_arrayLength",
++    "MTLTexture_mipmapLevelCount",
++    "MTLTexture_replaceRegion",
++    "MTLBuffer_didModifyRange",
++    "MTLCommandBuffer_presentDrawable",
++    "MTLCommandBuffer_presentDrawableAfterMinimumDuration",
++    "MTLDevice_supportsFamily",
++    "MTLDevice_supportsBCTextureCompression",
++    "MTLDevice_supportsTextureSampleCount",
++    "MTLDevice_hasUnifiedMemory",
++    "MTLCaptureManager_sharedCaptureManager",
++    "MTLCaptureManager_startCapture",
++    "MTLCaptureManager_stopCapture",
++    "MTLDevice_newTemporalScaler",
++    "MTLDevice_newSpatialScaler",
++    "MTLCommandBuffer_encodeTemporalScale",
++    "MTLCommandBuffer_encodeSpatialScale",
++    "NSString_string",
++    "NSString_alloc_init",
++    "DeveloperHUDProperties_instance",
++    "DeveloperHUDProperties_addLabel",
++    "DeveloperHUDProperties_updateLabel",
++    "DeveloperHUDProperties_remove",
++    "MetalDrawable_texture",
++    "MetalLayer_nextDrawable",
++    "MTLDevice_supportsFXSpatialScaler",
++    "MTLDevice_supportsFXTemporalScaler",
++    "MetalLayer_setProps",
++    "MetalLayer_getProps",
++    "CreateMetalViewFromHWND",
++    "ReleaseMetalView",
++    "SM50Initialize",
++    "SM50Destroy",
++    "SM50Compile",
++    "SM50GetCompiledBitcode",
++    "SM50DestroyBitcode",
++    "SM50GetErrorMessage",
++    "SM50FreeError",
++    "SM50CompileGeometryPipelineVertex",
++    "SM50CompileGeometryPipelineGeometry",
++    "unused",
++    "SM50CompileTessellationPipelineHull",
++    "SM50CompileTessellationPipelineDomain",
++    "MTLCommandEncoder_setLabel",
++    "MTLDevice_setShouldMaximizeConcurrentCompilation",
++    "SM50GetArgumentsInfo",
++    "MTLCommandBuffer_error",
++    "MTLCommandBuffer_logs",
++    "MTLLogContainer_enumerate",
++    "CGColorSpace_checkColorSpaceSupported",
++    "MetalLayer_setColorSpace",
++    "WMTGetPrimaryDisplayId",
++    "WMTGetSecondaryDisplayId",
++    "WMTGetDisplayDescription",
++    "MetalLayer_getEDRValue",
++    "MTLLibrary_newFunctionWithConstants",
++    "WMTQueryDisplaySetting",
++    "WMTUpdateDisplaySetting",
++    "WMTQueryDisplaySettingForLayer",
++    "MTLCommandBuffer_encodeWaitForEvent",
++    "MTLSharedEvent_signalValue",
++    "MTLSharedEvent_setWin32EventAtValue",
++    "MTLDevice_newFence",
++    "MTLDevice_newEvent",
++    "MTLBuffer_updateContents",
++    "SharedEventListener_create",
++    "SharedEventListener_start",
++    "SharedEventListener_destroy",
++    "WMTGetOSVersion",
++    "MTLDevice_newBinaryArchive",
++    "MTLBinaryArchive_serialize",
++    "DispatchData_alloc_init",
++    "CacheReader_alloc_init",
++    "CacheReader_get",
++    "CacheWriter_alloc_init",
++    "CacheWriter_set",
++    "WMTSetMetalShaderCachePath",
++    "MTLDevice_newSharedTexture",
++    "WMTBootstrapRegister",
++    "WMTBootstrapLookUp",
++    "MTLSharedEvent_createMachPort",
++    "MTLDevice_newSharedEventWithMachPort",
++    "MTLDevice_registryID",
++    "MTLSharedEvent_waitUntilSignaledValue",
++    "MTLCounterSampleBuffer_newTimestampBuffer",
++    "MTLCounterSampleBuffer_resolveCounterRange",
++    "MTLCommandBuffer_blitCommandEncoderWithSampleBuffers",
++    "MTLCommandBuffer_property",
++    "MTLDevice_newTileRenderPipelineState",
++    "MTLDevice_newResidencySet",
++    "MTLResidencySet_addAllocations",
++    "MTLResidencySet_removeAllocations",
++    "MTLResidencySet_removeAllAllocations",
++    "MTLResidencySet_commit",
++    "MTLCommandQueue_addResidencySet",
++    "MTLDevice_newHeap",
++    "MTLDevice_heapBufferSizeAndAlign",
++    "MTLDevice_heapTextureSizeAndAlign",
++    "MTLHeap_newBuffer",
++    "MTLHeap_newTexture",
++    "MTLDevice_newIndirectCommandBuffer",
++    "MTLDevice_newLibraryWithSource",
++    "MTLTexture_getBytes",
++    "WMTMachPortRelease",
++    "WMTSparse",
++    "DispatchData_copyBytes",
++    "MTLDevice_accelerationStructureSizes",
++    "MTLDevice_newAccelerationStructure",
++    "MTLCommandBuffer_accelerationStructureCommandEncoder",
++    "MTLAccelerationStructureCommandEncoder_encodeCommands",
++    "SM50GetLibraryExports",
++    "MTLHeap_newAccelerationStructure",
++    "MTLDevice_heapAccelerationStructureSizeAndAlign",
++    "WMTProfile",
++};
++
++#define CALL_COUNT (sizeof(call_names) / sizeof(call_names[0]))
++
++int wmt_profile_calls = 0;
++static DWORD ignored_thread = 0;
++static uint64_t call_counts[CALL_COUNT];
++static uint64_t call_ticks[CALL_COUNT];
++
++#if !(defined(__aarch64__) || defined(__arm64ec__))
++WINEMETAL_API uint64_t
++WMTProfileTicks(void) {
++  LARGE_INTEGER v;
++  QueryPerformanceCounter(&v);
++  return v.QuadPart;
++}
++WINEMETAL_API uint64_t
++WMTProfileTickFrequency(void) {
++  LARGE_INTEGER v;
++  QueryPerformanceFrequency(&v);
++  return v.QuadPart;
++}
++#endif
++
++NTSTATUS
++wmt_profiled_call(unsigned int code, void *args) {
++  uint64_t start = WMTProfileTicks();
++  NTSTATUS status = WINE_UNIX_CALL(code, args);
++  if (code < CALL_COUNT && GetCurrentThreadId() != ignored_thread) {
++    __atomic_fetch_add(&call_ticks[code], WMTProfileTicks() - start, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&call_counts[code], 1, __ATOMIC_RELAXED);
++  }
++  return status;
++}
++
++WINEMETAL_API void
++WMTProfileEnableCalls(bool ignore_this_thread) {
++  if (ignore_this_thread)
++    ignored_thread = GetCurrentThreadId();
++  __atomic_store_n(&wmt_profile_calls, 1, __ATOMIC_RELAXED);
++}
++
++WINEMETAL_API bool
++WMTProfileReadCalls(uint32_t code, uint64_t *count, uint64_t *ticks, const char **name) {
++  if (code >= CALL_COUNT)
++    return false;
++  *count = __atomic_load_n(&call_counts[code], __ATOMIC_RELAXED);
++  *ticks = __atomic_load_n(&call_ticks[code], __ATOMIC_RELAXED);
++  *name = call_names[code];
++  return true;
++}
++
++WINEMETAL_API void
++WMTProfile(struct WMTProfileCallInfo *call) {
++  WINE_UNIX_CALL(156, call);
++}
+diff --git a/src/winemetal/winemetal_profile.h b/src/winemetal/winemetal_profile.h
+new file mode 100644
+index 0000000..3546a47
+--- /dev/null
++++ b/src/winemetal/winemetal_profile.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include "winemetal.h"
++#include <wineunixlib.h>
++
++/* Nonzero once WMTProfileEnableCalls() was called: every unix call is then
++   counted and timed. Otherwise it costs the one test. */
++extern int wmt_profile_calls;
++NTSTATUS wmt_profiled_call(unsigned int code, void *args);
++
++#define WMT_PROFILED_UNIX_CALL(code, params)                                                                           \
++  (__builtin_expect(wmt_profile_calls, 0) ? wmt_profiled_call(code, params) : WINE_UNIX_CALL(code, params))
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 8b32cf1..6d6d9cb 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -6,15 +6,16 @@
+ 
+ #include "winemetal_thunks.h"
+ #include <wineunixlib.h>
++#include "winemetal_profile.h"
+ #include "assert.h"
+ #include "string.h"
+ 
+ #ifdef NDEBUG
+-#define UNIX_CALL(code, params) WINE_UNIX_CALL(code, params)
++#define UNIX_CALL(code, params) WMT_PROFILED_UNIX_CALL(code, params)
+ #else
+ #define UNIX_CALL(code, params)                                                                                        \
+   {                                                                                                                    \
+-    NTSTATUS status = WINE_UNIX_CALL(code, params);                                                                    \
++    NTSTATUS status = WMT_PROFILED_UNIX_CALL(code, params);                                                                    \
+     assert(!status && "unix call failed");                                                                             \
+   }
+ #endif

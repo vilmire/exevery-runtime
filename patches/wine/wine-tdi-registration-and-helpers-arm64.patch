@@ -1,0 +1,796 @@
+From: Exevery
+Licence: LGPL-2.1-or-later
+Subject: tdi.sys: Add handler registration, default event handlers and copy helpers.
+
+--- a/dlls/tdi.sys/Makefile.in
++++ b/dlls/tdi.sys/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = tdi.sys
++IMPORTS   = ntoskrnl
+ 
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+--- a/dlls/tdi.sys/main.c
++++ b/dlls/tdi.sys/main.c
+@@ -28,7 +28,701 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(tdi);
++
++static inline const char *debugstr_us( const UNICODE_STRING *str )
++{
++    if (!str) return "<null>";
++    return debugstr_wn( str->Buffer, str->Length / sizeof(WCHAR) );
++}
++
++#define TDI_VERSION_ONE      0x0001
++#define TDI_CURRENT_VERSION  0x0002
++
++#define TDI_ADDRESS_TYPE_NETBIOS          17
++#define TDI_ADDRESS_NETBIOS_TYPE_UNIQUE   0
++#define TDI_ADDRESS_NETBIOS_TYPE_GROUP    1
++
++typedef enum _TDI_PNP_OPCODE
++{
++    TDI_PNP_OP_MIN,
++    TDI_PNP_OP_ADD,
++    TDI_PNP_OP_DEL,
++    TDI_PNP_OP_UPDATE,
++    TDI_PNP_OP_PROVIDERREADY,
++    TDI_PNP_OP_NETREADY
++} TDI_PNP_OPCODE;
++
++typedef struct _TA_ADDRESS
++{
++    USHORT AddressLength;
++    USHORT AddressType;
++    UCHAR Address[1];
++} TA_ADDRESS;
++
++#pragma pack(push,1)
++typedef struct _TA_ADDRESS_NETBIOS
++{
++    LONG TAAddressCount;
++    USHORT AddressLength;
++    USHORT AddressType;
++    USHORT NetbiosNameType;
++    UCHAR NetbiosName[16];
++} TA_NETBIOS_ADDRESS;
++#pragma pack(pop)
++
++typedef struct _TDI_PNP_CONTEXT
++{
++    USHORT ContextSize;
++    USHORT ContextType;
++    UCHAR ContextData[1];
++} TDI_PNP_CONTEXT;
++
++typedef struct _NET_PNP_EVENT
++{
++    ULONG NetEvent;
++    void *Buffer;
++    ULONG BufferLength;
++    ULONG_PTR NdisReserved[4];
++    ULONG_PTR TransportReserved[4];
++    ULONG_PTR TdiReserved[4];
++    ULONG_PTR TdiClientReserved[4];
++} NET_PNP_EVENT;
++
++typedef void (WINAPI *bind_handler)( UNICODE_STRING * );
++typedef void (WINAPI *address_handler)( TA_ADDRESS * );
++typedef void (WINAPI *address_handler_v2)( TA_ADDRESS *, UNICODE_STRING *, TDI_PNP_CONTEXT * );
++typedef void (WINAPI *binding_handler)( TDI_PNP_OPCODE, UNICODE_STRING *, WCHAR * );
++typedef NTSTATUS (WINAPI *power_handler)( UNICODE_STRING *, NET_PNP_EVENT *, TDI_PNP_CONTEXT *, TDI_PNP_CONTEXT * );
++typedef void (WINAPI *power_complete)( NET_PNP_EVENT *, NTSTATUS );
++
++typedef struct _TDI_CLIENT_INTERFACE_INFO
++{
++    USHORT TdiVersion;
++    USHORT Unused;
++    UNICODE_STRING *ClientName;
++    power_handler PnPPowerHandler;
++    union
++    {
++        binding_handler BindingHandler;
++        struct
++        {
++            bind_handler BindHandler;
++            bind_handler UnBindHandler;
++        };
++    };
++    union
++    {
++        struct
++        {
++            address_handler_v2 AddAddressHandlerV2;
++            address_handler_v2 DelAddressHandlerV2;
++        };
++        struct
++        {
++            address_handler AddAddressHandler;
++            address_handler DelAddressHandler;
++        };
++    };
++} TDI_CLIENT_INTERFACE_INFO;
++
++/* All that is registered is on one list, in order of its registration. A
++ * handler may register and deregister, so entries stay until no one walks it. */
++enum object_type
++{
++    TYPE_PROVIDER,
++    TYPE_DEVICE,
++    TYPE_ADDRESS,
++    TYPE_CLIENT
++};
++
++struct object
++{
++    LIST_ENTRY entry;
++    enum object_type type;
++    BOOL removed;
++    BOOL ready;                         /* of a provider */
++    UNICODE_STRING name;
++    TA_ADDRESS *address;
++    TDI_PNP_CONTEXT *context;
++    TDI_CLIENT_INTERFACE_INFO client;
++};
++
++static LIST_ENTRY objects = { &objects, &objects };
++static unsigned int walkers;
++
++static CRITICAL_SECTION objects_cs;
++static CRITICAL_SECTION_DEBUG objects_cs_debug =
++{
++    0, 0, &objects_cs,
++    { &objects_cs_debug.ProcessLocksList, &objects_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": objects_cs") }
++};
++static CRITICAL_SECTION objects_cs = { &objects_cs_debug, -1, 0, 0, 0, 0 };
++
++static void lock_objects(void)
++{
++    EnterCriticalSection( &objects_cs );
++    walkers++;
++}
++
++static void unlock_objects(void)
++{
++    LIST_ENTRY *entry, *next;
++
++    if (!--walkers)
++    {
++        for (entry = objects.Flink; entry != &objects; entry = next)
++        {
++            struct object *object = CONTAINING_RECORD( entry, struct object, entry );
++
++            next = entry->Flink;
++            if (!object->removed) continue;
++            RemoveEntryList( entry );
++            ExFreePool( object );
++        }
++    }
++    LeaveCriticalSection( &objects_cs );
++}
++
++static struct object *next_object( struct object *object, enum object_type type )
++{
++    LIST_ENTRY *entry = object ? object->entry.Flink : objects.Flink;
++
++    for (; entry != &objects; entry = entry->Flink)
++    {
++        object = CONTAINING_RECORD( entry, struct object, entry );
++        if (object->type == type && !object->removed) return object;
++    }
++    return NULL;
++}
++
++/* one block holds the object and what it points to */
++static NTSTATUS create_object( enum object_type type, const UNICODE_STRING *name, const TA_ADDRESS *address,
++                               const TDI_PNP_CONTEXT *context, struct object **ret )
++{
++    SIZE_T address_size = address ? FIELD_OFFSET( TA_ADDRESS, Address ) + address->AddressLength : 0;
++    SIZE_T context_size = context ? FIELD_OFFSET( TDI_PNP_CONTEXT, ContextData ) + context->ContextSize : 0;
++    struct object *object;
++    char *ptr;
++
++    address_size = (address_size + 7) & ~7;
++    context_size = (context_size + 7) & ~7;
++    if (!(object = ExAllocatePool( NonPagedPool, sizeof(*object) + address_size + context_size +
++                                   (name ? name->Length + sizeof(WCHAR) : 0) )))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    memset( object, 0, sizeof(*object) );
++    object->type = type;
++    ptr = (char *)(object + 1);
++    if (address)
++    {
++        object->address = (TA_ADDRESS *)ptr;
++        memcpy( ptr, address, FIELD_OFFSET( TA_ADDRESS, Address ) + address->AddressLength );
++        ptr += address_size;
++    }
++    if (context)
++    {
++        object->context = (TDI_PNP_CONTEXT *)ptr;
++        memcpy( ptr, context, FIELD_OFFSET( TDI_PNP_CONTEXT, ContextData ) + context->ContextSize );
++        ptr += context_size;
++    }
++    if (name)
++    {
++        object->name.Buffer = (WCHAR *)ptr;
++        object->name.Length = name->Length;
++        object->name.MaximumLength = name->Length + sizeof(WCHAR);
++        memcpy( ptr, name->Buffer, name->Length );
++        object->name.Buffer[name->Length / sizeof(WCHAR)] = 0;
++    }
++    *ret = object;
++    return STATUS_SUCCESS;
++}
++
++static void tell_device( struct object *client, struct object *device, BOOL add )
++{
++    TDI_CLIENT_INTERFACE_INFO *info = &client->client;
++
++    if (info->TdiVersion == TDI_VERSION_ONE)
++    {
++        bind_handler handler = add ? info->BindHandler : info->UnBindHandler;
++        if (handler) handler( &device->name );
++    }
++    else if (info->BindingHandler)
++        info->BindingHandler( add ? TDI_PNP_OP_ADD : TDI_PNP_OP_DEL, &device->name, NULL );
++}
++
++static void tell_address( struct object *client, struct object *address, BOOL add )
++{
++    TDI_CLIENT_INTERFACE_INFO *info = &client->client;
++
++    if (info->TdiVersion == TDI_VERSION_ONE)
++    {
++        address_handler handler = add ? info->AddAddressHandler : info->DelAddressHandler;
++        if (handler) handler( address->address );
++    }
++    else
++    {
++        address_handler_v2 handler = add ? info->AddAddressHandlerV2 : info->DelAddressHandlerV2;
++        if (handler) handler( address->address, address->name.Buffer ? &address->name : NULL, address->context );
++    }
++}
++
++static void tell_ready( struct object *client, TDI_PNP_OPCODE opcode, UNICODE_STRING *name )
++{
++    /* the first version has no such message */
++    if (client->client.TdiVersion != TDI_VERSION_ONE && client->client.BindingHandler)
++        client->client.BindingHandler( opcode, name, NULL );
++}
++
++/* the network is ready when each of its providers is */
++static BOOL net_ready(void)
++{
++    struct object *provider = NULL;
++    BOOL ready = FALSE;
++
++    while ((provider = next_object( provider, TYPE_PROVIDER )))
++        if (!(ready = provider->ready)) break;
++    return ready;
++}
++
++/* a new device or address, or one that goes */
++static void tell_clients( struct object *object, BOOL add )
++{
++    struct object *client = NULL;
++
++    while ((client = next_object( client, TYPE_CLIENT )))
++    {
++        if (object->type == TYPE_DEVICE) tell_device( client, object, add );
++        else if (object->type == TYPE_ADDRESS) tell_address( client, object, add );
++    }
++}
++
++static NTSTATUS register_object( struct object *object, HANDLE *handle )
++{
++    lock_objects();
++    /* set first: a client can deregister from its handler */
++    *handle = object;
++    InsertTailList( &objects, &object->entry );
++    tell_clients( object, TRUE );
++    unlock_objects();
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS deregister_object( HANDLE handle, enum object_type type )
++{
++    struct object *object = NULL;
++
++    TRACE( "(%p)\n", handle );
++
++    lock_objects();
++    while ((object = next_object( object, type )) && object != handle) {}
++    if (object)
++    {
++        object->removed = TRUE;
++        tell_clients( object, FALSE );
++    }
++    unlock_objects();
++    return object ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
++}
++
++static void tell_addresses( struct object *client )
++{
++    struct object *object = NULL;
++
++    while (!client->removed && (object = next_object( object, TYPE_ADDRESS )))
++        tell_address( client, object, TRUE );
++}
++
++static NTSTATUS register_client( const TDI_CLIENT_INTERFACE_INFO *info, HANDLE *handle )
++{
++    struct object *client, *object = NULL;
++    NTSTATUS status;
++
++    if ((status = create_object( TYPE_CLIENT, info->ClientName, NULL, NULL, &client ))) return status;
++    client->client = *info;
++    client->client.ClientName = &client->name;
++
++    /* a client hears of what is there already as if it had just come */
++    lock_objects();
++    *handle = client;
++    InsertTailList( &objects, &client->entry );
++    while (!client->removed && (object = next_object( object, TYPE_DEVICE ))) tell_device( client, object, TRUE );
++    tell_addresses( client );
++    object = NULL;
++    while (!client->removed && (object = next_object( object, TYPE_PROVIDER )))
++        if (object->ready) tell_ready( client, TDI_PNP_OP_PROVIDERREADY, &object->name );
++    if (!client->removed && net_ready()) tell_ready( client, TDI_PNP_OP_NETREADY, NULL );
++    unlock_objects();
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI TdiRegisterPnPHandlers( TDI_CLIENT_INTERFACE_INFO *info, ULONG size, HANDLE *handle )
++{
++    TRACE( "(%p, %lu, %p)\n", info, size, handle );
++
++    if (size < sizeof(*info)) return STATUS_INVALID_PARAMETER;
++    if (info->TdiVersion != TDI_VERSION_ONE && info->TdiVersion != TDI_CURRENT_VERSION)
++    {
++        WARN( "unknown version %#x\n", info->TdiVersion );
++        return STATUS_NOT_SUPPORTED;
++    }
++    return register_client( info, handle );
++}
++
++NTSTATUS WINAPI TdiDeregisterPnPHandlers( HANDLE handle )
++{
++    return deregister_object( handle, TYPE_CLIENT );
++}
++
++NTSTATUS WINAPI TdiRegisterNotificationHandler( bind_handler bind, bind_handler unbind, HANDLE *handle )
++{
++    TDI_CLIENT_INTERFACE_INFO info = { TDI_VERSION_ONE };
+ 
++    TRACE( "(%p, %p, %p)\n", bind, unbind, handle );
++
++    info.BindHandler = bind;
++    info.UnBindHandler = unbind;
++    return register_client( &info, handle );
++}
++
++NTSTATUS WINAPI TdiDeregisterNotificationHandler( HANDLE handle )
++{
++    return deregister_object( handle, TYPE_CLIENT );
++}
++
++NTSTATUS WINAPI TdiRegisterAddressChangeHandler( address_handler add, address_handler del, HANDLE *handle )
++{
++    TDI_CLIENT_INTERFACE_INFO info = { TDI_VERSION_ONE };
++
++    TRACE( "(%p, %p, %p)\n", add, del, handle );
++
++    info.AddAddressHandler = add;
++    info.DelAddressHandler = del;
++    return register_client( &info, handle );
++}
++
++NTSTATUS WINAPI TdiDeregisterAddressChangeHandler( HANDLE handle )
++{
++    return deregister_object( handle, TYPE_CLIENT );
++}
++
++NTSTATUS WINAPI TdiEnumerateAddresses( HANDLE handle )
++{
++    struct object *client = NULL;
++
++    TRACE( "(%p)\n", handle );
++
++    lock_objects();
++    while ((client = next_object( client, TYPE_CLIENT )) && client != handle) {}
++    if (client) tell_addresses( client );
++    unlock_objects();
++    return client ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
++}
++
++NTSTATUS WINAPI TdiRegisterDeviceObject( UNICODE_STRING *name, HANDLE *handle )
++{
++    struct object *object;
++    NTSTATUS status;
++
++    TRACE( "(%s, %p)\n", debugstr_us( name ), handle );
++
++    if ((status = create_object( TYPE_DEVICE, name, NULL, NULL, &object ))) return status;
++    return register_object( object, handle );
++}
++
++NTSTATUS WINAPI TdiDeregisterDeviceObject( HANDLE handle )
++{
++    return deregister_object( handle, TYPE_DEVICE );
++}
++
++NTSTATUS WINAPI TdiRegisterNetAddress( TA_ADDRESS *address, UNICODE_STRING *name, TDI_PNP_CONTEXT *context,
++                                       HANDLE *handle )
++{
++    struct object *object;
++    NTSTATUS status;
++
++    TRACE( "(%p, %s, %p, %p)\n", address, debugstr_us( name ), context, handle );
++
++    if ((status = create_object( TYPE_ADDRESS, name, address, context, &object ))) return status;
++    return register_object( object, handle );
++}
++
++NTSTATUS WINAPI TdiDeregisterNetAddress( HANDLE handle )
++{
++    return deregister_object( handle, TYPE_ADDRESS );
++}
++
++NTSTATUS WINAPI TdiRegisterProvider( UNICODE_STRING *name, HANDLE *handle )
++{
++    struct object *object;
++    NTSTATUS status;
++
++    TRACE( "(%s, %p)\n", debugstr_us( name ), handle );
++
++    if ((status = create_object( TYPE_PROVIDER, name, NULL, NULL, &object ))) return status;
++    return register_object( object, handle );
++}
++
++NTSTATUS WINAPI TdiDeregisterProvider( HANDLE handle )
++{
++    return deregister_object( handle, TYPE_PROVIDER );
++}
++
++NTSTATUS WINAPI TdiProviderReady( HANDLE handle )
++{
++    struct object *provider = NULL, *client = NULL;
++
++    TRACE( "(%p)\n", handle );
++
++    lock_objects();
++    while ((provider = next_object( provider, TYPE_PROVIDER )) && provider != handle) {}
++    if (provider && !provider->ready)
++    {
++        BOOL ready;
++
++        provider->ready = TRUE;
++        ready = net_ready();
++        while ((client = next_object( client, TYPE_CLIENT )))
++        {
++            tell_ready( client, TDI_PNP_OP_PROVIDERREADY, &provider->name );
++            if (ready && !client->removed) tell_ready( client, TDI_PNP_OP_NETREADY, NULL );
++        }
++    }
++    unlock_objects();
++    return provider ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
++}
++
++struct power_request
++{
++    LONG pending;
++    LONG status;
++    power_complete complete;
++};
++
++/* returns whether this was the last answer that the request waited for */
++static BOOL power_answer( struct power_request *request, NTSTATUS status )
++{
++    if (!NT_SUCCESS( status )) InterlockedCompareExchange( &request->status, status, STATUS_SUCCESS );
++    return !InterlockedDecrement( &request->pending );
++}
++
++NTSTATUS WINAPI TdiPnPPowerRequest( UNICODE_STRING *name, NET_PNP_EVENT *event, TDI_PNP_CONTEXT *context1,
++                                    TDI_PNP_CONTEXT *context2, power_complete complete )
++{
++    struct power_request *request;
++    struct object *client = NULL;
++    NTSTATUS status;
++
++    TRACE( "(%s, %p, %p, %p, %p)\n", debugstr_us( name ), event, context1, context2, complete );
++
++    if (!(request = ExAllocatePool( NonPagedPool, sizeof(*request) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    request->pending = 1;
++    request->status = STATUS_SUCCESS;
++    request->complete = complete;
++    event->TdiReserved[0] = (ULONG_PTR)request;
++
++    lock_objects();
++    while ((client = next_object( client, TYPE_CLIENT )))
++    {
++        if (!client->client.PnPPowerHandler) continue;
++        InterlockedIncrement( &request->pending );
++        status = client->client.PnPPowerHandler( name, event, context1, context2 );
++        if (status != STATUS_PENDING) power_answer( request, status );
++    }
++    unlock_objects();
++
++    if (!power_answer( request, STATUS_SUCCESS )) return STATUS_PENDING;
++    status = request->status;
++    ExFreePool( request );
++    return status;
++}
++
++void WINAPI TdiPnPPowerComplete( HANDLE handle, NET_PNP_EVENT *event, NTSTATUS status )
++{
++    struct power_request *request = (struct power_request *)event->TdiReserved[0];
++
++    TRACE( "(%p, %p, %#lx)\n", handle, event, status );
++
++    if (!power_answer( request, status )) return;
++    status = request->status;
++    if (request->complete) request->complete( event, status );
++    ExFreePool( request );
++}
++
++/* the part of an MDL chain that starts at offset; size is what its first MDL has of it */
++static NTSTATUS get_chain_data( MDL **chain, ULONG *offset, char **data, ULONG *size )
++{
++    MDL *mdl = *chain;
++
++    while (mdl && *offset >= mdl->ByteCount)
++    {
++        *offset -= mdl->ByteCount;
++        mdl = mdl->Next;
++    }
++    *chain = mdl;
++    *size = 0;
++    if (!mdl) return STATUS_SUCCESS;
++    if (!(*data = MmGetSystemAddressForMdlSafe( mdl, NormalPagePriority ))) return STATUS_INSUFFICIENT_RESOURCES;
++    *data += *offset;
++    *size = mdl->ByteCount - *offset;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI TdiCopyBufferToMdl( void *source, ULONG source_offset, ULONG count, MDL *dest,
++                                    ULONG dest_offset, ULONG *copied )
++{
++    const char *src = (const char *)source + source_offset;
++    NTSTATUS status;
++    ULONG size;
++    char *dst;
++
++    for (*copied = 0; *copied < count; *copied += size, dest_offset += size)
++    {
++        if ((status = get_chain_data( &dest, &dest_offset, &dst, &size ))) return status;
++        if (!size) return STATUS_BUFFER_OVERFLOW;
++        size = min( size, count - *copied );
++        memcpy( dst, src + *copied, size );
++    }
++    return STATUS_SUCCESS;
++}
++
++/* no byte goes past dest_size, which counts from the start of the buffer */
++NTSTATUS WINAPI TdiCopyMdlToBuffer( MDL *source, ULONG source_offset, void *dest, ULONG dest_offset,
++                                    ULONG dest_size, ULONG *copied )
++{
++    ULONG size, room = dest_size > dest_offset ? dest_size - dest_offset : 0;
++    char *src, *dst = (char *)dest + dest_offset;
++    NTSTATUS status;
++
++    for (*copied = 0;; *copied += size, source_offset += size)
++    {
++        if ((status = get_chain_data( &source, &source_offset, &src, &size ))) return status;
++        if (!size) return STATUS_SUCCESS;
++        if (*copied == room) return STATUS_BUFFER_OVERFLOW;
++        size = min( size, room - *copied );
++        memcpy( dst + *copied, src, size );
++    }
++}
++
++NTSTATUS WINAPI TdiCopyMdlChainToMdlChain( MDL *source, ULONG source_offset, MDL *dest, ULONG dest_offset,
++                                           ULONG *copied )
++{
++    ULONG src_size, dst_size;
++    char *src, *dst;
++    NTSTATUS status;
++
++    for (*copied = 0;; *copied += src_size, source_offset += src_size, dest_offset += src_size)
++    {
++        if ((status = get_chain_data( &source, &source_offset, &src, &src_size ))) return status;
++        if (!src_size) return STATUS_SUCCESS;
++        if ((status = get_chain_data( &dest, &dest_offset, &dst, &dst_size ))) return status;
++        if (!dst_size) return STATUS_BUFFER_OVERFLOW;
++        src_size = min( src_size, dst_size );
++        memcpy( dst, src, src_size );
++    }
++}
++
++void WINAPI TdiBuildNetbiosAddress( UCHAR *name, BOOLEAN group, TA_NETBIOS_ADDRESS *address )
++{
++    address->TAAddressCount = 1;
++    address->AddressLength = sizeof(address->NetbiosNameType) + sizeof(address->NetbiosName);
++    address->AddressType = TDI_ADDRESS_TYPE_NETBIOS;
++    address->NetbiosNameType = group ? TDI_ADDRESS_NETBIOS_TYPE_GROUP : TDI_ADDRESS_NETBIOS_TYPE_UNIQUE;
++    memcpy( address->NetbiosName, name, sizeof(address->NetbiosName) );
++}
++
++/* the extended attribute that opens an address of a transport */
++NTSTATUS WINAPI TdiBuildNetbiosAddressEa( UCHAR *buffer, BOOLEAN group, UCHAR *name )
++{
++    static const char ea_name[] = "TransportAddress";
++    FILE_FULL_EA_INFORMATION *ea = (FILE_FULL_EA_INFORMATION *)buffer;
++
++    ea->NextEntryOffset = 0;
++    ea->Flags = 0;
++    ea->EaNameLength = sizeof(ea_name) - 1;
++    ea->EaValueLength = sizeof(TA_NETBIOS_ADDRESS);
++    memcpy( ea->EaName, ea_name, sizeof(ea_name) );
++    TdiBuildNetbiosAddress( name, group, (TA_NETBIOS_ADDRESS *)(ea->EaName + sizeof(ea_name)) );
++    return STATUS_SUCCESS;
++}
++
++/* What a transport calls where its client set no handler: connections are
++ * refused and data is not taken, which leaves it for a receive request. */
++
++NTSTATUS WINAPI TdiDefaultConnectHandler( void *event_context, LONG address_len, void *address, LONG data_len,
++                                          void *data, LONG options_len, void *options, void **context, IRP **irp )
++{
++    return STATUS_CONNECTION_REFUSED;
++}
++
++NTSTATUS WINAPI TdiDefaultDisconnectHandler( void *event_context, void *context, LONG data_len, void *data,
++                                             LONG info_len, void *info, ULONG flags )
++{
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI TdiDefaultErrorHandler( void *event_context, NTSTATUS status )
++{
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI TdiDefaultSendPossibleHandler( void *event_context, void *context, ULONG available )
++{
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI TdiDefaultReceiveHandler( void *event_context, void *context, ULONG flags, ULONG indicated,
++                                          ULONG available, ULONG *taken, void *data, IRP **irp )
++{
++    return STATUS_DATA_NOT_ACCEPTED;
++}
++
++NTSTATUS WINAPI TdiDefaultRcvExpeditedHandler( void *event_context, void *context, ULONG flags, ULONG indicated,
++                                               ULONG available, ULONG *taken, void *data, IRP **irp )
++{
++    return STATUS_DATA_NOT_ACCEPTED;
++}
++
++NTSTATUS WINAPI TdiDefaultRcvDatagramHandler( void *event_context, LONG address_len, void *address,
++                                              LONG options_len, void *options, ULONG flags, ULONG indicated,
++                                              ULONG available, ULONG *taken, void *data, IRP **irp )
++{
++    return STATUS_DATA_NOT_ACCEPTED;
++}
++
++NTSTATUS WINAPI TdiDefaultChainedReceiveHandler( void *event_context, void *context, ULONG flags, ULONG length,
++                                                 ULONG offset, MDL *data, void *descriptor )
++{
++    return STATUS_DATA_NOT_ACCEPTED;
++}
++
++NTSTATUS WINAPI TdiDefaultChainedRcvExpeditedHandler( void *event_context, void *context, ULONG flags,
++                                                      ULONG length, ULONG offset, MDL *data, void *descriptor )
++{
++    return STATUS_DATA_NOT_ACCEPTED;
++}
++
++NTSTATUS WINAPI TdiDefaultChainedRcvDatagramHandler( void *event_context, LONG address_len, void *address,
++                                                     LONG options_len, void *options, ULONG flags, ULONG length,
++                                                     ULONG offset, MDL *data, void *descriptor )
++{
++    return STATUS_DATA_NOT_ACCEPTED;
++}
++
++/* nothing needs a set-up before the first registration */
++void WINAPI TdiInitialize(void)
++{
++}
++
++NTSTATUS WINAPI DllInitialize( UNICODE_STRING *path )
++{
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS WINAPI DllUnload(void)
++{
++    return STATUS_SUCCESS;
++}
++
+ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+ {
+     TRACE( "(%p, %s)\n", driver, debugstr_w(path->Buffer) );
+--- a/dlls/tdi.sys/tdi.sys.spec
++++ b/dlls/tdi.sys/tdi.sys.spec
+@@ -14,43 +14,43 @@
+ @ stub CTESignal
+ @ stub CTEStartTimer
+ @ stub CTESystemUpTime
+-@ stub DllInitialize
+-@ stub DllUnload
+-@ stub TdiBuildNetbiosAddress
+-@ stub TdiBuildNetbiosAddressEa
+-@ stub TdiCopyBufferToMdl
++@ stdcall DllInitialize(ptr)
++@ stdcall DllUnload()
++@ stdcall TdiBuildNetbiosAddress(ptr long ptr)
++@ stdcall TdiBuildNetbiosAddressEa(ptr long ptr)
++@ stdcall TdiCopyBufferToMdl(ptr long long ptr long ptr)
+ @ stub TdiCopyBufferToMdlWithReservedMappingAtDpcLevel
+-@ stub TdiCopyMdlChainToMdlChain
+-@ stub TdiCopyMdlToBuffer
+-@ stub TdiDefaultChainedRcvDatagramHandler
+-@ stub TdiDefaultChainedRcvExpeditedHandler
+-@ stub TdiDefaultChainedReceiveHandler
+-@ stub TdiDefaultConnectHandler
+-@ stub TdiDefaultDisconnectHandler
+-@ stub TdiDefaultErrorHandler
+-@ stub TdiDefaultRcvDatagramHandler
+-@ stub TdiDefaultRcvExpeditedHandler
+-@ stub TdiDefaultReceiveHandler
+-@ stub TdiDefaultSendPossibleHandler
+-@ stub TdiDeregisterAddressChangeHandler
+-@ stub TdiDeregisterDeviceObject
+-@ stub TdiDeregisterNetAddress
+-@ stub TdiDeregisterNotificationHandler
+-@ stub TdiDeregisterPnPHandlers
+-@ stub TdiDeregisterProvider
+-@ stub TdiEnumerateAddresses
++@ stdcall TdiCopyMdlChainToMdlChain(ptr long ptr long ptr)
++@ stdcall TdiCopyMdlToBuffer(ptr long ptr long long ptr)
++@ stdcall TdiDefaultChainedRcvDatagramHandler(ptr long ptr long ptr long long long ptr ptr)
++@ stdcall TdiDefaultChainedRcvExpeditedHandler(ptr ptr long long long ptr ptr)
++@ stdcall TdiDefaultChainedReceiveHandler(ptr ptr long long long ptr ptr)
++@ stdcall TdiDefaultConnectHandler(ptr long ptr long ptr long ptr ptr ptr)
++@ stdcall TdiDefaultDisconnectHandler(ptr ptr long ptr long ptr long)
++@ stdcall TdiDefaultErrorHandler(ptr long)
++@ stdcall TdiDefaultRcvDatagramHandler(ptr long ptr long ptr long long long ptr ptr ptr)
++@ stdcall TdiDefaultRcvExpeditedHandler(ptr ptr long long long ptr ptr ptr)
++@ stdcall TdiDefaultReceiveHandler(ptr ptr long long long ptr ptr ptr)
++@ stdcall TdiDefaultSendPossibleHandler(ptr ptr long)
++@ stdcall TdiDeregisterAddressChangeHandler(ptr)
++@ stdcall TdiDeregisterDeviceObject(ptr)
++@ stdcall TdiDeregisterNetAddress(ptr)
++@ stdcall TdiDeregisterNotificationHandler(ptr)
++@ stdcall TdiDeregisterPnPHandlers(ptr)
++@ stdcall TdiDeregisterProvider(ptr)
++@ stdcall TdiEnumerateAddresses(ptr)
+ @ stub TdiGet9FTriageBlock
+-@ stub TdiInitialize
++@ stdcall TdiInitialize()
+ @ stub TdiMapUserRequest
+ @ stub TdiMatchPdoWithChainedReceiveContext
+ @ stub TdiOpenNetbiosAddress
+-@ stub TdiPnPPowerComplete
+-@ stub TdiPnPPowerRequest
+-@ stub TdiProviderReady
+-@ stub TdiRegisterAddressChangeHandler
+-@ stub TdiRegisterDeviceObject
+-@ stub TdiRegisterNetAddress
+-@ stub TdiRegisterNotificationHandler
+-@ stub TdiRegisterPnPHandlers
+-@ stub TdiRegisterProvider
++@ stdcall TdiPnPPowerComplete(ptr ptr long)
++@ stdcall TdiPnPPowerRequest(ptr ptr ptr ptr ptr)
++@ stdcall TdiProviderReady(ptr)
++@ stdcall TdiRegisterAddressChangeHandler(ptr ptr ptr)
++@ stdcall TdiRegisterDeviceObject(ptr ptr)
++@ stdcall TdiRegisterNetAddress(ptr ptr ptr ptr)
++@ stdcall TdiRegisterNotificationHandler(ptr ptr ptr)
++@ stdcall TdiRegisterPnPHandlers(ptr long ptr)
++@ stdcall TdiRegisterProvider(ptr ptr)
+ @ stub TdiReturnChainedReceives

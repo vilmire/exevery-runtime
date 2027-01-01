@@ -1,0 +1,331 @@
+Bounds of DXIL raw buffers, fp32 denormals, and two reported limits.
+
+- rawBufferLoad and rawBufferStore had no bounds check. Each element is now
+  checked against the view, so a partly out-of-range vector drops only the
+  components outside it. Such a load returns 0 by value: a load from null is
+  not guaranteed to read 0.
+- Apple GPUs flush fp32 denormals in fadd and fmul even when a library is
+  compiled with denormals enabled. A shader whose fp32-denorm-mode is preserve
+  gets fadd and fsub at a scale of 2^64 when both operands are tiny, and fmul
+  in integer arithmetic when an operand or the product is denormal.
+- OPTIONS22 Max1DDispatchMeshSize is 65535 when mesh shaders are reported.
+  Reserved textures refuse 64KB_STANDARD_SWIZZLE, which OPTIONS does not
+  report.
+
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 0e09ead..7867e6c 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -5,7 +5,7 @@
+ #ifndef __AIRCONV_H
+ #define __AIRCONV_H
+ 
+-#define AIRCONV_VERSION 1035
++#define AIRCONV_VERSION 1036
+ 
+ #ifdef __cplusplus
+ #include <string>
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index caaa90a..3f11f8c 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -478,6 +478,11 @@ Converter::TranslateInstruction(llvm::Instruction *Inst) {
+     auto RHS = operand(1);
+     if (!RHS)
+       return RHS.takeError();
++    if ((Inst->getOpcode() == llvm::Instruction::FAdd || Inst->getOpcode() == llvm::Instruction::FSub) &&
++        Inst->getType()->isFloatTy() && PreservesFp32Denorms())
++      return CreateDenormPreservingFAdd(*LHS, *RHS, Inst->getOpcode() == llvm::Instruction::FSub);
++    if (Inst->getOpcode() == llvm::Instruction::FMul && Inst->getType()->isFloatTy() && PreservesFp32Denorms())
++      return CreateDenormPreservingFMul(*LHS, *RHS);
+     auto *BinOp = llvm::BinaryOperator::Create((llvm::Instruction::BinaryOps)Inst->getOpcode(), *LHS, *RHS);
+     if (llvm::isa<llvm::FPMathOperator>(BinOp))
+       BinOp->copyFastMathFlags(Inst);
+@@ -1223,6 +1228,15 @@ Converter::EmitThreadId(CallInst &Call, ThreadBuiltin Kind) {
+   }
+ }
+ 
++/* A load through a bound-checked address reads 0 when the address is null:
++   the GPU does not promise that a load from null reads 0 (a uniform one
++   returned stale data), so the value is replaced rather than trusted. */
++llvm::Value *
++Converter::ZeroIfNull(llvm::Value *Ptr, llvm::Value *Loaded) {
++  auto *Null = llvm::Constant::getNullValue(Ptr->getType());
++  return ir.CreateSelect(ir.CreateICmpNE(Ptr, Null), Loaded, llvm::Constant::getNullValue(Loaded->getType()));
++}
++
+ llvm::Value *
+ Converter::CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index) {
+   auto Addr = ir.CreateGEP(ir.getInt32Ty(), Buffer.Pointer, {Index});
+@@ -1235,6 +1249,166 @@ Converter::CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Va
+   );
+ }
+ 
++/* The address of the Component-th element of type TyElement at byte offset
++   ByteOffset of a raw or structured buffer, or null when any of its bytes is
++   outside the buffer's view (an access D3D drops: a load reads 0, a store
++   writes nothing), as for 32-bit buffer loads and stores above. */
++/* -denorm preserve (DXIL "fp32-denorm-mode"="preserve") */
++bool
++Converter::PreservesFp32Denorms() const {
++  return entry.function && entry.function->getFnAttribute("fp32-denorm-mode").getValueAsString() == "preserve";
++}
++
++/* A + B (or A - B) for a shader that preserves fp32 denormals. Apple GPUs
++   flush them in every fp32 operation, whatever the library asks for
++   (air.compile.denorms_enable included), so a sum of operands that are both
++   below 2^-100 is done on them scaled by 2^64, out of the denormal range,
++   and scaled back with integer operations. Every float is a multiple of
++   2^-149, so a sum that lands in the denormal range is exact; any other sum
++   rounds as it would unscaled. With either operand larger the sum is normal
++   and the flushed operand, if any, is below half its ulp, so the native
++   result stands. */
++llvm::Value *
++Converter::CreateDenormPreservingFAdd(llvm::Value *A, llvm::Value *B, bool Subtract) {
++  auto *I32 = ir.getInt32Ty();
++  auto *F32 = ir.getFloatTy();
++  auto *Native = Subtract ? ir.CreateFSub(A, B) : ir.CreateFAdd(A, B);
++  auto *ABits = ir.CreateBitCast(A, I32);
++  auto *BBits = ir.CreateBitCast(B, I32);
++  if (Subtract)
++    BBits = ir.CreateXor(BBits, ir.getInt32(0x80000000u));
++  auto Magnitude = [&](llvm::Value *Bits) { return ir.CreateAnd(Bits, ir.getInt32(0x7fffffffu)); };
++  auto Sign = [&](llvm::Value *Bits) { return ir.CreateAnd(Bits, ir.getInt32(0x80000000u)); };
++  constexpr uint32_t kTiny = 27u << 23;           // 2^-100
++  constexpr uint32_t kScaleExponent = 64u << 23;  // 2^64, added to an exponent
++  auto *Tiny = ir.CreateAnd(
++      ir.CreateICmpULT(Magnitude(ABits), ir.getInt32(kTiny)), ir.CreateICmpULT(Magnitude(BBits), ir.getInt32(kTiny))
++  );
++  // x * 2^64: a denormal is its mantissa times 2^-149
++  auto Scale = [&](llvm::Value *Bits) {
++    auto *Mag = Magnitude(Bits);
++    auto *FromDenormal = ir.CreateBitCast(
++        ir.CreateFMul(ir.CreateUIToFP(Mag, F32), ConstantFP::get(F32, 0x1p-85)), I32
++    );
++    auto *FromNormal = ir.CreateAdd(Mag, ir.getInt32(kScaleExponent));
++    auto *Scaled = ir.CreateSelect(ir.CreateICmpULT(Mag, ir.getInt32(0x00800000u)), FromDenormal, FromNormal);
++    return ir.CreateBitCast(ir.CreateOr(Scaled, Sign(Bits)), F32);
++  };
++  auto *SumBits = ir.CreateBitCast(ir.CreateFAdd(Scale(ABits), Scale(BBits)), I32);
++  auto *SumMag = Magnitude(SumBits);
++  // back by 2^-64: a normal result loses 64 from its exponent; one below
++  // 2^-126 is a multiple of 2^-149, whose mantissa is the sum times 2^85
++  auto *ToNormal = ir.CreateSub(SumMag, ir.getInt32(kScaleExponent));
++  auto *ToDenormal =
++      ir.CreateFPToUI(ir.CreateFMul(ir.CreateBitCast(SumMag, F32), ConstantFP::get(F32, 0x1p85)), I32);
++  auto *Result = ir.CreateOr(
++      ir.CreateSelect(ir.CreateICmpUGE(SumMag, ir.getInt32(65u << 23)), ToNormal, ToDenormal), Sign(SumBits)
++  );
++  return ir.CreateSelect(Tiny, ir.CreateBitCast(Result, F32), Native);
++}
++
++/* A * B for a shader that preserves fp32 denormals (see
++   CreateDenormPreservingFAdd). When an operand is a denormal, or the product
++   of two nonzero finite operands falls below 2^-126, the product is taken
++   from the operands' 24-bit significands in 64-bit integers and rounded once,
++   to nearest even, at the precision of its exponent. Otherwise, and for
++   zeros, infinities and NaNs, the native product of the operands with each
++   denormal replaced by the smallest normal of its sign stands. */
++llvm::Value *
++Converter::CreateDenormPreservingFMul(llvm::Value *A, llvm::Value *B) {
++  auto *I32 = ir.getInt32Ty();
++  auto *I64 = ir.getInt64Ty();
++  auto *F32 = ir.getFloatTy();
++  auto *ABits = ir.CreateBitCast(A, I32);
++  auto *BBits = ir.CreateBitCast(B, I32);
++  auto Magnitude = [&](llvm::Value *Bits) { return ir.CreateAnd(Bits, ir.getInt32(0x7fffffffu)); };
++  auto Sign = [&](llvm::Value *Bits) { return ir.CreateAnd(Bits, ir.getInt32(0x80000000u)); };
++  auto IsDenormal = [&](llvm::Value *Mag) {
++    return ir.CreateAnd(ir.CreateICmpNE(Mag, ir.getInt32(0)), ir.CreateICmpULT(Mag, ir.getInt32(0x00800000u)));
++  };
++  auto IsFiniteNonzero = [&](llvm::Value *Mag) {
++    return ir.CreateAnd(ir.CreateICmpNE(Mag, ir.getInt32(0)), ir.CreateICmpULT(Mag, ir.getInt32(0x7f800000u)));
++  };
++  auto *AMag = Magnitude(ABits), *BMag = Magnitude(BBits);
++  auto StandIn = [&](llvm::Value *Bits, llvm::Value *Mag) {
++    return ir.CreateBitCast(
++        ir.CreateSelect(IsDenormal(Mag), ir.CreateOr(Sign(Bits), ir.getInt32(0x00800000u)), Bits), F32
++    );
++  };
++  auto *Native = ir.CreateFMul(StandIn(ABits, AMag), StandIn(BBits, BMag));
++  auto *NativeMag = Magnitude(ir.CreateBitCast(Native, I32));
++  auto *Soft = ir.CreateAnd(
++      ir.CreateAnd(IsFiniteNonzero(AMag), IsFiniteNonzero(BMag)),
++      ir.CreateOr(
++          ir.CreateOr(IsDenormal(AMag), IsDenormal(BMag)), ir.CreateICmpULT(NativeMag, ir.getInt32(0x00800000u))
++      )
++  );
++  // significand with the leading one at bit 23, and the exponent of that bit
++  auto Unpack = [&](llvm::Value *Mag) {
++    auto *Biased = ir.CreateLShr(Mag, ir.getInt32(23));
++    auto *Mantissa = ir.CreateAnd(Mag, ir.getInt32(0x007fffffu));
++    auto *Normal = ir.CreateICmpNE(Biased, ir.getInt32(0));
++    auto *Shift = ir.CreateSub(
++        ir.CreateIntrinsic(llvm::Intrinsic::ctlz, {I32}, {Mantissa, ir.getTrue()}), ir.getInt32(8)
++    );
++    auto *Sig = ir.CreateSelect(Normal, ir.CreateOr(Mantissa, ir.getInt32(0x00800000u)), ir.CreateShl(Mantissa, Shift));
++    auto *Exp = ir.CreateSelect(Normal, ir.CreateSub(Biased, ir.getInt32(127)), ir.CreateSub(ir.getInt32(-126), Shift));
++    return std::make_pair(Sig, Exp);
++  };
++  auto [ASig, AExp] = Unpack(AMag);
++  auto [BSig, BExp] = Unpack(BMag);
++  // value = Product * 2^(Exp - 46), Product in [2^46, 2^48)
++  auto *Product = ir.CreateMul(ir.CreateZExt(ASig, I64), ir.CreateZExt(BSig, I64));
++  auto *Exp = ir.CreateAdd(AExp, BExp);
++  auto *High = ir.CreateICmpUGE(Product, ir.getInt64(1ull << 47));
++  auto *Msb = ir.CreateSelect(High, ir.getInt32(47), ir.getInt32(46));
++  auto *ResultExp = ir.CreateAdd(Exp, ir.CreateSub(Msb, ir.getInt32(46)));
++  // bits dropped: down to 24 significant ones, more below 2^-126
++  auto *Below = ir.CreateSub(ir.getInt32(-126), ResultExp);
++  auto *Drop = ir.CreateAdd(
++      ir.CreateSub(Msb, ir.getInt32(23)),
++      ir.CreateSelect(ir.CreateICmpSGT(Below, ir.getInt32(0)), Below, ir.getInt32(0))
++  );
++  Drop = ir.CreateSelect(ir.CreateICmpUGT(Drop, ir.getInt32(63)), ir.getInt32(63), Drop);
++  auto *Drop64 = ir.CreateZExt(Drop, I64);
++  auto *Kept = ir.CreateLShr(Product, Drop64);
++  auto *Half = ir.CreateShl(ir.getInt64(1), ir.CreateSub(Drop64, ir.getInt64(1)));
++  auto *Rest = ir.CreateAnd(Product, ir.CreateSub(ir.CreateShl(ir.getInt64(1), Drop64), ir.getInt64(1)));
++  auto *RoundUp = ir.CreateOr(
++      ir.CreateICmpUGT(Rest, Half),
++      ir.CreateAnd(ir.CreateICmpEQ(Rest, Half), ir.CreateICmpNE(ir.CreateAnd(Kept, ir.getInt64(1)), ir.getInt64(0)))
++  );
++  auto *Rounded = ir.CreateTrunc(ir.CreateAdd(Kept, ir.CreateZExt(RoundUp, I64)), I32);
++  // the leading one (or a carry out of the rounding) adds to the exponent
++  auto *Field = ir.CreateSelect(ir.CreateICmpSGT(Below, ir.getInt32(0)), ir.getInt32(0), ir.CreateAdd(ResultExp, ir.getInt32(126)));
++  auto *Bits = ir.CreateOr(
++      ir.CreateAdd(ir.CreateShl(Field, ir.getInt32(23)), Rounded), ir.CreateXor(Sign(ABits), Sign(BBits))
++  );
++  return ir.CreateSelect(Soft, ir.CreateBitCast(Bits, F32), Native);
++}
++
++llvm::Value *
++Converter::CreateRawElementGEPWithBoundCheck(
++    dxbc::BufferDescriptor &Buffer, llvm::Value *ByteOffset, llvm::Type *TyElement, unsigned Component
++) {
++  auto BufferAddrSpace = Buffer.Pointer->getType()->getPointerAddressSpace();
++  auto Size = TyElement->getPrimitiveSizeInBits() / 8;
++  auto *Offset = ir.CreateAdd(ByteOffset, ir.getInt32(Component * Size));
++  auto *Addr = ir.CreatePointerCast(
++      ir.CreateGEP(ir.getInt8Ty(), ir.CreatePointerCast(Buffer.Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {Offset}),
++      TyElement->getPointerTo(BufferAddrSpace)
++  );
++  if (!Buffer.Metadata)
++    return Addr;
++  auto *ByteLength = ir.CreateTrunc(Buffer.Metadata, ir.getInt32Ty());
++  // Offset + Size <= ByteLength, without wrapping around
++  auto *InBounds = ir.CreateAnd(
++      ir.CreateICmpULE(ir.getInt32(Size), ByteLength),
++      ir.CreateICmpULE(Offset, ir.CreateSub(ByteLength, ir.getInt32(Size)))
++  );
++  return ir.CreateSelect(InBounds, Addr, llvm::Constant::getNullValue(Addr->getType()));
++}
++
+ llvm::Expected<llvm::Value *>
+ Converter::EmitBufferStore(CallInst &Call) {
+   auto Handle = ResolveHandleOperand(Call.getArgOperand(1));
+@@ -1352,7 +1526,7 @@ Converter::EmitBufferLoad(CallInst &Call) {
+     auto *Ptr = CreateGEPInt32WithBoundCheck(*Buffer, ir.CreateAdd(Base, ir.getInt32(i)));
+     Value *Word = Coherent ? (Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+                            : (Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr);
+-    Words = ir.CreateInsertElement(Words, Word, (uint64_t)i);
++    Words = ir.CreateInsertElement(Words, ZeroIfNull(Ptr, Word), (uint64_t)i);
+   }
+ 
+   auto *TyStruct = cast<StructType>(MapType(Call.getType()));
+@@ -1636,14 +1810,7 @@ Converter::EmitRawBufferStore(CallInst &Call) {
+     ByteOffset = ir.CreateAdd(ByteOffset, *ElementOffset);
+   }
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+-  auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
+   auto *TyElement = (*Component0)->getType();
+-  auto Base = ir.CreatePointerCast(
+-      ir.CreateGEP(
+-          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {ByteOffset}
+-      ),
+-      TyElement->getPointerTo(BufferAddrSpace)
+-  );
+ 
+   for (unsigned i = 0; i < 4; i++) {
+     if (!(*Mask & (1u << i)))
+@@ -1651,7 +1818,7 @@ Converter::EmitRawBufferStore(CallInst &Call) {
+     auto Component = Get(Call.getArgOperand(4 + i));
+     if (!Component)
+       return Component.takeError();
+-    auto *Ptr = ir.CreateConstGEP1_32(TyElement, Base, i);
++    auto *Ptr = CreateRawElementGEPWithBoundCheck(*Buffer, ByteOffset, TyElement, i);
+     if (Coherent)
+       air.CreateDeviceCoherentStore(*Component, Ptr);
+     else
+@@ -1688,22 +1855,15 @@ Converter::EmitRawBufferLoad(CallInst &Call) {
+   bool Coherent = Buffer->GlobalCoherent && SupportsMemoryCoherency();
+   auto *TyStruct = cast<StructType>(MapType(Call.getType()));
+   Type *TyElement = TyStruct->getElementType(0);
+-  auto BufferAddrSpace = Buffer->Pointer->getType()->getPointerAddressSpace();
+-  auto Base = ir.CreatePointerCast(
+-      ir.CreateGEP(
+-          ir.getInt8Ty(), ir.CreatePointerCast(Buffer->Pointer, ir.getInt8PtrTy(BufferAddrSpace)), {ByteOffset}
+-      ),
+-      TyElement->getPointerTo(BufferAddrSpace)
+-  );
+ 
+   Value *Vector = Constant::getNullValue(FixedVectorType::get(TyElement, 4));
+   for (unsigned i = 0; i < 4; i++) {
+     if (!(*Mask & (1u << i)))
+       continue;
+-    auto *Ptr = ir.CreateConstGEP1_32(TyElement, Base, i);
++    auto *Ptr = CreateRawElementGEPWithBoundCheck(*Buffer, ByteOffset, TyElement, i);
+     Value *Component =
+         Coherent ? (Value *)air.CreateDeviceCoherentLoad(TyElement, Ptr) : (Value *)ir.CreateLoad(TyElement, Ptr);
+-    Vector = ir.CreateInsertElement(Vector, Component, (uint64_t)i);
++    Vector = ir.CreateInsertElement(Vector, ZeroIfNull(Ptr, Component), (uint64_t)i);
+   }
+   return BuildResRet(Call, Vector, nullptr);
+ }
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index 7c07786..cd30af8 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -75,6 +75,13 @@ private:
+   llvm::Type *GetTextureSampleType(llvm::air::Texture::SampleType SampleType);
+   llvm::Value *GetSamplePos(llvm::Value *SampleCount, llvm::Value *Index);
+   llvm::Value *CreateGEPInt32WithBoundCheck(dxbc::BufferDescriptor &Buffer, llvm::Value *Index);
++  llvm::Value *ZeroIfNull(llvm::Value *Ptr, llvm::Value *Loaded);
++  bool PreservesFp32Denorms() const;
++  llvm::Value *CreateDenormPreservingFAdd(llvm::Value *A, llvm::Value *B, bool Subtract);
++  llvm::Value *CreateDenormPreservingFMul(llvm::Value *A, llvm::Value *B);
++  llvm::Value *CreateRawElementGEPWithBoundCheck(
++      dxbc::BufferDescriptor &Buffer, llvm::Value *ByteOffset, llvm::Type *TyElement, unsigned Component
++  );
+ 
+   llvm::Error TranslateTerminator(llvm::Instruction *Inst, llvm::BasicBlock *ReturnBB);
+   llvm::Expected<llvm::Value *> TranslateInstruction(llvm::Instruction *Inst);
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 9ab42d8..f67828c 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -857,7 +857,8 @@ public:
+       out->ShaderExecutionReorderingActuallyReorders = FALSE;
+       out->CreateByteOffsetViewsSupported = FALSE;
+       out->Max1DDispatchSize = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+-      out->Max1DDispatchMeshSize = 0; // no mesh shaders
++      // Grids past Metal's per-dimension limit are drawn in parts (d3d12_command_list.cpp DispatchMesh)
++      out->Max1DDispatchMeshSize = D3D12MeshShadersReported() ? D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION : 0;
+       return S_OK;
+     }
+     case d3d12ext::D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: {
+diff --git a/src/d3d12/d3d12_reserved.cpp b/src/d3d12/d3d12_reserved.cpp
+index 07b26ea..e4b0f36 100644
+--- a/src/d3d12/d3d12_reserved.cpp
++++ b/src/d3d12/d3d12_reserved.cpp
+@@ -72,8 +72,8 @@ ValidateReservedResourceDesc(WMT::Device device, const D3D12_RESOURCE_DESC &desc
+     return E_INVALIDARG;
+   }
+ 
+-  if (desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE &&
+-      desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
++  /* OPTIONS reports no 64KB standard swizzle: Metal's tile layout is its own */
++  if (desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE)
+     return E_INVALIDARG;
+   if (desc.SampleDesc.Count != 1)
+     return E_INVALIDARG;

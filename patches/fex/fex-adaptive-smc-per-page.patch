@@ -1,0 +1,591 @@
+Page tracking of self-modifying code, except where code keeps being rewritten.
+
+FEX write-protects the pages it compiled code from: a write faults, every block
+compiled from that page is dropped and the page is recompiled. A JIT that
+patches its code in place, such as V8's inline caches, pays that on every
+patch.
+
+- A private (not image) page that takes 8 write faults within 1 s is promoted:
+  it is no longer write-protected, and code compiled from it validates each
+  instruction before it runs. It goes back to page tracking after 20 s.
+  FEX_SMC_ADAPTIVE=0 turns this off; it applies with SMCChecks mtrack, the
+  default.
+- SetFullSMCRange marks the ranges whose instructions are validated.
+- A changed block asks the frontend to drop it (InvalidateGuestCodeBlock). In a
+  promoted page every entry point of the compiled units that hold the block
+  goes, with the links to them; the lookup cache records which belong together.
+  Elsewhere the whole page goes.
+- The check compares against the CRC of the bytes the decoder read, not a
+  second read of guest memory, which could have changed in between.
+
+Each dropped block resets the call-ret stacks, so this needs
+fex-callret-stack-lazy-commit.patch.
+
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -163,6 +163,13 @@
+   FEX_DEFAULT_VISIBILITY virtual void
+   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) = 0;
+   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
++  // Drop the one block that starts at BlockEntry, and the links to it, rather than every block in its pages. Only for
++  // code in a full-SMC range (SetFullSMCRange): any other block holding the changed code validates it before it runs.
++  // The code invalidation mutex must be held exclusively.
++  // Drops every entry point of the compiled units holding BlockEntry and appends them to Dropped, for
++  // InvalidateThreadCachedCodeBlock.
++  FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeBlock(uint64_t BlockEntry, fextl::vector<uint64_t>& Dropped) = 0;
++  FEX_DEFAULT_VISIBILITY virtual void InvalidateThreadCachedCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockEntry) = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void
+   ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fextl::set<uint64_t>* ExternalBranches, uint64_t SectionMaxAddress) = 0;
+@@ -214,6 +221,14 @@
+   FEX_DEFAULT_VISIBILITY virtual void MarkMonoDetected() = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void MarkMonoBackpatcherBlock(uint64_t BlockEntry) = 0;
++
++  /**
++   * @brief Compiles code in [Address, Address + Size) with full SMC checks (each instruction validated before it runs),
++   * whatever SMCChecks says, or stops doing so. For code the frontend no longer page-tracks because it is rewritten
++   * too often. Takes effect for blocks compiled afterwards; the caller invalidates what is already compiled.
++   * The code invalidation mutex must be held exclusively.
++   */
++  FEX_DEFAULT_VISIBILITY virtual void SetFullSMCRange(uint64_t Address, uint64_t Size, bool Enabled) = 0;
+ private:
+ };
+ } // namespace FEXCore::Context
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -34,6 +34,12 @@
+ 
+   virtual void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+   virtual void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
++  // A block whose full SMC check found the instruction at ChangedRIP changed. By default its page goes, as for a range; a
++  // frontend that knows the page is checked block by block (SetFullSMCRange) can drop just the block's entry and any
++  // entry at ChangedRIP, where the thread goes next (a compiled unit has more entry points than its first).
++  virtual void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockEntry, uint64_t ChangedRIP) {
++    InvalidateGuestCodeRange(Thread, BlockEntry, 1);
++  }
+   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) = 0;
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -234,6 +234,8 @@
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
+   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
++  void InvalidateCodeBuffersCodeBlock(uint64_t BlockEntry, fextl::vector<uint64_t>& Dropped) override;
++  void InvalidateThreadCachedCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockEntry) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+     return CodeInvalidationMutex;
+   }
+@@ -257,6 +259,7 @@
+   }
+ 
+   void MarkMonoBackpatcherBlock(uint64_t BlockEntry) override;
++  void SetFullSMCRange(uint64_t Address, uint64_t Size, bool Enabled) override;
+   std::atomic<uint64_t>& GetMonoBackPatcherBlock() {
+     return MonoBackpatcherBlock;
+   }
+@@ -533,6 +536,11 @@
+ 
+   bool MonoDetected = false;
+   std::atomic<uint64_t> MonoBackpatcherBlock;
++
++  // Code compiled with full SMC checks regardless of SMCChecks, see SetFullSMCRange. Changed with the code invalidation
++  // mutex held exclusively and read while compiling, with it held shared.
++  IntervalList<uint64_t> FullSMCRanges;
++  bool HasFullSMCRanges = false;
+ 
+   std::mutex CodeBufferListLock;
+   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -835,7 +835,13 @@
+ 
+         // A decode error, a fetch fault at the first byte and an instruction past the 15-byte length limit have InstSize 0,
+         // as the length isn't known, which leaves no range to validate. A partial fetch fault keeps the bytes it could read.
+-        const bool ValidatesCode = (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) && DecodedInfo->InstSize;
++        // An instruction with any byte in a full-SMC range is validated too (SetFullSMCRange): those pages are not
++        // write-protected, so validation is what notices a rewrite.
++        const bool InFullSMCRange = HasFullSMCRanges && DecodedInfo->InstSize &&
++                                    (FullSMCRanges.Query(InstAddress).Enclosed ||
++                                     FullSMCRanges.Query(InstAddress + DecodedInfo->InstSize - 1).Enclosed);
++        const bool ValidatesCode =
++          (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection || InFullSMCRange) && DecodedInfo->InstSize;
+ 
+         // A fault in ValidateCode is the instruction's fetch fault, which needs its RIP, see IsCodeValidationRead
+         if (ExtendedDebugInfo || ValidatesCode || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+@@ -850,8 +856,9 @@
+           // read them count as changed, so the block drops itself here, and the next compile stops at them.
+           std::array<uint8_t, 16> Code;
+           IR::Ref CodeChanged {};
+-          if (FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), ExistingCodePtr, DecodedInfo->InstSize) == DecodedInfo->InstSize) {
+-            auto Value = FEXCore::Utils::crc32(Code.data(), DecodedInfo->InstSize);
++          if (DecodedInfo->HasDecodedCRC ||
++              FEXCore::ArchHelpers::Arm64::FaultSafeCopy(Code.data(), ExistingCodePtr, DecodedInfo->InstSize) == DecodedInfo->InstSize) {
++            auto Value = DecodedInfo->HasDecodedCRC ? DecodedInfo->DecodedCRC : FEXCore::Utils::crc32(Code.data(), DecodedInfo->InstSize);
+             auto CRC = WantsDiskCachePatching ?
+                          Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+                          Thread->OpDispatcher->Constant(Value);
+@@ -1266,9 +1273,14 @@
+   }
+ 
+   // Insert to lookup cache
++  fextl::vector<uint64_t> UnitEntries;
+   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
++    UnitEntries.push_back(GuestAddr);
+   }
++  if (HasFullSMCRanges) {
++    Thread->LookupCache->RecordUnit(GuestRIP, std::move(UnitEntries));
++  }
+ 
+   // Clear any relocations that might have been generated
+   if (!CodeCache.IsGeneratingCache) {
+@@ -1312,6 +1324,20 @@
+   while (it != CodeBufferList.end()) {
+     if (auto Strong = it->lock()) {
+       Strong->LookupCache->InvalidateRange(Start, Length);
++      it++;
++    } else {
++      it = CodeBufferList.erase(it);
++    }
++  }
++}
++
++void ContextImpl::InvalidateCodeBuffersCodeBlock(uint64_t BlockEntry, fextl::vector<uint64_t>& Dropped) {
++  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++  std::scoped_lock lk {CodeBufferListLock};
++  auto it = CodeBufferList.begin();
++  while (it != CodeBufferList.end()) {
++    if (auto Strong = it->lock()) {
++      Strong->LookupCache->InvalidateBlock(BlockEntry, Dropped);
+       it++;
+     } else {
+       it = CodeBufferList.erase(it);
+@@ -1319,6 +1345,15 @@
+   }
+ }
+ 
++void ContextImpl::InvalidateThreadCachedCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockEntry) {
++  LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++  Thread->FrontendDecoder->ResetExecutableRangeCache();
++  if (Thread->LookupCache->InvalidateCacheBlock(BlockEntry)) {
++    // A return address cached for the block would go back into its code
++    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++  }
++}
++
+ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+ 
+@@ -1335,7 +1370,8 @@
+ }
+ 
+ void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
+-  static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
++  // The JIT stored the RIP of the changed instruction before getting here
++  static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeBlock(Frame->Thread, GuestRIP, Frame->State.rip);
+ }
+ 
+ std::optional<CustomIRResult>
+@@ -1412,6 +1448,16 @@
+   ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
+ }
+ 
++void ContextImpl::SetFullSMCRange(uint64_t Address, uint64_t Size, bool Enabled) {
++  LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++  if (Enabled) {
++    FullSMCRanges.Insert({Address, Address + Size});
++  } else {
++    FullSMCRanges.Remove({Address, Address + Size});
++  }
++  HasFullSMCRanges = !FullSMCRanges.Empty();
++}
++
+ void ContextImpl::MarkMonoBackpatcherBlock(uint64_t BlockEntry) {
+   MonoBackpatcherBlock.store(BlockEntry, std::memory_order_relaxed);
+ }
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -126,8 +126,50 @@
+     return BlockList.erase(Address) != 0;
+   }
+ 
++  // The entry points compiled together with each entry point (one compiled unit has several: its start, return
++  // addresses after calls, sub-blocks), see RecordUnit
++  fextl::robin_map<uint64_t, fextl::vector<uint64_t>> UnitEntries; // first entry -> all entries of the unit
++  fextl::robin_map<uint64_t, uint64_t> UnitOf;                     // entry -> first entry of its unit
++
++  void RecordUnit(uint64_t First, fextl::vector<uint64_t>&& Entries, const LookupCacheWriteLockToken&) {
++    for (auto Entry : Entries) {
++      UnitOf[Entry] = First;
++    }
++    UnitEntries[First] = std::move(Entries);
++  }
++
++  // Drops every entry of the units holding Address, the links to them, and takes them out of their pages' lists.
++  // Appends the entries it dropped to Dropped.
++  void InvalidateBlock(uint64_t Address, fextl::vector<uint64_t>& Dropped) {
++    auto lk = AcquireWriteLock();
++    FEXCore::Allocator::ScopedJITWrite JITWrite;
++    fextl::vector<uint64_t> Entries {Address};
++    if (auto U = UnitOf.find(Address); U != UnitOf.end()) {
++      if (auto E = UnitEntries.find(U->second); E != UnitEntries.end()) {
++        Entries = E->second;
++        UnitEntries.erase(E);
++      }
++    }
++    for (auto Entry : Entries) {
++      UnitOf.erase(Entry);
++      if (auto It = BlockList.find(Entry); It != BlockList.end()) {
++        for (auto CodePage : It->second.CodePages) {
++          if (auto Page = CodePages.find(CodePage >> 12); Page != CodePages.end()) {
++            std::erase(Page->second, Entry);
++          }
++        }
++      }
++      Erase(Entry, lk);
++      Dropped.push_back(Entry);
++    }
++  }
++
+   void InvalidateRange(uint64_t Start, uint64_t Length) {
+     auto lk = AcquireWriteLock();
++    if (UnitOf.size() > 1'000'000) {
++      UnitOf.clear();
++      UnitEntries.clear();
++    }
+     // Erase delinks blocks by patching code. The block delinkers rely on this write window.
+     FEXCore::Allocator::ScopedJITWrite JITWrite;
+ 
+@@ -285,6 +327,11 @@
+ 
+   GuestToHostMap* Shared = nullptr;
+ 
++  void RecordUnit(uint64_t First, fextl::vector<uint64_t>&& Entries) {
++    auto lk = Shared->AcquireWriteLock();
++    Shared->RecordUnit(First, std::move(Entries), lk);
++  }
++
+   // Appends a list of Block {Address} to CodePages [Start, Start + Length)
+   // Calls OnNewPages if new pages are marked as containing code, with the lock still held: a thread that finds a page
+   // marked relies on what OnNewPages does for it, such as trapping writes to it, being done.
+@@ -344,6 +391,14 @@
+     }
+   }
+ 
++  // Invalidates the L1/L2 entries of one guest block. Its page lists keep it; a later range invalidation of those pages
++  // just finds nothing to do for it.
++  bool InvalidateCacheBlock(uint64_t Address) {
++    auto lk = Shared->AcquireWriteLock();
++    InvalidateCache(Address, lk);
++    return true;
++  }
++
+   // Invalidates all L1/L2 entries for all guest block that intersect the given range
+   bool InvalidateCacheRange(uint64_t Start, uint64_t Length) {
+     auto lk = Shared->AcquireWriteLock();
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -9,6 +9,8 @@
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include "InvalidationTracker.h"
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <windef.h>
+ #include <winternl.h>
+ 
+@@ -20,6 +22,12 @@
+   , GuestQueriesFixed {GuestQueriesFixed} {
+   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
+   SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE);
++  // Page tracking only: with SMCChecks full every page is checked anyway, with none nothing is. FEX_SMC_ADAPTIVE=0 turns
++  // it off.
++  AdaptiveSMC = SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK;
++  if (const char* Value = getenv("FEX_SMC_ADAPTIVE"); Value && !strcmp(Value, "0")) {
++    AdaptiveSMC = false;
++  }
+ 
+   MEMORY_BASIC_INFORMATION Info;
+   uint64_t Address = 0;
+@@ -463,12 +471,40 @@
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     TrappedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     OtherProtectedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    // Freed memory reused for code is page-tracked again. Its full-SMC range only adds checks until it is demoted.
++    PromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     ForgetFetchFaultPages(AlignedBase, AlignedBase + AlignedSize);
+   }
+ 
+   InvalidateIntervalInternal(AlignedBase, AlignedSize, CodeLockHeld);
+ }
+ 
++void InvalidationTracker::InvalidateChangedBlock(uint64_t BlockEntry, uint64_t ChangedRIP) {
++  std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
++  bool Promoted;
++  {
++    std::shared_lock Lock(IntervalsLock);
++    Promoted = PromotedIntervals.Query(BlockEntry).Enclosed;
++  }
++  if (!Promoted) {
++    InvalidateIntervalInternalLocked(BlockEntry & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
++    return;
++  }
++  // The unit's other entry points that reach ChangedRIP validate it there and come back here; an entry at ChangedRIP itself
++  // would be found again by the lookup the thread makes next, and fail again forever
++  // Every entry point of the units holding them goes, so no entry into old code stays reachable
++  fextl::vector<uint64_t> Dropped;
++  CTX.InvalidateCodeBuffersCodeBlock(BlockEntry, Dropped);
++  if (ChangedRIP != BlockEntry) {
++    CTX.InvalidateCodeBuffersCodeBlock(ChangedRIP, Dropped);
++  }
++  for (auto Thread : Threads) {
++    for (auto Entry : Dropped) {
++      CTX.InvalidateThreadCachedCodeBlock(Thread.second, Entry);
++    }
++  }
++}
++
+ void InvalidationTracker::HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld) {
+   // A release reports what it freed, but Wine reports no size for a decommit without one, which decommits the whole
+   // allocation from its base. The allocation is still reserved, so its regions are walked to its end.
+@@ -516,6 +552,10 @@
+       return false;
+     }
+ 
++    // An image's pages are left to page tracking: what rewrites them (an unpacker, a protector) does so at startup,
++    // and promoting them would keep checks on the program's own hot code
++    const bool Private = Info.Type != MEM_IMAGE;
++
+     // IntervalsLock cannot be held during invalidation
+     {
+       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+@@ -534,6 +574,9 @@
+       if (!Untrap(UntrapProt) && !Untrap(UntrapProt == PAGE_READWRITE ? PAGE_WRITECOPY : PAGE_EXECUTE_WRITECOPY)) {
+         return false;
+       }
++      if (AdaptiveSMC && Private) {
++        NoteRWXWriteFault(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
++      }
+     }
+     DetectMonoBackpatcherBlock(Thread, HostPc);
+     return true;
+@@ -732,8 +775,67 @@
+     CTX.MarkMonoBackpatcherBlock(BlockEntry);
+   }
+   InvalidateAlignedInterval(BlockEntry, FEXCore::Utils::FEX_PAGE_SIZE, false);
++}
++
++// A JIT that patches its code in place (V8's inline caches, for one) writes to the same code pages over and over. Each
++// write faults, drops every block compiled from the page and recompiles them, which can take most of a program's
++// CPU time. A page that takes FaultsToPromote write faults within WindowMs is taken out of page
++// tracking instead: it stays writable, and the code compiled from it validates each instruction before it runs (as
++// SMCChecks full does for everything), so only a block that was actually rewritten is recompiled. A promoted page goes
++// back to page tracking after DemoteAfterMs; if it is still hot it is promoted again.
++static constexpr uint32_t FaultsToPromote = 8;
++static constexpr uint64_t WindowMs = 1000;
++static constexpr uint64_t DemoteAfterMs = 20000;
++static constexpr size_t MaxHotPages = 4096;
++
++void InvalidationTracker::NoteRWXWriteFault(uint64_t Page) {
++  LARGE_INTEGER Time;
++  NtQuerySystemTime(&Time);
++  const uint64_t Now = static_cast<uint64_t>(Time.QuadPart) / 10000;
++  DemoteStalePromotedPages(Now);
++
++  if (HotPages.size() >= MaxHotPages) {
++    HotPages.clear();
++  }
++  auto& Hot = HotPages[Page];
++  if (Now - Hot.WindowStartMs > WindowMs) {
++    Hot = {Now, 0};
++  }
++  if (++Hot.Faults < FaultsToPromote) {
++    return;
++  }
++  HotPages.erase(Page);
++  {
++    std::unique_lock Lock(IntervalsLock);
++    PromotedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
++  }
++  PromotedPages[Page] = Now;
++  // The page's code was invalidated by the caller and nothing compiled since, as the code invalidation mutex is held
++  CTX.SetFullSMCRange(Page, FEXCore::Utils::FEX_PAGE_SIZE, true);
+ }
+ 
++void InvalidationTracker::DemoteStalePromotedPages(uint64_t NowMs) {
++  if (NowMs < NextDemoteCheckMs || PromotedPages.empty()) {
++    return;
++  }
++  NextDemoteCheckMs = NowMs + WindowMs;
++  for (auto It = PromotedPages.begin(); It != PromotedPages.end();) {
++    if (NowMs - It->second < DemoteAfterMs) {
++      ++It;
++      continue;
++    }
++    const uint64_t Page = It->first;
++    It = PromotedPages.erase(It);
++    {
++      std::unique_lock Lock(IntervalsLock);
++      PromotedIntervals.Remove({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
++    }
++    CTX.SetFullSMCRange(Page, FEXCore::Utils::FEX_PAGE_SIZE, false);
++    // The checked blocks go; the next compile from the page traps it again
++    InvalidateIntervalInternalLocked(Page, FEXCore::Utils::FEX_PAGE_SIZE);
++  }
++}
++
+ void InvalidationTracker::DisableSMCDetection() {
+   std::unique_lock Lock(IntervalsLock);
+   SMCDetectionDisabled = true;
+@@ -899,18 +1001,30 @@
+         }
+       };
+       const auto ChunkEnd = std::min(End, Address + Query.Size);
++      const auto ChunkBegin = Address & FEXCore::Utils::FEX_PAGE_MASK;
++      // Promoted pages stay writable, see NoteRWXWriteFault
++      const bool AnyPromoted = !ForWriteLocked && PromotedIntervals.Intersect({ChunkBegin, ChunkEnd});
+       if (!ForWriteLocked) {
+         std::scoped_lock TrappedLock(TrappedIntervalsLock);
+-        TrappedIntervals.Insert({Address & FEXCore::Utils::FEX_PAGE_MASK, ChunkEnd});
++        if (!AnyPromoted) {
++          TrappedIntervals.Insert({ChunkBegin, ChunkEnd});
++        } else {
++          for (auto Page = ChunkBegin; Page < ChunkEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++            if (!PromotedIntervals.Query(Page).Enclosed) {
++              TrappedIntervals.Insert({Page, std::min(Page + FEXCore::Utils::FEX_PAGE_SIZE, ChunkEnd)});
++            }
++          }
++        }
+         // Before the protect, whose syscall orders it before any query that sees the trap
+         AnyTrapped.store(true, std::memory_order_relaxed);
+       }
+-      if (ForWriteLocked || UntrackedWrites.empty()) {
++      if (ForWriteLocked || (UntrackedWrites.empty() && !AnyPromoted)) {
+         Protect(Address, ChunkEnd);
+       } else {
+         // Pages an untracked write is filling stay writable until it ends, see BeginUntrackedWrite
+-        for (auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK; Page < ChunkEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
+-          if (std::ranges::none_of(UntrackedWrites, [Page](const auto& Write) { return Page >= Write.first && Page < Write.second; })) {
++        for (auto Page = ChunkBegin; Page < ChunkEnd; Page += FEXCore::Utils::FEX_PAGE_SIZE) {
++          if (std::ranges::none_of(UntrackedWrites, [Page](const auto& Write) { return Page >= Write.first && Page < Write.second; }) &&
++              !(AnyPromoted && PromotedIntervals.Query(Page).Enclosed)) {
+             Protect(std::max(Page, Address), std::min(Page + FEXCore::Utils::FEX_PAGE_SIZE, ChunkEnd));
+           }
+         }
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -4,6 +4,7 @@
+ #include <FEXCore/Utils/IntervalList.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/fextl/map.h>
++#include <FEXCore/fextl/unordered_map.h>
+ #include <FEXCore/fextl/vector.h>
+ #include <atomic>
+ #include <mutex>
+@@ -55,6 +56,9 @@
+   // InvalidateContainingSection before it. Ends the range that call kept out of the intervals, if it found a section.
+   void FinishSectionUnmap();
+   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, bool CodeLockHeld = false);
++  // A block whose full SMC check found its code changed: in a promoted page only that block goes (the page's other
++  // blocks check themselves), anywhere else its whole page, as InvalidateAlignedInterval does.
++  void InvalidateChangedBlock(uint64_t BlockEntry, uint64_t ChangedRIP);
+   // Called after a successful free syscall, with the range it reported
+   void HandleMemoryFreeNotification(uint64_t Address, uint64_t Size, bool CodeLockHeld);
+ 
+@@ -122,6 +126,11 @@
+   void ForgetFetchFaultPages(uint64_t Begin, uint64_t End);
+ 
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
++  // Adaptive SMC: a private page that keeps taking write faults is promoted out of page tracking and its code compiled
++  // with full SMC checks instead; promoted pages go back after a while. Called with the code invalidation mutex held
++  // exclusively, after the page's code was invalidated and the page untrapped.
++  void NoteRWXWriteFault(uint64_t Page);
++  void DemoteStalePromotedPages(uint64_t NowMs);
+   void DisableSMCDetection();
+   void InvalidateIntervalInternal(uint64_t Address, uint64_t Size, bool CodeLockHeld = false);
+   // NOTE: This assumed CodeInvalidationMutex is locked by the caller
+@@ -139,6 +148,18 @@
+   ULONG GetTrapProt(uint64_t Address) const;
+   ULONG GetUntrapProt(uint64_t Address) const;
+ 
++  // Adaptive SMC state, see NoteRWXWriteFault. HotPages, PromotedPages and NextDemoteCheckMs are protected by the code
++  // invalidation mutex; PromotedIntervals by IntervalsLock, and changed with both held.
++  struct HotPage {
++    uint64_t WindowStartMs;
++    uint32_t Faults;
++  };
++  fextl::unordered_map<uint64_t, HotPage> HotPages;
++  fextl::map<uint64_t, uint64_t> PromotedPages; // page -> when it was promoted, in ms
++  FEXCore::IntervalList<uint64_t> PromotedIntervals;
++  uint64_t NextDemoteCheckMs {};
++  bool AdaptiveSMC {false};
++
+   FEXCore::IntervalList<uint64_t> XIntervals;
+   FEXCore::IntervalList<uint64_t> RWXIntervals;
+   // On ARM64EC, an NtQueryVirtualMemory outside of the syscall callback state goes through Wine's wrapper to
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -957,6 +957,13 @@
+     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+   }
+ 
++  void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockEntry, uint64_t ChangedRIP) override {
++    // As InvalidateGuestCodeRange
++    ScopedCallbackDisable guard;
++    std::scoped_lock Lock(ThreadCreationMutex);
++    InvalidationTracker->InvalidateChangedBlock(BlockEntry, ChangedRIP);
++  }
++
+   void MarkOvercommitRange(uint64_t Start, uint64_t Length) override {
+     OvercommitTracker->MarkRange(Start, Length);
+   }
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -846,6 +846,11 @@
+     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+   }
+ 
++  void InvalidateGuestCodeBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t BlockEntry, uint64_t ChangedRIP) override {
++    std::scoped_lock Lock(ThreadCreationMutex);
++    InvalidationTracker->InvalidateChangedBlock(BlockEntry, ChangedRIP);
++  }
++
+   void MarkOvercommitRange(uint64_t Start, uint64_t Length) override {
+     OvercommitTracker->MarkRange(Start, Length);
+   }
+--- a/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
++++ b/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
+@@ -241,6 +241,11 @@
+   uint8_t SIB;
+   uint8_t InstSize;
+   int8_t REXIndex;
++  // The CRC of the bytes the decoder decoded this instruction from, when it had them all (see Decoder::FetchInstBytes).
++  // A full SMC check validates against these rather than against a second read of guest memory, which a rewrite on a
++  // page that is not write-protected could change in between, leaving old code that validates forever.
++  bool HasDecodedCRC;
++  uint32_t DecodedCRC;
+ };
+ 
+ union ModRMDecoded {
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -11,6 +11,7 @@
+ #include "Interface/Core/OpcodeDispatcher.h"
+ #include "Interface/Core/X86Tables/X86Tables.h"
+ #include "Interface/Core/LookupCache.h"
++#include "Utils/crc32.h"
+ 
+ #include <array>
+ #include <algorithm>
+@@ -746,6 +747,8 @@
+   LOGMAN_THROW_A_FMT(Bytes == 0, "Inst at 0x{:x}: 0x{:04x} '{}' Had an instruction of size {} with {} remaining", DecodeInst->PC,
+                      DecodeInst->OP, DecodeInst->TableInfo->Name ?: "UND", InstructionSize, Bytes);
+   DecodeInst->InstSize = InstructionSize;
++  DecodeInst->HasDecodedCRC = InstBytesStart == InstStream.AdjustedInstStream && !InstBytesFaulted && InstBytesSize >= InstructionSize;
++  DecodeInst->DecodedCRC = DecodeInst->HasDecodedCRC ? FEXCore::Utils::crc32(InstBytes.data(), InstructionSize) : 0;
+   return DecodedBlockStatus::SUCCESS;
+ }
+ 

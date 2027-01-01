@@ -1,0 +1,521 @@
+Set fence events from the fence itself.
+
+SetEventOnCompletion handed the event to a listener of the MTLSharedEvent. A
+Metal event only rises, while D3D12 lets a fence's value fall, by a CPU Signal
+or a lower queue Signal. After that the listener fired at once or never, and
+GetCompletedValue reported the old value.
+
+The fence now keeps its waiters and sets them in the order they were made:
+
+- A CPU Signal completes the waiters it reaches before it returns.
+- A rewind starts a new shared event at the lower value. Signals and waits
+  already encoded against the old event are carried over to the new one.
+- One worker of the process, woken by the listener, collects the waiters that
+  were reached.
+- SetEventOnMultipleFenceCompletion takes ALL and ANY; a NULL event blocks.
+- Releasing a fence sets the events still waiting on it.
+
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index e788b8d..35c0538 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -423,7 +423,7 @@ public:
+   Signal(ID3D12Fence *pFence, UINT64 Value) {
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+-    static_cast<MTLD3D12Fence *>(pFence)->fence->signal(cmdbuf, Value);
++    static_cast<MTLD3D12Fence *>(pFence)->SignalOnQueue(cmdbuf, Value);
+     return S_OK;
+   };
+ 
+@@ -431,7 +431,7 @@ public:
+   Wait(ID3D12Fence *pFence, UINT64 Value) {
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+-    static_cast<MTLD3D12Fence *>(pFence)->fence->wait(cmdbuf, Value);
++    static_cast<MTLD3D12Fence *>(pFence)->WaitOnQueue(cmdbuf, Value);
+     return S_OK;
+   };
+ 
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 1c0ae9c..a5492e5 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -912,7 +912,7 @@ public:
+       ID3D12Fence *const *pFences, const UINT64 *pValues, UINT FenceCount, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags,
+       HANDLE hEvent
+   ) {
+-    return E_NOTIMPL;
++    return SetEventOnFencesCompletion(pFences, pValues, FenceCount, Flags, hEvent);
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 488853c..4199cdc 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -91,9 +91,17 @@ public:
+ 
+ class MTLD3D12Fence : public ID3D12Fence1 {
+ public:
+-  Rc<Fence> fence;
++  /* A queue's Signal() and Wait(), encoded in the command buffer */
++  virtual void SignalOnQueue(WMT::CommandBuffer cmdbuf, UINT64 Value) = 0;
++  virtual void WaitOnQueue(WMT::CommandBuffer cmdbuf, UINT64 Value) = 0;
+ };
+ 
++HRESULT
++SetEventOnFencesCompletion(
++    ID3D12Fence *const *ppFences, const UINT64 *pValues, UINT FenceCount, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags,
++    HANDLE hEvent
++);
++
+ class MTLD3D12RootSignature : public ID3D12RootSignature {
+ public:
+   virtual UINT GetBlob(const void **ppBlob) = 0;
+diff --git a/src/d3d12/d3d12_fence.cpp b/src/d3d12/d3d12_fence.cpp
+index 0a594a3..a4be7b3 100644
+--- a/src/d3d12/d3d12_fence.cpp
++++ b/src/d3d12/d3d12_fence.cpp
+@@ -20,21 +20,157 @@
+ #include "d3d12_device_child.hpp"
+ #include "com/com_pointer.hpp"
+ #include "log/log.hpp"
++#include "thread.hpp"
++#include <algorithm>
++#include <atomic>
++#include <memory>
++#include <vector>
++
++/*
++ * Fences.
++ *
++ * A fence is a Metal shared event. Its events are set by the fence itself,
++ * never by Metal directly: a CPU Signal() sets the events it completes before
++ * it returns, as on Windows, and an event set by the GPU's signal is set once,
++ * even when the CPU signals the same value too. Metal only tells a worker
++ * thread that a value was reached (one wake-up event for every fence); the
++ * worker then sets the events of every fence that reached its value, oldest
++ * request first, so an event an application waited for is never set before
++ * one it asked for earlier on a fence that completed earlier.
++ *
++ * Metal's shared events only count up: a lower value, from the CPU or the
++ * GPU, is ignored. A rewind (a value below the completed one) therefore gives
++ * the fence a new shared event, and its pending requests move to it. Work
++ * already queued on the GPU keeps the event it was encoded with, so the fence
++ * remembers its queued signals and waits until they complete, and bridges
++ * them to the current event: a queued signal that lands on an older event
++ * signals the current one too, and a queued wait on an older event is
++ * released once the current event reaches its value. A queue's lower
++ * Signal() rewinds the fence when it is encoded and nothing is queued on the
++ * fence; otherwise it goes to Metal, which keeps the higher value, so queues
++ * that signal in the order they run rather than the order they were submitted
++ * in never go back.
++ */
+ 
+ namespace dxmt {
+ 
++namespace {
++
++/* Who to tell when the fences of one request are done */
++struct FenceEventRequest {
++  HANDLE event;
++  bool any;
++  std::atomic<uint32_t> remaining;
++  std::atomic<bool> done = false;
++
++  FenceEventRequest(HANDLE event, bool any, uint32_t count) : event(event), any(any), remaining(count) {}
++
++  void
++  complete() {
++    if (any) {
++      if (!done.exchange(true))
++        SetEvent(event);
++    } else if (remaining.fetch_sub(1) == 1) {
++      SetEvent(event);
++    }
++  }
++};
++
++struct FenceWaiter {
++  UINT64 value;
++  uint64_t seq;
++  std::shared_ptr<FenceEventRequest> request;
++};
++
++std::atomic<uint64_t> g_waiter_seq = 0;
++
++void
++CompleteInOrder(std::vector<FenceWaiter> &ready) {
++  std::sort(ready.begin(), ready.end(), [](const FenceWaiter &a, const FenceWaiter &b) { return a.seq < b.seq; });
++  for (auto &waiter : ready)
++    waiter.request->complete();
++}
++
++} // namespace
++
++class MTLD3D12FenceImpl;
++
++/* The thread that completes requests once Metal says a value was reached */
++class FenceEventWorker {
++public:
++  static FenceEventWorker &
++  get() {
++    // never destroyed: the thread runs for the life of the process
++    static FenceEventWorker *worker = new FenceEventWorker();
++    return *worker;
++  }
++
++  HANDLE
++  wakeEvent() const {
++    return wake_;
++  }
++
++  void
++  add(MTLD3D12FenceImpl *fence) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    fences_.push_back(fence);
++  }
++
++  void
++  remove(MTLD3D12FenceImpl *fence) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    fences_.erase(std::remove(fences_.begin(), fences_.end(), fence), fences_.end());
++  }
++
++private:
++  FenceEventWorker() : wake_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
++    thread_ = dxmt::thread([this]() { run(); });
++    thread_.detach();
++  }
++
++  void run();
++
++  dxmt::mutex mutex_;
++  std::vector<MTLD3D12FenceImpl *> fences_;
++  HANDLE wake_;
++  dxmt::thread thread_;
++};
++
+ class MTLD3D12FenceImpl : public MTLD3D12DeviceChild<MTLD3D12Fence> {
+   D3D12_FENCE_FLAGS flags_;
++  Rc<Fence> fence_;
++  dxmt::mutex mutex_;
++  std::vector<FenceWaiter> waiters_;
++  /* A queue's Signal() or Wait(), until its command buffer completes */
++  struct QueuedOp {
++    WMT::Reference<WMT::CommandBuffer> cmdbuf;
++    WMT::Reference<WMT::SharedEvent> event;
++    UINT64 value;
++    bool signal;
++    bool watched = false;
++  };
++  std::vector<QueuedOp> queued_;
+ 
+ public:
+   MTLD3D12FenceImpl(MTLD3D12Device *pDevice, D3D12_FENCE_FLAGS flags) :
+       MTLD3D12DeviceChild<MTLD3D12Fence>(pDevice),
+       flags_(flags) {}
+ 
++  ~MTLD3D12FenceImpl() {
++    FenceEventWorker::get().remove(this);
++    // Releasing a fence releases what waits on it: queued GPU waits and events
++    for (auto &op : queued_)
++      op.event.signalValue(~0ull);
++    if (fence_)
++      fence_->sharedEvent().signalValue(~0ull);
++    CompleteInOrder(waiters_);
++  }
++
+   HRESULT
+   Initialize(UINT64 InitialValue) {
+-    fence = new Fence(device_->GetMTLDevice());
+-    fence->signal(InitialValue);
++    fence_ = new Fence(device_->GetMTLDevice());
++    fence_->sharedEvent().signalValue(InitialValue);
++    FenceEventWorker::get().add(this);
+     return S_OK;
+   }
+ 
+@@ -61,27 +197,29 @@ public:
+ 
+   UINT64 STDMETHODCALLTYPE
+   GetCompletedValue() {
+-    return fence->completedValue();
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    return fence_->completedValue();
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+   SetEventOnCompletion(UINT64 Value, HANDLE Event) {
+-    if (GetCompletedValue() >= Value) {
+-      if (Event)
+-        SetEvent(Event);
+-      return S_OK;
+-    }
+-    if (!Event) {
+-      fence->wait(Value);
+-      return S_OK;
+-    }
+-    device_->event_listener.setEventOnValue(fence.ptr(), Event, Value);
+-    return S_OK;
++    ID3D12Fence *self = this;
++    return SetEventOnFencesCompletion(&self, &Value, 1, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, Event);
+   }
+ 
+   HRESULT STDMETHODCALLTYPE
+   Signal(UINT64 Value) {
+-    fence->signal(Value);
++    std::vector<FenceWaiter> ready;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (Value < fence_->completedValue())
++        rewind(Value);
++      else
++        fence_->sharedEvent().signalValue(Value);
++      bridgeQueued();
++      collectReady(fence_->completedValue(), ready);
++    }
++    CompleteInOrder(ready);
+     return S_OK;
+   }
+ 
+@@ -89,8 +227,204 @@ public:
+   GetCreationFlags() {
+     return flags_;
+   }
++
++  void
++  SignalOnQueue(WMT::CommandBuffer cmdbuf, UINT64 Value) override {
++    std::vector<FenceWaiter> ready;
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (Value < fence_->completedValue())
++        pruneQueued(true);
++      if (Value < fence_->completedValue() && queued_.empty()) {
++        rewind(Value);
++        collectReady(Value, ready);
++      } else {
++        cmdbuf.encodeSignalEvent(fence_->sharedEvent(), Value);
++        queued_.push_back({cmdbuf, fence_->sharedEvent(), Value, true, false});
++      }
++    }
++    CompleteInOrder(ready);
++  }
++
++  void
++  WaitOnQueue(WMT::CommandBuffer cmdbuf, UINT64 Value) override {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    pruneQueued();
++    cmdbuf.encodeWaitForEvent(fence_->sharedEvent(), Value);
++    queued_.push_back({cmdbuf, fence_->sharedEvent(), Value, false, false});
++  }
++
++  /* Adds a request for Value, or completes it now when the fence is there */
++  void
++  AddWaiter(UINT64 Value, const std::shared_ptr<FenceEventRequest> &request, uint64_t seq) {
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      if (fence_->completedValue() < Value) {
++        waiters_.push_back({Value, seq, request});
++        watch(fence_->sharedEvent(), Value);
++        return;
++      }
++    }
++    request->complete();
++  }
++
++  /* The worker's part: the requests this fence's value completes */
++  void
++  CollectReady(std::vector<FenceWaiter> &ready) {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (bridging_)
++      bridgeQueued();
++    if (!waiters_.empty())
++      collectReady(fence_->completedValue(), ready);
++  }
++
++private:
++  /* Forgets queued operations whose command buffers completed */
++  void
++  pruneQueued(bool all = false) {
++    if (!all && queued_.size() < 16 && !bridging_)
++      return;
++    if (bridging_)
++      bridgeQueued();
++    queued_.erase(
++        std::remove_if(
++            queued_.begin(), queued_.end(),
++            [](auto &op) { return op.cmdbuf.status() >= WMTCommandBufferStatusCompleted; }
++        ),
++        queued_.end()
++    );
++  }
++
++  /* Carries queued operations on older events over to the current one */
++  void
++  bridgeQueued() {
++    auto current = fence_->sharedEvent();
++    bool older = false, changed = true;
++    UINT64 next_wait = ~0ull;
++    while (changed) {
++      next_wait = ~0ull;
++      changed = false;
++      UINT64 value = current.signaledValue();
++      for (auto &op : queued_) {
++        if (op.event.handle == current.handle)
++          continue;
++        older = true;
++        if (op.signal) {
++          if (op.value > value && op.event.signaledValue() >= op.value) {
++            current.signalValue(op.value);
++            value = op.value;
++            changed = true;
++          }
++        } else if (op.event.signaledValue() < op.value) {
++          if (value >= op.value) {
++            op.event.signalValue(op.value);
++            changed = true;
++          } else {
++            next_wait = std::min(next_wait, op.value);
++          }
++        }
++      }
++    }
++    bridging_ = older;
++    // Wake the worker when the current event reaches the next queued wait
++    if (next_wait != ~0ull && (watched_event_ != current.handle || watched_wait_ != next_wait)) {
++      watch(current, next_wait);
++      watched_event_ = current.handle;
++      watched_wait_ = next_wait;
++    }
++  }
++
++  /* Takes a new shared event at Value */
++  void
++  rewind(UINT64 Value) {
++    pruneQueued(true);
++    // What already reached its value happened before the rewind
++    queued_.erase(
++        std::remove_if(
++            queued_.begin(), queued_.end(), [](auto &op) { return op.event.signaledValue() >= op.value; }
++        ),
++        queued_.end()
++    );
++    fence_->reset();
++    auto current = fence_->sharedEvent();
++    current.signalValue(Value);
++    for (auto &waiter : waiters_)
++      if (waiter.value > Value)
++        watch(current, waiter.value);
++    // Wake the worker when a queued signal lands on its older event
++    for (auto &op : queued_) {
++      if (op.signal && !op.watched) {
++        watch(op.event, op.value);
++        op.watched = true;
++      }
++    }
++    if (!queued_.empty())
++      bridgeQueued();
++  }
++
++  void
++  collectReady(UINT64 completed, std::vector<FenceWaiter> &ready) {
++    auto it = std::partition(waiters_.begin(), waiters_.end(), [&](const FenceWaiter &w) { return w.value > completed; });
++    ready.insert(ready.end(), std::make_move_iterator(it), std::make_move_iterator(waiters_.end()));
++    waiters_.erase(it, waiters_.end());
++  }
++
++  void
++  watch(WMT::SharedEvent event, UINT64 Value) {
++    device_->event_listener.setEventOnValue(event, FenceEventWorker::get().wakeEvent(), Value);
++  }
++
++  bool bridging_ = false;
++  obj_handle_t watched_event_ = NULL_OBJECT_HANDLE;
++  UINT64 watched_wait_ = 0;
+ };
+ 
++void
++FenceEventWorker::run() {
++  std::vector<FenceWaiter> ready;
++  for (;;) {
++    WaitForSingleObject(wake_, INFINITE);
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_);
++      for (auto fence : fences_)
++        fence->CollectReady(ready);
++    }
++    CompleteInOrder(ready);
++    ready.clear();
++  }
++}
++
++HRESULT
++SetEventOnFencesCompletion(
++    ID3D12Fence *const *ppFences, const UINT64 *pValues, UINT FenceCount, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags,
++    HANDLE hEvent
++) {
++  if (!FenceCount || !ppFences || !pValues)
++    return E_INVALIDARG;
++  if (Flags & ~D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY)
++    return E_INVALIDARG;
++  for (UINT i = 0; i < FenceCount; i++)
++    if (!ppFences[i])
++      return E_INVALIDARG;
++
++  // Without an event, the call returns once the fences are done
++  HANDLE event = hEvent ? hEvent : CreateEventW(nullptr, FALSE, FALSE, nullptr);
++  if (!event)
++    return E_OUTOFMEMORY;
++
++  bool any = Flags & D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY;
++  auto request = std::make_shared<FenceEventRequest>(event, any, FenceCount);
++  uint64_t seq = g_waiter_seq.fetch_add(1);
++  for (UINT i = 0; i < FenceCount; i++)
++    static_cast<MTLD3D12FenceImpl *>(ppFences[i])->AddWaiter(pValues[i], request, seq);
++
++  if (!hEvent) {
++    WaitForSingleObject(event, INFINITE);
++    CloseHandle(event);
++  }
++  return S_OK;
++}
++
+ HRESULT
+ CreateFence(MTLD3D12Device *pDevice, UINT64 InitialValue, D3D12_FENCE_FLAGS Flags, REFIID riid, void **ppFence) {
+   auto fence = Com(new MTLD3D12FenceImpl(pDevice, Flags));
+@@ -102,4 +436,4 @@ CreateFence(MTLD3D12Device *pDevice, UINT64 InitialValue, D3D12_FENCE_FLAGS Flag
+   return fence->QueryInterface(riid, ppFence);
+ }
+ 
+-}; // namespace dxmt
+\ No newline at end of file
++}; // namespace dxmt
+diff --git a/src/dxmt/dxmt_fence.cpp b/src/dxmt/dxmt_fence.cpp
+index 37b1e82..a63f0ed 100644
+--- a/src/dxmt/dxmt_fence.cpp
++++ b/src/dxmt/dxmt_fence.cpp
+@@ -57,4 +57,9 @@ EventListener::setEventOnValue(Fence const *fence, HANDLE event, uint64_t value)
+   MTLSharedEvent_setWin32EventAtValue(fence->sharedEvent().handle, shared_event_listener_, event, value);
+ }
+ 
++void
++EventListener::setEventOnValue(WMT::SharedEvent shared_event, HANDLE event, uint64_t value) {
++  MTLSharedEvent_setWin32EventAtValue(shared_event.handle, shared_event_listener_, event, value);
++}
++
+ }; // namespace dxmt
+\ No newline at end of file
+diff --git a/src/dxmt/dxmt_fence.hpp b/src/dxmt/dxmt_fence.hpp
+index 652b202..243aa0e 100644
+--- a/src/dxmt/dxmt_fence.hpp
++++ b/src/dxmt/dxmt_fence.hpp
+@@ -87,6 +87,7 @@ public:
+   ~EventListener();
+ 
+   void setEventOnValue(Fence const *fence, HANDLE event, uint64_t value);
++  void setEventOnValue(WMT::SharedEvent shared_event, HANDLE event, uint64_t value);
+ 
+ private:
+   obj_handle_t shared_event_listener_;

@@ -1,0 +1,333 @@
+rpcrt4: Impersonation follows the client of the call
+
+A failure was reported as success, and the server went on with its own rights. The
+default level is impersonation, not anonymous. An idle connection is not used for
+somebody else: over ncalrpc and named pipes one with static tracking has the
+identity of the thread that opened it, whatever authentication the binding asks
+for, and credentials without an identity are those of the thread that asked for
+them. Such a connection is closed when no binding can use it again. Identities are
+compared as a whole, also when they are in the same place. A worker thread goes
+back to itself after each call.
+
+License: LGPL-2.1-or-later
+
+--- a/dlls/rpcrt4/rpc_assoc.c
++++ b/dlls/rpcrt4/rpc_assoc.c
+@@ -385,8 +385,72 @@
+     free(response_hdr);
+     free(auth_data);
+     return status;
++}
++
++/* Without an identity, credentials are those of the thread that asked for them. */
++static BOOL needs_same_credentials(const RpcConnection *conn)
++{
++    return conn->AuthInfo && SecIsValidHandle(&conn->ctx) && !conn->AuthInfo->identity;
++}
++
++/* Nothing but the transport says who the client is, so with static tracking it stays the one
++ * that opened the connection. ncalrpc never authenticates, whatever the binding asks for. */
++static BOOL needs_same_qos(const RpcConnection *conn)
++{
++    return !(conn->AuthInfo && SecIsValidHandle(&conn->ctx)) &&
++           conn->QOS && conn->QOS->qos->IdentityTracking == RPC_C_QOS_IDENTITY_STATIC &&
++           (!strcmp(rpcrt4_conn_get_name(conn), "ncalrpc") || !strcmp(rpcrt4_conn_get_name(conn), "ncacn_np"));
++}
++
++/* only a binding that shares them with the one that opened the connection, as copies do, has its identity */
++static BOOL has_same_identity(const RpcConnection *conn, const RpcAuthInfo *AuthInfo,
++                              const RpcQualityOfService *QOS)
++{
++    if (needs_same_credentials(conn) && conn->AuthInfo != AuthInfo) return FALSE;
++    return !needs_same_qos(conn) || conn->QOS == QOS;
+ }
+ 
++static void count_users(const struct list *connections, const RpcConnection *conn, LONG *auth, LONG *qos)
++{
++    const RpcConnection *other;
++
++    LIST_FOR_EACH_ENTRY(other, connections, RpcConnection, conn_pool_entry)
++    {
++        if (other->AuthInfo == conn->AuthInfo) (*auth)++;
++        if (other->QOS == conn->QOS) (*qos)++;
++    }
++}
++
++/* closes the idle connections that no binding can use again, as only idle ones have their identity */
++void RpcAssoc_CloseUnusableConnections(RpcAssoc *assoc)
++{
++    struct list unusable = LIST_INIT(unusable);
++    RpcConnection *conn, *next;
++
++    EnterCriticalSection(&assoc->cs);
++    LIST_FOR_EACH_ENTRY_SAFE(conn, next, &assoc->free_connection_pool, RpcConnection, conn_pool_entry)
++    {
++        LONG auth = 0, qos = 0;
++
++        if (!needs_same_credentials(conn) && !needs_same_qos(conn)) continue;
++        count_users(&assoc->free_connection_pool, conn, &auth, &qos);
++        count_users(&unusable, conn, &auth, &qos);
++        if ((needs_same_credentials(conn) && ReadNoFence(&conn->AuthInfo->refs) == auth) ||
++            (needs_same_qos(conn) && ReadNoFence(&conn->QOS->refs) == qos))
++        {
++            list_remove(&conn->conn_pool_entry);
++            list_add_tail(&unusable, &conn->conn_pool_entry);
++        }
++    }
++    LeaveCriticalSection(&assoc->cs);
++
++    LIST_FOR_EACH_ENTRY_SAFE(conn, next, &unusable, RpcConnection, conn_pool_entry)
++    {
++        list_remove(&conn->conn_pool_entry);
++        RPCRT4_ReleaseConnection(conn);
++    }
++}
++
+ static RpcConnection *RpcAssoc_GetIdleConnection(RpcAssoc *assoc,
+                                                  const RPC_SYNTAX_IDENTIFIER *InterfaceId,
+                                                  const RPC_SYNTAX_IDENTIFIER *TransferSyntax, const RpcAuthInfo *AuthInfo,
+@@ -400,7 +464,8 @@
+         if (!memcmp(&Connection->ActiveInterface, InterfaceId,
+                     sizeof(RPC_SYNTAX_IDENTIFIER)) &&
+             RpcAuthInfo_IsEqual(Connection->AuthInfo, AuthInfo) &&
+-            RpcQualityOfService_IsEqual(Connection->QOS, QOS))
++            RpcQualityOfService_IsEqual(Connection->QOS, QOS) &&
++            has_same_identity(Connection, AuthInfo, QOS))
+         {
+             list_remove(&Connection->conn_pool_entry);
+             LeaveCriticalSection(&assoc->cs);
+@@ -428,6 +493,9 @@
+         if (from_cache) *from_cache = TRUE;
+         return RPC_S_OK;
+     }
++
++    /* the binding may have got other credentials since the last call */
++    RpcAssoc_CloseUnusableConnections(assoc);
+ 
+     /* create a new connection */
+     status = RPCRT4_CreateConnection(&NewConnection, FALSE /* is this a server connection? */,
+@@ -438,6 +506,7 @@
+         return status;
+ 
+     NewConnection->assoc = assoc;
++    InterlockedIncrement(&assoc->connection_cnt); /* its release takes it back, also after a failure */
+     status = RPCRT4_OpenClientConnection(NewConnection);
+     if (status != RPC_S_OK)
+     {
+@@ -452,8 +521,6 @@
+         return status;
+     }
+ 
+-    InterlockedIncrement(&assoc->connection_cnt);
+-
+     TRACE("return new connection %p for association %p\n", *Connection, assoc);
+     *Connection = NewConnection;
+     if (from_cache) *from_cache = FALSE;
+--- a/dlls/rpcrt4/rpc_assoc.h
++++ b/dlls/rpcrt4/rpc_assoc.h
+@@ -53,6 +53,7 @@
+     const RPC_SYNTAX_IDENTIFIER *TransferSyntax, RpcAuthInfo *AuthInfo, RpcQualityOfService *QOS,
+     LPCWSTR CookieAuth, RpcConnection **Connection, BOOL *from_cache);
+ void RpcAssoc_ReleaseIdleConnection(RpcAssoc *assoc, RpcConnection *Connection);
++void RpcAssoc_CloseUnusableConnections(RpcAssoc *assoc);
+ ULONG RpcAssoc_Release(RpcAssoc *assoc);
+ RPC_STATUS RpcServerAssoc_GetAssociation(LPCSTR Protseq, LPCSTR NetworkAddr, LPCSTR Endpoint, LPCWSTR NetworkOptions, ULONG assoc_gid, RpcAssoc **assoc_out);
+ RPC_STATUS RpcServerAssoc_AllocateContextHandle(RpcAssoc *assoc, void *CtxGuard, NDR_SCONTEXT *SContext);
+--- a/dlls/rpcrt4/rpc_binding.c
++++ b/dlls/rpcrt4/rpc_binding.c
+@@ -71,8 +71,9 @@
+   LPWSTR s;
+   if (!src) return NULL;
+   len = MultiByteToWideChar(CP_ACP, 0, src, slen, NULL, 0);
+-  s = malloc(len * sizeof(WCHAR));
++  s = malloc((len + 1) * sizeof(WCHAR));
+   MultiByteToWideChar(CP_ACP, 0, src, slen, s, len);
++  s[len] = 0;
+   return s;
+ }
+ 
+@@ -241,7 +242,6 @@
+     return RPC_S_OK;
+ 
+   TRACE("binding: %p\n", Binding);
+-  if (Binding->Assoc) RpcAssoc_Release(Binding->Assoc);
+   free(Binding->Endpoint);
+   free(Binding->NetworkAddr);
+   free(Binding->Protseq);
+@@ -249,6 +249,11 @@
+   free(Binding->CookieAuth);
+   if (Binding->AuthInfo) RpcAuthInfo_Release(Binding->AuthInfo);
+   if (Binding->QOS) RpcQualityOfService_Release(Binding->QOS);
++  if (Binding->Assoc)
++  {
++    if (!Binding->server) RpcAssoc_CloseUnusableConnections(Binding->Assoc);
++    RpcAssoc_Release(Binding->Assoc);
++  }
+   free(Binding);
+   return RPC_S_OK;
+ }
+@@ -1219,6 +1224,11 @@
+     }
+ 
+     return refs;
++}
++
++static BOOL is_equal_string(const WCHAR *str1, const WCHAR *str2)
++{
++    return str1 && str2 ? !wcscmp(str1, str2) : str1 == str2;
+ }
+ 
+ BOOL RpcAuthInfo_IsEqual(const RpcAuthInfo *AuthInfo1, const RpcAuthInfo *AuthInfo2)
+@@ -1233,33 +1243,20 @@
+         (AuthInfo1->AuthnSvc != AuthInfo2->AuthnSvc))
+         return FALSE;
+ 
+-    if (AuthInfo1->identity == AuthInfo2->identity)
+-        return TRUE;
+-
+     if (!AuthInfo1->identity || !AuthInfo2->identity)
+-        return FALSE;
++        return AuthInfo1->identity == AuthInfo2->identity;
+ 
+     if (has_nt_auth_identity(AuthInfo1->AuthnSvc))
+     {
+         const SEC_WINNT_AUTH_IDENTITY_W *identity1 = AuthInfo1->nt_identity;
+         const SEC_WINNT_AUTH_IDENTITY_W *identity2 = AuthInfo2->nt_identity;
+-        /* compare user names */
+-        if (identity1->UserLength != identity2->UserLength ||
+-            memcmp(identity1->User, identity2->User, identity1->UserLength))
+-            return FALSE;
+-        /* compare domain names */
+-        if (identity1->DomainLength != identity2->DomainLength ||
+-            memcmp(identity1->Domain, identity2->Domain, identity1->DomainLength))
+-            return FALSE;
+-        /* compare passwords */
+-        if (identity1->PasswordLength != identity2->PasswordLength ||
+-            memcmp(identity1->Password, identity2->Password, identity1->PasswordLength))
+-            return FALSE;
+-    }
+-    else
+-        return FALSE;
+ 
+-    return TRUE;
++        /* the caller may have written another identity to the same place */
++        return is_equal_string(identity1->User, identity2->User) &&
++               is_equal_string(identity1->Domain, identity2->Domain) &&
++               is_equal_string(identity1->Password, identity2->Password);
++    }
++    return AuthInfo1->identity == AuthInfo2->identity;
+ }
+ 
+ static RPC_STATUS RpcQualityOfService_Create(const RPC_SECURITY_QOS *qos_src, BOOL unicode, RpcQualityOfService **qos_dst)
+@@ -1736,6 +1733,7 @@
+   if (SecurityQos)
+   {
+       RPC_STATUS status;
++      RpcQualityOfService *qos;
+ 
+       TRACE("SecurityQos { Version=%ld, Capabilities=0x%lx, IdentityTracking=%ld, ImpersonationLevel=%ld",
+             SecurityQos->Version, SecurityQos->Capabilities, SecurityQos->IdentityTracking, SecurityQos->ImpersonationType);
+@@ -1754,9 +1752,11 @@
+                     SecurityQos2->u.HttpCredentials->ServerCertificateSubject);
+       }
+       TRACE("}\n");
+-      status = RpcQualityOfService_Create(SecurityQos, FALSE, &bind->QOS);
++      status = RpcQualityOfService_Create(SecurityQos, FALSE, &qos);
+       if (status != RPC_S_OK)
+           return status;
++      if (bind->QOS) RpcQualityOfService_Release(bind->QOS);
++      bind->QOS = qos;
+   }
+   else
+   {
+@@ -1867,6 +1867,7 @@
+   if (SecurityQos)
+   {
+       RPC_STATUS status;
++      RpcQualityOfService *qos;
+ 
+       TRACE("SecurityQos { Version=%ld, Capabilities=0x%lx, IdentityTracking=%ld, ImpersonationLevel=%ld",
+             SecurityQos->Version, SecurityQos->Capabilities, SecurityQos->IdentityTracking, SecurityQos->ImpersonationType);
+@@ -1885,9 +1886,11 @@
+                     debugstr_w(SecurityQos2->u.HttpCredentials->ServerCertificateSubject));
+       }
+       TRACE("}\n");
+-      status = RpcQualityOfService_Create(SecurityQos, TRUE, &bind->QOS);
++      status = RpcQualityOfService_Create(SecurityQos, TRUE, &qos);
+       if (status != RPC_S_OK)
+           return status;
++      if (bind->QOS) RpcQualityOfService_Release(bind->QOS);
++      bind->QOS = qos;
+   }
+   else
+   {
+--- a/dlls/rpcrt4/rpc_server.c
++++ b/dlls/rpcrt4/rpc_server.c
+@@ -412,7 +412,11 @@
+   if (!(impersonated = rpcrt4_conn_impersonate_client(conn) == RPC_S_OK) &&
+       !ImpersonateAnonymousToken(GetCurrentThread()))
+     return FALSE;
+-  if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
++  if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
++      (GetLastError() != ERROR_CANT_OPEN_ANONYMOUS || !ImpersonateAnonymousToken(GetCurrentThread()) ||
++       !OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)))
++    token = NULL;
++  if (token)
+   {
+     if (!AccessCheck(sif->SecurityDescriptor, token, MAXIMUM_ALLOWED, &map, privs, &size, &granted, &allowed) ||
+         !granted)
+@@ -656,6 +660,8 @@
+     RpcSmDisableAllocate(); /* the stub did not get to it */
+   } __ENDTRY
+   RPCRT4_SetThreadCurrentCallHandle(NULL);
++  /* the next call in this thread can be from somebody else */
++  if (!RevertToSelf()) ERR("still impersonating, error %lu\n", GetLastError());
+ 
+   /* release any unmarshalled context handles */
+   release_thread_context_handles(conn);
+--- a/dlls/rpcrt4/rpc_transport.c
++++ b/dlls/rpcrt4/rpc_transport.c
+@@ -125,15 +125,13 @@
+         dwFlags = SECURITY_SQOS_PRESENT;
+         switch (Connection->QOS->qos->ImpersonationType)
+         {
+-            case RPC_C_IMP_LEVEL_DEFAULT:
+-                /* FIXME: what to do here? */
+-                break;
+             case RPC_C_IMP_LEVEL_ANONYMOUS:
+                 dwFlags |= SECURITY_ANONYMOUS;
+                 break;
+             case RPC_C_IMP_LEVEL_IDENTIFY:
+                 dwFlags |= SECURITY_IDENTIFICATION;
+                 break;
++            case RPC_C_IMP_LEVEL_DEFAULT: /* as without a quality of service */
+             case RPC_C_IMP_LEVEL_IMPERSONATE:
+                 dwFlags |= SECURITY_IMPERSONATION;
+                 break;
+@@ -586,23 +584,16 @@
+ static RPC_STATUS rpcrt4_conn_np_impersonate_client(RpcConnection *conn)
+ {
+     RpcConnection_np *npc = (RpcConnection_np *)conn;
+-    BOOL ret;
+ 
+     TRACE("(%p)\n", conn);
+ 
+     if (conn->AuthInfo && SecIsValidHandle(&conn->ctx))
+         return RPCRT4_default_impersonate_client(conn);
+ 
+-    ret = ImpersonateNamedPipeClient(npc->pipe);
+-    if (!ret)
++    if (!ImpersonateNamedPipeClient(npc->pipe))
+     {
+-        DWORD error = GetLastError();
+-        WARN("ImpersonateNamedPipeClient failed with error %lu\n", error);
+-        switch (error)
+-        {
+-        case ERROR_CANNOT_IMPERSONATE:
+-            return RPC_S_NO_CONTEXT_AVAILABLE;
+-        }
++        WARN("ImpersonateNamedPipeClient failed with error %lu\n", GetLastError());
++        return RPC_S_NO_CONTEXT_AVAILABLE;
+     }
+     return RPC_S_OK;
+ }

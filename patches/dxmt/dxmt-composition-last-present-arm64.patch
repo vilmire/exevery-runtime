@@ -1,0 +1,137 @@
+--- a/src/dxgi/dxgi_composition_swapchain.cpp
++++ b/src/dxgi/dxgi_composition_swapchain.cpp
+@@ -58,6 +58,33 @@ CompositionEnabled() {
+          (value[0] != L'N' && value[0] != L'n' && value[0] != L'0');
+ }
+ 
++class CompositionSwapChain;
++
++/* A Present only queues its work for the encoding thread. On Windows the kernel has it by then and
++ * shows the picture also when the process ends at once, so the process must not lose its threads
++ * before the GPU has done the copy. A GPU that does not finish holds the end up this long. */
++constexpr ULONGLONG kLastPictureTimeout = 1000;
++
++static std::mutex presenting_mutex;
++static CompositionSwapChain *presenting; // the swap chains there are
++
++static void WINAPI FinishCompositionPresents();
++
++static void
++RegisterProcessExit() {
++  using Callback = void(WINAPI *)();
++  auto add = reinterpret_cast<void(WINAPI *)(Callback)>(
++      reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_add_process_exit_callback"))
++  );
++  HMODULE self;
++  // the callback stays, so does this module
++  if (add && GetModuleHandleExW(
++                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                 reinterpret_cast<LPCWSTR>(&FinishCompositionPresents), &self
++             ))
++    add(FinishCompositionPresents);
++}
++
+ static HANDLE
+ CreateCompositionSurface() {
+   LUID id;
+@@ -95,6 +122,16 @@ class CompositionSwapChain final : public MTLDXGIObjec
+   }
+ 
+   ~CompositionSwapChain() {
++    // a program can release everything and end, which drops what is still queued
++    {
++      std::lock_guard<std::mutex> lock(presenting_mutex);
++      for (CompositionSwapChain **link = &presenting; *link; link = &(*link)->next_presenting_)
++        if (*link == this) {
++          *link = next_presenting_;
++          break;
++        }
++    }
++    FinishPresent(GetTickCount64() + kLastPictureTimeout);
+     if (surface_)
+       UnmapViewOfFile(surface_);
+     if (event_)
+@@ -127,7 +164,39 @@ class CompositionSwapChain final : public MTLDXGIObjec
+     HRESULT hr = CreateBuffers();
+     if (FAILED(hr))
+       return hr;
+-    return SetPrivateData(kCompositionSurfaceHandle, sizeof(section_), &section_);
++    hr = SetPrivateData(kCompositionSurfaceHandle, sizeof(section_), &section_);
++    if (FAILED(hr))
++      return hr;
++
++    Com<ID3D11Device5> device5;
++    if (SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&device5))) &&
++        SUCCEEDED(context_->QueryInterface(IID_PPV_ARGS(&context4_))) &&
++        SUCCEEDED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
++      static std::once_flag once;
++      std::call_once(once, RegisterProcessExit);
++      std::lock_guard<std::mutex> lock(presenting_mutex);
++      next_presenting_ = presenting;
++      presenting = this;
++    } else {
++      fence_ = nullptr;
++      WARN("No fence, the last picture is lost when the process ends at once");
++    }
++    return S_OK;
++  }
++
++  /** Waits for the GPU to have the picture of the last Present. Safe from any thread. */
++  void
++  FinishPresent(ULONGLONG Deadline) {
++    if (!fence_)
++      return;
++    UINT64 value = fence_value_.load();
++    while (fence_->GetCompletedValue() < value && GetTickCount64() < Deadline)
++      Sleep(1);
++  }
++
++  CompositionSwapChain *
++  NextPresenting() const {
++    return next_presenting_;
+   }
+ 
+   HRESULT STDMETHODCALLTYPE DXMT_HOTPATCHABLE
+@@ -183,6 +252,9 @@ class CompositionSwapChain final : public MTLDXGIObjec
+       shared_mutex_->ReleaseSync(0);
+     if (!IsDiscard() && buffers_.size() > 1)
+       RotateBuffers();
++    // flushes too
++    if (hr == S_OK && fence_ && SUCCEEDED(context4_->Signal(fence_.ptr(), fence_value_.load() + 1)))
++      fence_value_.fetch_add(1);
+     context_->Flush();
+     present_count_++;
+     Publish();
+@@ -644,6 +716,10 @@ class CompositionSwapChain final : public MTLDXGIObjec
+   Com<IDXGIFactory1> factory_;
+   Com<ID3D11Device> device_;
+   Com<ID3D11DeviceContext> context_;
++  Com<ID3D11DeviceContext4> context4_;
++  Com<ID3D11Fence> fence_; // signalled after each picture
++  std::atomic<UINT64> fence_value_ = 0;
++  CompositionSwapChain *next_presenting_ = nullptr;
+   DXGI_SWAP_CHAIN_DESC1 desc_;
+   DXGI_COLOR_SPACE_TYPE color_space_;
+   UINT source_width_, source_height_;
+@@ -664,6 +740,21 @@ class CompositionSwapChain final : public MTLDXGIObjec
+   LONGLONG next_present_ = 0, last_present_ = 0;
+   std::mutex mutex_;
+ };
++
++/* Runs while the other threads still do, before the process loses them. */
++static void WINAPI
++FinishCompositionPresents() {
++  ULONGLONG deadline = GetTickCount64() + kLastPictureTimeout;
++  // the process may end from a fault with the lock held
++  while (!presenting_mutex.try_lock()) {
++    if (GetTickCount64() >= deadline)
++      return;
++    Sleep(1);
++  }
++  for (CompositionSwapChain *chain = presenting; chain; chain = chain->NextPresenting())
++    chain->FinishPresent(deadline);
++  presenting_mutex.unlock();
++}
+ 
+ /** Without a handle the swap chain makes a surface of its own. */
+ HRESULT

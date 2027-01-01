@@ -1,0 +1,700 @@
+wintrust: Check Authenticode trust and time stamps in full.
+
+Check trust independently of the digest's length, and authenticate a time stamp
+before it allows historical chain validation.
+
+Match explicitly disallowed certificates by issuer and serial instead of passing
+a fixed-size digest where a CRYPT_HASH_BLOB is expected. Check the chain policy
+API result, chain status, code signing usage, signed content and lifetime
+restrictions. Check CMS signature, digest, ESS identity, TSA usage, TSA path and
+message imprint. Verify legacy RSA counter-signatures as well. Without a
+verified time stamp, use the current system time.
+
+No trust anchors, publisher exceptions or application identifiers are added.
+
+--- a/dlls/wintrust/softpub.c
++++ b/dlls/wintrust/softpub.c
+@@ -18,6 +18,8 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -96,9 +98,7 @@
+         else
+             err = GetLastError();
+     }
+-    if (!err)
+-        GetFileTime(data->pWintrustData->pFile->hFile, &data->sftSystemTime,
+-         NULL, NULL);
++    if (!err) GetSystemTimeAsFileTime(&data->sftSystemTime);
+     TRACE("returning %ld\n", err);
+     return err;
+ }
+@@ -655,93 +655,457 @@
+     return signerInfo;
+ }
+ 
+-static BOOL WINTRUST_GetTimeFromCounterSigner(
+- const CMSG_CMS_SIGNER_INFO *counterSignerInfo, FILETIME *time)
+-{
+-    DWORD i;
+-    BOOL foundTimeStamp = FALSE;
++/* Authenticode timestamps are unauthenticated attributes of the file signer.
++ * Never use their dates until the countersignature AND its binding to the
++ * exact signature value have been checked. */
++#define TS_ENCODING (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)
++#define TS_RFC3161 "1.3.6.1.4.1.311.3.3.1"
++#define TS_INFO "1.2.840.113549.1.9.16.1.4"
++#define TS_ESS "1.2.840.113549.1.9.16.2.12"
++#define TS_ESS_V2 "1.2.840.113549.1.9.16.2.47"
+ 
+-    for (i = 0; !foundTimeStamp && i < counterSignerInfo->AuthAttrs.cAttr; i++)
+-    {
+-        if (!strcmp(counterSignerInfo->AuthAttrs.rgAttr[i].pszObjId,
+-         szOID_RSA_signingTime))
+-        {
+-            const CRYPT_ATTRIBUTE *attr =
+-             &counterSignerInfo->AuthAttrs.rgAttr[i];
+-            DWORD j;
++static BOOL chain_disallowed(PCCERT_CHAIN_CONTEXT chain)
++{
++    static const DWORD locations[] = { CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE };
++    DWORD i, j, k;
+ 
+-            for (j = 0; !foundTimeStamp && j < attr->cValue; j++)
++    for (i = 0; i < ARRAY_SIZE(locations); i++)
++    {
++        HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, locations[i] |
++                CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, L"Disallowed");
++
++        if (!store) continue;
++        for (j = 0; j < chain->cChain; j++)
++        {
++            PCERT_SIMPLE_CHAIN simple = chain->rgpChain[j];
++            for (k = 0; k < simple->cElement; k++)
+             {
+-                static const DWORD encoding = X509_ASN_ENCODING |
+-                 PKCS_7_ASN_ENCODING;
+-                DWORD size = sizeof(FILETIME);
+-
+-                foundTimeStamp = CryptDecodeObjectEx(encoding,
+-                 X509_CHOICE_OF_TIME,
+-                 attr->rgValue[j].pbData, attr->rgValue[j].cbData, 0, NULL,
+-                 time, &size);
++                PCCERT_CONTEXT found = CertFindCertificateInStore(store, X509_ASN_ENCODING,
++                        0, CERT_FIND_EXISTING, simple->rgpElement[k]->pCertContext, NULL);
++                if (found)
++                {
++                    CertFreeCertificateContext(found);
++                    CertCloseStore(store, 0);
++                    return TRUE;
++                }
+             }
+         }
++        CertCloseStore(store, 0);
+     }
+-    return foundTimeStamp;
++    return FALSE;
+ }
+ 
+-static LPCSTR filetime_to_str(const FILETIME *time)
++/* Read one definite-length DER value. A failed read never advances the cursor. */
++static BOOL ts_read(CRYPT_DATA_BLOB *cursor, BYTE tag, CRYPT_DATA_BLOB *out)
+ {
+-    static char date[80];
+-    char dateFmt[80]; /* sufficient for all versions of LOCALE_SSHORTDATE */
+-    SYSTEMTIME sysTime;
++    DWORD len, n, offset = 2;
++    BYTE *p = cursor->pbData;
+ 
+-    if (!time) return NULL;
++    if (cursor->cbData < 2 || p[0] != tag) return FALSE;
++    len = p[1];
++    if (len & 0x80)
++    {
++        n = len & 0x7f;
++        if (!n || n > sizeof(len) || n > cursor->cbData - offset || !p[offset]) return FALSE;
++        for (len = 0; n; n--) len = len << 8 | p[offset++];
++        if (len < 128) return FALSE;
++    }
++    if (len > cursor->cbData - offset) return FALSE;
++    out->pbData = p + offset;
++    out->cbData = len;
++    cursor->pbData += offset + len;
++    cursor->cbData -= offset + len;
++    return TRUE;
++}
+ 
+-    GetLocaleInfoA(LOCALE_SYSTEM_DEFAULT, LOCALE_SSHORTDATE, dateFmt, ARRAY_SIZE(dateFmt));
+-    FileTimeToSystemTime(time, &sysTime);
+-    GetDateFormatA(LOCALE_SYSTEM_DEFAULT, 0, &sysTime, dateFmt, date, ARRAY_SIZE(date));
+-    return date;
++static BOOL ts_only(CRYPT_DATA_BLOB cursor, BYTE tag, CRYPT_DATA_BLOB *out)
++{
++    return ts_read(&cursor, tag, out) && !cursor.cbData;
+ }
+ 
+-static FILETIME WINTRUST_GetTimeFromSigner(const CRYPT_PROVIDER_DATA *data,
+- const CMSG_SIGNER_INFO *signerInfo)
++static const CRYPT_ATTR_BLOB *ts_attr(const CRYPT_ATTRIBUTES *attrs, const char *oid)
+ {
++    const CRYPT_ATTR_BLOB *value = NULL;
+     DWORD i;
+-    FILETIME time;
+-    BOOL foundTimeStamp = FALSE;
+ 
+-    for (i = 0; !foundTimeStamp && i < signerInfo->UnauthAttrs.cAttr; i++)
++    for (i = 0; i < attrs->cAttr; i++)
+     {
+-        if (!strcmp(signerInfo->UnauthAttrs.rgAttr[i].pszObjId,
+-         szOID_RSA_counterSign))
+-        {
+-            const CRYPT_ATTRIBUTE *attr = &signerInfo->UnauthAttrs.rgAttr[i];
+-            DWORD j;
++        const CRYPT_ATTRIBUTE *a = &attrs->rgAttr[i];
++        if (strcmp(a->pszObjId, oid)) continue;
++        if (value || a->cValue != 1) return NULL;
++        value = a->rgValue;
++    }
++    return value;
++}
+ 
++static BOOL ts_hash_matches(ALG_ID alg, const BYTE *data, DWORD len, CRYPT_DATA_BLOB digest)
++{
++    BYTE buf[64];
++    DWORD size = sizeof(buf);
++    return (alg == CALG_SHA1 || alg == CALG_SHA_256 || alg == CALG_SHA_384 || alg == CALG_SHA_512) &&
++           CryptHashCertificate(0, alg, 0, data, len, buf, &size) && digest.cbData == size &&
++           !memcmp(buf, digest.pbData, size);
++}
++
++static ALG_ID ts_algorithm(CRYPT_DATA_BLOB *seq)
++{
++    CRYPT_DATA_BLOB alg, oid, params;
++    static const BYTE sha2[] = {0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02};
++    static const BYTE sha1[] = {0x2b,0x0e,0x03,0x02,0x1a};
++
++    if (!ts_read(seq, 0x30, &alg) || !ts_read(&alg, 6, &oid)) return 0;
++    if (alg.cbData && (!ts_only(alg, 5, &params) || params.cbData)) return 0;
++    if (oid.cbData == sizeof(sha1) && !memcmp(oid.pbData, sha1, sizeof(sha1))) return CALG_SHA1;
++    if (oid.cbData != sizeof(sha2) + 1 || memcmp(oid.pbData, sha2, sizeof(sha2))) return 0;
++    switch (oid.pbData[sizeof(sha2)])
++    {
++    case 1: return CALG_SHA_256;
++    case 2: return CALG_SHA_384;
++    case 3: return CALG_SHA_512;
++    default: return 0;
++    }
++}
++
++/* ESS IssuerSerial uses a single directoryName and a positive DER integer.
++ * The CryptoAPI certificate serial is little endian. */
++static BOOL ts_identity(CRYPT_DATA_BLOB id, PCCERT_CONTEXT cert)
++{
++    CRYPT_DATA_BLOB seq, names, issuer, serial;
++    const CRYPT_INTEGER_BLOB *expected = &cert->pCertInfo->SerialNumber;
++    DWORD len = expected->cbData, i;
++
++    if (!ts_only(id, 0x30, &seq) || !ts_read(&seq, 0x30, &names) ||
++        !ts_only(names, 0xa4, &issuer) ||
++        !CertCompareCertificateName(X509_ASN_ENCODING, &issuer, &cert->pCertInfo->Issuer) ||
++        !ts_only(seq, 2, &serial) || !serial.cbData || (serial.pbData[0] & 0x80)) return FALSE;
++    if (serial.cbData > 1 && !*serial.pbData)
++    {
++        if (!(serial.pbData[1] & 0x80)) return FALSE;
++        serial.cbData--;
++        serial.pbData++;
++    }
++    while (len > 1 && !expected->pbData[len-1]) len--;
++    if (serial.cbData != len) return FALSE;
++    for (i = 0; i < len; i++)
++        if (serial.pbData[len-i-1] != expected->pbData[i]) return FALSE;
++    return TRUE;
++}
++
++/* RFC 3161 / RFC 5816: the first ESSCertID identifies the signing certificate. */
++static BOOL ts_ess_id(const CRYPT_ATTRIBUTES *attrs, PCCERT_CONTEXT cert)
++{
++    CRYPT_DATA_BLOB body, list, id, digest;
++    const CRYPT_ATTR_BLOB *attr;
++    BOOL found = FALSE;
++    DWORD i;
++
++    for (i = 0; i < attrs->cAttr; i++)
++    {
++        const char *oid = attrs->rgAttr[i].pszObjId;
++        BOOL v2 = !strcmp(oid, TS_ESS_V2);
++        ALG_ID alg = v2 ? CALG_SHA_256 : CALG_SHA1;
++
++        if (!v2 && strcmp(oid, TS_ESS)) continue;
++        if (!(attr = ts_attr(attrs, oid)) || !ts_only(*attr, 0x30, &body) ||
++            !ts_read(&body, 0x30, &list) || !ts_read(&list, 0x30, &id)) return FALSE;
++        if (v2 && id.cbData && *id.pbData == 0x30) alg = ts_algorithm(&id);
++        if (!ts_read(&id, 4, &digest) ||
++            !ts_hash_matches(alg, cert->pbCertEncoded, cert->cbCertEncoded, digest)) return FALSE;
++        if (id.cbData && !ts_identity(id, cert)) return FALSE;
++        found = TRUE;
++    }
++    return found;
++}
++
++static BOOL ts_time(CRYPT_DATA_BLOB value, FILETIME *time)
++{
++    SYSTEMTIME st = {0};
++    WORD *fields[] = {&st.wYear,&st.wMonth,&st.wDay,&st.wHour,&st.wMinute,&st.wSecond};
++    const BYTE *p = value.pbData;
++    DWORD i, j, pos = 0;
++    ULARGE_INTEGER ticks;
++
++    if (value.cbData < 15 || p[value.cbData-1] != 'Z') return FALSE;
++    for (i = 0; i < ARRAY_SIZE(fields); i++)
++        for (j = 0; j < (i ? 2 : 4); j++, pos++)
++        {
++            if (p[pos] < '0' || p[pos] > '9') return FALSE;
++            *fields[i] = *fields[i] * 10 + p[pos] - '0';
++        }
++    if (!SystemTimeToFileTime(&st, time)) return FALSE;
++    if (value.cbData == 15) return TRUE;
++    if (p[pos++] != '.' || value.cbData < 17 || p[value.cbData-2] == '0') return FALSE;
++    ticks.LowPart = time->dwLowDateTime;
++    ticks.HighPart = time->dwHighDateTime;
++    for (i = 1000000; pos < value.cbData-1; pos++, i /= 10)
++    {
++        if (p[pos] < '0' || p[pos] > '9') return FALSE;
++        ticks.QuadPart += (p[pos] - '0') * i;
++    }
++    time->dwLowDateTime = ticks.LowPart;
++    time->dwHighDateTime = ticks.HighPart;
++    return TRUE;
++}
++
++static BOOL ts_info(CRYPT_DATA_BLOB encoded, const CRYPT_DATA_BLOB *signature,
++        PCCERT_CONTEXT cert, FILETIME *time)
++{
++    CRYPT_DATA_BLOB info, field, imprint, hash;
++    ALG_ID alg;
++
++    /* Wine's CMSG_CONTENT_PARAM includes the CMS eContent OCTET STRING. */
++    if (!ts_only(encoded, 4, &field) || !ts_only(field, 0x30, &info) ||
++        !ts_read(&info, 2, &field) || field.cbData != 1 || *field.pbData != 1 ||
++        !ts_read(&info, 6, &field) || !field.cbData ||
++        !ts_read(&info, 0x30, &imprint) || !(alg = ts_algorithm(&imprint)) ||
++        !ts_only(imprint, 4, &hash) ||
++        !ts_hash_matches(alg, signature->pbData, signature->cbData, hash) ||
++        !ts_read(&info, 2, &field) || !field.cbData ||
++        !ts_read(&info, 0x18, &field)) return FALSE;
++    if (!ts_time(field, time)) return FALSE;
++    /* Optional fields follow in order. No TSA extension is implemented, so
++     * reject critical extensions instead of silently ignoring them. */
++    ts_read(&info, 0x30, &field); /* accuracy */
++    if (ts_read(&info, 1, &field) && (field.cbData != 1 || *field.pbData != 0xff)) return FALSE;
++    ts_read(&info, 2, &field); /* nonce */
++    if (ts_read(&info, 0xa0, &field))
++    {
++        CRYPT_DATA_BLOB name;
++        if (!ts_only(field, 0xa4, &name) ||
++            !CertCompareCertificateName(X509_ASN_ENCODING, &name, &cert->pCertInfo->Subject))
++            return FALSE;
++    }
++    if (ts_read(&info, 0xa1, &field))
++    {
++        CRYPT_DATA_BLOB ext, value;
++        while (field.cbData)
++        {
++            if (!ts_read(&field, 0x30, &ext) || !ts_read(&ext, 6, &value) ||
++                !ts_only(ext, 4, &value)) return FALSE;
++        }
++    }
++    return !info.cbData;
++}
++
++static BOOL ts_trusted(const CRYPT_PROVIDER_DATA *data, PCCERT_CONTEXT cert, HCERTSTORE store,
++        FILETIME *time, BOOL rfc3161)
++{
++    CERT_CHAIN_PARA para = { sizeof(para) };
++    CERT_CHAIN_POLICY_STATUS status = { sizeof(status) };
++    CERT_ENHKEY_USAGE *eku = NULL;
++    PCCERT_CHAIN_CONTEXT chain = NULL;
++    CERT_INFO *info = cert->pCertInfo;
++    CERT_EXTENSION *ext;
++    DWORD size, flags = 0;
++    char usage[] = szOID_PKIX_KP_TIMESTAMP_SIGNING, *oid = usage;
++    FILETIME now;
++    BOOL ret;
++
++    GetSystemTimeAsFileTime(&now);
++    if (CompareFileTime(time, &now) > 0) return FALSE;
++    ext = CertFindExtension(szOID_ENHANCED_KEY_USAGE, info->cExtension, info->rgExtension);
++    if (!ext || (rfc3161 && !ext->fCritical) ||
++        !CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, ext->Value.pbData,
++             ext->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &eku, &size)) return FALSE;
++    ret = eku->cUsageIdentifier == 1 && !strcmp(eku->rgpszUsageIdentifier[0], usage);
++    LocalFree(eku);
++    if (!ret) return FALSE;
++
++    para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
++    para.RequestedUsage.Usage.cUsageIdentifier = 1;
++    para.RequestedUsage.Usage.rgpszUsageIdentifier = &oid;
++    if (WVT_ISINSTRUCT(WINTRUST_DATA, data->pWintrustData->cbStruct, dwProvFlags) &&
++        (data->pWintrustData->dwProvFlags & WTD_CACHE_ONLY_URL_RETRIEVAL))
++        flags |= CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL;
++    if (!(data->dwRegPolicySettings & WTPF_IGNOREREVOCATIONONTS))
++    {
++        if (data->dwProvFlags & CPD_REVOCATION_CHECK_END_CERT) flags |= CERT_CHAIN_REVOCATION_CHECK_END_CERT;
++        else if (data->dwProvFlags & CPD_REVOCATION_CHECK_CHAIN) flags |= CERT_CHAIN_REVOCATION_CHECK_CHAIN;
++        else if (data->dwProvFlags & CPD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT)
++            flags |= CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
++    }
++    if (!CertGetCertificateChain(NULL, cert, time, store, &para, flags, NULL, &chain)) return FALSE;
++    /* This Wine revision has no AUTHENTICODE_TS policy provider. Check the
++     * TSA EKU above and require the base policy and chain status to agree. */
++    ret = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, chain, NULL, &status) &&
++          !status.dwError && !chain->TrustStatus.dwErrorStatus && !chain_disallowed(chain);
++    CertFreeCertificateChain(chain);
++    return ret;
++}
++
++/* CMSG_CTRL_VERIFY_SIGNATURE verifies the signed attributes. Also compare
++ * their digest and content type against the actual encapsulated bytes. */
++static BOOL signed_content_matches(HCRYPTMSG msg, DWORD index, const CRYPT_ATTRIBUTES *attrs,
++        const char *expected_type)
++{
++    const CRYPT_ATTR_BLOB *attr;
++    char inner[128], **type;
++    BYTE hash[64];
++    DWORD size = sizeof(inner);
++    CRYPT_DATA_BLOB digest;
++    BOOL ret;
++
++    if (!CryptMsgGetParam(msg, CMSG_INNER_CONTENT_TYPE_PARAM, 0, inner, &size) ||
++        !size || inner[size-1] || strcmp(inner, expected_type) ||
++        !(attr = ts_attr(attrs, szOID_RSA_contentType)) ||
++        !CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OBJECT_IDENTIFIER, attr->pbData,
++                attr->cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &type, &size)) return FALSE;
++    ret = *type && !strcmp(*type, expected_type);
++    LocalFree(type);
++    size = sizeof(hash);
++    return ret && (attr = ts_attr(attrs, szOID_RSA_messageDigest)) &&
++           ts_only(*attr, 4, &digest) &&
++           CryptMsgGetParam(msg, CMSG_COMPUTED_HASH_PARAM, index, hash, &size) &&
++           digest.cbData == size && !memcmp(digest.pbData, hash, size);
++}
++
++/* CMS CertificateSet may include [2] attribute certificates (RFC 5652).
++ * Wine's message store tries to import these as X.509 and stops before
++ * the actual TSA. Only ordinary certificates can be chain candidates. */
++static HCERTSTORE ts_store(HCRYPTMSG msg)
++{
++    DWORD count, i, size = sizeof(count);
++    BYTE *cert = NULL;
++    HCERTSTORE store;
++
++    if (!CryptMsgGetParam(msg, CMSG_CERT_COUNT_PARAM, 0, &count, &size) || !count ||
++        !(store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL)))
++        return NULL;
++    for (i = 0; i < count; i++)
++    {
++        if (!CryptMsgGetParam(msg, CMSG_CERT_PARAM, i, NULL, &size) || !size ||
++            !(cert = malloc(size)) || !CryptMsgGetParam(msg, CMSG_CERT_PARAM, i, cert, &size))
++            goto failed;
++        if (cert[0] != 0xa2 && !CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING,
++                cert, size, CERT_STORE_ADD_ALWAYS, NULL)) goto failed;
++        free(cert);
++        cert = NULL;
++    }
++    return store;
++failed:
++    free(cert);
++    CertCloseStore(store, 0);
++    return NULL;
++}
++
++static BOOL ts_rfc3161(const CRYPT_PROVIDER_DATA *data, const CRYPT_ATTR_BLOB *token,
++        const CRYPT_DATA_BLOB *signature, FILETIME *time)
++{
++    DWORD count, size = sizeof(count);
++    CMSG_SIGNER_INFO *signer = NULL;
++    CRYPT_DATA_BLOB content = {0}, outer;
++    HCERTSTORE store = NULL;
++    PCCERT_CONTEXT cert = NULL;
++    CERT_INFO id = {0};
++    HCRYPTMSG msg;
++    BOOL ret = FALSE;
++
++    if (!ts_only(*token, 0x30, &outer) ||
++        !(msg = CryptMsgOpenToDecode(TS_ENCODING, 0, 0, 0, NULL, NULL))) return FALSE;
++    if (!CryptMsgUpdate(msg, token->pbData, token->cbData, TRUE) ||
++        !CryptMsgGetParam(msg, CMSG_SIGNER_COUNT_PARAM, 0, &count, &size) || count != 1 ||
++        !CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, NULL, &size) ||
++        !(signer = malloc(size)) || !CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, signer, &size) ||
++        !(store = ts_store(msg))) goto done;
++    id.Issuer = signer->Issuer;
++    id.SerialNumber = signer->SerialNumber;
++    if (!(cert = CertGetSubjectCertificateFromStore(store, X509_ASN_ENCODING, &id)) ||
++        !CryptMsgControl(msg, 0, CMSG_CTRL_VERIFY_SIGNATURE, cert->pCertInfo) ||
++        !signed_content_matches(msg, 0, &signer->AuthAttrs, TS_INFO) ||
++        !ts_ess_id(&signer->AuthAttrs, cert) ||
++        !CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, NULL, &content.cbData) ||
++        !(content.pbData = malloc(content.cbData)) ||
++        !CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, content.pbData, &content.cbData)) goto done;
++    ret = ts_info(content, signature, cert, time) && ts_trusted(data, cert, store, time, TRUE);
++done:
++    free(content.pbData);
++    free(signer);
++    CertFreeCertificateContext(cert);
++    if (store) CertCloseStore(store, 0);
++    CryptMsgClose(msg);
++    return ret;
++}
++
++/* CryptMsgVerifyCountersignatureEncoded is a stub on this Wine revision.
++ * PKCS #9 signs the DER SET of attributes containing a digest of the
++ * original signature. Legacy RSA uses the CryptoAPI little-endian form. */
++static BOOL ts_legacy(const CRYPT_PROVIDER_DATA *data, const CRYPT_ATTR_BLOB *token,
++        const CRYPT_DATA_BLOB *signature, FILETIME *time)
++{
++    CRYPT_DATA_BLOB digest;
++    const CRYPT_ATTR_BLOB *attr;
++    CMSG_SIGNER_INFO *signer;
++    HCRYPTPROV provider = 0;
++    HCRYPTKEY key = 0;
++    HCRYPTHASH hash = 0;
++    BYTE *encoded = NULL, *reversed = NULL;
++    DWORD i, size, len;
++    PCCERT_CONTEXT cert = NULL;
++    CERT_INFO id = {0};
++    ALG_ID alg;
++    BOOL ret = FALSE;
++
++    if (!data->chStores || !CryptDecodeObjectEx(TS_ENCODING, PKCS7_SIGNER_INFO, token->pbData,
++            token->cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &signer, &size)) return FALSE;
++    alg = CertOIDToAlgId(signer->HashAlgorithm.pszObjId);
++    id.Issuer = signer->Issuer;
++    id.SerialNumber = signer->SerialNumber;
++    size = sizeof(*time);
++    for (i = 0; i < signer->AuthAttrs.cAttr; i++)
++        if (!strcmp(signer->AuthAttrs.rgAttr[i].pszObjId, szOID_RSA_contentType)) goto done;
++    if (!(attr = ts_attr(&signer->AuthAttrs, szOID_RSA_messageDigest)) ||
++        !ts_only(*attr, 4, &digest) ||
++        !ts_hash_matches(alg, signature->pbData, signature->cbData, digest) ||
++        !(attr = ts_attr(&signer->AuthAttrs, szOID_RSA_signingTime)) ||
++        !CryptDecodeObjectEx(TS_ENCODING, X509_CHOICE_OF_TIME, attr->pbData, attr->cbData, 0, NULL, time, &size) ||
++        !(cert = CertGetSubjectCertificateFromStore(data->pahStores[0], X509_ASN_ENCODING, &id)) ||
++        strcmp(cert->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId, szOID_RSA_RSA) ||
++        !CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) ||
++        !CryptImportPublicKeyInfo(provider, X509_ASN_ENCODING, &cert->pCertInfo->SubjectPublicKeyInfo, &key) ||
++        !CryptEncodeObjectEx(TS_ENCODING, PKCS_ATTRIBUTES, &signer->AuthAttrs, CRYPT_ENCODE_ALLOC_FLAG,
++                NULL, &encoded, &size) || !CryptCreateHash(provider, alg, 0, 0, &hash) ||
++        !CryptHashData(hash, encoded, size, 0)) goto done;
++    len = signer->EncryptedHash.cbData;
++    if (!len || !(reversed = malloc(len))) goto done;
++    for (i = 0; i < len; i++) reversed[i] = signer->EncryptedHash.pbData[len-1-i];
++    ret = CryptVerifySignatureW(hash, reversed, len, key, NULL, 0) &&
++          ts_trusted(data, cert, data->pahStores[0], time, FALSE);
++done:
++    free(reversed);
++    if (hash) CryptDestroyHash(hash);
++    if (key) CryptDestroyKey(key);
++    if (provider) CryptReleaseContext(provider, 0);
++    CertFreeCertificateContext(cert);
++    LocalFree(encoded);
++    LocalFree(signer);
++    return ret;
++}
++
++static FILETIME WINTRUST_GetTimeFromSigner(const CRYPT_PROVIDER_DATA *data,
++ const CMSG_SIGNER_INFO *signer)
++{
++    FILETIME time;
++    DWORD i, j;
++
++    if (!WVT_ISINSTRUCT(WINTRUST_DATA, data->pWintrustData->cbStruct, dwProvFlags) ||
++        !(data->pWintrustData->dwProvFlags & WTD_LIFETIME_SIGNING_FLAG))
++    {
++        for (i = 0; i < signer->UnauthAttrs.cAttr; i++)
++        {
++            const CRYPT_ATTRIBUTE *attr = &signer->UnauthAttrs.rgAttr[i];
++            BOOL rfc = !strcmp(attr->pszObjId, TS_RFC3161);
++            if (!rfc && strcmp(attr->pszObjId, szOID_RSA_counterSign)) continue;
+             for (j = 0; j < attr->cValue; j++)
+             {
+-                static const DWORD encoding = X509_ASN_ENCODING |
+-                 PKCS_7_ASN_ENCODING;
+-                CMSG_CMS_SIGNER_INFO *counterSignerInfo;
+-                DWORD size;
+-                BOOL ret = CryptDecodeObjectEx(encoding, CMS_SIGNER_INFO,
+-                 attr->rgValue[j].pbData, attr->rgValue[j].cbData,
+-                 CRYPT_DECODE_ALLOC_FLAG, NULL, &counterSignerInfo, &size);
+-                if (ret)
+-                {
+-                    /* FIXME: need to verify countersigner signature too */
+-                    foundTimeStamp = WINTRUST_GetTimeFromCounterSigner(
+-                     counterSignerInfo, &time);
+-                    LocalFree(counterSignerInfo);
+-                }
++                const CRYPT_ATTR_BLOB *token = &attr->rgValue[j];
++                if (rfc ? ts_rfc3161(data, token, &signer->EncryptedHash, &time)
++                        : ts_legacy(data, token, &signer->EncryptedHash, &time)) return time;
+             }
+         }
+     }
+-    if (!foundTimeStamp)
+-    {
+-        TRACE("returning system time %s\n",
+-         filetime_to_str(&data->sftSystemTime));
+-        time = data->sftSystemTime;
+-    }
+-    else
+-        TRACE("returning time from message %s\n", filetime_to_str(&time));
++    /* An absent or unverifiable timestamp cannot extend validity. File
++     * creation time and the signer's own signingTime are not trusted clocks. */
++    GetSystemTimeAsFileTime(&time);
+     return time;
+ }
+ 
+@@ -809,14 +1173,18 @@
+             CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA para = { sizeof(para), 0,
+              signerIdx, CMSG_VERIFY_SIGNER_CERT, (LPVOID)subject };
+ 
+-            if (!CryptMsgControl(data->hMsg, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX,
++            const CMSG_SIGNER_INFO *signer = data->pasSigners[signerIdx].psSigner;
++            if (data->pWintrustData->dwUnionChoice == WTD_CHOICE_FILE &&
++                data->pPDSip && data->pPDSip->psIndirectData && signer && signer->AuthAttrs.cAttr &&
++                !signed_content_matches(data->hMsg, signerIdx, &signer->AuthAttrs, SPC_INDIRECT_DATA_OBJID))
++                err = TRUST_E_BAD_DIGEST;
++            else if (!CryptMsgControl(data->hMsg, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX,
+              &para))
+                 err = TRUST_E_CERT_SIGNATURE;
+             else
+             {
+-                data->psPfns->pfnAddCert2Chain(data, signerIdx, FALSE, 0,
+-                 subject);
+-                err = ERROR_SUCCESS;
++                err = data->psPfns->pfnAddCert2Chain(data, signerIdx, FALSE, 0,
++                        subject) ? ERROR_SUCCESS : TRUST_E_SYSTEM_ERROR;
+             }
+             CertFreeCertificateContext(subject);
+         }
+@@ -1129,6 +1497,26 @@
+         if (data->pasSigners[signer].csCertChain)
+         {
+             BOOL ret;
++            PCCERT_CONTEXT cert = data->pasSigners[signer].pasCertChain[0].pCert;
++            CERT_ENHKEY_USAGE *eku;
++            DWORD size, i;
++
++            /* A lifetime-signing restriction on the publisher certificate
++             * overrides any timestamp, just like WTD_LIFETIME_SIGNING_FLAG. */
++            if (data->pWintrustData->dwUnionChoice == WTD_CHOICE_FILE &&
++                CertFindExtension(szOID_ENHANCED_KEY_USAGE, cert->pCertInfo->cExtension,
++                        cert->pCertInfo->rgExtension))
++            {
++                if (!CertGetEnhancedKeyUsage(cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, NULL, &size) ||
++                    !(eku = malloc(size))) return TRUST_E_SYSTEM_ERROR;
++                ret = CertGetEnhancedKeyUsage(cert, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, eku, &size);
++                if (ret)
++                    for (i = 0; i < eku->cUsageIdentifier; i++)
++                        if (!strcmp(eku->rgpszUsageIdentifier[i], szOID_KP_LIFETIME_SIGNING))
++                            GetSystemTimeAsFileTime(&data->pasSigners[signer].sftVerifyAsOf);
++                free(eku);
++                if (!ret) return CERT_E_WRONG_USAGE;
++            }
+ 
+             /* Create a certificate chain for each signer */
+             ret = CertGetCertificateChain(createInfo->hChainEngine,
+@@ -1180,9 +1568,16 @@
+     {
+         DWORD i;
+         WTD_GENERIC_CHAIN_POLICY_CREATE_INFO createInfo;
+-        CERT_CHAIN_PARA chainPara;
++        CERT_CHAIN_PARA chainPara = {0};
++        char usage[] = szOID_PKIX_KP_CODE_SIGNING, *oid = usage;
+ 
+         WINTRUST_CreateChainPolicyCreateInfo(data, &createInfo, &chainPara);
++        if (!data->pRequestUsage && data->pWintrustData->dwUnionChoice == WTD_CHOICE_FILE)
++        {
++            chainPara.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
++            chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
++            chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = &oid;
++        }
+         err = ERROR_SUCCESS;
+         for (i = 0; !err && i < data->csSigners; i++)
+             err = WINTRUST_CreateChainForSigner(data, i, &createInfo,
+@@ -1264,38 +1659,22 @@
+         ret = TRUE;
+         for (i = 0; ret && i < data->csSigners; i++)
+         {
+-            BYTE hash[20];
+-            DWORD size = sizeof(hash);
++            PCCERT_CHAIN_CONTEXT chain = data->pasSigners[i].pChainContext;
+ 
+-            /* First make sure cert isn't disallowed */
+-            if ((ret = CertGetCertificateContextProperty(
+-             data->pasSigners[i].pasCertChain[0].pCert,
+-             CERT_SIGNATURE_HASH_PROP_ID, hash, &size)))
++            /* Match the stored certificate by issuer and serial. No fixed
++             * digest buffer, and a lookup can never suppress chain policy. */
++            if (!chain || !chain->cChain)
+             {
+-                static const WCHAR disallowedW[] =
+-                 { 'D','i','s','a','l','l','o','w','e','d',0 };
+-                HCERTSTORE disallowed = CertOpenStore(CERT_STORE_PROV_SYSTEM_W,
+-                 X509_ASN_ENCODING, 0, CERT_SYSTEM_STORE_CURRENT_USER,
+-                 disallowedW);
+-
+-                if (disallowed)
+-                {
+-                    PCCERT_CONTEXT found = CertFindCertificateInStore(
+-                     disallowed, X509_ASN_ENCODING, 0, CERT_FIND_SIGNATURE_HASH,
+-                     hash, NULL);
+-
+-                    if (found)
+-                    {
+-                        /* Disallowed!  Can't verify it. */
+-                        policyStatus.dwError = TRUST_E_SUBJECT_NOT_TRUSTED;
+-                        ret = FALSE;
+-                        CertFreeCertificateContext(found);
+-                    }
+-                    CertCloseStore(disallowed, 0);
+-                }
++                policyStatus.dwError = CERT_E_CHAINING;
++                ret = FALSE;
+             }
+-            if (ret)
++            else if (chain_disallowed(chain))
+             {
++                policyStatus.dwError = TRUST_E_SUBJECT_NOT_TRUSTED;
++                ret = FALSE;
++            }
++            else
++            {
+                 CERT_CHAIN_POLICY_PARA policyPara = { sizeof(policyPara), 0 };
+ 
+                 if (data->dwRegPolicySettings & WTPF_TRUSTTEST)
+@@ -1313,8 +1692,20 @@
+                      CERT_CHAIN_POLICY_IGNORE_CTL_SIGNER_REV_UNKNOWN_FLAG |
+                      CERT_CHAIN_POLICY_IGNORE_CA_REV_UNKNOWN_FLAG |
+                      CERT_CHAIN_POLICY_IGNORE_ROOT_REV_UNKNOWN_FLAG;
+-                CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_AUTHENTICODE,
+-                 data->pasSigners[i].pChainContext, &policyPara, &policyStatus);
++                if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_AUTHENTICODE,
++                        chain, &policyPara, &policyStatus))
++                    policyStatus.dwError = TRUST_E_SYSTEM_ERROR;
++                /* Wine's base policy only maps a subset of chain errors. */
++                if (!policyStatus.dwError)
++                {
++                    DWORD errors = chain->TrustStatus.dwErrorStatus;
++                    if (policyPara.dwFlags & CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG)
++                        errors &= ~(CERT_TRUST_IS_NOT_TIME_VALID | CERT_TRUST_IS_NOT_TIME_NESTED);
++                    if (policyPara.dwFlags & CERT_CHAIN_POLICY_IGNORE_END_REV_UNKNOWN_FLAG)
++                        errors &= ~(CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION);
++                    if (errors & CERT_TRUST_IS_PARTIAL_CHAIN) policyStatus.dwError = CERT_E_CHAINING;
++                    else if (errors) policyStatus.dwError = WINTRUST_TrustStatusToError(errors);
++                }
+                 if (policyStatus.dwError != NO_ERROR)
+                     ret = FALSE;
+             }

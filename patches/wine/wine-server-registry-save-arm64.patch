@@ -1,0 +1,186 @@
+server: Save the registry periodically in a child process.
+
+The save runs in a fork, so clients do not wait for the write. Only the save's
+own child is reaped, and the roots it holds are kept as a mask outside the
+branches.
+
+Replaces Recall's version and was written with it in view. LGPL-2.1-or-later.
+
+diff --git a/server/mach.c b/server/mach.c
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -52,7 +52,7 @@
+
+ void sigchld_callback(void)
+ {
+-    assert(0);  /* should never be called on MacOS */
++    poll_registry_writer();
+ }
+
+ static void mach_set_error(kern_return_t mach_error)
+diff --git a/server/object.h b/server/object.h
+--- a/server/object.h
++++ b/server/object.h
+@@ -292,6 +292,7 @@
+ extern unsigned short native_machine;
+ extern void init_registry(void);
+ extern void flush_registry(void);
++extern void poll_registry_writer(void);
+
+ static inline int is_machine_32bit( unsigned short machine )
+ {
+diff --git a/server/registry.c b/server/registry.c
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -34,6 +34,8 @@
+ #include <stdarg.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <signal.h>
++#include <sys/wait.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -755,10 +757,38 @@
+     }
+ }
+
++/* Optional bounded diagnostics. Do not write key values. */
++static void trace_saved_key( struct key *key, unsigned int change )
++{
++    static FILE *output;
++    static unsigned int remaining = 100000;
++    const char *name;
++    unsigned int sender = 0;
++
++    if (!remaining || (key->flags & KEY_VOLATILE)) return;
++    if (!output)
++    {
++        name = getenv( "WINESERVER_REGISTRY_LOG" );
++        if (!name || !*name || !(output = fopen( name, "a" )))
++        {
++            remaining = 0;
++            return;
++        }
++    }
++    if (current && current->process) sender = current->process->id;
++    fprintf( output, "%.3f %04x %s ", (current_time - ticks_1601_to_1970) / (double)TICKS_PER_SEC,
++             sender, change == REG_NOTIFY_CHANGE_NAME ? "subkeys" : "values" );
++    dump_path( key, NULL, output );
++    fputc( '\n', output );
++    fflush( output );
++    if (!--remaining) fclose( output );
++}
++
+ /* update key modification time */
+ static void touch_key( struct key *key, unsigned int change )
+ {
+     key->modif = current_time;
++    trace_saved_key( key, change );
+     make_dirty( key );
+
+     /* do notifications */
+@@ -2082,16 +2112,85 @@
+     return ret;
+ }
+
+-/* periodic saving of the registry */
++/* Only the server thread mutates this record. One bit per saved root.
++ * The writer owns a fork snapshot. Later edits in the parent must survive
++ * both successful and unsuccessful completion of that snapshot. */
++static struct
++{
++    pid_t pid;
++    unsigned int roots;
++    timeout_t expires;
++} writer;
++
++static void finish_snapshot( int options )
++{
++    int index, status;
++    pid_t result;
++
++    if (!writer.pid) return;
++    do result = waitpid( writer.pid, &status, options );
++    while (result < 0 && errno == EINTR);
++    if (!result || (result < 0 && errno != ECHILD)) return;
++    if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
++    {
++        for (index = 0; index < save_branch_count; ++index)
++            if (writer.roots & (1u << index)) make_dirty( save_branch_info[index].key );
++        fprintf( stderr, "wineserver: registry snapshot failed, will retry\n" );
++    }
++    writer.pid = 0;
++}
++
++void poll_registry_writer(void)
++{
++    finish_snapshot( WNOHANG );
++}
++
++static void begin_snapshot( unsigned int mask )
++{
++    int index;
++    pid_t child = fork();
++
++    if (child < 0)
++    {
++        flush_registry();
++        return;
++    }
++    if (!child)
++    {
++        sigset_t blocked;
++        int failed = 0;
++        sigfillset( &blocked );
++        sigprocmask( SIG_BLOCK, &blocked, NULL );
++        if (fchdir( config_dir_fd )) _exit( 2 );
++        for (index = 0; index < save_branch_count; ++index)
++        {
++            struct save_branch_info *branch = &save_branch_info[index];
++            if ((mask & (1u << index)) && !save_branch( branch->key, branch->filename ))
++                failed = 1;
++        }
++        _exit( failed );
++    }
++    writer.roots = mask;
++    writer.expires = monotonic_time + 60 * TICKS_PER_SEC;
++    writer.pid = child;
++    for (index = 0; index < save_branch_count; ++index)
++        if (mask & (1u << index)) make_clean( save_branch_info[index].key );
++}
++
+ static void periodic_save( void *arg )
+ {
+-    int i;
+-
+-    if (fchdir( config_dir_fd ) == -1) return;
++    unsigned int mask = 0;
++    int index;
++
+     save_timeout_user = NULL;
+-    for (i = 0; i < save_branch_count; i++)
+-        save_branch( save_branch_info[i].key, save_branch_info[i].filename );
+-    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
++    poll_registry_writer();
++    if (!writer.pid)
++    {
++        for (index = 0; index < save_branch_count; ++index)
++            if (save_branch_info[index].key->flags & KEY_DIRTY) mask |= 1u << index;
++        if (mask) begin_snapshot( mask );
++    }
++    else if (monotonic_time >= writer.expires) kill( writer.pid, SIGKILL );
+     set_periodic_save_timer();
+ }
+
+@@ -2106,6 +2205,10 @@
+ void flush_registry(void)
+ {
+     int i;
++
++    /* Never let an older snapshot overwrite a synchronous save. */
++    finish_snapshot( 0 );
++    if (writer.pid) return;
+
+     if (fchdir( config_dir_fd ) == -1) return;
+     for (i = 0; i < save_branch_count; i++)

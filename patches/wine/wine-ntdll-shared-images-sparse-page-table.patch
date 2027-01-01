@@ -1,0 +1,454 @@
+ntdll, server: Share large x86 images and keep the page protection table sparse.
+
+- A host page is 16 KB on Apple silicon, and an x86 image has 4 KB sections at
+  512-byte file offsets, so ntdll read the whole image into private memory in
+  every process. A browser engine's library then costs hundreds of megabytes in
+  each of its processes. A large x86 image is now laid out and relocated once,
+  written to the server directory and mapped copy-on-write by every process.
+  Images with native code are left alone. The server removes the files when it
+  starts and when it exits.
+- The table of page protection bytes was written for address space that is only
+  reserved, and a browser engine reserves more than a terabyte per process.
+  Parts that hold only zeros are neither written nor read; a bitmap keeps track
+  of them.
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1366,6 +1366,17 @@
+ 
+ 
+ /***********************************************************************
++ *           server_get_dir
++ *
++ * The server's directory, NULL before the process has connected.
++ */
++const char *server_get_dir(void)
++{
++    return server_dir;
++}
++
++
++/***********************************************************************
+  *           setup_config_dir
+  *
+  * Setup the wine configuration dir.
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -275,6 +275,7 @@
+ extern void server_init_process( struct thread_data *data );
+ extern NTSTATUS server_wait_lifecycle( HANDLE event );
+ extern void server_init_process_done(void);
++extern const char *server_get_dir(void);
+ extern void server_init_thread( struct thread_data *data );
+ extern int server_pipe( int fd[2] );
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -36,6 +36,9 @@
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/mman.h>
++#ifdef __APPLE__
++# include <sys/mount.h>
++#endif
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_SYSINFO_H
+ # include <sys/sysinfo.h>
+@@ -240,6 +243,30 @@
+ static const size_t pages_vprot_mask = (1 << 20) - 1;
+ static size_t pages_vprot_size;
+ static BYTE **pages_vprot;
++/* One bit per 1/64th of a table, set when that part may hold something but zeros. The rest is
++ * neither written nor read: macOS gives memory to a page that is only read, too, and a browser
++ * engine reserves over 1 TB in every process, whose page protection bytes took 350 MB. */
++static const size_t pages_vprot_part_shift = 14;
++static const size_t pages_vprot_part_mask = (1 << 14) - 1;
++static UINT64 *pages_vprot_used;
++
++static inline BOOL is_vprot_part_used( size_t idx )
++{
++    return (pages_vprot_used[idx >> pages_vprot_shift] >> ((idx & pages_vprot_mask) >> pages_vprot_part_shift)) & 1;
++}
++
++static inline void set_vprot_part_used( size_t idx, BOOL used )
++{
++    UINT64 bit = (UINT64)1 << ((idx & pages_vprot_mask) >> pages_vprot_part_shift);
++
++    if (used) pages_vprot_used[idx >> pages_vprot_shift] |= bit;
++    else pages_vprot_used[idx >> pages_vprot_shift] &= ~bit;
++}
++
++static inline size_t get_vprot_part_end( size_t idx, size_t end )
++{
++    return min( end, (idx | pages_vprot_part_mask) + 1 );
++}
+ #else  /* on 32-bit we use a simple array with one byte per page */
+ static BYTE *pages_vprot;
+ #endif
+@@ -847,7 +874,7 @@
+ 
+ #ifdef _WIN64
+     if ((idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
+-    if (!pages_vprot[idx >> pages_vprot_shift]) return 0;
++    if (!is_vprot_part_used( idx )) return 0;
+     return pages_vprot[idx >> pages_vprot_shift][idx & pages_vprot_mask];
+ #else
+     return pages_vprot[idx];
+@@ -868,8 +895,8 @@
+ 
+ #ifdef _WIN64
+     if ((idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
+-    if (!pages_vprot[idx >> pages_vprot_shift]) return 0;
+-    assert( host_page_mask >> page_shift <= pages_vprot_mask );
++    if (!is_vprot_part_used( idx )) return 0;
++    assert( host_page_mask >> page_shift <= pages_vprot_part_mask );
+     vprot_ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+ #else
+     vprot_ptr = pages_vprot + idx;
+@@ -887,6 +914,46 @@
+  * The function assumes that base and size are page aligned,
+  * base + size does not wrap around and the range is within view so
+  * vprot bytes are allocated for the range. */
++#ifdef _WIN64
++static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vprot )
++{
++    static const UINT_PTR word_from_byte = (UINT_PTR)0x101010101010101;
++    size_t start = (size_t)base >> page_shift, end = start + (size >> page_shift);
++    size_t idx, part_end;
++    UINT_PTR vprot_word, mask_word = word_from_byte * mask;
++    const BYTE *ptr;
++
++    TRACE("base %p, size %p, mask %#x.\n", base, (void *)size, mask);
++
++    *vprot = get_page_vprot( base );
++    vprot_word = word_from_byte * *vprot;
++
++    for (idx = start; idx < end; idx = part_end)
++    {
++        part_end = get_vprot_part_end( idx, end );
++        if (!is_vprot_part_used( idx ))
++        {
++            if (*vprot & mask) return (idx - start) << page_shift;
++            continue;
++        }
++        ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
++        while (idx < part_end)
++        {
++            if (!(idx % sizeof(UINT_PTR)) && part_end - idx >= sizeof(UINT_PTR) &&
++                !((vprot_word ^ *(const UINT_PTR *)ptr) & mask_word))
++            {
++                idx += sizeof(UINT_PTR);
++                ptr += sizeof(UINT_PTR);
++                continue;
++            }
++            if ((*vprot ^ *ptr) & mask) return (idx - start) << page_shift;
++            idx++;
++            ptr++;
++        }
++    }
++    return size;
++}
++#else
+ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vprot )
+ {
+     static const UINT_PTR word_from_byte = (UINT_PTR)0x101010101010101;
+@@ -903,11 +970,7 @@
+     aligned_start_idx = ROUND_SIZE( 0, start_idx, index_align_mask );
+     if (aligned_start_idx > end_idx) aligned_start_idx = end_idx;
+ 
+-#ifdef _WIN64
+-    vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift] + (curr_idx & pages_vprot_mask);
+-#else
+     vprot_ptr = pages_vprot + curr_idx;
+-#endif
+     *vprot = *vprot_ptr;
+ 
+     /* Page count page table is at least the multiples of sizeof(UINT_PTR)
+@@ -920,9 +983,6 @@
+     mask_word = word_from_byte * mask;
+     for (; curr_idx < end_idx; curr_idx += sizeof(UINT_PTR), vprot_ptr += sizeof(UINT_PTR))
+     {
+-#ifdef _WIN64
+-        if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
+-#endif
+         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
+         {
+             for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
+@@ -932,6 +992,7 @@
+     }
+     return size;
+ }
++#endif
+ 
+ /***********************************************************************
+  *           set_page_vprot
+@@ -944,13 +1005,18 @@
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
+-    while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
++    size_t part_end;
++
++    for ( ; idx < end; idx = part_end)
+     {
+-        size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+-        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
+-        idx += dir_size;
++        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
++
++        part_end = get_vprot_part_end( idx, end );
++        if (vprot) set_vprot_part_used( idx, TRUE );
++        else if (!is_vprot_part_used( idx )) continue;
++        memset( ptr, vprot, part_end - idx );
++        if (!vprot && part_end - idx == pages_vprot_part_mask + 1) set_vprot_part_used( idx, FALSE );
+     }
+-    memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
+ #else
+     memset( pages_vprot + idx, vprot, end - idx );
+ #endif
+@@ -968,10 +1034,16 @@
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+ 
+ #ifdef _WIN64
+-    for ( ; idx < end; idx++)
++    size_t part_end;
++
++    for ( ; idx < end; idx = part_end)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+-        *ptr = (*ptr & ~clear) | set;
++
++        part_end = get_vprot_part_end( idx, end );
++        if (set) set_vprot_part_used( idx, TRUE );
++        else if (!is_vprot_part_used( idx )) continue;
++        for ( ; idx < part_end; idx++, ptr++) *ptr = (*ptr & ~clear) | set;
+     }
+ #else
+     for ( ; idx < end; idx++) pages_vprot[idx] = (pages_vprot[idx] & ~clear) | set;
+@@ -994,6 +1066,11 @@
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
++        if (!is_vprot_part_used( idx ))
++        {
++            idx |= pages_vprot_part_mask;  /* nothing there: go to the next part */
++            continue;
++        }
+         if (!is_vprot_exec_write( *ptr )) continue;
+         *ptr |= VPROT_WRITEWATCH;
+         ret = TRUE;
+@@ -2976,7 +3053,107 @@
+     return (IMAGE_BASE_RELOCATION *)reloc;  /* return address of next block */
+ }
+ 
++
++#if defined(__APPLE__) && defined(__aarch64__)
+ 
++/* An x86 image laid out once and shared.
++ *
++ * A host page is 16K here and the sections of an x86 image are aligned to 4K in memory and 512
++ * bytes in the file, so its file cannot be mapped and every process read a copy of its own: a
++ * browser engine's 264 MB library once in each of its processes. The first process to load a
++ * large image writes it, laid out and relocated, to a file in the server directory, and every
++ * process maps that copy-on-write. The server removes the files when it starts and when it exits
++ * (remove_image_files in server/request.c). Nothing runs this code natively: the emulator reads
++ * it. */
++
++#define SHARED_IMAGE_MIN_SIZE (16 * 1024 * 1024)
++
++static BOOL get_shared_image_name( char *name, size_t len, const struct pe_image_info *info,
++                                   const struct stat *st, int shared_fd )
++{
++    const char *dir = server_get_dir();
++    ULONG_PTR base = info->map_addr ? info->map_addr : info->base;
++
++    if (!dir || shared_fd != -1 || info->map_size < SHARED_IMAGE_MIN_SIZE) return FALSE;
++    if (info->machine != IMAGE_FILE_MACHINE_AMD64 && info->machine != IMAGE_FILE_MACHINE_I386) return FALSE;
++    if (info->is_hybrid || info->wine_builtin || (info->image_flags & IMAGE_FLAGS_ImageMappedFlat)) return FALSE;
++    return snprintf( name, len, "%s/image-%llx-%llx-%llx-%llx.%lx-%llx.%lx-%lx", dir,
++                     (unsigned long long)st->st_dev, (unsigned long long)st->st_ino,
++                     (unsigned long long)st->st_size,
++                     (unsigned long long)st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec,
++                     (unsigned long long)st->st_ctimespec.tv_sec, st->st_ctimespec.tv_nsec,
++                     base ) < len;
++}
++
++static BOOL map_shared_image_fd( struct file_view *view, int fd )
++{
++    size_t size = ROUND_SIZE( 0, view->size, host_page_mask );
++    struct stat st;
++
++    if (fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode ) || st.st_uid != getuid() || st.st_size != size)
++        return FALSE;
++    return mmap( view->base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0 ) != MAP_FAILED;
++}
++
++static BOOL map_shared_image( struct file_view *view, const char *name )
++{
++    int fd = open( name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
++    BOOL ret;
++
++    if (fd == -1) return FALSE;
++    if ((ret = map_shared_image_fd( view, fd ))) TRACE_(module)( "%p shared from %s\n", view->base, name );
++    close( fd );
++    return ret;
++}
++
++/* An image with native code in it runs on the host and stays as it was loaded. */
++static BOOL has_chpe_metadata( const struct file_view *view, IMAGE_NT_HEADERS *nt )
++{
++    const IMAGE_DATA_DIRECTORY *dir = get_data_dir( nt, view->size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG );
++    const IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
++
++    if (!dir || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return FALSE;
++    cfg = (const void *)((const char *)view->base + dir->VirtualAddress);
++    return min( dir->Size, cfg->Size ) > offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer ) &&
++           cfg->CHPEMetadataPointer;
++}
++
++/* Failing at any point leaves the image this process has loaded for itself. */
++static void create_shared_image( struct file_view *view, const char *name )
++{
++    size_t pos = 0, size = ROUND_SIZE( 0, view->size, host_page_mask );
++    struct statfs fs;
++    char *tmp;
++    int fd;
++
++    if (asprintf( &tmp, "%s.%u", name, getpid() ) == -1) return;
++    if ((fd = open( tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 )) != -1)
++    {
++        /* what the disk has left is also what the system swaps to */
++        if (!fstatfs( fd, &fs ) &&
++            (UINT64)fs.f_bavail * fs.f_bsize > (UINT64)size + 1024 * 1024 * 1024 &&
++            !mprotect( view->base, size, PROT_READ | PROT_WRITE ))
++        {
++            while (pos < size)
++            {
++                ssize_t ret = write( fd, (char *)view->base + pos, min( size - pos, 1 << 26 ));
++                if (ret <= 0) break;
++                pos += ret;
++            }
++        }
++        if (pos == size && !rename( tmp, name ))
++        {
++            if (map_shared_image_fd( view, fd )) TRACE_(module)( "%p written to %s\n", view->base, name );
++        }
++        else unlink( tmp );
++        close( fd );
++    }
++    free( tmp );
++}
++
++#endif  /* __APPLE__ && __aarch64__ */
++
++
+ /***********************************************************************
+  *           map_image_into_view
+  *
+@@ -3000,6 +3177,10 @@
+     SIZE_T header_size, header_map_size, total_size = view->size;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+     INT_PTR delta;
++#if defined(__APPLE__) && defined(__aarch64__)
++    char shared_name[256];
++    BOOL share;
++#endif
+ 
+     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
+ 
+@@ -3007,6 +3188,17 @@
+ 
+     fstat( fd, &st );
+     header_size = min( image_info->header_size, st.st_size );
++#if defined(__APPLE__) && defined(__aarch64__)
++    if ((share = get_shared_image_name( shared_name, sizeof(shared_name), image_info, &st, shared_fd )) &&
++        map_shared_image( view, shared_name ))
++    {
++        dos = (IMAGE_DOS_HEADER *)ptr;
++        nt = (IMAGE_NT_HEADERS *)(ptr + dos->e_lfanew);
++        sec = IMAGE_FIRST_SECTION( nt );
++        if (machine && machine != nt->FileHeader.Machine) return STATUS_NOT_SUPPORTED;
++        goto protect;
++    }
++#endif
+     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
+     if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
+         return status;
+@@ -3190,6 +3382,11 @@
+         }
+     }
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (share && !sections && !has_chpe_metadata( view, nt )) create_shared_image( view, shared_name );
++protect:
++#endif
++
+     /* set the image protections */
+ 
+     set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
+@@ -3641,6 +3838,8 @@
+     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
+     pages_vprot = calloc( pages_vprot_size, sizeof(*pages_vprot) );
+     assert( pages_vprot != NULL );
++    pages_vprot_used = calloc( pages_vprot_size, sizeof(*pages_vprot_used) );
++    assert( pages_vprot_used != NULL );
+ #else
+     pages_vprot = anon_mmap_alloc( 1U << (32 - page_shift), PROT_READ | PROT_WRITE );
+     assert( pages_vprot != MAP_FAILED );
+diff --git a/server/request.c b/server/request.c
+--- a/server/request.c
++++ b/server/request.c
+@@ -21,6 +21,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #ifdef HAVE_PWD_H
+@@ -552,12 +553,33 @@
+         }
+     }
+ }
++
++/* remove the laid out images the clients share (create_shared_image in ntdll); the ones still
++ * mapped stay valid, and a client that finds none writes it again */
++static void remove_image_files(void)
++{
++    struct dirent *entry;
++    DIR *dir;
++    int fd;
+ 
++    if ((fd = openat( server_dir_fd, ".", O_RDONLY | O_DIRECTORY )) == -1) return;
++    if (!(dir = fdopendir( fd )))
++    {
++        close( fd );
++        return;
++    }
++    while ((entry = readdir( dir )))
++        if (!strncmp( entry->d_name, "image-", 6 )) unlinkat( server_dir_fd, entry->d_name, 0 );
++    closedir( dir );
++}
++
+ /* remove the socket upon exit */
+ static void socket_cleanup(void)
+ {
+     static int do_it_once;
+-    if (!do_it_once++) unlink( server_socket_name );
++    if (do_it_once++) return;
++    unlink( server_socket_name );
++    remove_image_files();
+ }
+ 
+ /* create a directory and check its permissions */
+@@ -812,6 +834,7 @@
+         fatal_error( "bind: %s\n", strerror( errno ));
+     }
+     atexit( socket_cleanup );
++    remove_image_files();  /* left by a server that was killed */
+     chmod( server_socket_name, 0600 );  /* make sure no other user can connect */
+     if (listen( fd, 5 ) == -1) fatal_error( "listen: %s\n", strerror( errno ));
+ 

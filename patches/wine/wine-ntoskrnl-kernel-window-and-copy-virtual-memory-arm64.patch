@@ -1,0 +1,372 @@
+ntoskrnl: Keep kernel memory in an address range of its own.
+
+Every Wine process lays out its memory the same way, so pool in the driver host
+could share its addresses with a client's memory. On Windows kernel and user
+addresses never meet. Pool and IRP buffers now lie in one range that no process
+allocates from, and MmCopyVirtualMemory can tell the two apart.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 84f01d9..c0d42b6 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -100,6 +100,92 @@ static DWORD client_tid;
+ 
+ static HANDLE ntoskrnl_heap;
+ 
++/* Kernel memory. Drivers run in the driver host's user address space, and
++ * every Wine process lays out its heaps and stacks the same way, so pool placed
++ * like an ordinary heap shares its addresses with a client's own memory. On
++ * Windows kernel and user addresses never meet. Kernel pool (and the IRP
++ * buffers, which are pool on Windows) is therefore kept in one window of the
++ * address space that a process's bottom-up allocations, and its top-down ones
++ * short of terabytes, never reach. An address inside it is kernel memory. */
++#define KERNEL_WINDOW_START  ((ULONG_PTR)0x7c0000000000)
++#define KERNEL_WINDOW_END    ((ULONG_PTR)0x7d0000000000)
++#define KERNEL_HEAP_SIZE     0xffff0000
++/* blocks at least this large are allocated as pages: a heap of fixed size
++ * keeps nothing larger */
++#define KERNEL_BIG_BLOCK     0x7f000
++
++static const char *kernel_window_start, *kernel_window_end;
++static const char *kernel_heap_start, *kernel_heap_end;
++static HMODULE ntoskrnl_module;
++
++static void *alloc_kernel_pages( SIZE_T size, ULONG type )
++{
++    MEM_ADDRESS_REQUIREMENTS req = {0};
++    MEM_EXTENDED_PARAMETER param = {0};
++    void *addr = NULL;
++
++    req.LowestStartingAddress = (void *)KERNEL_WINDOW_START;
++    req.HighestEndingAddress = (void *)(KERNEL_WINDOW_END - 1);
++    param.Type = MemExtendedParameterAddressRequirements;
++    param.Pointer = &req;
++    if (NtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr, &size, type, PAGE_EXECUTE_READWRITE, &param, 1 ))
++        return NULL;
++    return addr;
++}
++
++static HANDLE create_kernel_pool(void)
++{
++    SIZE_T commit = 0x10000;
++    void *base, *addr;
++    HANDLE heap;
++
++    if ((base = alloc_kernel_pages( KERNEL_HEAP_SIZE, MEM_RESERVE )))
++    {
++        addr = base;
++        if (!NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, &commit, MEM_COMMIT, PAGE_EXECUTE_READWRITE )
++            && (heap = RtlCreateHeap( HEAP_CREATE_ENABLE_EXECUTE, base, KERNEL_HEAP_SIZE, commit, NULL, NULL )))
++        {
++            kernel_window_start = (const char *)KERNEL_WINDOW_START;
++            kernel_window_end = (const char *)KERNEL_WINDOW_END;
++            kernel_heap_start = base;
++            kernel_heap_end = (char *)base + KERNEL_HEAP_SIZE;
++            TRACE( "kernel pool heap %p-%p\n", kernel_heap_start, kernel_heap_end );
++            return heap;
++        }
++        commit = 0;
++        NtFreeVirtualMemory( NtCurrentProcess(), &base, &commit, MEM_RELEASE );
++    }
++    ERR( "no kernel address window; kernel and user memory cannot be told apart\n" );
++    return HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
++}
++
++static BOOL in_kernel_heap( const void *ptr )
++{
++    return (const char *)ptr >= kernel_heap_start && (const char *)ptr < kernel_heap_end;
++}
++
++static void *kernel_alloc( SIZE_T size )
++{
++    if (kernel_window_start && size >= KERNEL_BIG_BLOCK) return alloc_kernel_pages( size, MEM_RESERVE | MEM_COMMIT );
++    return HeapAlloc( ntoskrnl_heap, 0, size );
++}
++
++static void kernel_free( void *ptr )
++{
++    SIZE_T size = 0;
++
++    if (!ptr) return;
++    if (!kernel_window_start || in_kernel_heap( ptr )) HeapFree( ntoskrnl_heap, 0, ptr );
++    else NtFreeVirtualMemory( NtCurrentProcess(), &ptr, &size, MEM_RELEASE );
++}
++
++/* shrink a block in place; pages are left as they are */
++static void kernel_shrink( void *ptr, SIZE_T size )
++{
++    if (!kernel_window_start || in_kernel_heap( ptr ))
++        HeapReAlloc( ntoskrnl_heap, HEAP_REALLOC_IN_PLACE_ONLY, ptr, size );
++}
++
+ static void *ldr_notify_cookie;
+ 
+ static void deliver_image_notify( UNICODE_STRING *name, HANDLE pid, IMAGE_INFO *image );
+@@ -518,7 +604,7 @@ static void free_dispatch_irp( struct irp_data *irp_data )
+ 
+     if (irp->UserBuffer != irp->AssociatedIrp.SystemBuffer)
+     {
+-        HeapFree( GetProcessHeap(), 0, irp->UserBuffer );
++        kernel_free( irp->UserBuffer );
+         irp->UserBuffer = NULL;
+     }
+ 
+@@ -740,14 +826,14 @@ static NTSTATUS dispatch_read( struct dispatch_context *context )
+ 
+     TRACE( "device %p file %p size %lu\n", device, file, out_size );
+ 
+-    if (!(out_buff = HeapAlloc( GetProcessHeap(), 0, out_size ))) return STATUS_NO_MEMORY;
++    if (!(out_buff = kernel_alloc( out_size ))) return STATUS_NO_MEMORY;
+ 
+     offset.QuadPart = context->params.read.pos;
+ 
+     if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_READ, device, out_buff, out_size,
+                                               &offset, NULL, NULL )))
+     {
+-        HeapFree( GetProcessHeap(), 0, out_buff );
++        kernel_free( out_buff );
+         return STATUS_NO_MEMORY;
+     }
+ 
+@@ -849,12 +935,12 @@ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+         {
+             if (context->in_size < out_size) return STATUS_INVALID_DEVICE_REQUEST;
+             context->in_size -= out_size;
+-            if (!(out_buff = HeapAlloc( GetProcessHeap(), 0, out_size ))) return STATUS_NO_MEMORY;
++            if (!(out_buff = kernel_alloc( out_size ))) return STATUS_NO_MEMORY;
+             memcpy( out_buff, (char *)context->in_buff + context->in_size, out_size );
+         }
+         else if (out_size > context->in_size)
+         {
+-            if (!(out_buff = HeapAlloc( GetProcessHeap(), 0, out_size ))) return STATUS_NO_MEMORY;
++            if (!(out_buff = kernel_alloc( out_size ))) return STATUS_NO_MEMORY;
+             memcpy( out_buff, context->in_buff, context->in_size );
+             to_free = context->in_buff;
+             context->in_buff = out_buff;
+@@ -867,12 +953,12 @@ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+                                          context->in_size, out_buff, out_size, FALSE, NULL, NULL );
+     if (!irp)
+     {
+-        HeapFree( GetProcessHeap(), 0, out_buff );
++        kernel_free( out_buff );
+         return STATUS_NO_MEMORY;
+     }
+ 
+     if (out_size && (context->params.ioctl.code & 3) != METHOD_BUFFERED)
+-        HeapReAlloc( GetProcessHeap(), HEAP_REALLOC_IN_PLACE_ONLY, context->in_buff, context->in_size );
++        kernel_shrink( context->in_buff, context->in_size );
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+     irpsp->FileObject = file;
+@@ -885,7 +971,7 @@ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+     irp->Flags |= IRP_DEALLOCATE_BUFFER;  /* deallocate in_buff */
+     status = dispatch_irp( device, irp, context );
+ 
+-    HeapFree( GetProcessHeap(), 0, to_free );
++    kernel_free( to_free );
+     return status;
+ }
+ 
+@@ -906,7 +992,7 @@ static NTSTATUS dispatch_volume( struct dispatch_context *context )
+     TRACE( "class 0x%x device %p file %p in_size %lu out_size %lu\n",
+            context->params.volume.info_class, device, file, context->in_size, out_size );
+ 
+-    if (!(out_buff = HeapAlloc( GetProcessHeap(), 0, out_size ))) return STATUS_NO_MEMORY;
++    if (!(out_buff = kernel_alloc( out_size ))) return STATUS_NO_MEMORY;
+ 
+     if (context->params.volume.info_class == FileFsDeviceInformation)
+     {
+@@ -926,7 +1012,7 @@ static NTSTATUS dispatch_volume( struct dispatch_context *context )
+     irp = IoAllocateIrp( device->StackSize, FALSE );
+     if (!irp)
+     {
+-        HeapFree( GetProcessHeap(), 0, out_buff );
++        kernel_free( out_buff );
+         return STATUS_NO_MEMORY;
+     }
+ 
+@@ -1112,7 +1198,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+     for (;;)
+     {
+         set_current_kthread( NULL );
+-        if (!context.in_buff && !(context.in_buff = HeapAlloc( GetProcessHeap(), 0, context.in_size )))
++        if (!context.in_buff && !(context.in_buff = kernel_alloc( context.in_size )))
+         {
+             ERR( "failed to allocate buffer\n" );
+             status = STATUS_NO_MEMORY;
+@@ -1209,7 +1295,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+             if (!context.in_buff) context.in_size = 4096;
+             break;
+         case STATUS_BUFFER_OVERFLOW:
+-            HeapFree( GetProcessHeap(), 0, context.in_buff );
++            kernel_free( context.in_buff );
+             context.in_buff = NULL;
+             /* restart with larger buffer */
+             break;
+@@ -1219,7 +1305,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+                 DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
+                 if (ret == WAIT_OBJECT_0)
+                 {
+-                    HeapFree( GetProcessHeap(), 0, context.in_buff );
++                    kernel_free( context.in_buff );
+                     status = STATUS_SUCCESS;
+                     goto done;
+                 }
+@@ -2276,7 +2362,7 @@ VOID WINAPI IoCompleteRequest( IRP *irp, UCHAR priority_boost )
+     }
+ 
+     if (irp->Flags & IRP_DEALLOCATE_BUFFER)
+-        HeapFree( GetProcessHeap(), 0, irp->AssociatedIrp.SystemBuffer );
++        kernel_free( irp->AssociatedIrp.SystemBuffer );
+     if (irp->UserIosb) *irp->UserIosb = irp->IoStatus;
+     if (irp->UserEvent) KeSetEvent( irp->UserEvent, IO_NO_INCREMENT, FALSE );
+ 
+@@ -2405,7 +2491,7 @@ __ASM_FASTCALL_FUNC(RtlUlonglongByteSwap, 8,
+ void * WINAPI ExAllocatePool2( POOL_FLAGS flags, SIZE_T size, ULONG tag )
+ {
+     /* FIXME: handle page alignment constraints */
+-    void *ret = HeapAlloc( ntoskrnl_heap, 0, size );
++    void *ret = kernel_alloc( size );
+     TRACE( "(0x%I64x, %Iu, %s) -> %p\n", flags, size, debugstr_fourcc(tag), ret );
+     return ret;
+ }
+@@ -2525,7 +2611,7 @@ void WINAPI ExFreePool( void *ptr )
+ void WINAPI ExFreePoolWithTag( void *ptr, ULONG tag )
+ {
+     TRACE( "%p\n", ptr );
+-    HeapFree( ntoskrnl_heap, 0, ptr );
++    kernel_free( ptr );
+ }
+ 
+ static void initialize_lookaside_list( GENERAL_LOOKASIDE *lookaside, PALLOCATE_FUNCTION allocate, PFREE_FUNCTION free,
+@@ -5297,18 +5383,118 @@ PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
+     return NULL;
+ }
+ 
++/* Whether an address is kernel memory: the kernel window (pool and IRP
++ * buffers), the stack of the thread running driver code, or a kernel-mode
++ * image. Anything else a driver names in a client process is that client's
++ * user memory. */
++static BOOL is_kernel_address( const void *address )
++{
++    const char *p = address;
++    MEMORY_BASIC_INFORMATION info;
++    const IMAGE_NT_HEADERS *nt;
++    TEB *teb = NtCurrentTeb();
++
++    if (p >= kernel_window_start && p < kernel_window_end) return TRUE;
++    if (p >= (const char *)teb->DeallocationStack && p < (const char *)teb->Tib.StackBase) return TRUE;
++    if (NtQueryVirtualMemory( NtCurrentProcess(), address, MemoryBasicInformation, &info, sizeof(info), NULL )
++            || info.State != MEM_COMMIT || info.Type != MEM_IMAGE)
++        return FALSE;
++    if (info.AllocationBase == ntoskrnl_module) return TRUE;
++    return (nt = RtlImageNtHeader( info.AllocationBase ))
++            && nt->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE;
++}
++
++static BOOL is_kernel_range( const void *address, SIZE_T size )
++{
++    return is_kernel_address( address ) || is_kernel_address( (const char *)address + size - 1 );
++}
++
++/* The driver host is the system process: all of its memory is the driver's own. */
++static BOOL is_driver_host( PEPROCESS process )
++{
++    return PsGetProcessId( process ) == ULongToHandle( GetCurrentProcessId() );
++}
++
++/* Handle through which a copy reaches an address of a process. Kernel memory is
++ * the same in every process context, as on Windows. */
++static NTSTATUS open_copy_side( PEPROCESS process, const void *address, SIZE_T size, ACCESS_MASK access,
++                                HANDLE *handle )
++{
++    if (is_driver_host( process ) || is_kernel_range( address, size ))
++    {
++        *handle = NtCurrentProcess();
++        return STATUS_SUCCESS;
++    }
++    return ObOpenObjectByPointer( process, OBJ_KERNEL_HANDLE, NULL, access, NULL, KernelMode, handle );
++}
++
+ /*********************************************************************
+  *           MmCopyVirtualMemory    (NTOSKRNL.@)
++ *
++ * As on Windows: a UserMode caller may name only user memory, and an address
++ * outside it fails the copy with STATUS_ACCESS_VIOLATION before anything is
++ * copied; a copy that faults part way returns STATUS_PARTIAL_COPY with the
++ * number of bytes copied before the fault.
+  */
+ NTSTATUS WINAPI MmCopyVirtualMemory(PEPROCESS fromprocess, void *fromaddress, PEPROCESS toprocess,
+                                     void *toaddress, SIZE_T bufsize, KPROCESSOR_MODE mode,
+                                     SIZE_T *copied)
+ {
+-    FIXME("fromprocess %p, fromaddress %p, toprocess %p, toaddress %p, bufsize %Iu, mode %d, copied %p stub.\n",
++    static const SIZE_T chunk_size = 0x10000, page_size = 0x1000;
++    ULONG_PTR from = (ULONG_PTR)fromaddress, to = (ULONG_PTR)toaddress;
++    HANDLE from_handle = NULL, to_handle = NULL;
++    SIZE_T done = 0, len, count;
++    NTSTATUS status;
++    char *buffer;
++
++    TRACE("fromprocess %p, fromaddress %p, toprocess %p, toaddress %p, bufsize %Iu, mode %d, copied %p.\n",
+             fromprocess, fromaddress, toprocess, toaddress, bufsize, mode, copied);
+ 
+     *copied = 0;
+-    return STATUS_NOT_IMPLEMENTED;
++    if (!bufsize) return STATUS_SUCCESS;
++
++    if (mode != KernelMode)
++    {
++        if (from + bufsize < from || to + bufsize < to
++                || from + bufsize > MmUserProbeAddress || to + bufsize > MmUserProbeAddress
++                || is_kernel_range( fromaddress, bufsize ) || is_kernel_range( toaddress, bufsize ))
++            return STATUS_ACCESS_VIOLATION;
++    }
++
++    if ((status = open_copy_side( fromprocess, fromaddress, bufsize, PROCESS_VM_READ, &from_handle )))
++        return status;
++    if ((status = open_copy_side( toprocess, toaddress, bufsize, PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
++                                  &to_handle )))
++        goto done;
++    if (!(buffer = HeapAlloc( GetProcessHeap(), 0, chunk_size )))
++    {
++        status = STATUS_INSUFFICIENT_RESOURCES;
++        goto done;
++    }
++
++    while (done < bufsize)
++    {
++        len = min( bufsize - done, chunk_size );
++        if (NtReadVirtualMemory( from_handle, (char *)fromaddress + done, buffer, len, &count ) || count != len)
++        {
++            /* find how far the source can be read: retry up to the end of its page */
++            len = min( len, page_size - ((from + done) & (page_size - 1)) );
++            if (NtReadVirtualMemory( from_handle, (char *)fromaddress + done, buffer, len, &count ) || count != len)
++                break;
++        }
++        if (NtWriteVirtualMemory( to_handle, (char *)toaddress + done, buffer, len, &count ) || count != len)
++            break;
++        done += len;
++    }
++    HeapFree( GetProcessHeap(), 0, buffer );
++
++    *copied = done;
++    status = done == bufsize ? STATUS_SUCCESS : STATUS_PARTIAL_COPY;
++
++done:
++    if (from_handle && from_handle != NtCurrentProcess()) NtClose( from_handle );
++    if (to_handle && to_handle != NtCurrentProcess()) NtClose( to_handle );
++    return status;
+ }
+ 
+ /*********************************************************************
+@@ -5756,7 +5942,8 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+                 MmUserProbeAddress = (ULONG_PTR)info.HighestUserAddress + 1;
+             }
+         }
+-        ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
++        ntoskrnl_module = inst;
++        ntoskrnl_heap = create_kernel_pool();
+         dpc_call_tls_index = TlsAlloc();
+         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
+         break;

@@ -1,0 +1,3753 @@
+Reserved (tiled) resources on Metal 4 placement sparse heaps.
+
+CreateReservedResource, UpdateTileMappings and CopyTileMappings map tiles of
+reserved buffers and textures on a mapping queue (unix call 147, WMTSparse). A
+tile mapping is a queue operation: the work before it is committed first, and
+the work after it waits. Shaders get residency feedback for buffers and
+textures. TiledResourcesTier 2 is reported.
+
+Min/max reduction filtering uses Metal's reduction mode where the GPU applies
+it. Elsewhere the shader does it, from bits 32-62 of the sampler descriptor's
+metadata qword, whose low 32 bits are the LOD bias.
+
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index 595ba09..2cc1d92 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -179,7 +179,7 @@ public:
+           Builder, Builder.builder.GetInsertBlock()->getParent()->getArg(StaticSamplerArgumentIndex),
+           Builder.getInt(Sampler.range.lower_bound), Sampler.range.lower_bound, Sampler.arg_index
+       );
+-      return SamplerDescriptor{SamplerH, CubeSampler, Metadata};
++      return SamplerDescriptor{SamplerH, CubeSampler, Metadata, Metadata};
+     }
+     if (~RootSignatureArgumentIndex == 0)
+       return {};
+@@ -187,7 +187,7 @@ public:
+     auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, Sampler.arg_index);
+     auto [SamplerH, CubeSampler, Metadata] =
+         GetSamplerDescriptor(Builder, HeapPointer, Index, Sampler.range.lower_bound, DescriptorOffset);
+-    return SamplerDescriptor{SamplerH, CubeSampler, Metadata};
++    return SamplerDescriptor{SamplerH, CubeSampler, Metadata, Metadata};
+   }
+ 
+   std::pair<llvm::Value *, llvm::Value *>
+@@ -220,6 +220,17 @@ public:
+     };
+   }
+ 
++  /* The 32-byte descriptor an access goes through, as [4 x i64] */
++  llvm::Value *
++  GetDescriptorPointer(
++      llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, RangeId RangeId, uint32_t DescriptorOffset
++  ) {
++    auto &B = AIR.builder;
++    auto TyDescriptor = llvm::ArrayType::get(llvm::Type::getInt64Ty(AIR.getContext()), 4);
++    auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
++    return B.CreateGEP(TyDescriptor, B.CreatePointerCast(IntPtr, TyDescriptor->getPointerTo(2)), {IdxDescriptor});
++  }
++
+   virtual llvm::Optional<TextureDescirptor>
+   GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
+     if (~RootSignatureArgumentIndex == 0)
+@@ -241,7 +252,12 @@ public:
+ 
+     auto [Handle, Metadata] =
+         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, SRV.range.lower_bound, DescriptorOffset);
+-    return TextureDescirptor{Handle, Metadata, false, ResourceKind, ResourceKindLogical, MemoryAccess, SampleType};
++    return TextureDescirptor{
++        Handle,     Metadata,
++        false,      ResourceKind,
++        ResourceKindLogical, MemoryAccess,
++        SampleType, GetDescriptorPointer(Builder, HeapPointer, Index, SRV.range.lower_bound, DescriptorOffset)
++    };
+   }
+ 
+   virtual llvm::Optional<TextureDescirptor>
+@@ -266,8 +282,10 @@ public:
+                             : Texture::MemoryAccess::access_read;
+     auto [Handle, Metadata] =
+         GetTextureDescriptor(Builder, HeapPointer, Index, ResourceKind, UAV.range.lower_bound, DescriptorOffset);
+-    return TextureDescirptor{Handle,       Metadata,  UAV.global_coherent, ResourceKind, ResourceKindLogical,
+-                             MemoryAccess, SampleType};
++    return TextureDescirptor{
++        Handle,       Metadata,   UAV.global_coherent, ResourceKind, ResourceKindLogical,
++        MemoryAccess, SampleType, GetDescriptorPointer(Builder, HeapPointer, Index, UAV.range.lower_bound, DescriptorOffset)
++    };
+   }
+ 
+   virtual llvm::Optional<BufferDescriptor>
+@@ -289,7 +307,10 @@ public:
+         Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset
+     );
+ 
+-    return BufferDescriptor{Pointer, Metadata, SRV.structure_stride, false};
++    return BufferDescriptor{
++        Pointer, Metadata, SRV.structure_stride, false,
++        GetDescriptorPointer(Builder, HeapPointer, Index, SRV.range.lower_bound, DescriptorOffset)
++    };
+   }
+ 
+   virtual llvm::Optional<BufferDescriptor>
+@@ -313,7 +334,10 @@ public:
+         Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), UAV.range.lower_bound, DescriptorOffset
+     );
+ 
+-    return BufferDescriptor{Pointer, Metadata, UAV.structure_stride, UAV.global_coherent};
++    return BufferDescriptor{
++        Pointer, Metadata, UAV.structure_stride, UAV.global_coherent,
++        GetDescriptorPointer(Builder, HeapPointer, Index, UAV.range.lower_bound, DescriptorOffset)
++    };
+   }
+ 
+   virtual llvm::Optional<CounterDescriptor>
+diff --git a/src/airconv/dxbc_instructions.cpp b/src/airconv/dxbc_instructions.cpp
+index 7272063..936c704 100644
+--- a/src/airconv/dxbc_instructions.cpp
++++ b/src/airconv/dxbc_instructions.cpp
+@@ -898,8 +898,10 @@ Instruction readInstruction(
+     );
+     return inst;
+   };
++  case microsoft::D3DWDDM1_3_SB_OPCODE_LD_FEEDBACK:
+   case microsoft::D3D10_SB_OPCODE_LD: {
+-    auto src_resource = readSrcOperandResource(Inst.m_Operands[2], phase);
++    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_LD_FEEDBACK;
++    auto src_resource = readSrcOperandResource(Inst.m_Operands[2 + sparse], phase);
+     auto sample_type = shader_info.srvMap[src_resource.range_id].scaler_type;
+     auto inst = InstLoad{
+       .dst = readDstOperand(
+@@ -910,17 +912,20 @@ Instruction readInstruction(
+           ? OperandDataType::Integer
+           : OperandDataType::Float
+       ),
+-      .src_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
++      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Integer),
+       .src_resource = src_resource,
+       .src_sample_index = {},
+       .offsets =
+         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
++      .feedback = sparse ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+     };
+     shader_info.srvMap[src_resource.range_id].read = true;
+     return inst;
+   };
++  case microsoft::D3DWDDM1_3_SB_OPCODE_LD_MS_FEEDBACK:
+   case microsoft::D3D10_SB_OPCODE_LD_MS: {
+-    auto src_resource = readSrcOperandResource(Inst.m_Operands[2], phase);
++    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_LD_MS_FEEDBACK;
++    auto src_resource = readSrcOperandResource(Inst.m_Operands[2 + sparse], phase);
+     auto sample_type = shader_info.srvMap[src_resource.range_id].scaler_type;
+     auto inst = InstLoad{
+       .dst = readDstOperand(
+@@ -931,17 +936,20 @@ Instruction readInstruction(
+           ? OperandDataType::Integer
+           : OperandDataType::Float
+       ),
+-      .src_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
++      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Integer),
+       .src_resource = src_resource,
+-      .src_sample_index = readSrcOperand(Inst.m_Operands[3], phase, OperandDataType::Integer),
++      .src_sample_index = readSrcOperand(Inst.m_Operands[3 + sparse], phase, OperandDataType::Integer),
+       .offsets =
+         {Inst.m_TexelOffset[0], Inst.m_TexelOffset[1], Inst.m_TexelOffset[2]},
++      .feedback = sparse ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+     };
+     shader_info.srvMap[src_resource.range_id].read = true;
+     return inst;
+   };
++  case microsoft::D3DWDDM1_3_SB_OPCODE_LD_UAV_TYPED_FEEDBACK:
+   case microsoft::D3D11_SB_OPCODE_LD_UAV_TYPED: {
+-    auto src_uav = readSrcOperandUAV(Inst.m_Operands[2], phase);
++    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_LD_UAV_TYPED_FEEDBACK;
++    auto src_uav = readSrcOperandUAV(Inst.m_Operands[2 + sparse], phase);
+     auto sample_type = shader_info.uavMap[src_uav.range_id].scaler_type;
+     auto inst = InstLoadUAVTyped{
+       .dst = readDstOperand(
+@@ -952,8 +960,9 @@ Instruction readInstruction(
+           ? OperandDataType::Integer
+           : OperandDataType::Float
+       ),
+-      .src_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
++      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Integer),
+       .src_uav = src_uav,
++      .feedback = sparse ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+     };
+     shader_info.uavMap[src_uav.range_id].read = true;
+     return inst;
+@@ -976,12 +985,15 @@ Instruction readInstruction(
+     shader_info.uavMap[dst.range_id].written = true;
+     return inst;
+   };
++  case microsoft::D3DWDDM1_3_SB_OPCODE_LD_RAW_FEEDBACK:
+   case microsoft::D3D11_SB_OPCODE_LD_RAW: {
++    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_LD_RAW_FEEDBACK;
+     auto inst = InstLoadRaw{
+       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
+-      .src_byte_offset = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
+-      .src = readTypelessSrc(Inst.m_Operands[2], phase),
++      .src_byte_offset = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Integer),
++      .src = readTypelessSrc(Inst.m_Operands[2 + sparse], phase),
+       .opt_flag_offset_is_vec4_aligned = false,
++      .feedback = sparse ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+     };
+     std::visit(
+       patterns{
+@@ -1023,13 +1035,16 @@ Instruction readInstruction(
+     );
+     return inst;
+   };
++  case microsoft::D3DWDDM1_3_SB_OPCODE_LD_STRUCTURED_FEEDBACK:
+   case microsoft::D3D11_SB_OPCODE_LD_STRUCTURED: {
++    bool sparse = Inst.m_OpCode == microsoft::D3DWDDM1_3_SB_OPCODE_LD_STRUCTURED_FEEDBACK;
+     auto inst = InstLoadStructured{
+       .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
+-      .src_address = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
+-      .src_byte_offset = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
+-      .src = readTypelessSrc(Inst.m_Operands[3], phase),
++      .src_address = readSrcOperand(Inst.m_Operands[1 + sparse], phase, OperandDataType::Integer),
++      .src_byte_offset = readSrcOperand(Inst.m_Operands[2 + sparse], phase, OperandDataType::Integer),
++      .src = readTypelessSrc(Inst.m_Operands[3 + sparse], phase),
+       .opt_flag_offset_is_vec4_aligned = false,
++      .feedback = sparse ? readDstOperand(Inst.m_Operands[1], phase, OperandDataType::Integer) : std::optional<DstOperand>(),
+     };
+     std::visit(
+       patterns{
+@@ -1312,6 +1327,19 @@ Instruction readInstruction(
+       .src1 = readSrcOperand(Inst.m_Operands[2], phase, OperandDataType::Integer),
+     };
+   };
++  case microsoft::D3DWDDM1_3_SB_OPCODE_CHECK_ACCESS_FULLY_MAPPED: {
++    // A feedback status is Metal's residency byte (bit 0 set: not resident),
++    // so a fully mapped access is a status of 0.
++    return InstIntegerCompare{
++      .cmp = IntegerComparison::Equal,
++      .dst = readDstOperand(Inst.m_Operands[0], phase, OperandDataType::Integer),
++      .src0 = readSrcOperand(Inst.m_Operands[1], phase, OperandDataType::Integer),
++      .src1 = SrcOperandImmediate32{
++        ._ = {swizzle_identity, false, false, OperandDataType::Integer},
++        .uvalue = {0, 0, 0, 0},
++      },
++    };
++  };
+   case microsoft::D3D10_SB_OPCODE_INE: {
+     return InstIntegerCompare{
+       .cmp = IntegerComparison::NotEqual,
+diff --git a/src/airconv/dxbc_instructions.hpp b/src/airconv/dxbc_instructions.hpp
+index 7a27b40..eeb16e9 100644
+--- a/src/airconv/dxbc_instructions.hpp
++++ b/src/airconv/dxbc_instructions.hpp
+@@ -449,6 +449,7 @@ struct InstLoad {
+   SrcOperandResource src_resource;
+   std::optional<SrcOperand> src_sample_index;
+   int32_t offsets[3];
++  std::optional<DstOperand> feedback;
+ };
+ 
+ struct InstLoadRaw {
+@@ -457,6 +458,7 @@ struct InstLoadRaw {
+   std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> src;
+   // then we can load 4 components at once
+   bool opt_flag_offset_is_vec4_aligned = false;
++  std::optional<DstOperand> feedback;
+ };
+ 
+ struct InstLoadStructured {
+@@ -466,12 +468,14 @@ struct InstLoadStructured {
+   std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> src;
+   // 2nd condition: stride is also vec4 aligned
+   bool opt_flag_offset_is_vec4_aligned = false;
++  std::optional<DstOperand> feedback;
+ };
+ 
+ struct InstLoadUAVTyped {
+   DstOperand dst;
+   SrcOperand src_address;
+   SrcOperandUAV src_uav;
++  std::optional<DstOperand> feedback;
+ };
+ 
+ struct InstStoreUAVTyped {
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 1c4e369..bd8b840 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -24,6 +24,7 @@ airconv_src = files([
+  'nt/dxil_converter_sm6.cpp',
+  'nt/dxil_converter_mesh_ops.cpp',
+   'nt/rov_descriptors.cpp',
++  'nt/buffer_residency.cpp',
+  'transforms/lower_16bit_texread.cpp',
+  'transforms/simdgroup_implicit_membarrier.cpp',
+  'transforms/hoist_derivatives.cpp',
+diff --git a/src/airconv/nt/air_builder.cpp b/src/airconv/nt/air_builder.cpp
+index be139be..415f1fe 100644
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -334,6 +334,342 @@ std::pair<Value *, Value *>
+ AIRBuilder::CreateSampleCommon(
+     const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
+     bool ArgsControlBit, Value *Args1, Value *Args2
++) {
++  auto [Value, Residency] =
++      CreateSampleCall(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, ArgsControlBit, Args1, Args2);
++  if (ArgsControlBit || !CanProbeResidency(Texture))
++    return {Value, Residency};
++  /* The level the hardware picks: the implicit LOD plus the bias, no finer
++     than the min LOD clamp (Args1 is the bias, Args2 the clamp) */
++  auto Lod = builder.CreateFAdd(CreateCalculateLOD(Texture, Handle, Sampler, Coord, false), Args1);
++  return {Value, CreateResidencyProbe(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, Lod, Args2)};
++}
++
++bool
++AIRBuilder::CanProbeResidency(const Texture &Texture) {
++  switch (GetReinterpretedKind(Texture.kind)) {
++  case Texture::texture2d:
++  case Texture::texture2d_array:
++  case Texture::texture3d:
++    return true;
++  default:
++    return false;
++  }
++}
++
++/* Residency of a sample at an explicit level, clamped to [MinLOD, levels - 1].
++
++   A placement sparse texture made with ShaderWrite usage (every reserved
++   texture that allows unordered access) reports residency wrongly from the
++   samples whose level the hardware picks: it also requires the tile of mip 0
++   under the coordinate, and the mip tail when the level is past the last
++   mip. Only a sample at an explicit level reports the tiles it reads. So a
++   sample that picks its level reports the residency of a second sample at
++   the level it picked; when the result is unused it is removed. Measured on
++   M-series GPUs, macOS 26: see the tiled series notes. */
++Value *
++AIRBuilder::CreateResidencyProbe(
++    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset, Value *Lod,
++    Value *MinLOD
++) {
++  auto Levels = CreateTextureQuery(Texture, Handle, Texture::num_mip_levels, nullptr);
++  auto MaxLod = builder.CreateSIToFP(builder.CreateSub(Levels, getInt(1)), getFloatTy());
++  auto Max = [&](llvm::Value *A, llvm::Value *B) { return builder.CreateSelect(builder.CreateFCmpOGT(A, B), A, B); };
++  auto Min = [&](llvm::Value *A, llvm::Value *B) { return builder.CreateSelect(builder.CreateFCmpOLT(A, B), A, B); };
++  Lod = Max(Min(Max(Lod, MinLOD), MaxLod), getFloat(0));
++  return CreateSampleCall(Texture, Handle, Sampler, Coord, ArrayIndex, Offset, true, Lod, getFloat(0)).second;
++}
++
++/* MSL's constexpr sampler(filter::nearest, mip_filter::nearest,
++   address::clamp_to_edge), as a sampler handle */
++Value *
++AIRBuilder::GetNearestSampler() {
++  auto *Module = getModule();
++  auto *SamplerState = Module->getGlobalVariable("__air_sampler_state", true);
++  if (!SamplerState) {
++    auto *Ty = ArrayType::get(builder.getInt64Ty(), 2);
++    SamplerState = new GlobalVariable(
++        *Module, Ty, true, GlobalValue::InternalLinkage,
++        ConstantArray::get(Ty, {builder.getInt64(34901797601026121ull), builder.getInt64(0)}), "__air_sampler_state", nullptr,
++        GlobalValue::NotThreadLocal, 2
++    );
++    SamplerState->setAlignment(Align(8));
++    Module->getOrInsertNamedMetadata("air.sampler_states")
++        ->addOperand(MDTuple::get(
++            getContext(), {MDString::get(getContext(), "air.sampler_state"), ConstantAsMetadata::get(SamplerState)}
++        ));
++  }
++  return builder.CreateBitCast(SamplerState, getSamplerHandleType());
++}
++
++/* Min/max reduction filtering (D3D12_FILTER_REDUCTION_TYPE_MINIMUM/MAXIMUM)
++   done in the shader. An Apple9 GPU ignores MTLSamplerReductionMode, and no
++   Apple GPU applies it unless min, mag and mip filters are all linear, so a
++   sampler that asks for it (winemetal finds out which, see
++   wmt_sampler_reduction_in_hardware) carries this in its metadata qword:
++
++     bits 32-33  1 minimum, 2 maximum (0: none, or done by the hardware)
++     bit  34     min filter linear
++     bit  35     mag filter linear
++     bit  36     mip filter linear
++     bits 37-49  the sampler's MinLOD, unsigned 5.8 fixed point
++     bits 50-62  the sampler's MaxLOD, likewise (saturated)
++
++   The reduction follows D3D's definition: the texels normal filtering
++   would weight (the linear footprint with a non-zero weight, or the one
++   nearest texel) of the level, or of both levels a linear mip filter blends,
++   reduced per component. The level follows D3D: the LOD (implicit plus
++   bias, the gradients, or the given level) clamped to the sampler's
++   [MinLOD, MaxLOD] and the min LOD clamp; magnification at or below 0.
++
++   1D (OneDimensional: a 2D texture one texel high), 2D, 2D array and 3D
++   textures read each texel by a sample at its centre at an explicit whole
++   level through the shader's own sampler, so address modes and border
++   colours still apply. A cube reads each through a nearest sampler at the
++   direction of the texel centre, so a footprint over a face edge takes the
++   neighbouring face's texel, as D3D's seamless cube filtering does (at a
++   corner, where three faces meet, whichever face that direction falls on).
++   A cube's gradients do not give a level here (the projection is not
++   modelled): SampleGrad on a cube keeps the hardware's answer, as do
++   integer textures. A branch on the descriptor keeps all of this off the
++   path of every other sampler. */
++std::pair<Value *, Value *>
++AIRBuilder::CreateReducedSample(
++    const Texture &Texture, Value *Handle, Value *Sampler, Value *SamplerMetadata, Value *Coord, Value *ArrayIndex,
++    const int32_t Offset[3], ReducedSampleLod Lod, Value *MinLODClamp, std::pair<Value *, Value *> Normal,
++    bool OneDimensional
++) {
++  if (!SamplerMetadata || !Normal.first)
++    return Normal;
++  bool Cube = false;
++  unsigned Dims = 2;
++  switch (GetReinterpretedKind(Texture.kind)) {
++  case Texture::texture2d:
++  case Texture::texture2d_array:
++  case Texture::depth2d:
++  case Texture::depth2d_array:
++    Dims = OneDimensional ? 1 : 2;
++    break;
++  case Texture::texture3d:
++    Dims = 3;
++    break;
++  case Texture::texturecube:
++  case Texture::texturecube_array:
++  case Texture::depthcube:
++  case Texture::depthcube_array:
++    if (Lod.Kind == ReducedSampleLod::Grad)
++      return Normal;
++    Cube = true;
++    break;
++  default:
++    return Normal;
++  }
++  if (Texture.sample_type != Texture::sample_float && Texture.sample_type != Texture::sample_half)
++    return Normal;
++
++  auto &Context = getContext();
++  auto *I32 = getIntTy();
++  auto *F32 = getFloatTy();
++  auto *Entry = builder.GetInsertBlock();
++  auto *Function = Entry->getParent();
++  auto *Flags = builder.CreateTrunc(builder.CreateLShr(SamplerMetadata, 32), I32);
++  auto *Mode = builder.CreateAnd(Flags, 3);
++  auto *Emulate = BasicBlock::Create(Context, "minmax", Function);
++  auto *Done = BasicBlock::Create(Context, "minmax.done", Function);
++  builder.CreateCondBr(builder.CreateICmpNE(Mode, getInt(0)), Emulate, Done);
++  builder.SetInsertPoint(Emulate);
++
++  auto Bit = [&](unsigned N) { return builder.CreateICmpNE(builder.CreateAnd(Flags, 1u << N), getInt(0)); };
++  auto Fixed = [&](unsigned Shift) {
++    return builder.CreateFMul(
++        builder.CreateUIToFP(builder.CreateAnd(builder.CreateLShr(Flags, Shift), 0x1FFF), F32), getFloat(1.0f / 256.0f)
++    );
++  };
++  auto Max = [&](Value *A, Value *B) { return builder.CreateSelect(builder.CreateFCmpOGT(A, B), A, B); };
++  auto Min = [&](Value *A, Value *B) { return builder.CreateSelect(builder.CreateFCmpOLT(A, B), A, B); };
++  auto Abs = [&](Value *A) { return Max(A, builder.CreateFNeg(A)); };
++  auto Component = [&](Value *V, unsigned I) {
++    return isa<FixedVectorType>(V->getType()) ? builder.CreateExtractElement(V, (uint64_t)I) : V;
++  };
++  auto *IsMinimum = builder.CreateICmpEQ(Mode, getInt(1));
++  auto *MinLinear = Bit(2), *MagLinear = Bit(3), *MipLinear = Bit(4);
++  auto *SamplerMinLod = Fixed(5), *SamplerMaxLod = Fixed(18);
++
++  /* The LOD */
++  Value *Lambda = nullptr;
++  switch (Lod.Kind) {
++  case ReducedSampleLod::Implicit:
++    Lambda = builder.CreateFAdd(CreateCalculateLOD(Texture, Handle, Sampler, Coord, false), Lod.BiasOrLevel);
++    break;
++  case ReducedSampleLod::Level:
++    Lambda = Lod.BiasOrLevel;
++    break;
++  case ReducedSampleLod::Grad: {
++    Value *LengthX = getFloat(0), *LengthY = getFloat(0);
++    for (unsigned I = 0; I < Dims; I++) {
++      auto Size = builder.CreateUIToFP(
++          CreateTextureQuery(Texture, Handle, (Texture::Query)(Texture::width + I), getInt(0)), F32
++      );
++      auto X = builder.CreateFMul(Component(Lod.DerivX, I), Size);
++      auto Y = builder.CreateFMul(Component(Lod.DerivY, I), Size);
++      LengthX = builder.CreateFAdd(LengthX, builder.CreateFMul(X, X));
++      LengthY = builder.CreateFAdd(LengthY, builder.CreateFMul(Y, Y));
++    }
++    Lambda = builder.CreateFMul(CreateFPUnOp(log2, Max(LengthX, LengthY)), getFloat(0.5f));
++    break;
++  }
++  }
++  /* NaN (no derivatives) reads as level 0 */
++  Lambda = builder.CreateSelect(builder.CreateFCmpUNO(Lambda, Lambda), getFloat(0), Lambda);
++  auto *Floor = MinLODClamp ? Max(SamplerMinLod, MinLODClamp) : SamplerMinLod;
++  Lambda = Min(Max(Lambda, Floor), SamplerMaxLod);
++  /* SamplerMinLod is unsigned, so a negative MinLOD reads as 0: the result
++     only decides magnification (at or below 0) and the levels, unaffected */
++
++  auto *Levels = CreateTextureQuery(Texture, Handle, Texture::num_mip_levels, nullptr);
++  auto *MaxLevel = Max(builder.CreateSIToFP(builder.CreateSub(Levels, getInt(1)), F32), getFloat(0));
++  auto *Magnify = builder.CreateFCmpOLE(Lambda, getFloat(0));
++  auto *Linear = builder.CreateSelect(Magnify, MagLinear, MinLinear);
++  auto *Clamped = Min(Max(Lambda, getFloat(0)), MaxLevel);
++  auto *Lower = CreateFPUnOp(floor, Clamped);
++  auto *Nearest = Min(CreateFPUnOp(floor, builder.CreateFAdd(Clamped, getFloat(0.5f))), MaxLevel);
++  auto *Level0 = builder.CreateSelect(Magnify, getFloat(0), builder.CreateSelect(MipLinear, Lower, Nearest));
++  auto *Level1 = Min(builder.CreateFAdd(Lower, getFloat(1)), MaxLevel);
++  auto *TwoLevels = builder.CreateAnd(
++      builder.CreateAnd(builder.CreateNot(Magnify), MipLinear),
++      builder.CreateAnd(builder.CreateFCmpOGT(Clamped, Lower), builder.CreateFCmpOGT(Level1, Lower))
++  );
++
++  Value *Result = nullptr, *Residency = nullptr;
++  auto Reduce = [&](std::pair<Value *, Value *> Sample, Value *Include) {
++    if (!Result) {
++      Result = Sample.first;
++      Residency = Sample.second;
++      return;
++    }
++    auto *Value = Sample.first;
++    auto *Smaller = builder.CreateFCmpOLT(Value, Result);
++    auto *Larger = builder.CreateFCmpOGT(Value, Result);
++    auto *Take = builder.CreateSelect(IsMinimum, Smaller, Larger);
++    if (auto *VecTy = dyn_cast<FixedVectorType>(Value->getType()))
++      Take = builder.CreateAnd(Take, builder.CreateVectorSplat(VecTy->getNumElements(), Include));
++    else
++      Take = builder.CreateAnd(Take, Include);
++    Result = builder.CreateSelect(Take, Value, Result);
++    Residency = builder.CreateOr(
++        Residency, builder.CreateSelect(Include, Sample.second, ConstantInt::get(Sample.second->getType(), 0))
++    );
++  };
++  const int32_t NoOffset[3] = {0, 0, 0};
++  auto *ZeroOffset = GetOffset(Texture, NoOffset);
++
++  /* A cube: the face, and the coordinates on it, as D3D picks them */
++  Value *FaceX = nullptr, *FaceY = nullptr, *FaceZ = nullptr, *FaceNeg = nullptr, *FaceCoord[2] = {};
++  auto *NearestSampler = Cube ? GetNearestSampler() : nullptr;
++  if (Cube) {
++    auto *X = Component(Coord, 0), *Y = Component(Coord, 1), *Z = Component(Coord, 2);
++    auto *AX = Abs(X), *AY = Abs(Y), *AZ = Abs(Z);
++    FaceZ = builder.CreateAnd(builder.CreateFCmpOGE(AZ, AX), builder.CreateFCmpOGE(AZ, AY));
++    FaceY = builder.CreateAnd(builder.CreateNot(FaceZ), builder.CreateFCmpOGE(AY, AX));
++    FaceX = builder.CreateAnd(builder.CreateNot(FaceZ), builder.CreateNot(FaceY));
++    auto *Major = builder.CreateSelect(FaceZ, Z, builder.CreateSelect(FaceY, Y, X));
++    FaceNeg = builder.CreateFCmpOLT(Major, getFloat(0));
++    auto *Sign = builder.CreateSelect(FaceNeg, getFloat(-1), getFloat(1));
++    /* sc, tc: +X (-z, -y), -X (z, -y), +Y (x, z), -Y (x, -z), +Z (x, -y), -Z (-x, -y) */
++    auto *SC = builder.CreateSelect(
++        FaceX, builder.CreateFMul(builder.CreateFNeg(Z), Sign),
++        builder.CreateSelect(FaceY, X, builder.CreateFMul(X, Sign))
++    );
++    auto *TC = builder.CreateSelect(FaceY, builder.CreateFMul(Z, Sign), builder.CreateFNeg(Y));
++    auto *MA = Abs(Major);
++    FaceCoord[0] = builder.CreateFMul(builder.CreateFAdd(builder.CreateFDiv(SC, MA), getFloat(1)), getFloat(0.5f));
++    FaceCoord[1] = builder.CreateFMul(builder.CreateFAdd(builder.CreateFDiv(TC, MA), getFloat(1)), getFloat(0.5f));
++  }
++  /* back from face coordinates (s, t), possibly off the face, to a direction */
++  auto CubeDirection = [&](Value *S, Value *T) {
++    auto *SC = builder.CreateFSub(builder.CreateFMul(S, getFloat(2)), getFloat(1));
++    auto *TC = builder.CreateFSub(builder.CreateFMul(T, getFloat(2)), getFloat(1));
++    auto *Sign = builder.CreateSelect(FaceNeg, getFloat(-1), getFloat(1));
++    /* +X (1, -tc, -sc), -X (-1, -tc, sc), +Y (sc, 1, tc), -Y (sc, -1, -tc),
++       +Z (sc, -tc, 1), -Z (-sc, -tc, -1) */
++    auto *DX = builder.CreateSelect(FaceX, Sign, builder.CreateSelect(FaceY, SC, builder.CreateFMul(SC, Sign)));
++    auto *DY = builder.CreateSelect(FaceY, Sign, builder.CreateFNeg(TC));
++    auto *DZ = builder.CreateSelect(
++        FaceX, builder.CreateFMul(builder.CreateFNeg(SC), Sign),
++        builder.CreateSelect(FaceY, builder.CreateFMul(TC, Sign), Sign)
++    );
++    Value *D = UndefValue::get(Coord->getType());
++    D = builder.CreateInsertElement(D, DX, (uint64_t)0);
++    D = builder.CreateInsertElement(D, DY, (uint64_t)1);
++    return builder.CreateInsertElement(D, DZ, (uint64_t)2);
++  };
++
++  unsigned FootprintDims = Cube ? 2 : Dims;
++  auto Footprint = [&](Value *Level, Value *IncludeLevel) {
++    auto *LevelInt = builder.CreateFPToUI(Level, I32);
++    Value *Base[3], *Next[3], *HasNext[3];
++    for (unsigned I = 0; I < FootprintDims; I++) {
++      auto *Size =
++          builder.CreateUIToFP(CreateTextureQuery(Texture, Handle, (Texture::Query)(Texture::width + (Cube ? 0 : I)), LevelInt), F32);
++      auto *X = Cube ? builder.CreateFMul(FaceCoord[I], Size)
++                     : builder.CreateFAdd(builder.CreateFMul(Component(Coord, I), Size), getFloat((float)Offset[I]));
++      X = builder.CreateFSub(X, builder.CreateSelect(Linear, getFloat(0.5f), getFloat(0)));
++      auto *X0 = CreateFPUnOp(floor, X);
++      HasNext[I] = builder.CreateAnd(Linear, builder.CreateFCmpOGT(X, X0));
++      Base[I] = builder.CreateFDiv(builder.CreateFAdd(X0, getFloat(0.5f)), Size);
++      Next[I] = builder.CreateFDiv(builder.CreateFAdd(X0, getFloat(1.5f)), Size);
++    }
++    for (unsigned J = 0; J < (1u << FootprintDims); J++) {
++      Value *Include = IncludeLevel;
++      Value *At[3];
++      for (unsigned I = 0; I < FootprintDims; I++) {
++        At[I] = J & (1 << I) ? Next[I] : Base[I];
++        if (J & (1 << I))
++          Include = builder.CreateAnd(Include, HasNext[I]);
++      }
++      if (Cube) {
++        Reduce(
++            CreateSampleCall(
++                Texture, Handle, NearestSampler, CubeDirection(At[0], At[1]), ArrayIndex, ZeroOffset, true, Level,
++                getFloat(0)
++            ),
++            Include
++        );
++        continue;
++      }
++      Value *C = Coord;
++      /* a 1D texture is one texel high: read that row at its centre, so a
++         border address mode in v cannot creep in */
++      if (OneDimensional && isa<FixedVectorType>(Coord->getType()))
++        C = builder.CreateInsertElement(C, getFloat(0.5f), (uint64_t)1);
++      for (unsigned I = 0; I < FootprintDims; I++)
++        C = isa<FixedVectorType>(Coord->getType()) ? builder.CreateInsertElement(C, At[I], (uint64_t)I) : At[I];
++      Reduce(CreateSampleCall(Texture, Handle, Sampler, C, ArrayIndex, ZeroOffset, true, Level, getFloat(0)), Include);
++    }
++  };
++  Footprint(Level0, getBool(true));
++  Footprint(Level1, TwoLevels);
++
++  auto *EmulateEnd = builder.GetInsertBlock();
++  builder.CreateBr(Done);
++  builder.SetInsertPoint(Done);
++  auto *Value = builder.CreatePHI(Normal.first->getType(), 2);
++  Value->addIncoming(Normal.first, Entry);
++  Value->addIncoming(Result, EmulateEnd);
++  llvm::Value *MergedResidency = Normal.second;
++  if (Normal.second) {
++    auto *Phi = builder.CreatePHI(Normal.second->getType(), 2);
++    Phi->addIncoming(Normal.second, Entry);
++    Phi->addIncoming(Residency, EmulateEnd);
++    MergedResidency = Phi;
++  }
++  return {Value, MergedResidency};
++}
++
++std::pair<Value *, Value *>
++AIRBuilder::CreateSampleCall(
++    const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
++    bool ArgsControlBit, Value *Args1, Value *Args2
+ ) {
+   assert(Texture.kind <= Texture::last_resource_kind);
+   auto &TexInfo = GetTextureInfo(Texture.kind);
+@@ -626,14 +962,35 @@ AIRBuilder::CreateSampleGrad(
+   );
+ 
+   auto Result = builder.CreateCall(Fn, Ops);
++  Value *Residency = builder.CreateExtractValue(Result, {1u});
++
++  if (CanProbeResidency(Texture)) {
++    /* The level the gradients pick: log2 of the longer of the two
++       derivatives in texels (see CreateResidencyProbe) */
++    unsigned Dims = TexInfo.coord_dimension;
++    Value *LengthX = getFloat(0), *LengthY = getFloat(0);
++    for (unsigned I = 0; I < Dims; I++) {
++      auto Size = builder.CreateUIToFP(
++          CreateTextureQuery(Texture, Handle, (Texture::Query)(Texture::width + I), getInt(0)), getFloatTy()
++      );
++      auto X = builder.CreateFMul(builder.CreateExtractElement(DerivX, I), Size);
++      auto Y = builder.CreateFMul(builder.CreateExtractElement(DerivY, I), Size);
++      LengthX = builder.CreateFAdd(LengthX, builder.CreateFMul(X, X));
++      LengthY = builder.CreateFAdd(LengthY, builder.CreateFMul(Y, Y));
++    }
++    auto Longer = builder.CreateSelect(builder.CreateFCmpOGT(LengthX, LengthY), LengthX, LengthY);
++    auto Lod = builder.CreateFMul(CreateFPUnOp(log2, Longer), getFloat(0.5f));
++    Residency =
++        CreateResidencyProbe(Texture, Handle, Sampler, Coord, ArrayIndex, GetOffset(Texture, Offset), Lod, MinLOD);
++  }
+ 
+-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
++  return {builder.CreateExtractValue(Result, {0u}), Residency};
+ }
+ 
+ std::pair<Value *, Value *>
+ AIRBuilder::CreateRead(
+     const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *SampleIndexOrCubeFace, Value *Level,
+-    bool DeviceCoherent
++    bool DeviceCoherent, bool Resident
+ ) {
+   assert(Texture.kind <= Texture::last_resource_kind);
+   auto &TexInfo = GetTextureInfo(Texture.kind);
+@@ -700,7 +1057,43 @@ AIRBuilder::CreateRead(
+ 
+   auto Result = builder.CreateCall(Fn, Ops);
+ 
+-  return {builder.CreateExtractValue(Result, {0u}), builder.CreateExtractValue(Result, {1u})};
++  /* This form of air.read does not report residency (the one that takes
++     air.get_read_sampler() does, from AIR 2.8, but not for a texture made
++     with ShaderWrite usage): see CreateTexelResidencyProbe */
++  Value *Residency = nullptr;
++  if (Resident && CanProbeResidency(Texture))
++    Residency = CreateTexelResidencyProbe(Texture, Handle, Pos, ArrayIndex, Level);
++  return {builder.CreateExtractValue(Result, {0u}), Residency};
++}
++
++/* Residency of the texel at Pos of mip Level: a sample at that level, at
++   the texel's centre, through a nearest-filtering constant sampler. A read
++   of a placement sparse texture made with ShaderWrite usage reports every
++   texel as unmapped, and a sample at an explicit level is the one access
++   that reports the tiles it reads on every reserved texture (see
++   CreateResidencyProbe). */
++Value *
++AIRBuilder::CreateTexelResidencyProbe(
++    const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *Level
++) {
++  auto *Sampler = GetNearestSampler();
++
++  auto &TexInfo = GetTextureInfo(Texture.kind);
++  unsigned Dims = TexInfo.coord_dimension;
++  Value *Coord = UndefValue::get(getTextureSampleCoordType(Texture));
++  for (unsigned I = 0; I < Dims; I++) {
++    auto Size = CreateTextureQuery(Texture, Handle, (Texture::Query)(Texture::width + I), Level);
++    auto Texel = Dims == 1 ? Pos : builder.CreateExtractElement(Pos, I);
++    auto Centre = builder.CreateFAdd(builder.CreateSIToFP(Texel, getFloatTy()), getFloat(0.5f));
++    auto Normalized = builder.CreateFDiv(Centre, builder.CreateUIToFP(Size, getFloatTy()));
++    Coord = Dims == 1 ? Normalized : builder.CreateInsertElement(Coord, Normalized, I);
++  }
++  auto LevelF = builder.CreateUIToFP(Level ? Level : getInt(0), getFloatTy());
++  const int32_t NoOffset[3] = {0, 0, 0};
++  return CreateSampleCall(
++             Texture, Handle, Sampler, Coord, ArrayIndex, GetOffset(Texture, NoOffset), true, LevelF, getFloat(0)
++  )
++      .second;
+ }
+ 
+ CallInst *
+diff --git a/src/airconv/nt/air_builder.hpp b/src/airconv/nt/air_builder.hpp
+index f3d8d69..0322509 100644
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -228,9 +228,11 @@ public:
+       Value *ArrayIndex = nullptr
+   );
+ 
++  /* Resident: the residency of the texel is wanted (CreateTexelResidencyProbe);
++     otherwise the second value is null */
+   std::pair<Value *, Value *> CreateRead(
+       const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *SampleIndexOrCubeFace, Value *Level,
+-      bool DeviceCoherent = false
++      bool DeviceCoherent = false, bool Resident = false
+   );
+ 
+   CallInst *CreateWrite(
+@@ -673,6 +675,45 @@ protected:
+       bool ArgsControlBit, Value *Args1, Value *Args2
+   );
+ 
++  std::pair<Value *, Value *> CreateSampleCall(
++      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
++      bool ArgsControlBit, Value *Args1, Value *Args2
++  );
++
++  bool CanProbeResidency(const Texture &Texture);
++  Value *GetNearestSampler();
++
++public:
++  /* How a sample picks its level, for CreateReducedSample */
++  struct ReducedSampleLod {
++    enum { Implicit, Level, Grad } Kind;
++    Value *BiasOrLevel; /* the bias (Implicit) or the level (Level) */
++    Value *DerivX = nullptr, *DerivY = nullptr;
++  };
++
++  /* Min/max reduction filtering in the shader, for the GPUs that ignore
++     MTLSamplerReductionMode. SamplerMetadata is the sampler descriptor's
++     metadata qword (null: no emulation); bits 32 and up say whether and how
++     to reduce, see the layout in CreateReducedSample. Normal is the sample
++     as made without reduction, which is what a sampler without these bits
++     gets. */
++  std::pair<Value *, Value *> CreateReducedSample(
++      const Texture &Texture, Value *Handle, Value *Sampler, Value *SamplerMetadata, Value *Coord, Value *ArrayIndex,
++      const int32_t Offset[3], ReducedSampleLod Lod, Value *MinLODClamp, std::pair<Value *, Value *> Normal,
++      bool OneDimensional = false
++  );
++
++protected:
++
++  Value *CreateResidencyProbe(
++      const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Offset,
++      Value *Lod, Value *MinLOD
++  );
++
++  Value *CreateTexelResidencyProbe(
++      const Texture &Texture, Value *Handle, Value *Pos, Value *ArrayIndex, Value *Level
++  );
++
+   std::pair<Value *, Value *>
+   CreateSampleCmpCommon(
+       const Texture &Texture, Value *Handle, Value *Sampler, Value *Coord, Value *ArrayIndex, Value *Reference,
+diff --git a/src/airconv/nt/buffer_residency.cpp b/src/airconv/nt/buffer_residency.cpp
+new file mode 100644
+index 0000000..4164a39
+--- /dev/null
++++ b/src/airconv/nt/buffer_residency.cpp
+@@ -0,0 +1,57 @@
++#include "buffer_residency.hpp"
++
++namespace dxmt::dxbc {
++
++using namespace llvm;
++
++static Value *
++LoadQword(air::AIRBuilder &air, Value *Descriptor, unsigned Qword) {
++  auto &B = air.builder;
++  auto *Ty = ArrayType::get(B.getInt64Ty(), 4);
++  return B.CreateLoad(B.getInt64Ty(), B.CreateGEP(Ty, Descriptor, {B.getInt32(0), B.getInt32(Qword)}));
++}
++
++/* Reads bit 0 of the table byte at TableAddress + Tile when Valid; the
++   descriptor itself stands in as the address otherwise, so nothing is read
++   from an address that does not exist. */
++static Value *
++TileStatus(air::AIRBuilder &air, Value *Descriptor, Value *TableAddress, Value *Tile, Value *Valid) {
++  auto &B = air.builder;
++  auto *TyByte = B.getInt8Ty()->getPointerTo(2);
++  auto *Entry = B.CreateIntToPtr(B.CreateAdd(TableAddress, Tile), TyByte);
++  auto *Address = B.CreateSelect(Valid, Entry, B.CreatePointerCast(Descriptor, TyByte));
++  auto *Byte = B.CreateLoad(B.getInt8Ty(), Address);
++  auto *Status = B.CreateAnd(B.CreateZExt(Byte, B.getInt32Ty()), B.getInt32(1));
++  return B.CreateSelect(Valid, Status, B.getInt32(0));
++}
++
++Value *
++TexelBufferTileStatus(air::AIRBuilder &air, Value *Descriptor, Value *Element, Value *InBounds) {
++  auto &B = air.builder;
++  if (!Descriptor)
++    return B.getInt32(0);
++  auto *Qword = LoadQword(air, Descriptor, kTexelBufferResidencyQword);
++  auto *Table = B.CreateAnd(Qword, B.getInt64(0x00FF'FFFF'FFFF'FFFFull));
++  auto *ElementSize = B.CreateLShr(Qword, B.getInt64(56));
++  auto *Tile = B.CreateLShr(B.CreateMul(B.CreateZExt(Element, B.getInt64Ty()), ElementSize), B.getInt64(16));
++  Value *Valid = B.CreateICmpNE(Table, B.getInt64(0));
++  if (InBounds)
++    Valid = B.CreateAnd(Valid, InBounds);
++  return TileStatus(air, Descriptor, Table, Tile, Valid);
++}
++
++Value *
++RawBufferTileStatus(air::AIRBuilder &air, Value *Descriptor, Value *ByteOffset, Value *InBounds) {
++  auto &B = air.builder;
++  if (!Descriptor)
++    return B.getInt32(0);
++  auto *Table = LoadQword(air, Descriptor, kRawBufferResidencyQword);
++  auto *InTile = B.CreateAnd(LoadQword(air, Descriptor, 0), B.getInt64(0xFFFF));
++  auto *Tile = B.CreateLShr(B.CreateAdd(InTile, B.CreateZExt(ByteOffset, B.getInt64Ty())), B.getInt64(16));
++  Value *Valid = B.CreateICmpNE(Table, B.getInt64(0));
++  if (InBounds)
++    Valid = B.CreateAnd(Valid, InBounds);
++  return TileStatus(air, Descriptor, Table, Tile, Valid);
++}
++
++} // namespace dxmt::dxbc
+diff --git a/src/airconv/nt/buffer_residency.hpp b/src/airconv/nt/buffer_residency.hpp
+new file mode 100644
+index 0000000..e5f78b9
+--- /dev/null
++++ b/src/airconv/nt/buffer_residency.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++
++/*
++ * Tile residency of D3D12 reserved (tiled) buffers, for the status a
++ * *_FEEDBACK load returns (CheckAccessFullyMapped).
++ *
++ * Metal reports residency for sampled and read textures, never for buffers,
++ * so a reserved buffer keeps a table of one byte per 64 KB tile (bit 0 set:
++ * not mapped), updated on the D3D12 queue's timeline whenever its mappings
++ * change (d3d12_reserved.cpp). A descriptor of the buffer carries the table
++ * in a qword its kind leaves unused (32-byte descriptors,
++ * d3d12_descriptor_heap.cpp); 0 there means "not a reserved buffer":
++ *
++ *   typed (texel) buffer, qword 2: table | bytes per element << 56
++ *   raw / structured,     qword 3: table + (view's byte offset >> 16)
++ *
++ * The raw form relies on reserved buffers being 64 KB aligned in GPU
++ * address, so qword 0 (the view's address) gives the offset in its tile.
++ * Root descriptors carry no table: their accesses report fully mapped.
++ */
++
++#include "air_builder.hpp"
++
++namespace dxmt::dxbc {
++
++constexpr unsigned kTexelBufferResidencyQword = 2;
++constexpr unsigned kRawBufferResidencyQword = 3;
++
++/* i32 status (0: fully mapped) of reading Element (i32, counted from the
++   start of the buffer) through a typed buffer descriptor. Descriptor:
++   [4 x i64] addrspace(2)*, or null. InBounds: i1 or null. */
++llvm::Value *TexelBufferTileStatus(
++    llvm::air::AIRBuilder &air, llvm::Value *Descriptor, llvm::Value *Element, llvm::Value *InBounds
++);
++
++/* i32 status of reading 4 bytes at ByteOffset (i32, from the start of the
++   view) through a raw or structured buffer descriptor. */
++llvm::Value *RawBufferTileStatus(
++    llvm::air::AIRBuilder &air, llvm::Value *Descriptor, llvm::Value *ByteOffset, llvm::Value *InBounds
++);
++
++} // namespace dxmt::dxbc
+diff --git a/src/airconv/nt/dxbc_binding_map.hpp b/src/airconv/nt/dxbc_binding_map.hpp
+index c92b050..d4bf6a1 100644
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -14,6 +14,9 @@ struct SamplerDescriptor {
+   llvm::Value *SamplerHandle;
+   llvm::Value *CubeSamplerHandle;
+   llvm::Value *Metadata;
++  /* The metadata qword again, when it can carry min/max reduction bits (a
++     D3D12 sampler), see AIRBuilder::CreateReducedSample; otherwise null */
++  llvm::Value *ReductionMetadata = nullptr;
+ };
+ 
+ struct TextureDescirptor {
+@@ -24,7 +27,10 @@ struct TextureDescirptor {
+   llvm::air::Texture::ResourceKind ResourceKindLogical;
+   llvm::air::Texture::MemoryAccess MemoryAccess;
+   llvm::air::Texture::SampleType SampleType;
+-
++  /* [4 x i64] addrspace(2)*: the descriptor itself, when it is one (not a
++     root descriptor). Its spare qwords carry buffer tile residency, see
++     nt/buffer_residency.hpp. */
++  llvm::Value *DescriptorPointer = nullptr;
+ };
+ 
+ struct BufferDescriptor {
+@@ -32,6 +38,7 @@ struct BufferDescriptor {
+   llvm::Value *Metadata;
+   uint32_t StructureStride;
+   bool GlobalCoherent;
++  llvm::Value *DescriptorPointer = nullptr; /* as in TextureDescirptor */
+ };
+ 
+ struct CounterDescriptor {
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index acbd0f0..5d70e62 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "dxbc_converter_base.hpp"
++#include "buffer_residency.hpp"
+ #include "../dxbc_converter.hpp"
+ #include "air_builder.hpp"
+ #include "llvm/IR/Constants.h"
+@@ -440,7 +441,7 @@ Converter::LoadTexture(const SrcOperandResource &SrcOp) {
+ 
+   return llvm::Optional<TextureResourceHandle>(
+       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->DescriptorPointer}
+   );
+ }
+ 
+@@ -459,7 +460,7 @@ Converter::LoadTexture(const SrcOperandUAV &SrcOp) {
+ 
+   return llvm::Optional<TextureResourceHandle>(
+       {texture, descriptor->ResourceKindLogical, descriptor->ResourceHandle, descriptor->Metadata, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->DescriptorPointer}
+   );
+ }
+ 
+@@ -493,7 +494,7 @@ Converter::LoadBuffer(const SrcOperandResource &SrcOp) {
+ 
+   return llvm::Optional<BufferResourceHandle>(
+       {descriptor->Pointer, descriptor->Metadata, descriptor->StructureStride, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->DescriptorPointer}
+   );
+ }
+ 
+@@ -507,7 +508,7 @@ Converter::LoadBuffer(const SrcOperandUAV &SrcOp) {
+ 
+   return llvm::Optional<BufferResourceHandle>(
+       {descriptor->Pointer, descriptor->Metadata, descriptor->StructureStride, SrcOp.read_swizzle,
+-       descriptor->GlobalCoherent && SupportsMemoryCoherency()}
++       descriptor->GlobalCoherent && SupportsMemoryCoherency(), descriptor->DescriptorPointer}
+   );
+ }
+ 
+@@ -567,7 +568,9 @@ Converter::LoadSampler(const SrcOperandSampler &SrcOp) {
+ 
+   auto Bias = ir.CreateBitCast(ir.CreateTrunc(descriptor->Metadata, ctx.types._int), ctx.types._float);
+ 
+-  return llvm::Optional<SamplerHandle>({descriptor->SamplerHandle, descriptor->CubeSamplerHandle, Bias});
++  return llvm::Optional<SamplerHandle>(
++      {descriptor->SamplerHandle, descriptor->CubeSamplerHandle, Bias, descriptor->ReductionMetadata}
++  );
+ }
+ 
+ void
+@@ -1418,15 +1421,25 @@ Converter::operator()(const InstLoad &load) {
+   if (!Offset->isNullValue())
+     Address = ir.CreateAdd(Address, Offset);
+ 
++  llvm::Value *BufferFeedback = nullptr;
++  if (load.feedback && Tex->Logical == Texture::texture_buffer)
++    BufferFeedback = TexelBufferTileStatus(air, Tex->DescriptorPointer, Address, ir.CreateNot(OOB));
++
+   if (OOB)
+     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+ 
+   llvm::Value *LOD = LoadOperand(load.src_address, kMaskComponentW);
+ 
+   auto [Value, Residency] =
+-      air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, LOD, Tex->GlobalCoherent);
++      air.CreateRead(
++          Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, LOD, Tex->GlobalCoherent, load.feedback.has_value()
++      );
+ 
+   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
++  if (Tex->Logical == Texture::texture_buffer)
++    StoreFeedbackStatus(load.feedback, BufferFeedback);
++  else
++    StoreFeedback(load.feedback, Residency);
+ }
+ void
+ Converter::operator()(const InstLoadUAVTyped &load) {
+@@ -1479,13 +1492,24 @@ Converter::operator()(const InstLoadUAVTyped &load) {
+   if (Tex->Texture.memory_access == Texture::acesss_readwrite)
+     air.CreateTextureFence(Tex->Texture, Tex->Handle);
+   
++  llvm::Value *BufferFeedback = nullptr;
++  if (load.feedback && Tex->Logical == Texture::texture_buffer)
++    BufferFeedback = TexelBufferTileStatus(air, Tex->DescriptorPointer, Address, ir.CreateNot(OOB));
++
+   if (OOB)
+     Address = ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address);
+ 
+   auto [Value, Residency] =
+-      air.CreateRead(Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, air.getInt(0), Tex->GlobalCoherent);
++      air.CreateRead(
++          Tex->Texture, Tex->Handle, Address, ArrayIndex, SampleIndex, air.getInt(0), Tex->GlobalCoherent,
++          load.feedback.has_value()
++      );
+ 
+   StoreOperand(load.dst, MaskSwizzle(Value, GetMask(load.dst), Tex->Swizzle));
++  if (Tex->Logical == Texture::texture_buffer)
++    StoreFeedbackStatus(load.feedback, BufferFeedback);
++  else
++    StoreFeedback(load.feedback, Residency);
+ }
+ 
+ void
+@@ -1614,12 +1638,18 @@ Converter::operator()(const InstSample &sample) {
+     return;
+   }
+ 
+-  auto [Value, Residency] = air.CreateSample(
+-      Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, sample.offsets, sample_bias{Sampler->Bias},
+-      sample_min_lod_clamp{MinLODClamp}
++  auto [Value, Residency] = air.CreateReducedSample(
++      Tex->Texture, Tex->Handle, SamplerHandle, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
++      {AIRBuilder::ReducedSampleLod::Implicit, Sampler->Bias}, MinLODClamp,
++      air.CreateSample(
++          Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, sample.offsets, sample_bias{Sampler->Bias},
++          sample_min_lod_clamp{MinLODClamp}
++      ),
++      Tex->Logical == Texture::texture1d || Tex->Logical == Texture::texture1d_array
+   );
+ 
+   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
++  StoreFeedback(sample.feedback, Residency);
+ }
+ 
+ void
+@@ -1681,10 +1711,15 @@ Converter::operator()(const InstSampleLOD &sample) {
+ 
+   llvm::Value *LOD = ir.CreateFAdd(LoadOperand(sample.src_lod, kMaskComponentX), Sampler->Bias);
+ 
+-  auto [Value, Residency] =
+-      air.CreateSample(Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, sample.offsets, sample_level{LOD});
++  auto [Value, Residency] = air.CreateReducedSample(
++      Tex->Texture, Tex->Handle, SamplerHandle, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
++      {AIRBuilder::ReducedSampleLod::Level, LOD}, nullptr,
++      air.CreateSample(Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, sample.offsets, sample_level{LOD}),
++      Tex->Logical == Texture::texture1d || Tex->Logical == Texture::texture1d_array
++  );
+ 
+   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
++  StoreFeedback(sample.feedback, Residency);
+ }
+ 
+ void
+@@ -1752,12 +1787,18 @@ Converter::operator()(const InstSampleBias &sample) {
+ 
+   auto Bias = ir.CreateFAdd(Sampler->Bias, LoadOperand(sample.src_bias, kMaskComponentX));
+ 
+-  auto [Value, Residency] = air.CreateSample(
+-      Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, sample.offsets, sample_bias{Bias},
+-      sample_min_lod_clamp{MinLODClamp}
++  auto [Value, Residency] = air.CreateReducedSample(
++      Tex->Texture, Tex->Handle, SamplerHandle, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
++      {AIRBuilder::ReducedSampleLod::Implicit, Bias}, MinLODClamp,
++      air.CreateSample(
++          Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, sample.offsets, sample_bias{Bias},
++          sample_min_lod_clamp{MinLODClamp}
++      ),
++      Tex->Logical == Texture::texture1d || Tex->Logical == Texture::texture1d_array
+   );
+ 
+   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
++  StoreFeedback(sample.feedback, Residency);
+ }
+ 
+ void
+@@ -1843,11 +1884,17 @@ Converter::operator()(const InstSampleDerivative &sample) {
+     return;
+   }
+ 
+-  auto [Value, Residency] = air.CreateSampleGrad(
+-      Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, DDX, DDY, MinLODClamp, sample.offsets
++  auto [Value, Residency] = air.CreateReducedSample(
++      Tex->Texture, Tex->Handle, SamplerHandle, Sampler->Metadata, Coord, ArrayIndex, sample.offsets,
++      {AIRBuilder::ReducedSampleLod::Grad, nullptr, DDX, DDY}, MinLODClamp,
++      air.CreateSampleGrad(
++          Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, DDX, DDY, MinLODClamp, sample.offsets
++      ),
++      Tex->Logical == Texture::texture1d || Tex->Logical == Texture::texture1d_array
+   );
+ 
+   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
++  StoreFeedback(sample.feedback, Residency);
+ }
+ 
+ void
+@@ -1913,6 +1960,7 @@ Converter::operator()(const InstSampleCompare &sample) {
+             );
+ 
+   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
++  StoreFeedback(sample.feedback, Residency);
+ }
+ 
+ void
+@@ -1970,6 +2018,7 @@ Converter::operator()(const InstGather &sample) {
+       air.CreateGather(Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, Offset, Component);
+ 
+   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
++  StoreFeedback(sample.feedback, Residency);
+ }
+ 
+ void
+@@ -2023,6 +2072,7 @@ Converter::operator()(const InstGatherCompare &sample) {
+       air.CreateGatherCompare(Tex->Texture, Tex->Handle, SamplerHandle, Coord, ArrayIndex, Reference, Offset);
+ 
+   StoreOperand(sample.dst, MaskSwizzle(Value, GetMask(sample.dst), Tex->Swizzle));
++  StoreFeedback(sample.feedback, Residency);
+ }
+ 
+ void
+@@ -2265,6 +2315,16 @@ Converter::operator()(const InstBufferInfo &bufinfo) {
+   StoreOperand(bufinfo.dst, Value);
+ }
+ 
++llvm::Value *
++Converter::RawLoadStatus(const std::optional<DstOperand> &Feedback, const BufferResourceHandle &Buf, llvm::Value *DwordIndex) {
++  if (!Feedback || !Buf.DescriptorPointer)
++    return nullptr;
++  llvm::Value *InBounds = nullptr;
++  if (Buf.Metadata)
++    InBounds = ir.CreateICmpULT(DwordIndex, ir.CreateLShr(DecodeRawBufferByteLength(Buf.Metadata), 2));
++  return RawBufferTileStatus(air, Buf.DescriptorPointer, ir.CreateShl(DwordIndex, 2), InBounds);
++}
++
+ void
+ Converter::operator()(const InstLoadRaw &load) {
+   using namespace llvm::air;
+@@ -2296,7 +2356,9 @@ Converter::operator()(const InstLoadRaw &load) {
+     llvm::Value *ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+                                         : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+     ValueInt = ZeroOutOfBounds(ir.CreateAdd(Index, ir.getInt32(Comp)), ValueInt);
+-    return StoreOperand(load.dst, MaskSwizzle(ValueInt, Mask));
++    StoreOperand(load.dst, MaskSwizzle(ValueInt, Mask));
++    StoreFeedbackStatus(load.feedback, RawLoadStatus(load.feedback, *Buf, Index));
++    return;
+   }
+ 
+   llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
+@@ -2308,6 +2370,7 @@ Converter::operator()(const InstLoadRaw &load) {
+     ValueVec = ir.CreateInsertElement(ValueVec, ValueInt, DstComp);
+   }
+   StoreOperand(load.dst, MaskSwizzle(ValueVec, Mask, Buf->Swizzle));
++  StoreFeedbackStatus(load.feedback, RawLoadStatus(load.feedback, *Buf, Index));
+ }
+ 
+ void
+@@ -2343,7 +2406,9 @@ Converter::operator()(const InstLoadStructured &load) {
+     llvm::Value *ValueInt = Buf->GlobalCoherent ? (llvm::Value *)air.CreateDeviceCoherentLoad(ir.getInt32Ty(), Ptr)
+                                         : (llvm::Value *)ir.CreateLoad(ir.getInt32Ty(), Ptr, Volatile);
+     ValueInt = ZeroOutOfBounds(ir.CreateAdd(Index, ir.getInt32(Comp)), ValueInt);
+-    return StoreOperand(load.dst, MaskSwizzle(ValueInt, Mask));
++    StoreOperand(load.dst, MaskSwizzle(ValueInt, Mask));
++    StoreFeedbackStatus(load.feedback, RawLoadStatus(load.feedback, *Buf, Index));
++    return;
+   }
+ 
+   llvm::Value *ValueVec = llvm::PoisonValue::get(air.getIntTy(4));
+@@ -2355,6 +2420,7 @@ Converter::operator()(const InstLoadStructured &load) {
+     ValueVec = ir.CreateInsertElement(ValueVec, ValueInt, DstComp);
+   }
+   StoreOperand(load.dst, MaskSwizzle(ValueVec, Mask, Buf->Swizzle));
++  StoreFeedbackStatus(load.feedback, RawLoadStatus(load.feedback, *Buf, Index));
+ }
+ 
+ void
+diff --git a/src/airconv/nt/dxbc_converter_base.hpp b/src/airconv/nt/dxbc_converter_base.hpp
+index ddd0df8..157337e 100644
+--- a/src/airconv/nt/dxbc_converter_base.hpp
++++ b/src/airconv/nt/dxbc_converter_base.hpp
+@@ -51,6 +51,7 @@ struct TextureResourceHandle {
+   llvm::Value *Metadata;
+   Swizzle Swizzle;
+   bool GlobalCoherent;
++  llvm::Value *DescriptorPointer = nullptr; // can be null, see buffer_residency.hpp
+ };
+ 
+ struct BufferResourceHandle {
+@@ -59,6 +60,7 @@ struct BufferResourceHandle {
+   uint32_t StructureStride; // 0 if not structured
+   Swizzle Swizzle;
+   bool GlobalCoherent;
++  llvm::Value *DescriptorPointer = nullptr; // can be null, see buffer_residency.hpp
+ };
+ 
+ struct AtomicBufferResourceHandle {
+@@ -77,6 +79,7 @@ struct SamplerHandle {
+   llvm::Value *Handle;
+   llvm::Value *HandleCube;
+   llvm::Value *Bias;
++  llvm::Value *Metadata; // min/max reduction, see AIRBuilder::CreateReducedSample; can be null
+ };
+ 
+ struct InterpolantHandle {
+@@ -229,6 +232,30 @@ public:
+     );
+   }
+ 
++  /* A feedback (status) operand of a *_FEEDBACK instruction gets Metal's
++     residency byte: bit 0 set means a texel was not resident. Accesses Metal
++     reports no residency for are fully mapped (status 0). */
++  void
++  StoreFeedback(const std::optional<DstOperand> &Feedback, llvm::Value *Residency) {
++    if (!Feedback)
++      return;
++    llvm::Value *Status = ir.getInt32(0);
++    if (Residency && Residency->getType()->isIntegerTy())
++      Status = ir.CreateAnd(ir.CreateZExtOrTrunc(Residency, ir.getInt32Ty()), ir.getInt32(1));
++    StoreOperandVec4(*Feedback, ir.CreateVectorSplat(4, Status));
++  }
++
++  /* Status: an i32 status already worked out (0: fully mapped), or null */
++  void
++  StoreFeedbackStatus(const std::optional<DstOperand> &Feedback, llvm::Value *Status) {
++    if (!Feedback)
++      return;
++    StoreOperandVec4(*Feedback, ir.CreateVectorSplat(4, Status ? Status : ir.getInt32(0)));
++  }
++
++  /* Status of a raw/structured load at dword DwordIndex of the view */
++  llvm::Value *RawLoadStatus(const std::optional<DstOperand> &Feedback, const BufferResourceHandle &Buf, llvm::Value *DwordIndex);
++
+   /* Instructions */
+ 
+   void
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 9c9e2bc..32ace34 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -1,4 +1,5 @@
+ #include "dxil_converter_base.hpp"
++#include "buffer_residency.hpp"
+ 
+ #include "../airconv_error.hpp"
+ #include "../dxbc_converter.hpp"
+@@ -750,7 +751,10 @@ Converter::BuildResRet(const CallInst &Call, Value *VecOrScalar, Value *Residenc
+     for (unsigned i = 1; i < 4; i++)
+       Result = ir.CreateInsertValue(Result, Constant::getNullValue(Element), i);
+   }
+-  Value *Status = Residency ? ir.CreateZExt(Residency, ir.getInt32Ty()) : ir.getInt32(0);
++  /* bit 0 of Metal's residency byte: set when a texel was not resident (or
++     an i32 status already worked out, see buffer_residency.hpp) */
++  Value *Status =
++      Residency ? ir.CreateAnd(ir.CreateZExt(Residency, ir.getInt32Ty()), ir.getInt32(1)) : ir.getInt32(0);
+   Result = ir.CreateInsertValue(Result, Status, 4);
+   return Result;
+ }
+@@ -1149,6 +1153,13 @@ Converter::EmitDxilOp(CallInst &Call) {
+     return EmitBitfieldInsert(Call);
+   case kOpCBufferLoad:
+     return EmitCbufferLoad(Call);
++  case kOpCheckAccessFullyMapped: {
++    // A ResRet status is Metal's residency byte (bit 0 set: not resident).
++    auto Status = Get(Call.getArgOperand(1));
++    if (!Status)
++      return Status.takeError();
++    return ir.CreateICmpEQ(ir.CreateAnd(*Status, ir.getInt32(1)), ir.getInt32(0));
++  }
+   default:
+     break;
+   }
+@@ -1314,7 +1325,11 @@ Converter::EmitBufferLoad(CallInst &Call) {
+         ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address), nullptr, nullptr,
+         air.getInt(0), Coherent
+     );
+-    return BuildResRet(Call, Value, Residency);
++    (void)Residency; /* a texture buffer's read does not fill it */
++    llvm::Value *Status = nullptr;
++    if (ResRetStatusUsed(Call))
++      Status = dxbc::TexelBufferTileStatus(air, Texture->DescriptorPointer, Address, ir.CreateNot(OOB));
++    return BuildResRet(Call, Value, Status);
+   }
+ 
+   auto Buffer = GetBufferDescriptor(*Handle);
+@@ -1344,7 +1359,23 @@ Converter::EmitBufferLoad(CallInst &Call) {
+   Type *TyElement = TyStruct->getElementType(0);
+   if (TyElement->isFloatingPointTy())
+     Words = ir.CreateBitCast(Words, FixedVectorType::get(TyElement, 4));
+-  return BuildResRet(Call, Words, nullptr);
++  Value *Status = nullptr;
++  if (ResRetStatusUsed(Call) && Buffer->DescriptorPointer) {
++    Value *InBounds = nullptr;
++    if (Buffer->Metadata)
++      InBounds = ir.CreateICmpULT(ByteOffset, ir.CreateTrunc(Buffer->Metadata, ir.getInt32Ty()));
++    Status = dxbc::RawBufferTileStatus(air, Buffer->DescriptorPointer, ByteOffset, InBounds);
++  }
++  return BuildResRet(Call, Words, Status);
++}
++
++/* Whether the status (element 4) of a ResRet is read */
++bool
++Converter::ResRetStatusUsed(const CallInst &Call) {
++  return llvm::any_of(Call.users(), [](const llvm::User *U) {
++    auto *Extract = llvm::dyn_cast<llvm::ExtractValueInst>(U);
++    return Extract && Extract->getNumIndices() == 1 && Extract->getIndices()[0] == 4;
++  });
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -1440,11 +1471,13 @@ Converter::EmitTextureLoad(CallInst &Call) {
+ 
+   auto [Position, Slice, SampleIndex] = *Address;
+   auto Texture = MakeTexture(*Descriptor);
+-  Value *Level = SampleIndex ? air.getInt(0) : *MipOrSampleIndex;
++  /* a UAV's load has no mip operand (undef) */
++  Value *Level = SampleIndex || isa<UndefValue>(*MipOrSampleIndex) ? air.getInt(0) : *MipOrSampleIndex;
+   bool Coherent = Descriptor->GlobalCoherent && SupportsMemoryCoherency();
++  bool Resident = ResRetStatusUsed(Call);
+   auto [Value, Residency] =
+-      air.CreateRead(Texture, Descriptor->ResourceHandle, Position, Slice, SampleIndex, Level, Coherent);
+-  return BuildResRet(Call, Value, Residency);
++      air.CreateRead(Texture, Descriptor->ResourceHandle, Position, Slice, SampleIndex, Level, Coherent, Resident);
++  return BuildResRet(Call, Value, Resident ? Residency : nullptr);
+ }
+ 
+ llvm::Expected<llvm::Value *>
+@@ -2020,7 +2053,18 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+     );
+   }
+ 
++  /* The optional min LOD clamp operand: undef when the shader gives none */
++  auto OptionalClamp = [&](unsigned Index) -> llvm::Expected<llvm::Value *> {
++    auto *Operand = Call.getArgOperand(Index);
++    if (isa<UndefValue>(Operand))
++      return air.getFloat(0);
++    return Get(Operand);
++  };
++
+   llvm::Value *Value = nullptr, *Residency = nullptr;
++  /* for min/max reduction, see AIRBuilder::CreateReducedSample */
++  std::optional<AIRBuilder::ReducedSampleLod> ReducedLod;
++  llvm::Value *ReducedClamp = nullptr;
+   if (OpId == kOpSampleLevel) {
+     auto Level = Get(Call.getArgOperand(10));
+     if (!Level)
+@@ -2028,12 +2072,20 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+     std::tie(Value, Residency) = air.CreateSample(
+         Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_level{*Level}
+     );
++    ReducedLod = {AIRBuilder::ReducedSampleLod::Level, *Level};
+   } else if (OpId == kOpSampleBias) {
+     auto Bias = Get(Call.getArgOperand(10));
+     if (!Bias)
+       return Bias.takeError();
+-    std::tie(Value, Residency) =
+-        air.CreateSample(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_bias{*Bias});
++    auto Clamp = OptionalClamp(11);
++    if (!Clamp)
++      return Clamp.takeError();
++    std::tie(Value, Residency) = air.CreateSample(
++        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_bias{*Bias},
++        sample_min_lod_clamp{*Clamp}
++    );
++    ReducedLod = {AIRBuilder::ReducedSampleLod::Implicit, *Bias};
++    ReducedClamp = *Clamp;
+   } else if (OpId == kOpSampleCmpLevelZero) {
+     auto Reference = Get(Call.getArgOperand(10));
+     if (!Reference)
+@@ -2072,40 +2124,65 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+     auto DDY2 = Get(Call.getArgOperand(15));
+     if (!DDY2)
+       return DDY2.takeError();
++    auto Clamp = OptionalClamp(16);
++    if (!Clamp)
++      return Clamp.takeError();
+     switch (TextureDescriptor->ResourceKindLogical) {
+     case Texture::texture1d:
+     case Texture::texture1d_array:
+       std::tie(Value, Residency) = air.CreateSampleGrad(
+           Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX0}),
+-          MakeVec({*DDY0, *DDY0}), Offset
++          MakeVec({*DDY0, *DDY0}), *Clamp, Offset
+       );
++      ReducedLod = {AIRBuilder::ReducedSampleLod::Grad, nullptr, *DDX0, *DDY0};
++      ReducedClamp = *Clamp;
+       break;
+     case Texture::texture2d:
+     case Texture::texture2d_array:
+     case Texture::depth2d:
+-    case Texture::depth2d_array:
++    case Texture::depth2d_array: {
++      auto DX = MakeVec({*DDX0, *DDX1}), DY = MakeVec({*DDY0, *DDY1});
+       std::tie(Value, Residency) = air.CreateSampleGrad(
+-          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX1}),
+-          MakeVec({*DDY0, *DDY1}), Offset
++          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, DX, DY, *Clamp, Offset
+       );
++      ReducedLod = {AIRBuilder::ReducedSampleLod::Grad, nullptr, DX, DY};
++      ReducedClamp = *Clamp;
+       break;
++    }
+     case Texture::texture3d:
+     case Texture::texturecube:
+     case Texture::texturecube_array:
+     case Texture::depthcube:
+-    case Texture::depthcube_array:
++    case Texture::depthcube_array: {
++      auto DX = MakeVec({*DDX0, *DDX1, *DDX2}), DY = MakeVec({*DDY0, *DDY1, *DDY2});
+       std::tie(Value, Residency) = air.CreateSampleGrad(
+-          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, MakeVec({*DDX0, *DDX1, *DDX2}),
+-          MakeVec({*DDY0, *DDY1, *DDY2}), Offset
++          Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, DX, DY, *Clamp, Offset
+       );
++      /* (a cube's gradients keep the hardware's answer, see CreateReducedSample) */
++      ReducedLod = {AIRBuilder::ReducedSampleLod::Grad, nullptr, DX, DY};
++      ReducedClamp = *Clamp;
+       break;
++    }
+     default:
+       break;
+     }
+   } else {
+-    std::tie(Value, Residency) =
+-        air.CreateSample(Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset);
+-  }
++    auto Clamp = OptionalClamp(10);
++    if (!Clamp)
++      return Clamp.takeError();
++    std::tie(Value, Residency) = air.CreateSample(
++        Texture, TextureDescriptor->ResourceHandle, Sampler, Coord, Array, Offset, sample_min_lod_clamp{*Clamp}
++    );
++    ReducedLod = {AIRBuilder::ReducedSampleLod::Implicit, air.getFloat(0)};
++    ReducedClamp = *Clamp;
++  }
++  if (Value && ReducedLod)
++    std::tie(Value, Residency) = air.CreateReducedSample(
++        Texture, TextureDescriptor->ResourceHandle, Sampler, SamplerDescriptor->ReductionMetadata, Coord, Array, Offset,
++        *ReducedLod, ReducedClamp, {Value, Residency},
++        TextureDescriptor->ResourceKindLogical == Texture::texture1d ||
++            TextureDescriptor->ResourceKindLogical == Texture::texture1d_array
++    );
+   if (!Value)
+     return unsupported("dxil: sampling operation failed");
+   // Metal depth texture must use float type, resolve potential type mismatch here
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index d0c9ecf..7c07786 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -86,6 +86,7 @@ private:
+   llvm::Expected<llvm::Value *> EmitThreadId(llvm::CallInst &Call, ThreadBuiltin Kind);
+   llvm::Expected<llvm::Value *> EmitBufferStore(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitBufferLoad(llvm::CallInst &Call);
++  bool ResRetStatusUsed(const llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitTextureStore(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitTextureLoad(llvm::CallInst &Call);
+   llvm::Expected<llvm::Value *> EmitBufferUpdateCounter(llvm::CallInst &Call);
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index 349079c..0da735d 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -761,6 +761,7 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
+ 
+   WMTSamplerInfo info;
+ 
++  info.reduction_mode = 0;
+   info.lod_average = false;
+   info.mip_filter = WMTSamplerMipFilterNotMipmapped;
+   // filter
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index 388392e..da12626 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_device.hpp"
++#include "d3d12_reserved.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
+@@ -72,9 +73,66 @@ public:
+     return S_OK;
+   };
+ 
++  /* A reserved buffer: a placement sparse Metal buffer whose tiles
++     UpdateTileMappings backs (d3d12_reserved.cpp) */
++  HRESULT
++  InitializeReserved(const D3D12_RESOURCE_DESC *pDesc, const D3D12_CLEAR_VALUE *OptimizedClearValue) {
++    if (OptimizedClearValue)
++      return E_INVALIDARG;
++    HRESULT hr = ValidateReservedResourceDesc(device_->GetMTLDevice(), *pDesc);
++    if (FAILED(hr))
++      return hr;
++
++    desc_ = *pDesc;
++    if (desc_.Alignment) {
++      if (desc_.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
++        return E_INVALIDARG;
++    } else {
++      desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++    }
++    if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
++      return E_INVALIDARG;
++    heap_props_ = {};
++    heap_props_.Type = D3D12_HEAP_TYPE_DEFAULT;
++    heap_props_.CreationNodeMask = 1;
++    heap_props_.VisibleNodeMask = 1;
++    heap_flags_ = D3D12_HEAP_FLAG_NONE;
++
++    auto length = align(desc_.Width, (UINT64)kReservedTileSize);
++    buffer = new Buffer(length, device_->GetMTLDevice());
++    Flags<BufferAllocationFlag> flags;
++    flags.set(BufferAllocationFlag::PlacementSparse);
++    auto allocation = buffer->allocate(flags);
++    if (!allocation->buffer()) {
++      buffer = nullptr;
++      return E_OUTOFMEMORY;
++    }
++    buffer->rename(std::move(allocation));
++
++    reserved = std::make_shared<ReservedResourceState>();
++    hr = InitReservedBufferState(*reserved, desc_.Width, buffer->current()->buffer().handle);
++    if (FAILED(hr)) {
++      buffer = nullptr;
++      return hr;
++    }
++    device_->RegisterResidencyAndVA(buffer->current());
++    if (buffer->current()->gpuAddress() % kReservedTileSize)
++      WARN("D3D12Buffer: reserved buffer not 64 KB aligned; raw view feedback is off by the misalignment");
++
++    /* every tile starts unmapped */
++    uint64_t tiles = length / kReservedTileSize;
++    reserved->residency_table = new Buffer(align(tiles, (uint64_t)16), device_->GetMTLDevice());
++    reserved->residency_table->rename(reserved->residency_table->allocate(Flags<BufferAllocationFlag>{}));
++    memset(reserved->residency_table->current()->mappedMemory(0), 1, align(tiles, (uint64_t)16));
++    device_->RegisterResidencyAndVA(reserved->residency_table->current());
++    return S_OK;
++  }
++
+   ~MTLD3D12Buffer() {
+     if (buffer)
+       device_->UnregisterResidencyAndVA(buffer->current());
++    if (reserved && reserved->residency_table)
++      device_->UnregisterResidencyAndVA(reserved->residency_table->current());
+   }
+ 
+   HRESULT
+@@ -140,6 +198,8 @@ public:
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS *pFlags) {
++    if (reserved)
++      return E_INVALIDARG;
+     if (pHeapProps)
+       *pHeapProps = heap_props_;
+     if (pFlags)
+@@ -171,7 +231,12 @@ public:
+       Slice.elementCount = ViewDesc.Buffer.NumElements;
+       Slice.byteOffset = Slice.firstElement * Stride;
+       Slice.byteLength = Slice.elementCount * Stride;
+-      return Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
++      hr = Heap->AddShaderResourceView(Index, buffer.ptr(), Slice);
++      if (SUCCEEDED(hr))
++        Heap->SetDescriptorQword(
++            Index, kRawBufferResidencyQword, ReservedRawBufferDescriptorQword(reserved.get(), Slice.byteOffset)
++        );
++      return hr;
+     }
+ 
+     MTL_DXGI_FORMAT_DESC Format;
+@@ -186,7 +251,12 @@ public:
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+ 
+     auto view = buffer->createView(view_descriptor);
+-    return Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
++    hr = Heap->AddShaderResourceView(Index, buffer.ptr(), view, Slice);
++    if (SUCCEEDED(hr))
++      Heap->SetDescriptorQword(
++          Index, kTexelBufferResidencyQword, ReservedTexelBufferDescriptorQword(reserved.get(), Format.BytesPerTexel)
++      );
++    return hr;
+   };
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+@@ -215,13 +285,19 @@ public:
+       Slice.elementCount = ViewDesc.Buffer.NumElements;
+       Slice.byteOffset = Slice.firstElement * Stride;
+       Slice.byteLength = Slice.elementCount * Stride;
+-      if (!pCounter)
+-        return Heap->AddUnorderedAccessView(Index, buffer.ptr(), Slice, nullptr, 0);
+-
+-      auto Counter = static_cast<MTLD3D12Buffer *>(pCounter);
+-      return Heap->AddUnorderedAccessView(
+-          Index, buffer.ptr(), Slice, Counter->buffer.ptr(), ViewDesc.Buffer.CounterOffsetInBytes
+-      );
++      if (!pCounter) {
++        hr = Heap->AddUnorderedAccessView(Index, buffer.ptr(), Slice, nullptr, 0);
++      } else {
++        auto Counter = static_cast<MTLD3D12Buffer *>(pCounter);
++        hr = Heap->AddUnorderedAccessView(
++            Index, buffer.ptr(), Slice, Counter->buffer.ptr(), ViewDesc.Buffer.CounterOffsetInBytes
++        );
++      }
++      if (SUCCEEDED(hr))
++        Heap->SetDescriptorQword(
++            Index, kRawBufferResidencyQword, ReservedRawBufferDescriptorQword(reserved.get(), Slice.byteOffset)
++        );
++      return hr;
+     }
+ 
+     MTL_DXGI_FORMAT_DESC Format;
+@@ -236,7 +312,12 @@ public:
+     Slice.byteLength = Format.BytesPerTexel * ViewDesc.Buffer.NumElements;
+ 
+     auto view = buffer->createView(view_descriptor);
+-    return Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice);
++    hr = Heap->AddUnorderedAccessView(Index, buffer.ptr(), view, Slice);
++    if (SUCCEEDED(hr))
++      Heap->SetDescriptorQword(
++          Index, kTexelBufferResidencyQword, ReservedTexelBufferDescriptorQword(reserved.get(), Format.BytesPerTexel)
++      );
++    return hr;
+   };
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+@@ -254,7 +335,10 @@ public:
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    GetReservedResourceTiling(
++        reserved.get(), TotalTileCount, PackedMipInfo, StandardTitleShape, SubresourceTilingCount,
++        FirstSubresourceTiling, SubresourceTilings
++    );
+   };
+ };
+ 
+@@ -273,6 +357,20 @@ CreateCommittedBuffer(
+   return buffer->QueryInterface(riid, ppResource);
+ }
+ 
++HRESULT
++CreateReservedBuffer(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
++    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
++) {
++  auto buffer = Com(new MTLD3D12Buffer(pDevice));
++  HRESULT hr = buffer->InitializeReserved(pDesc, OptimizedClearValue);
++  if (FAILED(hr))
++    return hr;
++  if (!ppResource)
++    return S_FALSE;
++  return buffer->QueryInterface(riid, ppResource);
++}
++
+ HRESULT
+ CreatePlacedBuffer(
+     MTLD3D12Device *pDevice, MTLD3D12Heap *pHeap, UINT64 Offset, const D3D12_RESOURCE_DESC *pDesc,
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 8d82fd0..1f20414 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -20,6 +20,7 @@
+ #include <functional>
+ #include <memory>
+ #include <vector>
++#include "d3d12_reserved.hpp"
+ #include "d3d12_occlusion_query.hpp"
+ #include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
+@@ -2383,7 +2384,80 @@ public:
+       const D3D12_TILE_REGION_SIZE *tile_region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
+       D3D12_TILE_COPY_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    /* Each tile is 64 KB of the buffer: a buffer range for a reserved buffer,
++       the tile's texels row by row for a texture */
++    auto *resource = static_cast<MTLD3D12Resource *>(tiled_resource);
++    auto *linear = static_cast<MTLD3D12Resource *>(buffer);
++    if (!resource || !linear || !resource->reserved || !linear->buffer || !tile_region_start_coordinate ||
++        !tile_region_size)
++      return;
++    /* No direction flag copies the tiles to the buffer, as the
++       SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER flag does */
++    bool to_tiled = flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE;
++    bool to_buffer = !to_tiled;
++    if (to_tiled && (flags & D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER))
++      return;
++    if (!PreBlit())
++      return;
++
++    auto &state = *resource->reserved;
++    auto linear_buffer = linear->buffer->current()->buffer();
++    for (uint32_t n = 0; n < tile_region_size->NumTiles; n++) {
++      uint32_t tile = ReservedTileIndexInRegion(state, *tile_region_start_coordinate, *tile_region_size, n);
++      if (tile == ~0u)
++        continue;
++      uint64_t offset = buffer_offset + (uint64_t)n * kReservedTileSize;
++      if (state.is_buffer) {
++        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++        cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
++        auto tiled_buffer = resource->buffer->current()->buffer();
++        cmd_cp.src = to_buffer ? tiled_buffer : linear_buffer;
++        cmd_cp.src_offset = to_buffer ? (uint64_t)tile * kReservedTileSize : offset;
++        cmd_cp.dst = to_buffer ? linear_buffer : tiled_buffer;
++        cmd_cp.dst_offset = to_buffer ? offset : (uint64_t)tile * kReservedTileSize;
++        cmd_cp.copy_length = kReservedTileSize;
++        continue;
++      }
++      auto loc = LocateReservedTile(state, tile);
++      if (loc.packed) {
++        WARN("CopyTiles: tiles of packed mips are not copied");
++        continue;
++      }
++      WMTOrigin origin;
++      WMTSize size;
++      ReservedTileBox(state, loc, origin, size);
++      if (!size.width || !size.height || !size.depth)
++        continue;
++      uint32_t bytes_per_row =
++          (state.shape.WidthInTexels / state.block_width) * state.bytes_per_block;
++      uint32_t bytes_per_image = bytes_per_row * (state.shape.HeightInTexels / state.block_height);
++      auto texture = resource->texture->current()->texture();
++      if (to_buffer) {
++        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
++        cmd_cp.type = WMTBlitCommandCopyFromTextureToBuffer;
++        cmd_cp.src = texture;
++        cmd_cp.slice = loc.slice;
++        cmd_cp.level = loc.level;
++        cmd_cp.origin = origin;
++        cmd_cp.size = size;
++        cmd_cp.dst = linear_buffer;
++        cmd_cp.offset = offset;
++        cmd_cp.bytes_per_row = bytes_per_row;
++        cmd_cp.bytes_per_image = bytes_per_image;
++      } else {
++        auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
++        cmd_cp.type = WMTBlitCommandCopyFromBufferToTexture;
++        cmd_cp.src = linear_buffer;
++        cmd_cp.src_offset = offset;
++        cmd_cp.bytes_per_row = bytes_per_row;
++        cmd_cp.bytes_per_image = bytes_per_image;
++        cmd_cp.size = size;
++        cmd_cp.dst = texture;
++        cmd_cp.slice = loc.slice;
++        cmd_cp.level = loc.level;
++        cmd_cp.origin = origin;
++      }
++    }
+   };
+ 
+   static bool
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index c84864e..eae2135 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -20,6 +20,7 @@
+ #include "com/com_pointer.hpp"
+ #include "d3d12_device.hpp"
+ #include "d3d12_fence.hpp"
++#include "d3d12_reserved.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
+@@ -110,7 +111,7 @@ struct SubmissionBatch {
+ };
+ 
+ struct QueueOp {
+-  enum class Type { Execute, Signal, Wait, Present } type;
++  enum class Type { Execute, Signal, Wait, Present, TileMapping } type;
+   // Execute: the command buffer ExecuteCommandLists() encoded, or the lists
+   SubmissionBatch encoded{};
+   std::vector<ExecutedList> lists{};
+@@ -124,6 +125,8 @@ struct QueueOp {
+   std::unique_ptr<Presenter::PresentState> present_state{};
+   HANDLE semaphore{};
+   double present_after = 0;
++  // TileMapping
++  SparseMappingUpdate tile_mapping{};
+ };
+ 
+ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
+@@ -228,6 +231,39 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       inflight.pending_timestamps.push_back({sample_buffer, sample_index, buffer, offset});
+   }
+ 
++  /* Where tile mapping updates go (d3d12_reserved.hpp); made on first use,
++     by the submission thread, which alone uses it */
++  std::unique_ptr<SparseMappingQueue> sparse_;
++
++  /* UpdateTileMappings() and CopyTileMappings() are queue operations: work
++     submitted before them uses the old mappings, work after them the new */
++  void
++  SubmitTileMappingUpdate(SparseMappingUpdate &&update) {
++    if (update.empty())
++      return;
++    QueueOp op{QueueOp::Type::TileMapping};
++    op.tile_mapping = std::move(update);
++    Submit(std::move(op));
++  }
++
++  /* Submission thread: the command buffer that signals the mapping queue is
++     committed before the mappings change; the work behind waits for them */
++  void
++  ApplyTileMapping(SubmissionBatch &batch, const SparseMappingUpdate &update) {
++    if (!sparse_)
++      sparse_ = std::make_unique<SparseMappingQueue>(device_->GetMTLDevice());
++    if (!sparse_->valid()) {
++      ERR("D3D12CommandQueue: no queue for tile mappings");
++      return;
++    }
++    Begin(batch);
++    sparse_->Before(batch.cmdbuf);
++    Flush(batch);
++    sparse_->Apply(update);
++    Begin(batch);
++    sparse_->After(batch.cmdbuf, update);
++  }
++
+   void
+   ResolvePendingTimestamps(SubmissionBatch &inflight) {
+     if (inflight.pending_timestamps.empty())
+@@ -373,6 +409,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       EncodePresent(batch, op);
+       Flush(batch);
+       break;
++    case QueueOp::Type::TileMapping:
++      ApplyTileMapping(batch, op.tile_mapping);
++      break;
+     }
+     return true;
+   }
+@@ -521,7 +560,10 @@ public:
+       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
+       D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    SubmitTileMappingUpdate(BuildTileMappingUpdate(
++        static_cast<MTLD3D12Resource *>(resource), region_count, region_start_coordinates, region_sizes,
++        static_cast<MTLD3D12Heap *>(heap), range_count, range_flags, heap_range_offsets, range_tile_counts
++    ));
+   };
+ 
+   void STDMETHODCALLTYPE CopyTileMappings(
+@@ -529,7 +571,10 @@ public:
+       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
+       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    SubmitTileMappingUpdate(BuildCopyTileMappingUpdate(
++        static_cast<MTLD3D12Resource *>(dst_resource), dst_region_start_coordinate,
++        static_cast<MTLD3D12Resource *>(src_resource), src_region_start_coordinate, region_size
++    ));
+   };
+ 
+   void STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index ea75dd6..3db6809 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -352,6 +352,13 @@ public:
+     return descriptors_[Index];
+   }
+ 
++  virtual void
++  SetDescriptorQword(UINT Index, unsigned Qword, uint64_t Value) {
++    if (Index >= descriptors_.size() || Qword >= 4 || !mapped_argument_buffer_)
++      return;
++    mapped_argument_buffer_[Index].ZeroFilled[Qword] = Value;
++  }
++
+   virtual void
+   CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
+     for (unsigned i = 0; i < CopyCount; i++) {
+@@ -575,7 +582,7 @@ public:
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.sampler = sampler->sampler_state_handle;
+       gpu_storage.cube_sampler = sampler->sampler_state_cube_handle;
+-      gpu_storage.metadata = (uint64_t)std::bit_cast<uint32_t>(sampler->lod_bias);
++      gpu_storage.metadata = EncodeSamplerMetadata(*sampler, pDesc->MinLOD, pDesc->MaxLOD);
+     }
+ 
+     return S_OK;
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index aaa0c9d..3f3574e 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -155,6 +155,10 @@ public:
+   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
+ 
+   virtual void CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) = 0;
++
++  /* Writes one qword of a descriptor a view leaves unused (buffer tile
++     residency of reserved buffers, d3d12_reserved.hpp) */
++  virtual void SetDescriptorQword(UINT Index, unsigned Qword, uint64_t Value) = 0;
+ };
+ 
+ class MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index ce48b57..9ab42d8 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_device.hpp"
++#include "d3d12_reserved.hpp"
+ #include "d3d12_device_child.hpp"
+ #include "d3d12_mesh.hpp"
+ #include "Metal.hpp"
+@@ -531,7 +532,7 @@ public:
+       out->DoublePrecisionFloatShaderOps = FALSE;
+       out->OutputMergerLogicOp = FALSE;
+       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
+-      out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
++      out->TiledResourcesTier = GetTiledResourcesTier(adapter_->GetMTLDevice());
+       // Tier 3 goes with SM 6.6 dynamic resources: tables and the heap are read
+       // through pointers, with no per-stage limit on their size.
+       out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+@@ -1187,7 +1188,13 @@ public:
+       const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
+   ) {
+-    return E_NOTIMPL;
++    if (resource)
++      *resource = nullptr;
++    if (!pDesc)
++      return E_INVALIDARG;
++    if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
++      return CreateReservedBuffer(this, pDesc, InitialState, OptimizedClearValue, riid, resource);
++    return CreateReservedTexture(this, pDesc, InitialState, OptimizedClearValue, riid, resource);
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -1360,7 +1367,12 @@ public:
+       D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
+       D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    if (!pResource)
++      return;
++    static_cast<MTLD3D12Resource *>(pResource)->GetResourceTiling(
++        TotalTileCount, PackedMipInfo, StandardTileShape, SubresourceTilingCount, FirstSubresourceTiling,
++        SubresourceTilings
++    );
+   };
+ 
+   LUID *STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 2e35047..5db1365 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -17,6 +17,8 @@
+  */
+ 
+ #pragma once
++#include <memory>
++namespace dxmt { class Sampler; }
+ #include "d3d12.h"
+ #include "d3d12_command_encoder.hpp"
+ #include "d3d12_descriptor_heap.hpp"
+@@ -49,6 +51,8 @@ namespace dxmt {
+    refuses anything above it and FEATURE_LEVELS reports it, so the two agree. */
+ constexpr D3D_FEATURE_LEVEL kD3D12MaxFeatureLevel = D3D_FEATURE_LEVEL_11_1;
+ 
++/* What a reserved (tiled) resource knows about its tiles (d3d12_reserved.hpp) */
++struct ReservedResourceState;
+ 
+ class MTLD3D12GraphicsCommandList : public ID3D12GraphicsCommandList7 {
+ public:
+@@ -74,6 +78,8 @@ class MTLD3D12Resource : public ID3D12Resource {
+ public:
+   Rc<Texture> texture;
+   Rc<Buffer> buffer;
++  /* set for a reserved resource only */
++  std::shared_ptr<ReservedResourceState> reserved;
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   CreateShaderResourceView(const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE Descriptor) = 0;
+@@ -334,6 +340,16 @@ CreatePlacedBuffer(
+     D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
+ );
+ 
++HRESULT CreateReservedTexture(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
++    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
++);
++
++HRESULT CreateReservedBuffer(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
++    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
++);
++
+ HRESULT
+ CreateHeap(MTLD3D12Device *pDevice, const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppHeap);
+ 
+@@ -381,6 +397,10 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
+ 
+ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc);
+ 
++/* The sampler descriptor's metadata qword: the LOD bias, and the min/max
++   reduction the shader has to do (AIRBuilder::CreateReducedSample) */
++uint64_t EncodeSamplerMetadata(const dxmt::Sampler &Sampler, float MinLOD, float MaxLOD);
++
+ inline std::tuple<MTLD3D12RenderTargetDescriptorHeap *, UINT>
+ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
+ #ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
+diff --git a/src/d3d12/d3d12_heap.cpp b/src/d3d12/d3d12_heap.cpp
+index eb910d7..8271ff5 100644
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -84,7 +84,8 @@ public:
+     WMTHeapInfo info;
+     info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
+     info.size = size_aligned;
+-    info.sparse_page_size = WMTSparsePageSize16;
++    // 64 KB pages: the heap can back the tiles of reserved resources
++    info.sparse_page_size = WMTSparsePageSize64;
+     info.type = WMTHeapTypePlacement;
+ 
+     heap = device_->GetMTLDevice().newHeap(info);
+diff --git a/src/d3d12/d3d12_reserved.cpp b/src/d3d12/d3d12_reserved.cpp
+new file mode 100644
+index 0000000..07b26ea
+--- /dev/null
++++ b/src/d3d12/d3d12_reserved.cpp
+@@ -0,0 +1,661 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "d3d12_reserved.hpp"
++#include "util_env.hpp"
++#include "dxmt_format.hpp"
++#include "log/log.hpp"
++#include <algorithm>
++#include <map>
++
++namespace dxmt {
++
++bool
++DeviceSupportsReservedResources(WMT::Device device) {
++  WMTSparseCall call{};
++  call.op = WMTSparseOpQuerySupport;
++  call.a = device.handle;
++  WMTSparse(&call);
++  return call.u0 != 0;
++}
++
++D3D12_TILED_RESOURCES_TIER
++GetTiledResourcesTier(WMT::Device device) {
++  static D3D12_TILED_RESOURCES_TIER tier = [&]() {
++    if (!DeviceSupportsReservedResources(device))
++      return D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
++    /* Tier 2: unmapped tiles read zero and drop writes (placement sparse),
++       every load reports residency (textures through a sample at an explicit
++       level, see AIRBuilder::CreateResidencyProbe; buffers through the tile
++       residency table, see ReservedResourceState::residency_table). Tier 2
++       also implies min/max filtering: Metal's reduction mode where the GPU
++       is seen to apply it, otherwise the shader reduces (an Apple9 GPU
++       ignores the mode); see SamplerReductionMode. Tier 3 (3D
++       reserved textures) is not implemented. DXMT_D3D12_TILED_RESOURCES_TIER=1 reports
++       tier 1, to take tier 2 out of the way when chasing a bug. */
++    if (env::getEnvVar("DXMT_D3D12_TILED_RESOURCES_TIER") == "1")
++      return D3D12_TILED_RESOURCES_TIER_1;
++    return D3D12_TILED_RESOURCES_TIER_2;
++  }();
++  return tier;
++}
++
++HRESULT
++ValidateReservedResourceDesc(WMT::Device device, const D3D12_RESOURCE_DESC &desc) {
++  if (GetTiledResourcesTier(device) == D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED)
++    return E_NOTIMPL;
++
++  switch (desc.Dimension) {
++  case D3D12_RESOURCE_DIMENSION_BUFFER:
++    if (desc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
++      return E_INVALIDARG;
++    if (!desc.Width)
++      return E_INVALIDARG;
++    return S_OK;
++  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
++    break;
++  /* 1D textures are never tiled; 3D ones need tier 3 */
++  default:
++    return E_INVALIDARG;
++  }
++
++  if (desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE &&
++      desc.Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
++    return E_INVALIDARG;
++  if (desc.SampleDesc.Count != 1)
++    return E_INVALIDARG;
++
++  MTL_DXGI_FORMAT_DESC format;
++  if (FAILED(MTLQueryDXGIFormat(device, desc.Format, format)))
++    return E_INVALIDARG;
++  /* No tiled depth-stencil formats with a stencil plane */
++  if (format.Flag & MTL_DXGI_FORMAT_STENCIL_PLANER)
++    return E_INVALIDARG;
++  if (format.PlanarCount > 1)
++    return E_INVALIDARG;
++  return S_OK;
++}
++
++HRESULT
++InitReservedBufferState(ReservedResourceState &state, UINT64 width, obj_handle_t buffer) {
++  UINT64 tiles = (width + kReservedTileSize - 1) / kReservedTileSize;
++  if (tiles > UINT32_MAX)
++    return E_OUTOFMEMORY;
++  state.is_buffer = true;
++  state.total_tiles = tiles;
++  state.shape = {kReservedTileSize, 1, 1};
++  state.packed = {};
++  state.mip_levels = 1;
++  state.array_size = 1;
++  state.tilings = {{(UINT)tiles, 1, 1, 0}};
++  state.resource = buffer;
++  return S_OK;
++}
++
++HRESULT
++InitReservedTextureState(
++    WMT::Device device, ReservedResourceState &state, const D3D12_RESOURCE_DESC &desc, const WMTTextureInfo &info,
++    obj_handle_t texture
++) {
++  MTL_DXGI_FORMAT_DESC format;
++  if (FAILED(MTLQueryDXGIFormat(device, desc.Format, format)))
++    return E_INVALIDARG;
++
++  WMTSparseCall call{};
++  call.op = WMTSparseOpTileSize;
++  call.a = device.handle;
++  call.u0 = info.type;
++  call.u1 = info.pixel_format;
++  call.u2 = info.sample_count;
++  WMTSparse(&call);
++  uint32_t tw = call.u0, th = call.u1, td = call.u2;
++  if (!tw || !th || !td) {
++    ERR("D3D12: no sparse tile size for pixel format ", info.pixel_format);
++    return E_INVALIDARG;
++  }
++
++  call = {};
++  call.op = WMTSparseOpTextureTail;
++  call.a = texture;
++  WMTSparse(&call);
++  uint32_t tail_level = call.u0;
++  uint64_t tail_size = call.u1;
++
++  state.is_buffer = false;
++  state.shape = {tw, th, td};
++  state.mip_levels = info.mipmap_level_count;
++  state.array_size = info.array_length;
++  state.tail_level = tail_level;
++  state.width = info.width;
++  state.height = info.height;
++  state.depth = info.depth;
++  if (format.Flag & MTL_DXGI_FORMAT_BC) {
++    state.block_width = 4;
++    state.block_height = 4;
++  }
++  state.bytes_per_block = format.BytesPerTexel;
++  state.resource = texture;
++
++  uint32_t standard_mips = std::min(tail_level, state.mip_levels);
++  uint32_t packed_mips = state.mip_levels - standard_mips;
++  /* Below tier 4, an array texture may not have packed mips */
++  if (packed_mips && state.array_size > 1)
++    return E_INVALIDARG;
++
++  uint64_t tile = 0;
++  state.tilings.clear();
++  for (uint32_t slice = 0; slice < state.array_size; slice++) {
++    for (uint32_t level = 0; level < state.mip_levels; level++) {
++      if (level >= standard_mips) {
++        state.tilings.push_back({0, 0, 0, ~0u});
++        continue;
++      }
++      uint32_t w = std::max(1u, info.width >> level);
++      uint32_t h = std::max(1u, info.height >> level);
++      D3D12_SUBRESOURCE_TILING tiling;
++      tiling.WidthInTiles = (w + tw - 1) / tw;
++      tiling.HeightInTiles = (h + th - 1) / th;
++      tiling.DepthInTiles = 1;
++      tiling.StartTileIndexInOverallResource = tile;
++      tile += tiling.WidthInTiles * tiling.HeightInTiles;
++      state.tilings.push_back(tiling);
++    }
++  }
++  state.packed.NumStandardMips = standard_mips;
++  state.packed.NumPackedMips = packed_mips;
++  state.packed.NumTilesForPackedMips =
++      packed_mips ? std::max<uint64_t>(1, (tail_size + kReservedTileSize - 1) / kReservedTileSize) : 0;
++  state.packed.StartTileIndexInOverallResource = packed_mips ? tile : 0;
++  tile += state.packed.NumTilesForPackedMips;
++  if (tile > UINT32_MAX)
++    return E_OUTOFMEMORY;
++  state.total_tiles = tile;
++  return S_OK;
++}
++
++void
++GetReservedResourceTiling(
++    const ReservedResourceState *state, UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo,
++    D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
++    D3D12_SUBRESOURCE_TILING *SubresourceTilings
++) {
++  if (!state) {
++    if (TotalTileCount)
++      *TotalTileCount = 0;
++    if (PackedMipInfo)
++      *PackedMipInfo = {};
++    if (StandardTileShape)
++      *StandardTileShape = {};
++    if (SubresourceTilingCount)
++      *SubresourceTilingCount = 0;
++    return;
++  }
++  if (TotalTileCount)
++    *TotalTileCount = state->total_tiles;
++  if (PackedMipInfo)
++    *PackedMipInfo = state->packed;
++  if (StandardTileShape)
++    *StandardTileShape = state->shape;
++  if (SubresourceTilingCount) {
++    uint32_t total = state->tilings.size();
++    uint32_t count = 0;
++    if (FirstSubresourceTiling < total)
++      count = std::min<uint32_t>(*SubresourceTilingCount, total - FirstSubresourceTiling);
++    if (SubresourceTilings) {
++      for (uint32_t i = 0; i < count; i++)
++        SubresourceTilings[i] = state->tilings[FirstSubresourceTiling + i];
++    }
++    *SubresourceTilingCount = count;
++  }
++}
++
++static uint32_t
++TileIndexFromCoordinate(const ReservedResourceState &state, const D3D12_TILED_RESOURCE_COORDINATE &coord) {
++  if (coord.Subresource >= state.tilings.size())
++    return ~0u;
++  auto &tiling = state.tilings[coord.Subresource];
++  if (tiling.StartTileIndexInOverallResource == ~0u)
++    return state.packed.StartTileIndexInOverallResource + coord.X;
++  return tiling.StartTileIndexInOverallResource + coord.X +
++         tiling.WidthInTiles * (coord.Y + tiling.HeightInTiles * coord.Z);
++}
++
++uint32_t
++ReservedTileIndexInRegion(
++    const ReservedResourceState &state, const D3D12_TILED_RESOURCE_COORDINATE &coord,
++    const D3D12_TILE_REGION_SIZE &size, uint32_t n
++) {
++  uint32_t tile;
++  if (!size.UseBox) {
++    /* tiles are ordered by subresource, then by coordinate */
++    tile = TileIndexFromCoordinate(state, coord);
++    if (tile == ~0u)
++      return ~0u;
++    tile += n;
++  } else {
++    if (!size.Width || !size.Height)
++      return ~0u;
++    D3D12_TILED_RESOURCE_COORDINATE box = coord;
++    box.X += n % size.Width;
++    box.Y += (n / size.Width) % size.Height;
++    box.Z += n / (size.Width * size.Height);
++    tile = TileIndexFromCoordinate(state, box);
++  }
++  return tile < state.total_tiles ? tile : ~0u;
++}
++
++ReservedTileLocation
++LocateReservedTile(const ReservedResourceState &state, uint32_t tile) {
++  ReservedTileLocation loc{};
++  if (state.is_buffer) {
++    loc.x = tile;
++    return loc;
++  }
++  if (state.packed.NumPackedMips && tile >= state.packed.StartTileIndexInOverallResource) {
++    loc.packed = true;
++    loc.level = state.tail_level;
++    loc.x = tile - state.packed.StartTileIndexInOverallResource;
++    return loc;
++  }
++  for (uint32_t i = 0; i < state.tilings.size(); i++) {
++    auto &tiling = state.tilings[i];
++    if (tiling.StartTileIndexInOverallResource == ~0u)
++      continue;
++    uint32_t count = tiling.WidthInTiles * tiling.HeightInTiles * tiling.DepthInTiles;
++    if (tile < tiling.StartTileIndexInOverallResource || tile >= tiling.StartTileIndexInOverallResource + count)
++      continue;
++    uint32_t local = tile - tiling.StartTileIndexInOverallResource;
++    loc.level = i % state.mip_levels;
++    loc.slice = i / state.mip_levels;
++    loc.x = local % tiling.WidthInTiles;
++    loc.y = (local / tiling.WidthInTiles) % tiling.HeightInTiles;
++    loc.z = local / (tiling.WidthInTiles * tiling.HeightInTiles);
++    return loc;
++  }
++  return loc;
++}
++
++void
++ReservedTileBox(const ReservedResourceState &state, const ReservedTileLocation &loc, WMTOrigin &origin, WMTSize &size) {
++  uint32_t w = std::max(1u, state.width >> loc.level);
++  uint32_t h = std::max(1u, state.height >> loc.level);
++  uint32_t d = std::max(1u, state.depth >> loc.level);
++  origin = {loc.x * state.shape.WidthInTexels, loc.y * state.shape.HeightInTexels, loc.z * state.shape.DepthInTexels};
++  size = {
++      std::min<uint64_t>(state.shape.WidthInTexels, w > origin.x ? w - origin.x : 0),
++      std::min<uint64_t>(state.shape.HeightInTexels, h > origin.y ? h - origin.y : 0),
++      std::min<uint64_t>(state.shape.DepthInTexels, d > origin.z ? d - origin.z : 0),
++  };
++}
++
++namespace {
++
++/* Turns per-tile changes into Metal operations: unmaps first (by the heap a
++   tile was on), then maps (by the heap it goes to), merging runs of tiles that
++   are next to each other in the resource and in the heap. */
++struct UpdateBuilder {
++  const ReservedResourceState &state;
++  SparseMappingUpdate update;
++  std::map<obj_handle_t, size_t> unmap_groups, map_groups;
++  std::vector<SparseMappingUpdate::Group> unmaps, maps;
++
++  explicit UpdateBuilder(const ReservedResourceState &state) : state(state) {
++    update.is_buffer = state.is_buffer;
++    update.resource = state.resource;
++  }
++
++  SparseMappingUpdate::Group &
++  group(bool unmap, obj_handle_t heap) {
++    auto &index = unmap ? unmap_groups : map_groups;
++    auto &list = unmap ? unmaps : maps;
++    auto it = index.find(heap);
++    if (it != index.end())
++      return list[it->second];
++    index[heap] = list.size();
++    list.push_back({heap, {}, {}});
++    return list.back();
++  }
++
++  void
++  add(uint32_t tile, bool unmap, obj_handle_t heap, uint32_t heap_tile) {
++    auto &g = group(unmap, heap);
++    if (state.is_buffer) {
++      if (!g.buffer_ops.empty()) {
++        auto &last = g.buffer_ops.back();
++        if (last.first_tile + last.tile_count == tile &&
++            (unmap || last.heap_tile + last.tile_count == heap_tile)) {
++          last.tile_count++;
++          return;
++        }
++      }
++      g.buffer_ops.push_back({unmap, 0, tile, 1, unmap ? 0 : heap_tile});
++      return;
++    }
++    auto loc = LocateReservedTile(state, tile);
++    if (!g.texture_ops.empty()) {
++      auto &last = g.texture_ops.back();
++      if (last.level == loc.level && last.slice == loc.slice && last.y == loc.y && last.z == loc.z &&
++          last.x + last.width == loc.x && (unmap || last.heap_tile + last.width == heap_tile)) {
++        last.width++;
++        return;
++      }
++    }
++    WMTSparseTextureMapping op{};
++    op.unmap = unmap;
++    op.level = loc.level;
++    op.slice = loc.slice;
++    op.x = loc.x;
++    op.y = loc.y;
++    op.z = loc.z;
++    op.width = op.height = op.depth = 1;
++    op.heap_tile = unmap ? 0 : heap_tile;
++    g.texture_ops.push_back(op);
++  }
++
++  SparseMappingUpdate
++  finish() {
++    for (auto &g : unmaps)
++      update.groups.push_back(std::move(g));
++    for (auto &g : maps)
++      update.groups.push_back(std::move(g));
++    return std::move(update);
++  }
++};
++
++/* Records the new mapping of each tile in `changes` (heap 0 = unmapped) and
++   returns the operations that differ from what is mapped now */
++SparseMappingUpdate
++ApplyChanges(ReservedResourceState &state, const std::map<uint32_t, ReservedTileMapping> &changes) {
++  UpdateBuilder builder(state);
++  std::vector<SparseMappingUpdate::Fill> fills;
++  auto fill = [&](uint32_t tile, bool mapped) {
++    uint8_t value = mapped ? 0 : 1;
++    if (!fills.empty() && fills.back().first + fills.back().count == tile && fills.back().value == value)
++      fills.back().count++;
++    else
++      fills.push_back({tile, 1, value});
++  };
++  for (auto &[tile, to] : changes) {
++    auto it = state.mapped.find(tile);
++    bool was_mapped = it != state.mapped.end();
++    if (was_mapped && to.heap && it->second.heap == to.heap && it->second.heap_tile == to.heap_tile)
++      continue;
++    if (was_mapped != (to.heap != 0))
++      fill(tile, to.heap != 0);
++    if (was_mapped) {
++      builder.add(tile, true, it->second.heap, 0);
++      state.mapped.erase(it);
++    }
++    if (to.heap) {
++      builder.add(tile, false, to.heap, to.heap_tile);
++      state.mapped[tile] = to;
++    }
++  }
++  auto update = builder.finish();
++  if (state.residency_table && !fills.empty()) {
++    update.residency_table = state.residency_table->current()->buffer().handle;
++    update.residency_fills = std::move(fills);
++  }
++  return update;
++}
++
++void
++RetainHeap(ReservedResourceState &state, MTLD3D12Heap *heap) {
++  obj_handle_t handle = heap->heap.handle;
++  for (auto &h : state.heaps)
++    if (h.handle == handle)
++      return;
++  state.heaps.push_back(heap->heap);
++}
++
++} // namespace
++
++uint64_t
++ReservedTexelBufferDescriptorQword(const ReservedResourceState *state, uint32_t bytes_per_element) {
++  if (!state || !state->residency_table || bytes_per_element > 0xFF)
++    return 0;
++  return state->residency_table->current()->gpuAddress() | ((uint64_t)bytes_per_element << 56);
++}
++
++uint64_t
++ReservedRawBufferDescriptorQword(const ReservedResourceState *state, uint64_t view_byte_offset) {
++  if (!state || !state->residency_table)
++    return 0;
++  return state->residency_table->current()->gpuAddress() + (view_byte_offset / kReservedTileSize);
++}
++
++SparseMappingUpdate
++BuildTileMappingUpdate(
++    MTLD3D12Resource *resource, UINT region_count, const D3D12_TILED_RESOURCE_COORDINATE *region_coords,
++    const D3D12_TILE_REGION_SIZE *region_sizes, MTLD3D12Heap *heap, UINT range_count,
++    const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts
++) {
++  if (!resource || !resource->reserved) {
++    WARN("UpdateTileMappings: not a reserved resource");
++    return {};
++  }
++  auto &state = *resource->reserved;
++  if (!region_count || !range_count)
++    return {};
++
++  uint64_t heap_tiles = 0;
++  if (heap) {
++    heap_tiles = heap->GetDesc().SizeInBytes / kReservedTileSize;
++  }
++
++  std::lock_guard<dxmt::mutex> lock(state.mutex);
++  if (heap)
++    RetainHeap(state, heap);
++
++  D3D12_TILED_RESOURCE_COORDINATE region_coord = {};
++  D3D12_TILE_REGION_SIZE region_size = {};
++  if (region_coords)
++    region_coord = region_coords[0];
++  if (region_sizes)
++    region_size = region_sizes[0];
++  else
++    region_size.NumTiles = region_coords ? 1 : state.total_tiles;
++
++  D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
++  UINT range_size = ~0u, range_offset = 0;
++  UINT region_idx = 0, region_tile = 0, range_idx = 0, range_tile = 0;
++
++  std::map<uint32_t, ReservedTileMapping> changes;
++
++  while (region_idx < region_count && range_idx < range_count) {
++    if (range_tile == 0) {
++      if (range_flags)
++        range_flag = range_flags[range_idx];
++      if (range_tile_counts)
++        range_size = range_tile_counts[range_idx];
++      if (heap_range_offsets)
++        range_offset = heap_range_offsets[range_idx];
++    }
++    if (region_tile == 0) {
++      if (region_coords)
++        region_coord = region_coords[region_idx];
++      if (region_sizes)
++        region_size = region_sizes[region_idx];
++    }
++
++    /* an empty range or region moves on to the next one */
++    if (range_size == 0) {
++      range_idx++;
++      range_tile = 0;
++      continue;
++    }
++    if (region_size.NumTiles == 0) {
++      region_idx++;
++      region_tile = 0;
++      continue;
++    }
++
++    if (!(range_flag & D3D12_TILE_RANGE_FLAG_SKIP)) {
++      uint32_t tile = ReservedTileIndexInRegion(state, region_coord, region_size, region_tile);
++      if (tile != ~0u) {
++        if (range_flag & D3D12_TILE_RANGE_FLAG_NULL) {
++          changes[tile] = {0, 0};
++        } else if (heap) {
++          uint64_t heap_tile = (range_flag & D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE) ? range_offset
++                                                                                       : range_offset + range_tile;
++          if (heap_tile < heap_tiles)
++            changes[tile] = {heap->heap.handle, (uint32_t)heap_tile};
++          else
++            WARN("UpdateTileMappings: heap tile ", heap_tile, " out of bounds (", heap_tiles, " tiles)");
++        }
++      } else {
++        WARN(
++            "UpdateTileMappings: tile out of bounds, subresource ", region_coord.Subresource, " @ (", region_coord.X,
++            ",", region_coord.Y, ",", region_coord.Z, "), tile ", region_tile
++        );
++      }
++    }
++
++    if (++range_tile == range_size) {
++      range_idx++;
++      range_tile = 0;
++    }
++    if (++region_tile == region_size.NumTiles) {
++      region_idx++;
++      region_tile = 0;
++    }
++  }
++
++  return ApplyChanges(state, changes);
++}
++
++SparseMappingUpdate
++BuildCopyTileMappingUpdate(
++    MTLD3D12Resource *dst_resource, const D3D12_TILED_RESOURCE_COORDINATE *dst_coord, MTLD3D12Resource *src_resource,
++    const D3D12_TILED_RESOURCE_COORDINATE *src_coord, const D3D12_TILE_REGION_SIZE *region_size
++) {
++  if (!dst_resource || !src_resource || !dst_resource->reserved || !src_resource->reserved || !dst_coord ||
++      !src_coord || !region_size) {
++    WARN("CopyTileMappings: invalid arguments");
++    return {};
++  }
++  auto &dst = *dst_resource->reserved;
++  auto &src = *src_resource->reserved;
++
++  /* read the source first: the regions may overlap */
++  std::vector<std::pair<uint32_t, ReservedTileMapping>> tiles;
++  std::vector<WMT::Reference<WMT::Heap>> heaps;
++  {
++    std::lock_guard<dxmt::mutex> lock(src.mutex);
++    for (uint32_t n = 0; n < region_size->NumTiles; n++) {
++      uint32_t src_tile = ReservedTileIndexInRegion(src, *src_coord, *region_size, n);
++      uint32_t dst_tile = ReservedTileIndexInRegion(dst, *dst_coord, *region_size, n);
++      if (src_tile == ~0u || dst_tile == ~0u)
++        continue;
++      auto it = src.mapped.find(src_tile);
++      tiles.push_back({dst_tile, it != src.mapped.end() ? it->second : ReservedTileMapping{0, 0}});
++    }
++    if (&src != &dst)
++      heaps = src.heaps;
++  }
++
++  std::lock_guard<dxmt::mutex> lock(dst.mutex);
++  for (auto &h : heaps) {
++    bool found = false;
++    for (auto &d : dst.heaps)
++      found |= d.handle == h.handle;
++    if (!found)
++      dst.heaps.push_back(h);
++  }
++  std::map<uint32_t, ReservedTileMapping> changes;
++  for (auto &[tile, mapping] : tiles)
++    changes[tile] = mapping;
++  return ApplyChanges(dst, changes);
++}
++
++SparseMappingQueue::SparseMappingQueue(WMT::Device device) : device_(device) {
++  WMTSparseCall call{};
++  call.op = WMTSparseOpNewQueue;
++  call.a = device.handle;
++  WMTSparse(&call);
++  queue_ = call.ret;
++  event_ = device.newEvent();
++  done_ = device.newSharedEvent();
++}
++
++SparseMappingQueue::~SparseMappingQueue() {
++  if (queue_)
++    NSObject_release(queue_);
++}
++
++void
++SparseMappingQueue::Before(WMT::CommandBuffer cmdbuf) {
++  cmdbuf.encodeSignalEvent(event_, ++value_);
++}
++
++void
++SparseMappingQueue::Apply(const SparseMappingUpdate &update) {
++  WMTSparseCall call{};
++  call.op = WMTSparseOpQueueWait;
++  call.a = queue_;
++  call.b = event_.handle;
++  call.u0 = value_;
++  WMTSparse(&call);
++
++  for (auto &group : update.groups) {
++    call = {};
++    call.a = queue_;
++    call.b = update.resource;
++    call.c = group.heap;
++    if (update.is_buffer) {
++      call.op = WMTSparseOpUpdateBufferMappings;
++      call.count = group.buffer_ops.size();
++      call.data.set((void *)group.buffer_ops.data());
++    } else {
++      call.op = WMTSparseOpUpdateTextureMappings;
++      call.count = group.texture_ops.size();
++      call.data.set((void *)group.texture_ops.data());
++    }
++    WMTSparse(&call);
++  }
++
++  call = {};
++  call.op = WMTSparseOpMappingBarrier;
++  call.a = queue_;
++  call.b = device_.handle;
++  call.c = done_.handle;
++  static const bool sync = env::getEnvVar("DXMT_D3D12_SPARSE_SYNC") == "1";
++  call.u0 = sync ? 2000 : 0;
++  call.u1 = ++done_value_;
++  WMTSparse(&call);
++}
++
++void
++SparseMappingQueue::After(WMT::CommandBuffer cmdbuf, const SparseMappingUpdate &update) {
++  cmdbuf.encodeWaitForEvent(done_, done_value_);
++  if (!update.residency_table || update.residency_fills.empty())
++    return;
++  std::vector<wmtcmd_blit_fillbuffer> fills(update.residency_fills.size());
++  for (size_t i = 0; i < fills.size(); i++) {
++    auto &cmd = fills[i];
++    cmd.type = WMTBlitCommandFillBuffer;
++    cmd.next.set(i + 1 < fills.size() ? &fills[i + 1] : nullptr);
++    cmd.buffer = update.residency_table;
++    cmd.offset = update.residency_fills[i].first;
++    cmd.length = update.residency_fills[i].count;
++    cmd.value = update.residency_fills[i].value;
++  }
++  auto encoder = cmdbuf.blitCommandEncoder();
++  encoder.encodeCommands((const wmtcmd_blit_nop *)fills.data());
++  encoder.endEncoding();
++}
++
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_reserved.hpp b/src/d3d12/d3d12_reserved.hpp
+new file mode 100644
+index 0000000..e36a1b3
+--- /dev/null
++++ b/src/d3d12/d3d12_reserved.hpp
+@@ -0,0 +1,217 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * D3D12 reserved (tiled) resources on Metal placement sparse resources.
++ *
++ * A reserved buffer or texture is a Metal placement sparse resource with
++ * 64 KB pages, so one D3D12 tile is one Metal sparse tile. Its tiles are
++ * backed by D3D12 heaps, which are Metal placement heaps that accept 64 KB
++ * sparse pages. Mapping updates go to an MTL4CommandQueue the D3D12 queue
++ * keeps for that, ordered against the queue's command buffers with an event
++ * (see SparseMappingQueue). Unmapped tiles read zero and drop writes: that is
++ * Metal's sparse buffer tier 1 and sparse texture tier 1 behaviour.
++ *
++ * Each resource keeps what its tiles are mapped to on the CPU (only the
++ * mapped ones), which CopyTileMappings reads and which keeps the Metal heaps
++ * it points at alive.
++ */
++
++#pragma once
++
++#include "d3d12_device.hpp"
++#include "dxmt_buffer.hpp"
++#include "thread.hpp"
++#include <unordered_map>
++#include <vector>
++
++namespace dxmt {
++
++constexpr uint32_t kReservedTileSize = 65536;
++
++/* Whether the device can make placement sparse resources (macOS 26.4) */
++bool DeviceSupportsReservedResources(WMT::Device device);
++
++/* The tier CheckFeatureSupport reports */
++D3D12_TILED_RESOURCES_TIER GetTiledResourcesTier(WMT::Device device);
++
++struct ReservedTileMapping {
++  obj_handle_t heap;
++  uint32_t heap_tile;
++};
++
++struct ReservedResourceState {
++  bool is_buffer = false;
++  uint32_t total_tiles = 0;
++  D3D12_TILE_SHAPE shape{};
++  D3D12_PACKED_MIP_INFO packed{};
++  uint32_t mip_levels = 1;
++  uint32_t array_size = 1;
++  /* Metal's firstMipmapInTail */
++  uint32_t tail_level = 0;
++  /* the texture's dimensions in texels, for CopyTiles */
++  uint32_t width = 0, height = 0, depth = 0;
++  /* texels per block (4 for BC formats) and bytes per block */
++  uint32_t block_width = 1, block_height = 1, bytes_per_block = 0;
++  std::vector<D3D12_SUBRESOURCE_TILING> tilings;
++
++  /* the Metal buffer or texture; owned by the resource */
++  obj_handle_t resource = 0;
++
++  /* Buffers: one byte per tile, bit 0 set while the tile is not mapped,
++     changed on the queue's timeline with the mappings. Shaders read it for
++     the status of a *_FEEDBACK load through the buffer's descriptors
++     (ReservedBufferDescriptorQword; airconv nt/buffer_residency.hpp). */
++  Rc<Buffer> residency_table;
++
++  dxmt::mutex mutex;
++  std::unordered_map<uint32_t, ReservedTileMapping> mapped;
++  std::vector<WMT::Reference<WMT::Heap>> heaps;
++};
++
++/* Validates a reserved resource description; fills in tiling for a texture
++   from the Metal texture made from it */
++HRESULT ValidateReservedResourceDesc(WMT::Device device, const D3D12_RESOURCE_DESC &desc);
++HRESULT InitReservedBufferState(ReservedResourceState &state, UINT64 width, obj_handle_t buffer);
++
++/* What a buffer view's descriptor carries in its spare qword for tile
++   residency (0 for a buffer that is not reserved): qword 2 of a typed view,
++   qword 3 of a raw or structured one. See airconv nt/buffer_residency.hpp. */
++constexpr unsigned kTexelBufferResidencyQword = 2;
++constexpr unsigned kRawBufferResidencyQword = 3;
++uint64_t ReservedTexelBufferDescriptorQword(const ReservedResourceState *state, uint32_t bytes_per_element);
++uint64_t ReservedRawBufferDescriptorQword(const ReservedResourceState *state, uint64_t view_byte_offset);
++HRESULT InitReservedTextureState(
++    WMT::Device device, ReservedResourceState &state, const D3D12_RESOURCE_DESC &desc, const WMTTextureInfo &info,
++    obj_handle_t texture
++);
++
++/* ID3D12Device::GetResourceTiling; state is null for a resource that is not reserved */
++void GetReservedResourceTiling(
++    const ReservedResourceState *state, UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo,
++    D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
++    D3D12_SUBRESOURCE_TILING *SubresourceTilings
++);
++
++/* The index of the n-th tile of a region in the resource's tile order, or ~0u */
++uint32_t ReservedTileIndexInRegion(
++    const ReservedResourceState &state, const D3D12_TILED_RESOURCE_COORDINATE &coord,
++    const D3D12_TILE_REGION_SIZE &size, uint32_t n
++);
++
++struct ReservedTileLocation {
++  bool packed;
++  uint32_t level, slice, x, y, z;
++};
++
++ReservedTileLocation LocateReservedTile(const ReservedResourceState &state, uint32_t tile);
++
++/* The texel box a (non-packed) tile covers, clipped to its mip level */
++void ReservedTileBox(
++    const ReservedResourceState &state, const ReservedTileLocation &loc, WMTOrigin &origin, WMTSize &size
++);
++
++/* A batch of Metal mapping operations for one resource */
++struct SparseMappingUpdate {
++  bool is_buffer = false;
++  obj_handle_t resource = 0;
++  struct Group {
++    obj_handle_t heap;
++    std::vector<WMTSparseBufferMapping> buffer_ops;
++    std::vector<WMTSparseTextureMapping> texture_ops;
++  };
++  std::vector<Group> groups;
++
++  /* a buffer's residency table and the byte runs to set in it */
++  obj_handle_t residency_table = 0;
++  struct Fill {
++    uint32_t first, count;
++    uint8_t value;
++  };
++  std::vector<Fill> residency_fills;
++
++  bool
++  empty() const {
++    return groups.empty() && residency_fills.empty();
++  }
++};
++
++/* ID3D12CommandQueue::UpdateTileMappings: updates the CPU record and returns
++   the Metal operations that make it so */
++SparseMappingUpdate BuildTileMappingUpdate(
++    MTLD3D12Resource *resource, UINT region_count, const D3D12_TILED_RESOURCE_COORDINATE *region_coords,
++    const D3D12_TILE_REGION_SIZE *region_sizes, MTLD3D12Heap *heap, UINT range_count,
++    const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts
++);
++
++/* ID3D12CommandQueue::CopyTileMappings */
++SparseMappingUpdate BuildCopyTileMappingUpdate(
++    MTLD3D12Resource *dst_resource, const D3D12_TILED_RESOURCE_COORDINATE *dst_coord, MTLD3D12Resource *src_resource,
++    const D3D12_TILED_RESOURCE_COORDINATE *src_coord, const D3D12_TILE_REGION_SIZE *region_size
++);
++
++/*
++ * The MTL4CommandQueue a D3D12 queue updates mappings on.
++ *
++ * The D3D12 queue commits a command buffer that signals the event (Before),
++ * the mapping queue waits for it, updates the mappings and signals again
++ * (Apply), and the next command buffer of the D3D12 queue waits for that
++ * (After). So the update happens after everything submitted before it and
++ * before everything submitted after it, without the CPU waiting.
++ */
++class SparseMappingQueue {
++public:
++  explicit SparseMappingQueue(WMT::Device device);
++  ~SparseMappingQueue();
++
++  bool
++  valid() const {
++    return queue_ != 0 && event_ && done_;
++  }
++
++  /* Puts an update on the D3D12 queue's timeline. with_cmdbuf(f) must call
++     f with a command buffer of the D3D12 queue, committed in queue order
++     before with_cmdbuf returns or at least before anything submitted after
++     it (a CommittingScope today; one queue operation in a submission-thread
++     model). */
++  template <typename WithCommandBuffer>
++  void
++  Submit(const SparseMappingUpdate &update, WithCommandBuffer &&with_cmdbuf) {
++    with_cmdbuf([&](WMT::CommandBuffer cmdbuf) { Before(cmdbuf); });
++    Apply(update);
++    with_cmdbuf([&](WMT::CommandBuffer cmdbuf) { After(cmdbuf, update); });
++  }
++
++  /* D3D12 queue: signals that work submitted so far is done with the old mappings */
++  void Before(WMT::CommandBuffer cmdbuf);
++  /* mapping queue: waits for that, changes the mappings */
++  void Apply(const SparseMappingUpdate &update);
++  /* D3D12 queue: waits for the new mappings, updates the residency table */
++  void After(WMT::CommandBuffer cmdbuf, const SparseMappingUpdate &update);
++
++private:
++  WMT::Device device_;
++  obj_handle_t queue_ = 0;
++  WMT::Reference<WMT::Event> event_;
++  uint64_t value_ = 0;
++  /* Signaled from the CPU once the mapping barrier has run: a signal the
++     mapping queue encodes itself can reach the command queue before the
++     mapping operations are done */
++  WMT::Reference<WMT::SharedEvent> done_;
++  uint64_t done_value_ = 0;
++};
++
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_root_signature.cpp b/src/d3d12/d3d12_root_signature.cpp
+index de3ef5d..a680990 100644
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -446,7 +446,9 @@ public:
+         auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, desc.pStaticSamplers[i].MipLODBias);
+         static_samplers_encoded_.push_back(sampler->sampler_state_handle);
+         static_samplers_encoded_.push_back(sampler->sampler_state_cube_handle);
+-        static_samplers_encoded_.push_back((uint64_t)std::bit_cast<uint32_t>(sampler->lod_bias));
++        static_samplers_encoded_.push_back(
++            EncodeSamplerMetadata(*sampler, desc.pStaticSamplers[i].MinLOD, desc.pStaticSamplers[i].MaxLOD)
++        );
+         static_samplers_encoded_.push_back(0 /* padding */);
+ 
+         static_samplers_.emplace_back(std::move(sampler));
+diff --git a/src/d3d12/d3d12_sampler.cpp b/src/d3d12/d3d12_sampler.cpp
+index 1299102..602a958 100644
+--- a/src/d3d12/d3d12_sampler.cpp
++++ b/src/d3d12/d3d12_sampler.cpp
+@@ -18,6 +18,9 @@
+ 
+ #include "Metal.hpp"
+ #include "d3d12_device.hpp"
++#include "dxmt_sampler.hpp"
++#include <algorithm>
++#include <bit>
+ 
+ namespace dxmt {
+ 
+@@ -66,10 +69,52 @@ constexpr WMTSamplerAddressMode kAddressModeMap[] = {
+     WMTSamplerAddressModeMirrorClampToEdge // 5 - 1
+ };
+ 
++uint64_t
++EncodeSamplerMetadata(const Sampler &Sampler, float MinLOD, float MaxLOD) {
++  uint64_t Metadata = std::bit_cast<uint32_t>(Sampler.lod_bias);
++  auto &Info = Sampler.info();
++  if (!(Info.reduction_mode & WMTSamplerReductionEmulated))
++    return Metadata;
++  /* layout: see AIRBuilder::CreateReducedSample */
++  auto Fixed = [](float Lod) -> uint64_t {
++    if (!(Lod > 0.0f))
++      return 0;
++    return std::min<uint64_t>((uint64_t)(Lod * 256.0f + 0.5f), 0x1FFF);
++  };
++  uint64_t Flags = (Info.reduction_mode & 3) | (uint64_t)(Info.min_filter == WMTSamplerMinMagFilterLinear) << 2 |
++                   (uint64_t)(Info.mag_filter == WMTSamplerMinMagFilterLinear) << 3 |
++                   (uint64_t)(Info.mip_filter == WMTSamplerMipFilterLinear) << 4 | Fixed(MinLOD) << 5 |
++                   Fixed(MaxLOD) << 18;
++  return Metadata | Flags << 32;
++}
++
++/* D3D12_FILTER_REDUCTION_TYPE_MINIMUM / MAXIMUM. Comparison filters reduce
++   by comparing, and a weighted average is the default.
++
++   Metal applies a reduction mode only when the min, mag and mip filters are
++   all linear, and an Apple9 GPU (M4, macOS 26.6) ignores it even then: a
++   minimum or maximum sampler averages, from a sampler state and from an MSL
++   constexpr sampler alike. So newSamplerState hands the hardware only what
++   it is seen to apply (it tries once per process), marks the rest
++   WMTSamplerReductionEmulated, and EncodeSamplerMetadata tells the shader,
++   which then reduces itself (AIRBuilder::CreateReducedSample). */
++static uint8_t
++SamplerReductionMode(D3D12_FILTER Filter) {
++  switch (D3D12_DECODE_FILTER_REDUCTION(Filter)) {
++  case D3D12_FILTER_REDUCTION_TYPE_MINIMUM:
++    return 1;
++  case D3D12_FILTER_REDUCTION_TYPE_MAXIMUM:
++    return 2;
++  default:
++    return 0;
++  }
++}
++
+ void
+ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_STATIC_SAMPLER_DESC const &Desc) {
+ 
+   InfoOut.lod_average = false;
++  InfoOut.reduction_mode = SamplerReductionMode(Desc.Filter);
+   InfoOut.mip_filter = WMTSamplerMipFilterNotMipmapped;
+   // filter
+   if (D3D12_DECODE_MIN_FILTER(Desc.Filter)) { // LINEAR = 1
+@@ -137,6 +182,7 @@ void
+ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc) {
+ 
+   InfoOut.lod_average = false;
++  InfoOut.reduction_mode = SamplerReductionMode(Desc.Filter);
+   InfoOut.mip_filter = WMTSamplerMipFilterNotMipmapped;
+   // filter
+   if (D3D12_DECODE_MIN_FILTER(Desc.Filter)) { // LINEAR = 1
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index acc9432..325e09d 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_device.hpp"
++#include "d3d12_reserved.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_format.hpp"
+ #include "com/com_pointer.hpp"
+@@ -229,6 +230,56 @@ public:
+     return S_OK;
+   };
+ 
++  /* A reserved texture: a placement sparse Metal texture whose tiles
++     UpdateTileMappings backs (d3d12_reserved.cpp) */
++  HRESULT
++  InitializeReserved(const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState) {
++    HRESULT hr = ValidateReservedResourceDesc(device_->GetMTLDevice(), *pDesc);
++    if (FAILED(hr))
++      return hr;
++
++    desc_ = *pDesc;
++    heap_props_ = {};
++    heap_props_.Type = D3D12_HEAP_TYPE_DEFAULT;
++    heap_props_.CreationNodeMask = 1;
++    heap_props_.VisibleNodeMask = 1;
++    heap_flags_ = D3D12_HEAP_FLAG_NONE;
++
++    if (InitialState == D3D12_RESOURCE_STATE_RENDER_TARGET && !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
++      return E_INVALIDARG;
++
++    WMTTextureInfo texture_info;
++    hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
++    if (FAILED(hr))
++      return hr;
++    if (!desc_.MipLevels)
++      desc_.MipLevels = texture_info.mipmap_level_count;
++    if (!desc_.Alignment)
++      desc_.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++
++    texture = new Texture(texture_info, device_->GetMTLDevice());
++    Flags<TextureAllocationFlag> flags = {};
++    flags.set(TextureAllocationFlag::PlacementSparse);
++    auto allocation = texture->allocate(flags);
++    if (!allocation->texture()) {
++      texture = nullptr;
++      return E_OUTOFMEMORY;
++    }
++    texture->rename(std::move(allocation));
++
++    reserved = std::make_shared<ReservedResourceState>();
++    hr = InitReservedTextureState(
++        device_->GetMTLDevice(), *reserved, desc_, texture_info, texture->current()->texture().handle
++    );
++    if (FAILED(hr)) {
++      reserved = nullptr;
++      texture = nullptr;
++      return hr;
++    }
++    device_->RegisterResidency(texture->current()->texture());
++    return S_OK;
++  }
++
+   ~MTLD3D12Texture() {
+     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+       device_->UnregisterResidency(texture->current()->texture());
+@@ -358,6 +409,8 @@ public:
+ 
+   virtual HRESULT STDMETHODCALLTYPE
+   GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS *pFlags) {
++    if (reserved)
++      return E_INVALIDARG;
+     if (pHeapProps)
+       *pHeapProps = heap_props_;
+     if (pFlags)
+@@ -845,7 +898,10 @@ public:
+       UINT *TotalTileCount, D3D12_PACKED_MIP_INFO *PackedMipInfo, D3D12_TILE_SHAPE *StandardTitleShape,
+       UINT *SubresourceTilingCount, UINT FirstSubresourceTiling, D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    GetReservedResourceTiling(
++        reserved.get(), TotalTileCount, PackedMipInfo, StandardTitleShape, SubresourceTilingCount,
++        FirstSubresourceTiling, SubresourceTilings
++    );
+   };
+ };
+ 
+@@ -888,4 +944,18 @@ CreatePlacedTexture(
+   return texture->QueryInterface(riid, ppResource);
+ }
+ 
+-} // namespace dxmt
+\ No newline at end of file
++HRESULT
++CreateReservedTexture(
++    MTLD3D12Device *pDevice, const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
++    const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **ppResource
++) {
++  auto texture = Com(new MTLD3D12Texture(pDevice));
++  HRESULT hr = texture->InitializeReserved(pDesc, InitialState);
++  if (FAILED(hr))
++    return hr;
++  if (!ppResource)
++    return S_FALSE;
++  return texture->QueryInterface(riid, ppResource);
++}
++
++} // namespace dxmt
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 35bed3a..b0918a5 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -18,6 +18,7 @@ d3d12_src = [
+   'd3d12_stream_output.cpp',
+   'd3d12_predication.cpp',
+   'd3d12_depth_copy.cpp',
++  'd3d12_reserved.cpp',
+   'd3d12_resource_helper.cpp',
+   'd3d12_root_signature.cpp',
+   'd3d12_sampler.cpp',
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index b5711ef..9e602be 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -45,7 +45,19 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+     placed_buffer = wsi::aligned_malloc(info_.length, DXMT_PAGE_SIZE);
+     info_.memory.set(placed_buffer);
+   }
+-  obj_ = device.newBuffer(info_);
++  if (flags_.test(BufferAllocationFlag::PlacementSparse)) {
++    WMTSparseCall call{};
++    call.op = WMTSparseOpNewBuffer;
++    call.a = device.handle;
++    call.u0 = info_.length;
++    call.u1 = info_.options | WMTResourceStorageModePrivate;
++    WMTSparse(&call);
++    obj_ = WMT::Reference<WMT::Buffer>(call.ret);
++    info_.gpu_address = call.u2;
++    info_.memory.set(nullptr);
++  } else {
++    obj_ = device.newBuffer(info_);
++  }
+   gpuAddress_ = info_.gpu_address;
+   mappedMemory_ = info_.memory.get_accessible_or_null();
+ };
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index a6a2ded..93ebd6c 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -41,6 +41,8 @@ enum class BufferAllocationFlag : uint32_t {
+   SuballocateFromOnePage = 5,
+   CpuPlaced = 6,
+   AllocatedOnHeap = 7,
++  /* placement sparse (a D3D12 reserved resource): no memory of its own */
++  PlacementSparse = 8,
+ };
+ 
+ struct BufferViewKey {
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 69ca8ee..0beee4d 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -56,6 +56,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+   dummy_sampler_info_.lod_max_clamp = FLT_MAX;
+   dummy_sampler_info_.max_anisotroy = 1;
+   dummy_sampler_info_.lod_average = false;
++  dummy_sampler_info_.reduction_mode = 0;
+   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
+   dummy_cbuffer_host_ = wsi::aligned_malloc(65536, DXMT_PAGE_SIZE);
+   dummy_cbuffer_info_.length = 65536;
+diff --git a/src/dxmt/dxmt_sampler.hpp b/src/dxmt/dxmt_sampler.hpp
+index 03f7ee4..ba768aa 100644
+--- a/src/dxmt/dxmt_sampler.hpp
++++ b/src/dxmt/dxmt_sampler.hpp
+@@ -19,6 +19,12 @@ public:
+ 
+   static Rc<Sampler> createSampler(WMT::Device device, const WMTSamplerInfo &info, float lod_bias);
+ 
++  /* as made: newSamplerState may have marked the reduction emulated */
++  const WMTSamplerInfo &
++  info() const {
++    return info_;
++  }
++
+ private:
+   WMTSamplerInfo info_;
+   std::atomic<uint32_t> refcount_ = {0u};
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 092ca3d..6faf258 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -196,6 +196,15 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     options |= WMTResourceStorageModeManaged;
+   }
+   info.options = options;
++  if (flags.test(TextureAllocationFlag::PlacementSparse)) {
++    info.options = WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModePrivate;
++    WMTSparseCall call{};
++    call.op = WMTSparseOpNewTexture;
++    call.a = device_.handle;
++    call.data.set(&info);
++    WMTSparse(&call);
++    return new TextureAllocation(this, WMT::Reference<WMT::Texture>(call.ret), info, flags);
++  }
+   if (bytes_per_image_) {
+     WMTBufferInfo buffer_info;
+     buffer_info.length = bytes_per_image_;
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 2cf2d4f..57ce43f 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -40,6 +40,8 @@ enum class TextureAllocationFlag : uint32_t {
+   Shared = 5,
+   ShaderReadonly = 6,
+   AllocatedOnHeap = 7,
++  /* placement sparse (a D3D12 reserved resource): no memory of its own */
++  PlacementSparse = 8,
+ };
+ 
+ struct TextureViewDescriptor {
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index f3eb1dc..da1287c 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -6,6 +6,7 @@
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+ #import <Metal/Metal.h>
++#import <objc/runtime.h>
+ #import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include "objc/objc-runtime.h"
+@@ -188,6 +189,81 @@ _MTLDevice_newBuffer(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/*
++ * Whether the GPU applies MTLSamplerReductionMode. Metal applies it only with
++ * linear min, mag and mip filters, and an Apple9 GPU (M4, macOS 26.6)
++ * ignores it even then. Found out once per process, by sampling the middle
++ * of a 2x2 texture (10, 20, 30, 40) with a minimum sampler: applied, it
++ * gives 10; ignored, the average 25. Any failure counts as not applied.
++ */
++static int
++wmt_probe_sampler_reduction(id<MTLDevice> device) {
++  if (![MTLSamplerDescriptor instancesRespondToSelector:@selector(setReductionMode:)])
++    return 0;
++  int works = 0;
++  NSError *error = nil;
++  id<MTLLibrary> library = [device
++      newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++                            "kernel void k(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]],"
++                            " device float *o [[buffer(0)]]) { o[0] = t.sample(s, float2(0.5), level(0)).x; }"
++                   options:nil
++                     error:&error];
++  id<MTLFunction> function = library ? [library newFunctionWithName:@"k"] : nil;
++  id<MTLComputePipelineState> pipeline =
++      function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
++  MTLTextureDescriptor *texture_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
++                                                                                         width:2
++                                                                                        height:2
++                                                                                     mipmapped:NO];
++  texture_desc.storageMode = MTLStorageModeShared;
++  id<MTLTexture> texture = [device newTextureWithDescriptor:texture_desc];
++  id<MTLBuffer> output = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
++  MTLSamplerDescriptor *sampler_desc = [[MTLSamplerDescriptor alloc] init];
++  sampler_desc.minFilter = MTLSamplerMinMagFilterLinear;
++  sampler_desc.magFilter = MTLSamplerMinMagFilterLinear;
++  sampler_desc.mipFilter = MTLSamplerMipFilterLinear;
++  sampler_desc.reductionMode = MTLSamplerReductionModeMinimum;
++  id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sampler_desc];
++  id<MTLCommandQueue> queue = [device newCommandQueue];
++  if (pipeline && texture && output && sampler && queue) {
++    const uint8_t texels[4] = {10, 20, 30, 40};
++    [texture replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:texels bytesPerRow:2];
++    *(float *)[output contents] = -1.0f;
++    id<MTLCommandBuffer> cmdbuf = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> encoder = [cmdbuf computeCommandEncoder];
++    [encoder setComputePipelineState:pipeline];
++    [encoder setTexture:texture atIndex:0];
++    [encoder setSamplerState:sampler atIndex:0];
++    [encoder setBuffer:output offset:0 atIndex:0];
++    [encoder dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++    [encoder endEncoding];
++    [cmdbuf commit];
++    [cmdbuf waitUntilCompleted];
++    float value = *(float *)[output contents] * 255.0f;
++    works = [cmdbuf status] == MTLCommandBufferStatusCompleted && value > 9.5f && value < 10.5f;
++  }
++  [queue release];
++  [sampler release];
++  [sampler_desc release];
++  [output release];
++  [texture release];
++  [pipeline release];
++  [function release];
++  [library release];
++  return works;
++}
++
++static bool
++wmt_sampler_reduction_in_hardware(id<MTLDevice> device) {
++  static _Atomic int state = -1; /* -1 unknown, else 0/1 */
++  int known = atomic_load(&state);
++  if (known < 0) {
++    known = wmt_probe_sampler_reduction(device);
++    atomic_store(&state, known);
++  }
++  return known;
++}
++
+ static NTSTATUS
+ _MTLDevice_newSamplerState(void *obj) {
+   struct unixcall_mtldevice_newsamplerstate *params = obj;
+@@ -209,6 +285,15 @@ _MTLDevice_newSamplerState(void *obj) {
+   sampler_desc.lodAverage = info->lod_average;
+   sampler_desc.normalizedCoordinates = info->normalized_coords;
+   sampler_desc.supportArgumentBuffers = info->support_argument_buffers;
++  /* A reduction the hardware does not apply is done in the shader: the
++     caller learns so from WMTSamplerReductionEmulated */
++  if (info->reduction_mode & 3) {
++    if (info->min_filter == WMTSamplerMinMagFilterLinear && info->mag_filter == WMTSamplerMinMagFilterLinear &&
++        info->mip_filter == WMTSamplerMipFilterLinear && wmt_sampler_reduction_in_hardware(device))
++      sampler_desc.reductionMode = (MTLSamplerReductionMode)(info->reduction_mode & 3);
++    else
++      info->reduction_mode |= WMTSamplerReductionEmulated;
++  }
+ 
+   id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sampler_desc];
+   info->gpu_resource_id = info->support_argument_buffers ? [sampler gpuResourceID]._impl : 0;
+@@ -300,6 +385,8 @@ _MTLDevice_newTexture(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static bool wmt_is_placement_sparse_buffer(id<MTLBuffer> buffer);
++
+ static NTSTATUS
+ _MTLBuffer_newTexture(void *obj) {
+   struct unixcall_mtlbuffer_newtexture *params = obj;
+@@ -307,6 +394,10 @@ _MTLBuffer_newTexture(void *obj) {
+   struct WMTTextureInfo *info = params->info.ptr;
+   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+   fill_texture_descriptor(desc, info);
++  if (@available(macOS 26.0, *)) {
++    if (wmt_is_placement_sparse_buffer(buffer))
++      desc.placementSparsePageSize = MTLSparsePageSize64;
++  }
+ 
+   id<MTLTexture> ret = [buffer newTextureWithDescriptor:desc offset:params->offset bytesPerRow:params->bytes_per_row];
+   params->ret = (obj_handle_t)ret;
+@@ -3680,6 +3771,8 @@ _MTLCommandQueue_addResidencySet(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static bool wmt_device_supports_placement_sparse(id<MTLDevice> device);
++
+ static NTSTATUS
+ _MTLDevice_newHeap(void *obj) {
+   struct unixcall_mtldevice_newheap *params = obj;
+@@ -3690,6 +3783,13 @@ _MTLDevice_newHeap(void *obj) {
+   desc.sparsePageSize = (MTLSparsePageSize)info->sparse_page_size;
+   desc.type = (MTLHeapType)info->type;
+   desc.size = info->size;
++  if (@available(macOS 26.4, *)) {
++    /* A placement heap whose sparse page size is 64 KB can back the tiles of
++       placement sparse resources (D3D12 reserved resources) */
++    if (info->type == WMTHeapTypePlacement && info->sparse_page_size == WMTSparsePageSize64 &&
++        info->size >= 65536 && wmt_device_supports_placement_sparse(device))
++      desc.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
++  }
+ 
+   params->ret = (obj_handle_t)[device newHeapWithDescriptor:desc];
+ 
+@@ -3848,6 +3948,213 @@ NTSTATUS _CacheWriter_alloc_init(void *obj);
+ NTSTATUS _CacheWriter_set(void *obj);
+ NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
+ 
++
++/*
++ * Placement sparse resources (D3D12 reserved resources). See WMTSparseOp.
++ *
++ * A placement-sparse buffer is marked with an associated object when it is
++ * made: a texel view of it needs placementSparsePageSize, and a buffer must
++ * not be asked for sparseBufferTier (a plain AGX buffer answers
++ * respondsToSelector: and then throws, see Exevery's KosmicKrisp patch
++ * kk-linear-texture-placement-sparse-from-the-driver).
++ */
++static char wmt_sparse_buffer_key;
++
++static bool
++wmt_is_placement_sparse_buffer(id<MTLBuffer> buffer) {
++  return objc_getAssociatedObject(buffer, &wmt_sparse_buffer_key) != nil;
++}
++
++static bool
++wmt_device_supports_placement_sparse(id<MTLDevice> device) {
++  if (@available(macOS 26.4, *)) {
++    if ([device respondsToSelector:@selector(supportsPlacementSparse)])
++      return [device supportsPlacementSparse];
++  }
++  return false;
++}
++
++static NTSTATUS
++_WMTSparse(void *obj) {
++  struct WMTSparseCall *call = obj;
++  if (@available(macOS 26.4, *)) {
++  } else {
++    call->ret = 0;
++    call->u0 = 0;
++    return STATUS_SUCCESS;
++  }
++  switch (call->op) {
++  case WMTSparseOpQuerySupport:
++    call->u0 = wmt_device_supports_placement_sparse((id<MTLDevice>)call->a);
++    break;
++  case WMTSparseOpNewBuffer: {
++    id<MTLDevice> device = (id<MTLDevice>)call->a;
++    id<MTLBuffer> buffer = [device newBufferWithLength:call->u0
++                                               options:(MTLResourceOptions)call->u1
++                                placementSparsePageSize:MTLSparsePageSize64];
++    if (buffer) {
++      objc_setAssociatedObject(buffer, &wmt_sparse_buffer_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++      call->u2 = [buffer gpuAddress];
++    }
++    call->ret = (obj_handle_t)buffer;
++    break;
++  }
++  case WMTSparseOpNewTexture: {
++    id<MTLDevice> device = (id<MTLDevice>)call->a;
++    struct WMTTextureInfo *info = call->data.ptr;
++    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
++    fill_texture_descriptor(desc, info);
++    desc.placementSparsePageSize = MTLSparsePageSize64;
++    id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
++    [desc release];
++    info->gpu_resource_id = texture ? [texture gpuResourceID]._impl : 0;
++    info->mach_port = 0;
++    call->ret = (obj_handle_t)texture;
++    break;
++  }
++  case WMTSparseOpTileSize: {
++    id<MTLDevice> device = (id<MTLDevice>)call->a;
++    MTLSize size = [device sparseTileSizeWithTextureType:(MTLTextureType)call->u0
++                                             pixelFormat:to_metal_pixel_format((enum WMTPixelFormat)call->u1)
++                                             sampleCount:call->u2
++                                          sparsePageSize:MTLSparsePageSize64];
++    call->u0 = size.width;
++    call->u1 = size.height;
++    call->u2 = size.depth;
++    break;
++  }
++  case WMTSparseOpTextureTail: {
++    id<MTLTexture> texture = (id<MTLTexture>)call->a;
++    call->u0 = [texture firstMipmapInTail];
++    call->u1 = [texture tailSizeInBytes];
++    break;
++  }
++  case WMTSparseOpNewQueue:
++    call->ret = (obj_handle_t)[(id<MTLDevice>)call->a newMTL4CommandQueue];
++    break;
++  case WMTSparseOpUpdateBufferMappings: {
++    const struct WMTSparseBufferMapping *m = call->data.ptr;
++    if (!call->count)
++      break;
++    MTL4UpdateSparseBufferMappingOperation *ops = malloc(sizeof(*ops) * call->count);
++    for (uint32_t i = 0; i < call->count; i++) {
++      ops[i].mode = m[i].unmap ? MTLSparseTextureMappingModeUnmap : MTLSparseTextureMappingModeMap;
++      ops[i].bufferRange = NSMakeRange(m[i].first_tile, m[i].tile_count);
++      ops[i].heapOffset = m[i].heap_tile;
++    }
++    [(id<MTL4CommandQueue>)call->a updateBufferMappings:(id<MTLBuffer>)call->b
++                                                   heap:(id<MTLHeap>)call->c
++                                             operations:ops
++                                                  count:call->count];
++    free(ops);
++    break;
++  }
++  case WMTSparseOpUpdateTextureMappings: {
++    const struct WMTSparseTextureMapping *m = call->data.ptr;
++    if (!call->count)
++      break;
++    MTL4UpdateSparseTextureMappingOperation *ops = malloc(sizeof(*ops) * call->count);
++    for (uint32_t i = 0; i < call->count; i++) {
++      ops[i].mode = m[i].unmap ? MTLSparseTextureMappingModeUnmap : MTLSparseTextureMappingModeMap;
++      ops[i].textureRegion = MTLRegionMake3D(m[i].x, m[i].y, m[i].z, m[i].width, m[i].height, m[i].depth);
++      ops[i].textureLevel = m[i].level;
++      ops[i].textureSlice = m[i].slice;
++      ops[i].heapOffset = m[i].heap_tile;
++    }
++    [(id<MTL4CommandQueue>)call->a updateTextureMappings:(id<MTLTexture>)call->b
++                                                    heap:(id<MTLHeap>)call->c
++                                              operations:ops
++                                                   count:call->count];
++    free(ops);
++    break;
++  }
++  case WMTSparseOpCopyBufferMappings: {
++    const struct WMTSparseBufferMappingCopy *m = call->data.ptr;
++    if (!call->count)
++      break;
++    MTL4CopySparseBufferMappingOperation *ops = malloc(sizeof(*ops) * call->count);
++    for (uint32_t i = 0; i < call->count; i++) {
++      ops[i].sourceRange = NSMakeRange(m[i].src_first_tile, m[i].tile_count);
++      ops[i].destinationOffset = m[i].dst_first_tile;
++    }
++    [(id<MTL4CommandQueue>)call->a copyBufferMappingsFromBuffer:(id<MTLBuffer>)call->b
++                                                       toBuffer:(id<MTLBuffer>)call->c
++                                                     operations:ops
++                                                          count:call->count];
++    free(ops);
++    break;
++  }
++  case WMTSparseOpCopyTextureMappings: {
++    const struct WMTSparseTextureMappingCopy *m = call->data.ptr;
++    if (!call->count)
++      break;
++    MTL4CopySparseTextureMappingOperation *ops = malloc(sizeof(*ops) * call->count);
++    for (uint32_t i = 0; i < call->count; i++) {
++      ops[i].sourceRegion = MTLRegionMake3D(m[i].src_x, m[i].src_y, m[i].src_z, m[i].width, m[i].height, m[i].depth);
++      ops[i].sourceLevel = m[i].src_level;
++      ops[i].sourceSlice = m[i].src_slice;
++      ops[i].destinationOrigin = MTLOriginMake(m[i].dst_x, m[i].dst_y, m[i].dst_z);
++      ops[i].destinationLevel = m[i].dst_level;
++      ops[i].destinationSlice = m[i].dst_slice;
++    }
++    [(id<MTL4CommandQueue>)call->a copyTextureMappingsFromTexture:(id<MTLTexture>)call->b
++                                                        toTexture:(id<MTLTexture>)call->c
++                                                       operations:ops
++                                                            count:call->count];
++    free(ops);
++    break;
++  }
++  case WMTSparseOpQueueWait:
++    [(id<MTL4CommandQueue>)call->a waitForEvent:(id<MTLEvent>)call->b value:call->u0];
++    break;
++  case WMTSparseOpQueueSignal:
++    [(id<MTL4CommandQueue>)call->a signalEvent:(id<MTLEvent>)call->b value:call->u0];
++    break;
++  case WMTSparseOpMappingBarrier: {
++    @autoreleasepool {
++      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)call->a;
++      id<MTLDevice> device = (id<MTLDevice>)call->b;
++      id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
++      id<MTL4CommandBuffer> cmdbuf = [device newCommandBuffer];
++      [cmdbuf beginCommandBufferWithAllocator:allocator];
++      id<MTL4ComputeCommandEncoder> encoder = [cmdbuf computeCommandEncoder];
++      [encoder barrierAfterQueueStages:MTLStageResourceState
++                          beforeStages:MTLStageDispatch | MTLStageBlit
++                     visibilityOptions:MTL4VisibilityOptionDevice];
++      [encoder barrierAfterStages:MTLStageDispatch | MTLStageBlit
++                beforeQueueStages:MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit
++                visibilityOptions:MTL4VisibilityOptionDevice];
++      [encoder endEncoding];
++      [cmdbuf endCommandBuffer];
++      MTL4CommitOptions *options = [[MTL4CommitOptions new] autorelease];
++      /* u0: wait (at most u0 milliseconds) until the barrier has run */
++      dispatch_semaphore_t done = call->u0 ? dispatch_semaphore_create(0) : NULL;
++      /* c, u1: a shared event to set to u1 once the barrier has run */
++      id<MTLSharedEvent> signal = (id<MTLSharedEvent>)call->c;
++      uint64_t signal_value = call->u1;
++      [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
++        if (signal)
++          [signal setSignaledValue:signal_value];
++        [cmdbuf release];
++        [allocator release];
++        if (done)
++          dispatch_semaphore_signal(done);
++      }];
++      [queue commit:&cmdbuf count:1 options:options];
++      if (done) {
++        call->ret = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)call->u0 * NSEC_PER_MSEC));
++        dispatch_release(done);
++      }
++    }
++    break;
++  }
++  default:
++    call->ret = 0;
++    break;
++  }
++  return STATUS_SUCCESS;
++}
++
+ const void *__wine_unix_call_funcs[] = {
+     &_NSObject_retain,
+     &_NSObject_release,
+@@ -3996,6 +4303,7 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
+     &_WMTMachPortRelease,
++    &_WMTSparse,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -4147,5 +4455,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
+     &_WMTMachPortRelease,
++    &_WMTSparse,
+ };
+ #endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 2bf8b98..6b544aa 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -240,6 +240,8 @@ enum WMTCompareFunction : uint8_t {
+   WMTCompareFunctionAlways = 7,
+ };
+ 
++#define WMTSamplerReductionEmulated 0x80
++
+ struct WMTSamplerInfo {
+   enum WMTSamplerMinMagFilter min_filter;
+   enum WMTSamplerMinMagFilter mag_filter;
+@@ -255,6 +257,11 @@ struct WMTSamplerInfo {
+   bool normalized_coords;
+   bool lod_average;
+   bool support_argument_buffers;
++  /* MTLSamplerReductionMode: 0 weighted average, 1 minimum, 2 maximum
++     (D3D12's min/max filtering, which tiled resources tier 2 implies).
++     newSamplerState adds WMTSamplerReductionEmulated when the GPU will not
++     apply it, and the shader has to (AIRBuilder::CreateReducedSample). */
++  uint8_t reduction_mode;
+   uint64_t gpu_resource_id; // out
+ };
+ 
+@@ -2151,4 +2158,89 @@ WINEMETAL_API void MTLTexture_getBytes(
+     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
+ );
+ 
+-#endif
+\ No newline at end of file
++/*
++ * Placement sparse resources (Metal 4, macOS 26.4): what D3D12 reserved
++ * resources are built on. One unix call carries every operation, selected by
++ * `op`, so that adding them takes a single entry of the unix call table.
++ */
++enum WMTSparseOp : uint32_t {
++  /* device=a; out u0: 1 when the device supports placement sparse resources */
++  WMTSparseOpQuerySupport = 0,
++  /* device=a, u0=length, u1=options; out ret: the buffer, u2: its GPU address */
++  WMTSparseOpNewBuffer = 1,
++  /* device=a, data=WMTTextureInfo (in/out gpu_resource_id); out ret: the texture */
++  WMTSparseOpNewTexture = 2,
++  /* device=a, u0=texture type, u1=pixel format, u2=sample count; out u0..u2: tile size in texels */
++  WMTSparseOpTileSize = 3,
++  /* texture=a; out u0: first mipmap in tail, u1: tail size in bytes */
++  WMTSparseOpTextureTail = 4,
++  /* device=a; out ret: an MTL4CommandQueue */
++  WMTSparseOpNewQueue = 5,
++  /* queue=a, buffer=b, heap=c, data=WMTSparseBufferMapping[count] */
++  WMTSparseOpUpdateBufferMappings = 6,
++  /* queue=a, texture=b, heap=c, data=WMTSparseTextureMapping[count] */
++  WMTSparseOpUpdateTextureMappings = 7,
++  /* queue=a, src buffer=b, dst buffer=c, data=WMTSparseBufferMappingCopy[count] */
++  WMTSparseOpCopyBufferMappings = 8,
++  /* queue=a, src texture=b, dst texture=c, data=WMTSparseTextureMappingCopy[count] */
++  WMTSparseOpCopyTextureMappings = 9,
++  /* queue=a, event=b, u0=value */
++  WMTSparseOpQueueWait = 10,
++  /* queue=a, event=b, u0=value */
++  WMTSparseOpQueueSignal = 11,
++  /* queue=a, device=b: commits a command buffer that makes the mapping
++     updates before it visible to every later stage */
++  WMTSparseOpMappingBarrier = 12,
++};
++
++struct WMTSparseBufferMapping {
++  uint32_t unmap;
++  uint32_t padding;
++  uint64_t first_tile;
++  uint64_t tile_count;
++  uint64_t heap_tile;
++};
++
++struct WMTSparseTextureMapping {
++  uint32_t unmap;
++  uint32_t level;
++  uint32_t slice;
++  uint32_t x, y, z;
++  uint32_t width, height, depth;
++  uint32_t padding;
++  uint64_t heap_tile;
++};
++
++struct WMTSparseBufferMappingCopy {
++  uint64_t src_first_tile;
++  uint64_t tile_count;
++  uint64_t dst_first_tile;
++};
++
++struct WMTSparseTextureMappingCopy {
++  uint32_t src_level, src_slice;
++  uint32_t src_x, src_y, src_z;
++  uint32_t width, height, depth;
++  uint32_t dst_level, dst_slice;
++  uint32_t dst_x, dst_y, dst_z;
++  uint32_t padding;
++};
++
++struct WMTSparseCall {
++  enum WMTSparseOp op;
++  uint32_t count;
++  obj_handle_t a;
++  obj_handle_t b;
++  obj_handle_t c;
++  struct WMTMemoryPointer data;
++  uint64_t u0;
++  uint64_t u1;
++  uint64_t u2;
++  obj_handle_t ret;
++};
++
++STATIC_ASSERT(sizeof(struct WMTSparseCall) == 72);
++
++WINEMETAL_API void WMTSparse(struct WMTSparseCall *call);
++
++#endif
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index b714d2f..656b429 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1340,3 +1340,8 @@ MTLTexture_getBytes(
+   params.bytes_per_image = bytes_per_image;
+   UNIX_CALL(145, &params);
+ }
++
++WINEMETAL_API void
++WMTSparse(struct WMTSparseCall *call) {
++  UNIX_CALL(147, call);
++}

@@ -1,0 +1,871 @@
+ntoskrnl.exe: Serve every common load from the kernel address of KUSER_SHARED_DATA.
+
+Nothing can be mapped there, so a driver's load faults and is emulated. Only
+mov, movzx, or and xor were, and not all rightly: a 32-bit load left the upper
+half of the register, or and xor took one byte of the operand and did not set
+the flags. Now served as well: movsx, movsxd, add, adc, sub, sbb, and, cmp,
+test, bt, imul, cmovcc, push, movs, lods and the SSE moves. AVX loads are not.
+
+A native routine the driver hands the address to (memcpy(),
+RtlInitUnicodeString(), MmIsAddressValid()) faults in ARM64 code, whose bytes
+were decoded as x86. Its loads are now served by the ARM64 decoder, which
+learns the SIMD registers; ARM64 drivers gain by that too.
+
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -41,6 +41,8 @@
+ #define CR0_AM 0x00040000 /* Alignment Mask */
+ #define CR0_PG 0x80000000 /* Paging */
+ 
++#ifdef __i386__
++
+ enum instr_op
+ {
+     INSTR_OP_MOV,
+@@ -48,8 +50,6 @@ enum instr_op
+     INSTR_OP_XOR,
+ };
+ 
+-#ifdef __i386__
+-
+ WINE_DEFAULT_DEBUG_CHANNEL(int);
+ 
+ #pragma pack(push,1)
+@@ -497,13 +497,13 @@ static const BYTE *user_shared_data      = (BYTE *)0xfffff78000000000;
+ 
+ ULONG WINAPI KeQueryTimeIncrement(void);
+ 
+-/* KUSER_SHARED_DATA as the kernel sees it. Windows counts TickCount in clock
++/* KUSER_SHARED_DATA as the kernel sees it, up to 64 bytes at a time. Windows counts TickCount in clock
+  * ticks of KeMaximumIncrement (15.625 ms), with TickCountMultiplier turning
+  * ticks into milliseconds; Wine's user-mode page counts milliseconds with a
+  * multiplier of one. A driver reading the page at its kernel address gets the
+  * Windows fields, derived from the same interrupt time, so ticks times the
+  * multiplier give the milliseconds user mode sees. */
+-static const BYTE *kernel_usd( SIZE_T offset, unsigned int size, BYTE *buffer )
++const BYTE *kernel_usd( SIZE_T offset, unsigned int size, BYTE *buffer )
+ {
+     struct { ULONG LowPart; LONG High1Time; LONG High2Time; } tick;
+     ULONGLONG interrupt, ticks;
+@@ -527,7 +527,7 @@ static const BYTE *kernel_usd( SIZE_T offset, unsigned int size, BYTE *buffer )
+     tick.High1Time = tick.High2Time = (LONG)(ticks >> 32);
+ 
+     {
+-        BYTE page[0x340];
++        BYTE page[0x32c + 64];
+         memcpy( page + offset, buffer, size );
+         memcpy( page + 0x0, &tick.LowPart, 4 );      /* TickCountLowDeprecated */
+         memcpy( page + 0x4, &multiplier, 4 );        /* TickCountMultiplier */
+@@ -568,50 +568,32 @@ static inline int get_op_size( int long_op, int rex )
+         return sizeof(WORD);
+ }
+ 
+-/* store an operand into a register */
+-static void store_reg_word( CONTEXT *context, BYTE regmodrm, const BYTE *addr, int long_op, int rex,
+-        enum instr_op op )
++/* a general register as an operand of size bytes */
++static BYTE *get_reg_operand( CONTEXT *context, int index, unsigned int size, int rex )
+ {
+-    int index = REGMODRM_REG( regmodrm, rex );
+     BYTE *reg = (BYTE *)get_int_reg( context, index );
+-    int op_size = get_op_size( long_op, rex );
+-    int i;
++    if (size == 1 && !rex && index >= 4 && index < 8) reg -= (4 * sizeof(DWORD64) - 1); /* special case: ah, ch, dh, bh */
++    return reg;
++}
+ 
+-    switch (op)
+-    {
+-        case INSTR_OP_MOV:
+-            memcpy( reg, addr, op_size );
+-            break;
+-        case INSTR_OP_OR:
+-            for (i = 0; i < op_size; ++i)
+-                reg[i] |= addr[i];
+-            break;
+-        case INSTR_OP_XOR:
+-            for (i = 0; i < op_size; ++i)
+-                reg[i] ^= addr[i];
+-            break;
+-    }
++static DWORD64 read_reg( CONTEXT *context, int index, unsigned int size, int rex )
++{
++    DWORD64 value = 0;
++    memcpy( &value, get_reg_operand( context, index, size, rex ), size );
++    return value;
+ }
+ 
+-/* store an operand into a byte register */
+-static void store_reg_byte( CONTEXT *context, BYTE regmodrm, const BYTE *addr, int rex, enum instr_op op )
++/* a 32-bit result clears the upper half of the register, smaller ones leave the rest */
++static void write_reg( CONTEXT *context, int index, DWORD64 value, unsigned int size, int rex )
+ {
+-    int index = REGMODRM_REG( regmodrm, rex );
+-    BYTE *reg = (BYTE *)get_int_reg( context, index );
+-    if (!rex && index >= 4 && index < 8) reg -= (4 * sizeof(DWORD64) - 1); /* special case: ah, ch, dh, bh */
++    if (size == sizeof(DWORD)) *get_int_reg( context, index ) = (DWORD)value;
++    else memcpy( get_reg_operand( context, index, size, rex ), &value, size );
++}
+ 
+-    switch (op)
+-    {
+-        case INSTR_OP_MOV:
+-            *reg = *addr;
+-            break;
+-        case INSTR_OP_OR:
+-            *reg |= *addr;
+-            break;
+-        case INSTR_OP_XOR:
+-            *reg ^= *addr;
+-            break;
+-    }
++static DWORD64 sign_extend( DWORD64 value, unsigned int size )
++{
++    unsigned int shift = 64 - size * 8;
++    return (LONG64)(value << shift) >> shift;
+ }
+ 
+ /***********************************************************************
+@@ -687,6 +669,7 @@ static BYTE *INSTR_GetOperandAddr( CONTEXT *context, BYTE *instr, int addl_instr
+ /* Windows' system call entry points, as LSTAR and CSTAR name them (ext_ke.c) */
+ extern void KiSystemCall64(void);
+ extern BOOL alias_attached_fault( const void *addr );
++extern BOOL emulate_shared_data_load( EXCEPTION_RECORD *record, CONTEXT *context );
+ extern void KiSystemCall32(void);
+ 
+ 
+@@ -905,6 +888,27 @@ static const BYTE *idt_read_alias( CONTEXT *context, const BYTE *data, unsigned
+     return vcpu_idt + offset;
+ }
+ 
++static BOOL is_shared_address( ULONG_PTR addr )
++{
++    return addr - (ULONG_PTR)user_shared_data < KSHARED_USER_DATA_PAGE_SIZE ||
++           addr - HAL_SHARED_PAGE < KSHARED_USER_DATA_PAGE_SIZE ||
++           addr - host_idt_base() < sizeof(vcpu_idt);
++}
++
++/* Native code in an x64 process on ARM64. */
++static BOOL is_ec_code( ULONG_PTR pc )
++{
++    static BOOLEAN (WINAPI *pRtlIsEcCode)( const void * );
++    static BOOL done;
++
++    if (!done)
++    {
++        pRtlIsEcCode = (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "RtlIsEcCode" );
++        done = TRUE;
++    }
++    return pRtlIsEcCode && pRtlIsEcCode( (const void *)pc );
++}
++
+ /* Caller holds vcpu.lock. Returns NULL for an MSR never written. */
+ static struct vcpu_msr *vcpu_find_msr( ULONG index )
+ {
+@@ -1083,11 +1087,311 @@ static void vcpu_port_out( WORD port, unsigned int size, ULONG value )
+     vcpu_unlock();
+ }
+ 
++/* Loads from the kernel's shared pages.
++ *
++ * Drivers read them with whatever instruction their compiler chose, so the
++ * loads compilers and copy loops use are served: moves with and
++ * without extension, arithmetic and comparisons with a memory operand,
++ * conditional moves, string moves, and SSE moves. AVX loads are not: the upper
++ * halves of the registers are not in the context. */
++
++#define EFL_CF 0x001
++#define EFL_PF 0x004
++#define EFL_AF 0x010
++#define EFL_ZF 0x040
++#define EFL_SF 0x080
++#define EFL_DF 0x400
++#define EFL_OF 0x800
++#define EFL_ARITHMETIC (EFL_CF | EFL_PF | EFL_AF | EFL_ZF | EFL_SF | EFL_OF)
++
++/* the operations in the order of their opcodes */
++enum alu_op { ALU_ADD, ALU_OR, ALU_ADC, ALU_SBB, ALU_AND, ALU_SUB, ALU_XOR, ALU_CMP };
++
++static DWORD64 alu( CONTEXT *context, enum alu_op op, DWORD64 a, DWORD64 b, unsigned int size )
++{
++    DWORD64 sign = (DWORD64)1 << (size * 8 - 1), mask = sign | (sign - 1), res, carry = 0, overflow = 0;
++    DWORD flags = 0, carry_in = context->EFlags & EFL_CF;
++    unsigned int i, bits;
++
++    switch (op)
++    {
++    case ALU_OR:  res = a | b; break;
++    case ALU_AND: res = a & b; break;
++    case ALU_XOR: res = a ^ b; break;
++    case ALU_ADD:
++    case ALU_ADC:
++        res = a + b + (op == ALU_ADC ? carry_in : 0);
++        carry = (a & b) | ((a | b) & ~res);
++        overflow = (a ^ res) & (b ^ res);
++        if ((a ^ b ^ res) & 0x10) flags |= EFL_AF;
++        break;
++    default:
++        res = a - b - (op == ALU_SBB ? carry_in : 0);
++        carry = (~a & b) | ((~a | b) & res);
++        overflow = (a ^ b) & (a ^ res);
++        if ((a ^ b ^ res) & 0x10) flags |= EFL_AF;
++        break;
++    }
++    res &= mask;
++    if (carry & sign) flags |= EFL_CF;
++    if (overflow & sign) flags |= EFL_OF;
++    if (res & sign) flags |= EFL_SF;
++    if (!res) flags |= EFL_ZF;
++    for (i = bits = 0; i < 8; i++) bits += (res >> i) & 1;
++    if (!(bits & 1)) flags |= EFL_PF;
++    context->EFlags = (context->EFlags & ~EFL_ARITHMETIC) | flags;
++    return res;
++}
++
++static DWORD64 multiply( CONTEXT *context, DWORD64 a, DWORD64 b, unsigned int size )
++{
++    __int128 res = (__int128)(LONG64)sign_extend( a, size ) * (LONG64)sign_extend( b, size );
++
++    /* the other flags are undefined */
++    context->EFlags &= ~(EFL_CF | EFL_OF);
++    if (res != (LONG64)sign_extend( res, size )) context->EFlags |= EFL_CF | EFL_OF;
++    return res;
++}
++
++/* the condition in the low half of a jcc, setcc or cmovcc opcode */
++static BOOL condition_met( DWORD flags, BYTE cond )
++{
++    BOOL ret = FALSE, less = !(flags & EFL_SF) != !(flags & EFL_OF);
++
++    switch (cond >> 1 & 7)
++    {
++    case 0: ret = !!(flags & EFL_OF); break;
++    case 1: ret = !!(flags & EFL_CF); break;
++    case 2: ret = !!(flags & EFL_ZF); break;
++    case 3: ret = !!(flags & (EFL_CF | EFL_ZF)); break;
++    case 4: ret = !!(flags & EFL_SF); break;
++    case 5: ret = !!(flags & EFL_PF); break;
++    case 6: ret = less; break;
++    case 7: ret = less || (flags & EFL_ZF); break;
++    }
++    return ret ^ (cond & 1);
++}
++
++/* reads up to 16 bytes of a shared page */
++static BOOL read_shared( CONTEXT *context, const BYTE *data, unsigned int size, void *buffer )
++{
++    SIZE_T offset = data - user_shared_data;
++    const BYTE *src;
++
++    if (offset <= KSHARED_USER_DATA_PAGE_SIZE - size)
++    {
++        TRACE( "USD offset %#Ix at %p.\n", offset, (void *)context->Rip );
++        kernel_usd( offset, size, buffer );
++        return TRUE;
++    }
++    if ((src = idt_read_alias( context, data, size )))
++    {
++        memcpy( buffer, src, size );
++        return TRUE;
++    }
++    return hal_shared_read( data, size, buffer ) != NULL;
++}
++
++/* movs and lods */
++static DWORD emulate_string_load( EXCEPTION_RECORD *rec, CONTEXT *context, BYTE opcode, unsigned int size, BOOL rep, int insn_len )
++{
++    DWORD64 count = rep ? context->Rcx : 1, value = 0;
++
++    if (context->EFlags & EFL_DF) return ExceptionContinueSearch;
++    while (count)
++    {
++        if (!read_shared( context, (const BYTE *)context->Rsi, size, &value )) break;
++        if (opcode >= 0xac) write_reg( context, 0, value, size, 1 );
++        else
++        {
++            void *dest = (void *)context->Rdi;
++
++            if (NtWriteVirtualMemory( NtCurrentProcess(), dest, &value, size, NULL ))
++            {
++                /* the store faults, not the load */
++                if (alias_attached_fault( dest )) return ExceptionContinueExecution;
++                rec->ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
++                rec->ExceptionInformation[1] = (ULONG_PTR)dest;
++                return ExceptionContinueSearch;
++            }
++            context->Rdi += size;
++        }
++        context->Rsi += size;
++        count--;
++        if (rep) context->Rcx = count;
++    }
++    /* what is left lies outside the page and is up to the processor */
++    if (!count) context->Rip += insn_len;
++    return ExceptionContinueExecution;
++}
++
++/* SSE loads. The prefix is 0, 0x66, 0xf2 or 0xf3. */
++static BOOL emulate_sse_load( CONTEXT *context, BYTE opcode, BYTE modrm, int rex, BYTE prefix, const BYTE *data )
++{
++    M128A *reg = &context->FltSave.XmmRegisters[REGMODRM_REG( modrm, rex )];
++    unsigned int size = 0;
++    M128A value = {0};
++
++    switch (opcode)
++    {
++    case 0x10: /* movups, movupd, movss, movsd */
++        size = prefix == 0xf3 ? 4 : prefix == 0xf2 ? 8 : 16;
++        break;
++    case 0x28: /* movaps, movapd */
++        if (prefix <= 0x66 && !((ULONG_PTR)data & 15)) size = 16;
++        break;
++    case 0x6f: /* movdqa, movdqu; without a prefix it is an MMX move */
++        if (prefix == 0xf3 || (prefix == 0x66 && !((ULONG_PTR)data & 15))) size = 16;
++        break;
++    case 0x6e: /* movd, movq */
++        if (prefix == 0x66) size = (rex & REX_W) ? 8 : 4;
++        break;
++    case 0x7e: /* movq */
++        if (prefix == 0xf3) size = 8;
++        break;
++    case 0xf0: /* lddqu */
++        if (prefix == 0xf2) size = 16;
++        break;
++    case 0x12: /* movlps, movlpd */
++    case 0x16: /* movhps, movhpd */
++        if (prefix > 0x66) break;
++        if (!read_shared( context, data, 8, &value.Low )) return FALSE;
++        if (opcode == 0x12) reg->Low = value.Low;
++        else reg->High = value.Low;
++        return TRUE;
++    }
++    if (!size || !read_shared( context, data, size, &value )) return FALSE;
++    *reg = value;
++    return TRUE;
++}
++
++/* insn follows the prefixes */
++static DWORD emulate_load( EXCEPTION_RECORD *rec, CONTEXT *context, BYTE *insn, int prefixlen, int long_op, int long_addr,
++                           int rex, int segprefix, BYTE rep )
++{
++    BOOL two = insn[0] == 0x0f;
++    BYTE opcode = insn[two], modrm = insn[two + 1], *data;
++    unsigned int size = get_op_size( long_op, rex ), imm_len = 0;
++    int len, group = (modrm >> 3) & 7, reg = REGMODRM_REG( modrm, rex );
++    DWORD64 value = 0, imm = 0;
++
++    if (!two)
++    {
++        switch (opcode)
++        {
++        case 0xa4: case 0xa5: case 0xac: case 0xad:
++            return emulate_string_load( rec, context, opcode, (opcode & 1) ? size : 1, rep == 0xf3, prefixlen + 1 );
++        case 0xa0: case 0xa1: /* mov Ob, AL; mov Ovqp, rAX */
++            if (opcode == 0xa0) size = 1;
++            data = (BYTE *)(long_addr ? *(DWORD64 *)(insn + 1) : *(DWORD *)(insn + 1));
++            if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++            write_reg( context, 0, value, size, 1 );
++            context->Rip += prefixlen + 1 + (long_addr ? sizeof(DWORD64) : sizeof(DWORD));
++            return ExceptionContinueExecution;
++        }
++    }
++
++    if (REGMODRM_MOD( modrm, rex ) == 3) return ExceptionContinueSearch;
++    data = INSTR_GetOperandAddr( context, insn + two + 1, prefixlen + two + 1, long_addr, rex, segprefix, &len );
++    len += two + 1;  /* where an immediate operand is */
++
++    if (two) switch (opcode)
++    {
++    case 0x10: case 0x12: case 0x16: case 0x28: case 0x6e: case 0x6f: case 0x7e: case 0xf0:
++        if (!emulate_sse_load( context, opcode, modrm, rex, rep ? rep : long_op ? 0 : 0x66, data )) return ExceptionContinueSearch;
++        break;
++    case 0xaf: /* imul Gv, Ev */
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        write_reg( context, reg, multiply( context, read_reg( context, reg, size, 1 ), value, size ), size, 1 );
++        break;
++    case 0xb6: case 0xb7: case 0xbe: case 0xbf: /* movzx, movsx */
++    {
++        unsigned int data_size = (opcode & 1) ? 2 : 1;
++        if (!read_shared( context, data, data_size, &value )) return ExceptionContinueSearch;
++        write_reg( context, reg, opcode >= 0xbe ? sign_extend( value, data_size ) : value, size, 1 );
++        break;
++    }
++    case 0xba: /* bt Ev, Ib; the others of the group write */
++        if (group != 4 || !read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        imm_len = 1;
++        context->EFlags &= ~EFL_CF;
++        if (value >> (insn[len] & (size * 8 - 1)) & 1) context->EFlags |= EFL_CF;
++        break;
++    default:
++        if ((opcode & 0xf0) != 0x40) return ExceptionContinueSearch;
++        /* cmovcc: reads its operand and clears the upper half in either case */
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        if (!condition_met( context->EFlags, opcode )) value = read_reg( context, reg, size, 1 );
++        write_reg( context, reg, value, size, 1 );
++        break;
++    }
++    else switch (opcode)
++    {
++    case 0x8a: /* mov Eb, Gb */
++        size = 1;
++        /* fall through */
++    case 0x8b: /* mov Ev, Gv */
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        write_reg( context, reg, value, size, rex );
++        break;
++    case 0x63: /* movsxd */
++        if (!read_shared( context, data, min( size, sizeof(DWORD) ), &value )) return ExceptionContinueSearch;
++        write_reg( context, reg, sign_extend( value, min( size, sizeof(DWORD) )), size, 1 );
++        break;
++    case 0x69: case 0x6b: /* imul Gv, Ev, immediate */
++        imm_len = opcode == 0x6b ? 1 : min( size, sizeof(DWORD) );
++        memcpy( &imm, insn + len, imm_len );
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        write_reg( context, reg, multiply( context, value, sign_extend( imm, imm_len ), size ), size, 1 );
++        break;
++    case 0xff: /* push Ev; calls and jumps through the page are not served */
++        if (group != 6) return ExceptionContinueSearch;
++        size = long_op ? sizeof(DWORD64) : sizeof(WORD);
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        context->Rsp -= size;
++        memcpy( (void *)context->Rsp, &value, size );
++        break;
++    case 0x80: case 0x81: case 0x83: /* cmp with an immediate; the others of the group write */
++    case 0xf6: case 0xf7: /* test with an immediate */
++        if (group != (opcode < 0xf6 ? ALU_CMP : 0)) return ExceptionContinueSearch;
++        if (!(opcode & 1)) size = 1;
++        imm_len = opcode == 0x83 ? 1 : min( size, sizeof(DWORD) );
++        memcpy( &imm, insn + len, imm_len );
++        imm = sign_extend( imm, imm_len );
++        if (size < 8) imm &= ((DWORD64)1 << (size * 8)) - 1;
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        alu( context, opcode < 0xf6 ? ALU_CMP : ALU_AND, value, imm, size );
++        break;
++    case 0x84: case 0x85: /* test */
++        if (!(opcode & 1)) size = 1;
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        alu( context, ALU_AND, value, read_reg( context, reg, size, rex ), size );
++        break;
++    default:
++    {
++        enum alu_op op = opcode >> 3;
++        DWORD64 other;
++
++        /* op Gv, Ev; and cmp Ev, Gv, the only one with the operands this way round that does not write */
++        if (opcode >= 0x40 || ((opcode & 6) != 2 && opcode != 0x38 && opcode != 0x39)) return ExceptionContinueSearch;
++        if (!(opcode & 1)) size = 1;
++        if (!read_shared( context, data, size, &value )) return ExceptionContinueSearch;
++        other = read_reg( context, reg, size, rex );
++        value = (opcode & 2) ? alu( context, op, other, value, size ) : alu( context, op, value, other, size );
++        if (op != ALU_CMP) write_reg( context, reg, value, size, rex );
++        break;
++    }
++    }
++
++    context->Rip += prefixlen + len + imm_len;
++    return ExceptionContinueExecution;
++}
++
+ 
+ /***********************************************************************
+  *           emulate_instruction
+  *
+- * Emulate a privileged instruction.
++ * Emulate a privileged instruction, or a load from a page only the kernel has.
+  * Returns exception continuation status.
+  */
+ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+@@ -1095,7 +1399,7 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+     static const char *reg_names[16] = { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" };
+     int prefix, segprefix, prefixlen, len, long_op, long_addr, rex;
+-    BYTE *instr;
++    BYTE *instr, rep = 0;
+ 
+     long_op = long_addr = 1;
+     instr = (BYTE *)context->Rip;
+@@ -1156,8 +1460,8 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+         case 0xf0:  /* lock */
+             break;
+         case 0xf2:  /* repne */
+-            break;
+         case 0xf3:  /* repe */
++            rep = *instr;
+             break;
+         default:
+             prefix = 0;  /* no more prefixes */
+@@ -1170,6 +1474,10 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+         }
+     }
+ 
++    /* A load faults with an access violation, a privileged instruction does not. */
++    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
++        return emulate_load( rec, context, instr, prefixlen, long_op, long_addr, rex, segprefix, rep );
++
+     /* Now look at the actual instruction */
+ 
+     switch(*instr)
+@@ -1387,98 +1695,9 @@ static DWORD emulate_instruction( EXCEPTION_RECORD *rec, CONTEXT *context )
+             context->Rip += prefixlen + len + 2;
+             return ExceptionContinueExecution;
+         }
+-        case 0xb6: /* movzx Eb, Gv */
+-        case 0xb7: /* movzx Ew, Gv */
+-        {
+-            BYTE *data = INSTR_GetOperandAddr( context, instr + 2, prefixlen + 2, long_addr,
+-                                               rex, segprefix, &len );
+-            unsigned int data_size = (instr[1] == 0xb7) ? 2 : 1;
+-            SIZE_T offset = data - user_shared_data;
+-            const BYTE *src = NULL;
+-            BYTE usd[8];
+-
+-            if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+-            {
+-                TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
+-                src = kernel_usd( offset, data_size, usd );
+-            }
+-            else if (!(src = idt_read_alias( context, data, data_size )))
+-                src = hal_shared_read( data, data_size, usd );
+-            if (src)
+-            {
+-                ULONGLONG temp = 0;
+-
+-                memcpy( &temp, src, data_size );
+-                store_reg_word( context, instr[2], (BYTE *)&temp, long_op, rex, INSTR_OP_MOV );
+-                context->Rip += prefixlen + len + 2;
+-                return ExceptionContinueExecution;
+-            }
+-            break;  /* Unable to emulate it */
+-        }
+         }
+         break;  /* Unable to emulate it */
+ 
+-    case 0x8a: /* mov Eb, Gb */
+-    case 0x8b: /* mov Ev, Gv */
+-    case 0x0b: /* or  Ev, Gv */
+-    case 0x33: /* xor Ev, Gv */
+-    {
+-        BYTE *data = INSTR_GetOperandAddr( context, instr + 1, prefixlen + 1, long_addr,
+-                                           rex, segprefix, &len );
+-        unsigned int data_size = (*instr == 0x8b) ? get_op_size( long_op, rex ) : 1;
+-        SIZE_T offset = data - user_shared_data;
+-        const BYTE *src = NULL;
+-        BYTE usd[8];
+-
+-        if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+-        {
+-            TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
+-            src = kernel_usd( offset, data_size, usd );
+-        }
+-        else if (!(src = idt_read_alias( context, data, data_size )))
+-            src = hal_shared_read( data, data_size, usd );
+-        if (src)
+-        {
+-            switch (*instr)
+-            {
+-                case 0x8a:
+-                    store_reg_byte( context, instr[1], (BYTE *)src, rex, INSTR_OP_MOV );
+-                    break;
+-                case 0x8b:
+-                    store_reg_word( context, instr[1], (BYTE *)src, long_op, rex, INSTR_OP_MOV );
+-                    break;
+-                case 0x0b:
+-                    store_reg_word( context, instr[1], (BYTE *)src, long_op, rex, INSTR_OP_OR );
+-                    break;
+-                case 0x33:
+-                    store_reg_word( context, instr[1], (BYTE *)src, long_op, rex, INSTR_OP_XOR );
+-                    break;
+-            }
+-            context->Rip += prefixlen + len + 1;
+-            return ExceptionContinueExecution;
+-        }
+-        break;  /* Unable to emulate it */
+-    }
+-
+-    case 0xa0: /* mov Ob, AL */
+-    case 0xa1: /* mov Ovqp, rAX */
+-    {
+-        BYTE *data = (BYTE *)(long_addr ? *(DWORD64 *)(instr + 1) : *(DWORD *)(instr + 1));
+-        unsigned int data_size = (*instr == 0xa1) ? get_op_size( long_op, rex ) : 1;
+-        SIZE_T offset = data - user_shared_data;
+-        BYTE usd[8];
+-        len = long_addr ? sizeof(DWORD64) : sizeof(DWORD);
+-
+-        if (offset <= KSHARED_USER_DATA_PAGE_SIZE - data_size)
+-        {
+-            TRACE("USD offset %#x at %p.\n", (unsigned int)offset, (void *)context->Rip);
+-            memcpy( &context->Rax, kernel_usd( offset, data_size, usd ), data_size );
+-            context->Rip += prefixlen + len + 1;
+-            return ExceptionContinueExecution;
+-        }
+-        break;  /* Unable to emulate it */
+-    }
+-
+     case 0xfa: /* cli */
+     case 0xfb: /* sti */
+         context->Rip += prefixlen + 1;
+@@ -1556,9 +1775,15 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
+         alias_attached_fault( (const void *)record->ExceptionInformation[1] ))
+         return EXCEPTION_CONTINUE_EXECUTION;
+ 
++    /* A read is only looked at when its address is of a shared page, and x64
++     * code made it: native routines a driver calls (memcpy) have their own. */
++    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && is_ec_code( context->Rip ))
++        return emulate_shared_data_load( record, context ) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
++
+     if (record->ExceptionCode == EXCEPTION_PRIV_INSTRUCTION ||
+-        (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+-         record->ExceptionInformation[0] == EXCEPTION_READ_FAULT))
++        (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2 &&
++         record->ExceptionInformation[0] == EXCEPTION_READ_FAULT &&
++         is_shared_address( record->ExceptionInformation[1] )))
+     {
+         DWORD ret = emulate_instruction( record, context );
+ 
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -9323,32 +9407,93 @@ ULONG get_host_pci_devices( struct pci_host_device *devices, ULONG capacity )
+ /*****************************************************
+  *           DllMain
+  */
+-#if defined(__aarch64__) && !defined(__arm64ec__)
++#if defined(__aarch64__) || defined(__x86_64__)
+ /* Windows maps KUSER_SHARED_DATA in kernel space at 0xfffff78000000000 (on
+  * ARM64 as on x64), and drivers read it there. The host cannot map that
+  * address, so a load from it faults; serve it from the user-mode copy, the
+- * same page, as instr.c does for x86 drivers. Only loads are emulated: the
+- * page is read-only to drivers on Windows too. */
++ * same page. This is for ARM64 code: an ARM64 driver's, and in an x64 host
++ * the native routines an x64 driver hands such an address to, memcpy() or
++ * RtlInitUnicodeString(); instr.c does it for x64 code. Only loads are
++ * emulated: the page is read-only to drivers on Windows too. */
+ #define KERNEL_SHARED_DATA 0xfffff78000000000ull
+ 
+-static ULONG64 shared_data_value( ULONG_PTR addr, unsigned int size, BOOL sign, unsigned int ext_bits )
++#ifdef __x86_64__
++
++/* NULL for x16 and x17, and for the registers such code does not use */
++static ULONG64 *x_reg( CONTEXT *context, unsigned int reg )
++{
++    ARM64EC_NT_CONTEXT *ec = (ARM64EC_NT_CONTEXT *)context;
++
++    switch (reg)
++    {
++    case 0:  return &ec->X0;
++    case 1:  return &ec->X1;
++    case 2:  return &ec->X2;
++    case 3:  return &ec->X3;
++    case 4:  return &ec->X4;
++    case 5:  return &ec->X5;
++    case 6:  return &ec->X6;
++    case 7:  return &ec->X7;
++    case 8:  return &ec->X8;
++    case 9:  return &ec->X9;
++    case 10: return &ec->X10;
++    case 11: return &ec->X11;
++    case 12: return &ec->X12;
++    case 15: return &ec->X15;
++    case 19: return &ec->X19;
++    case 20: return &ec->X20;
++    case 21: return &ec->X21;
++    case 22: return &ec->X22;
++    case 25: return &ec->X25;
++    case 26: return &ec->X26;
++    case 27: return &ec->X27;
++    case 29: return &ec->Fp;
++    case 30: return &ec->Lr;
++    }
++    return NULL;
++}
++
++static BOOL set_xreg( CONTEXT *context, unsigned int reg, ULONG64 value )
+ {
+-    const BYTE *src = (const BYTE *)0x7ffe0000 + (addr - KERNEL_SHARED_DATA);
+-    ULONG64 value = 0;
++    ULONG64 *dest = x_reg( context, reg );
++    WORD *part;
+ 
+-    memcpy( &value, src, size );
+-    if (sign && size < 8)
++    if (dest) *dest = value;
++    else if (reg == 16 || reg == 17)  /* kept in the unused words of the x87 registers */
+     {
+-        unsigned int shift = 64 - size * 8;
+-        value = (ULONG64)(((LONG64)(value << shift)) >> shift);
++        part = reg == 16 ? &((ARM64EC_NT_CONTEXT *)context)->X16_0 : &((ARM64EC_NT_CONTEXT *)context)->X17_0;
++        part[0] = value;
++        part[8] = value >> 16;
++        part[16] = value >> 32;
++        part[24] = value >> 48;
+     }
+-    if (ext_bits == 32) value &= 0xffffffff;
+-    return value;
++    else return FALSE;
++    return TRUE;
++}
++
++static ULONG64 *base_reg( CONTEXT *context, unsigned int reg )
++{
++    return reg == 31 ? &context->Rsp : x_reg( context, reg );
+ }
+ 
+-static void set_xreg( CONTEXT *context, unsigned int reg, ULONG64 value )
++static void *v_reg( CONTEXT *context, unsigned int reg )
+ {
+-    if (reg < 31) context->X[reg] = value;  /* 31 is xzr for a load's destination */
++    return reg < 16 ? &context->FltSave.XmmRegisters[reg] : NULL;
++}
++
++static DWORD64 *program_counter( CONTEXT *context ) { return &context->Rip; }
++
++static void copy_shared_data( void *buffer, ULONG_PTR addr, unsigned int size )
++{
++    kernel_usd( addr - KERNEL_SHARED_DATA, size, buffer );
++}
++
++#else
++
++static BOOL set_xreg( CONTEXT *context, unsigned int reg, ULONG64 value )
++{
++    context->X[reg] = value;
++    return TRUE;
+ }
+ 
+ static ULONG64 *base_reg( CONTEXT *context, unsigned int reg )
+@@ -9356,48 +9501,93 @@ static ULONG64 *base_reg( CONTEXT *context, unsigned int reg )
+     return reg == 31 ? &context->Sp : &context->X[reg];
+ }
+ 
+-static BOOL emulate_shared_data_load( EXCEPTION_RECORD *record, CONTEXT *context )
++static void *v_reg( CONTEXT *context, unsigned int reg ) { return &context->V[reg]; }
++
++static DWORD64 *program_counter( CONTEXT *context ) { return &context->Pc; }
++
++static void copy_shared_data( void *buffer, ULONG_PTR addr, unsigned int size )
++{
++    memcpy( buffer, (const BYTE *)0x7ffe0000 + (addr - KERNEL_SHARED_DATA), size );
++}
++
++#endif
++
++/* loads one register; a sign-extended value has 64 bits, or 32 with sign32 */
++static BOOL load_shared_data( CONTEXT *context, unsigned int reg, ULONG_PTR addr, unsigned int size,
++                              BOOL simd, BOOL sign, BOOL sign32 )
++{
++    ULONG64 value[2] = {0};
++
++    copy_shared_data( value, addr, size );
++    if (sign && size < 8)
++    {
++        unsigned int shift = 64 - size * 8;
++        value[0] = (ULONG64)(((LONG64)(value[0] << shift)) >> shift);
++        if (sign32) value[0] &= 0xffffffff;
++    }
++    if (!simd) return reg == 31 /* xzr */ || set_xreg( context, reg, value[0] );
++    if (!v_reg( context, reg )) return FALSE;
++    memcpy( v_reg( context, reg ), value, 16 );
++    return TRUE;
++}
++
++BOOL emulate_shared_data_load( EXCEPTION_RECORD *record, CONTEXT *context )
+ {
+     ULONG_PTR addr = record->ExceptionInformation[1];
+-    DWORD insn = *(const DWORD *)context->Pc;
+-    unsigned int rt = insn & 0x1f, rn = (insn >> 5) & 0x1f, size, opc;
++    unsigned int rt, rn, size, opc;
++    BOOL simd;
++    DWORD insn;
+ 
+     if (record->ExceptionInformation[0] != EXCEPTION_READ_FAULT) return FALSE;
+     if (addr - KERNEL_SHARED_DATA >= 0x1000) return FALSE;
+ 
++    insn = *(const DWORD *)*program_counter( context );
++    rt = insn & 0x1f;
++    rn = (insn >> 5) & 0x1f;
++    simd = !!(insn & 0x04000000);
++
+     if ((insn & 0x3ffffc00) == 0x08dffc00 || (insn & 0x3ffffc00) == 0x38bfc000)  /* ldar, ldapr */
+     {
+         size = 1 << (insn >> 30);
+         if (addr - KERNEL_SHARED_DATA + size > 0x1000) return FALSE;
+-        set_xreg( context, rt, shared_data_value( addr, size, FALSE, 0 ));
++        if (!load_shared_data( context, rt, addr, size, FALSE, FALSE, FALSE )) return FALSE;
+     }
+-    else if ((insn & 0x3a000000) == 0x28000000 && (insn & 0x00400000) && !(insn & 0x04000000))  /* ldp, ldpsw */
++    else if ((insn & 0x3a000000) == 0x28000000 && (insn & 0x00400000))  /* ldp, ldnp, ldpsw */
+     {
+         unsigned int rt2 = (insn >> 10) & 0x1f, mode = (insn >> 23) & 3;
+         LONG64 imm = ((LONG64)((insn >> 15) & 0x7f) << 57) >> 57;
+         opc = insn >> 30;
+         if (opc == 3) return FALSE;
+-        size = opc == 2 ? 8 : 4;
++        size = simd ? 4 << opc : opc == 2 ? 8 : 4;
+         if (addr - KERNEL_SHARED_DATA + 2 * size > 0x1000) return FALSE;
+-        set_xreg( context, rt, shared_data_value( addr, size, opc == 1, 0 ));
+-        set_xreg( context, rt2, shared_data_value( addr + size, size, opc == 1, 0 ));
++        if ((mode & 1) && !base_reg( context, rn )) return FALSE;
++        if (!load_shared_data( context, rt, addr, size, simd, !simd && opc == 1, FALSE )) return FALSE;
++        if (!load_shared_data( context, rt2, addr + size, size, simd, !simd && opc == 1, FALSE )) return FALSE;
+         if (mode & 1) *base_reg( context, rn ) += imm * size;  /* post- and pre-index write back */
+     }
+     else if ((insn & 0x3b000000) == 0x38000000 || (insn & 0x3b000000) == 0x39000000)  /* ldr, ldur, ldrb/h, ldrs* */
+     {
+-        BOOL sign;
+-        unsigned int ext;
+-        if (insn & 0x04000000) return FALSE;  /* SIMD&FP register */
++        BOOL write_back = !(insn & 0x01000000) && !(insn & 0x00200000) && (insn & 0x400);  /* pre- or post-index */
++
++        /* with this bit the only plain load is the one with a register offset */
++        if (!(insn & 0x01000000) && (insn & 0x00200000) && (insn & 0xc00) != 0x800) return FALSE;
+         size = 1 << (insn >> 30);
+         opc = (insn >> 22) & 3;
+-        if (opc == 0) return FALSE;                /* a store */
+-        if (size == 8 && opc != 1) return FALSE;   /* prfm */
+-        if (size == 4 && opc == 3) return FALSE;
+-        sign = opc >= 2;
+-        ext = opc == 3 ? 32 : 0;
++        if (simd)
++        {
++            if (opc == 3 && size == 1) size = 16;
++            else if (opc != 1) return FALSE;       /* a store */
++        }
++        else
++        {
++            if (opc == 0) return FALSE;                /* a store */
++            if (size == 8 && opc != 1) return FALSE;   /* prfm */
++            if (size == 4 && opc == 3) return FALSE;
++        }
+         if (addr - KERNEL_SHARED_DATA + size > 0x1000) return FALSE;
+-        set_xreg( context, rt, shared_data_value( addr, size, sign, ext ));
+-        if (!(insn & 0x01000000) && !(insn & 0x00200000) && (insn & 0x400))  /* pre- or post-index */
++        if (write_back && !base_reg( context, rn )) return FALSE;
++        if (!load_shared_data( context, rt, addr, size, simd, !simd && opc >= 2, opc == 3 )) return FALSE;
++        if (write_back)
+         {
+             LONG64 imm = ((LONG64)((insn >> 12) & 0x1ff) << 55) >> 55;
+             *base_reg( context, rn ) += imm;
+@@ -9405,10 +9595,12 @@ static BOOL emulate_shared_data_load( EXCEPTION_RECORD *record, CONTEXT *context
+     }
+     else return FALSE;
+ 
+-    context->Pc += 4;
++    *program_counter( context ) += 4;
+     return TRUE;
+ }
++#endif
+ 
++#if defined(__aarch64__) && !defined(__arm64ec__)
+ /* ARM64 has no privileged instructions to emulate (instr.c is x86's), but
+  * reads of the kernel's shared data page are served, and an attached
+  * thread's access to its process's memory is mapped and retried as there. */
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -111,6 +111,8 @@ struct _ETHREAD
+ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG ref );
+ void sync_process_layout( PEPROCESS process );
+ BOOL alias_attached_fault( const void *addr );
++BOOL emulate_shared_data_load( EXCEPTION_RECORD *record, CONTEXT *context );
++const BYTE *kernel_usd( SIZE_T offset, unsigned int size, BYTE *buffer );
+ void activate_process( PEPROCESS process );
+ DWORD WINAPI activate_running_processes( void *arg );
+ void deactivate_process( PEPROCESS process );

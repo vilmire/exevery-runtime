@@ -1,0 +1,165 @@
+server: A thread finishes exiting only once its driver requests complete.
+
+On Windows a terminating thread cancels its IRPs and waits for them to complete
+before its object is signaled (IoCancelThreadIo); I/O on a file bound to a
+completion port is not tied to the thread. The server signaled the thread at
+once, while an IRP it had issued could still be pending. Each IRP queued with a
+thread-tied async now counts against its thread, and the thread object is
+signaled when the last one completes.
+
+--- a/server/async.c
++++ b/server/async.c
+@@ -924,6 +924,14 @@
+ int async_is_blocking( struct async *async )
+ {
+     return async->blocking;
++}
++
++/* is the I/O tied to the thread that issued it?  As on Windows, I/O on a
++ * file bound to a completion port isn't (see cancel_terminating_thread_asyncs) */
++int async_is_thread_io( struct async *async )
++{
++    if (async->is_system) return 0;
++    return !(async->completion && async->data.apc_context && !async->event);
+ }
+ 
+ /* find the first pending async in queue */
+--- a/server/device.c
++++ b/server/device.c
+@@ -39,6 +39,7 @@
+ #include "request.h"
+ #include "lifecycle.h"
+ #include "process.h"
++#include "thread.h"
+ 
+ /* IRP object */
+ 
+@@ -49,6 +50,7 @@
+     struct list            mgr_entry;     /* entry in manager queue */
+     struct device_file    *file;          /* file containing this irp */
+     struct thread         *thread;        /* thread that queued the irp */
++    struct thread         *io_thread;     /* thread whose exit waits for the irp */
+     struct thread         *cancel_thread; /* thread that asked for the cancel */
+     struct async          *async;         /* pending async op */
+     union irp_params       params;        /* irp parameters */
+@@ -342,12 +344,25 @@
+ {
+     struct irp_call *irp = (struct irp_call *)obj;
+     fprintf( stderr, "IRP call file=%p\n", irp->file );
++}
++
++/* the irp no longer keeps its thread from finishing its exit */
++static void irp_release_io_thread( struct irp_call *irp )
++{
++    struct thread *thread = irp->io_thread;
++
++    if (!thread) return;
++    irp->io_thread = NULL;
++    thread_irp_done( thread );
++    release_object( thread );
+ }
+ 
+ static void irp_call_destroy( struct object *obj )
+ {
+     struct irp_call *irp = (struct irp_call *)obj;
+ 
++    irp_release_io_thread( irp );
++
+     if (irp->async)
+     {
+         async_terminate( irp->async, STATUS_CANCELLED );
+@@ -374,6 +389,7 @@
+     {
+         irp->file     = file ? (struct device_file *)grab_object( file ) : NULL;
+         irp->thread   = NULL;
++        irp->io_thread = NULL;
+         irp->cancel_thread = NULL;
+         irp->async    = NULL;
+         irp->params   = *params;
+@@ -413,6 +429,7 @@
+         release_object( irp->async );
+         irp->async = NULL;
+     }
++    irp_release_io_thread( irp );
+ 
+     release_object( irp );  /* no longer on the device queue */
+     release_object( file );
+@@ -689,6 +706,11 @@
+ 
+     fd_queue_async( file->fd, async, ASYNC_TYPE_WAIT );
+     irp->async = (struct async *)grab_object( async );
++    if (async_is_thread_io( async ) && async_get_thread( async ))
++    {
++        irp->io_thread = (struct thread *)grab_object( async_get_thread( async ));
++        thread_irp_queued( irp->io_thread );
++    }
+     add_irp_to_queue( file->device->manager, irp, current );
+     release_object( irp );
+     async_set_unknown_status( async );
+--- a/server/file.h
++++ b/server/file.h
+@@ -284,6 +284,7 @@
+ extern struct iosb *async_get_iosb( struct async *async );
+ extern struct thread *async_get_thread( struct async *async );
+ extern int async_is_blocking( struct async *async );
++extern int async_is_thread_io( struct async *async );
+ extern struct async *find_pending_async( struct async_queue *queue );
+ extern void cancel_terminating_process_asyncs( struct process *process );
+ extern void cancel_terminating_thread_asyncs( struct thread *thread );
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -424,6 +424,7 @@
+     thread->reply_fd        = NULL;
+     thread->wait_fd         = NULL;
+     thread->state           = RUNNING;
++    thread->pending_irps    = 0;
+     thread->exit_code       = 0;
+     thread->priority        = 0;
+     thread->base_priority   = 0;
+@@ -1651,11 +1652,26 @@
+     }
+     kill_console_processes( thread, 0 );
+     abandon_mutexes( thread );
+-    signal_sync( thread->sync );
++    /* as on Windows, the thread only finishes exiting once the drivers
++     * have completed the requests it issued (see thread_irp_done) */
++    if (!thread->pending_irps) signal_sync( thread->sync );
+     if (violent_death) send_thread_signal( thread, SIGQUIT );
+     cleanup_thread( thread );
+     remove_process_thread( thread->process, thread );
+     release_object( thread );
++}
++
++/* a driver request the thread issued is queued */
++void thread_irp_queued( struct thread *thread )
++{
++    thread->pending_irps++;
++}
++
++/* a driver request the thread issued is completed */
++void thread_irp_done( struct thread *thread )
++{
++    assert( thread->pending_irps );
++    if (!--thread->pending_irps && thread->state == TERMINATED) signal_sync( thread->sync );
+ }
+ 
+ /* copy parts of a context structure */
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -80,6 +80,7 @@
+     struct fd             *wait_fd;       /* fd to use to wake a sleeping client */
+     enum run_state         state;         /* running state */
+     int                    exit_code;     /* thread exit code */
++    unsigned int           pending_irps;  /* driver requests issued by the thread and not completed */
+     int                    unix_pid;      /* Unix pid of client */
+     int                    unix_tid;      /* Unix tid of client */
+     struct context        *context;       /* current context */
+@@ -125,6 +126,8 @@
+ extern int add_queue( struct object *obj, struct wait_queue_entry *entry );
+ extern void remove_queue( struct object *obj, struct wait_queue_entry *entry );
+ extern void kill_thread( struct thread *thread, int violent_death );
++extern void thread_irp_queued( struct thread *thread );
++extern void thread_irp_done( struct thread *thread );
+ extern void wake_up( struct object *obj, int max );
+ extern int thread_queue_apc( struct process *process, struct thread *thread, struct object *owner, const union apc_call *call_data );
+ extern void thread_cancel_apc( struct thread *thread, struct object *owner, enum apc_type type );

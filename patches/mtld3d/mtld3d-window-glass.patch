@@ -1,0 +1,517 @@
+mtld3d: let a window show through the back buffer's alpha.
+
+After DwmExtendFrameIntoClientArea or DwmEnableBlurBehindWindow the alpha of a
+windowed device's back buffer counts, except with FLIPEX. The answer travels
+with the pacing, at attach and when a Reset changes it, and the layer says so
+under exeveryUsesAlpha. The Mac driver, which knows whether the window has
+glass, makes the layer transparent (wine-winemac-window-glass). Without glass it
+stays opaque and reaches the display directly as before. The present stages raise
+the alpha to the brightest channel, because the window server shows no color that
+is brighter than its alpha.
+
+--- a/unix/shared/src/params.rs
++++ b/unix/shared/src/params.rs
+@@ -389,7 +389,8 @@ pub struct AttachMetalLayerParams {
+     pub clock_micro_hz: u32, // in
+     /// The Direct3D the program uses, 8 or 9, which the performance overlay names.
+     pub direct3d: u32, // in
+-    pub reserved: u32,
++    /// Whether the back buffer's alpha is the window's (`present::shows_window_alpha`).
++    pub window_alpha: u32, // in
+ }
+ 
+ impl Thunk for AttachMetalLayerParams {
+--- a/unix/unix/src/encoder/ops.rs
++++ b/unix/unix/src/encoder/ops.rs
+@@ -70,7 +70,9 @@ pub unsafe fn execute_command(
+ fn present_pacing_of(
+     r: &LayerPacingRecord,
+ ) -> Result<(crate::metal::PresentPacing, u32), WireError> {
+-    if r.display_sync > 1 || (r.clock_micro_hz != 0 && r.display_sync == 0) {
++    if r.display_sync > 1
++        || r.window_alpha > 1
++        || (r.clock_micro_hz != 0 && r.display_sync == 0) {
+         return Err(WireError::InvalidValue);
+     }
+     let pacing = crate::metal::PresentPacing {
+@@ -100,7 +102,12 @@ fn execute_control(
+             if r.layer != 0 {
+                 // SAFETY: the frame retains the layer named by this command through replay.
+                 let layer_handle = unsafe { MetalHandle::<CAMetalLayerKind>::new(r.layer) };
+-                crate::metal::set_display_sync_enabled(layer_handle, &pacing, clock_micro_hz);
++                crate::metal::set_display_sync_enabled(
++                    layer_handle,
++                    &pacing,
++                    clock_micro_hz,
++                    r.window_alpha != 0,
++                );
+             }
+         }
+         EncoderOpcode::SetGamma => {
+--- a/unix/unix/src/handlers.rs
++++ b/unix/unix/src/handlers.rs
+@@ -318,6 +318,7 @@ pub extern "C" fn attach_metal_layer_handler(args: *mut c_void) -> i32 {
+             mode_hz: params.mode_hz,
+         },
+         clock_micro_hz: params.clock_micro_hz,
++        window_alpha: params.window_alpha != 0,
+         hdr_enable: params.hdr_enable != 0,
+         color_space: params.color_space,
+         backing_scale_sink_ptr: params.backing_scale_ptr,
+--- a/unix/unix/src/metal/layer.rs
++++ b/unix/unix/src/metal/layer.rs
+@@ -279,6 +279,8 @@ pub struct LayerAttachRequest {
+     pub pacing: PresentPacing,
+     /// The present clock's rate in micro-hertz, `0` = no clock.
+     pub clock_micro_hz: u32,
++    /// Whether the back buffer's alpha is the window's.
++    pub window_alpha: bool,
+     /// `color.hdr.enable` from `mtld3d.conf`.
+     pub hdr_enable: bool,
+     /// `color.space` from `mtld3d.conf`.
+@@ -506,6 +508,71 @@ fn points_to_pixels(width: f64, height: f64, scale: f64) -> (u32, u32) {
+     )
+ }
+ 
++/// Keep the texture of the picture that is presented next, for the Mac driver.
++///
++/// It shows a still picture again when the window becomes transparent or
++/// stops being so, since the window server takes a picture as one or the
++/// other when it is presented.
++pub fn keep_last_picture(
++    layer: &objc2_quartz_core::CAMetalLayer,
++    texture: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>,
++) {
++    use objc2_foundation::{NSNumber, NSObjectNSKeyValueCoding as _, ns_string};
++
++    let uses_alpha = layer
++        .valueForKey(ns_string!("exeveryUsesAlpha"))
++        .and_then(|value| value.downcast::<NSNumber>().ok())
++        .is_some_and(|value| value.boolValue());
++    if !uses_alpha {
++        return;
++    }
++    // SAFETY: both objects are live, the layer retains the texture, and a
++    // selector's name is the same key everywhere in the process.
++    unsafe {
++        let key = objc2::ffi::sel_registerName(c"exeveryLastPicture".as_ptr());
++        objc2::ffi::objc_setAssociatedObject(
++            core::ptr::from_ref(layer).cast_mut().cast(),
++            key.map_or(core::ptr::null(), |key| objc2::ffi::sel_getName(key).cast()),
++            core::ptr::from_ref(texture).cast_mut().cast(),
++            objc2::ffi::OBJC_ASSOCIATION_RETAIN,
++        );
++    }
++}
++
++/// Tell the Mac driver whether this layer's alpha is the window's, on the main thread.
++///
++/// The driver knows whether something shows through the window, which it
++/// keeps on the layer as `exeveryGlass`, and makes a layer under
++/// `exeveryUsesAlpha` transparent when that begins. Only the first setup and
++/// a changed answer have to do it here. An opaque layer keeps its way to the
++/// display without the compositor.
++pub fn set_window_alpha(layer: &objc2_quartz_core::CAMetalLayer, window_alpha: bool) {
++    use objc2_core_graphics::CGColor;
++    use objc2_foundation::{NSNumber, NSObjectNSKeyValueCoding as _, ns_string};
++
++    let read = |key| {
++        layer
++            .valueForKey(key)
++            .and_then(|value| value.downcast::<NSNumber>().ok())
++            .is_some_and(|value| value.boolValue())
++    };
++    let write = |key, value| {
++        // SAFETY: a `CALayer` keeps a value of any type under any key.
++        unsafe { layer.setValue_forKey(Some(&NSNumber::new_bool(value)), key) };
++    };
++    if read(ns_string!("exeveryUsesAlpha")) != window_alpha {
++        write(ns_string!("exeveryUsesAlpha"), window_alpha);
++    }
++    // A layer kept from another window can have the mark but, set up anew, not the look.
++    let transparent = window_alpha && read(ns_string!("exeveryGlass"));
++    layer.setOpaque(!transparent);
++    let backdrop = (!transparent).then(|| CGColor::new_generic_gray(0.0, 1.0));
++    layer.setBackgroundColor(backdrop.as_deref());
++    if read(ns_string!("exeveryTransparent")) != transparent {
++        write(ns_string!("exeveryTransparent"), transparent);
++    }
++}
++
+ /// Apply the layer settings that do not depend on how the layer was obtained.
+ ///
+ /// Both attach paths apply them on the main thread.
+@@ -513,7 +580,7 @@ pub fn apply_shared_settings(layer: &objc2_quartz_core::CAMetalLayer) {
+     use objc2_core_graphics::CGColor;
+     use objc2_quartz_core::kCAGravityResize;
+ 
+-    // Games are fullscreen-style: no alpha blending with desktop.
++    // No alpha blending with the desktop; `set_window_alpha` has the exception.
+     layer.setOpaque(true);
+     // Gravity decides how Core Animation fits a drawable that is not the size
+     // of the layer's backing store. In a scaled display mode the drawable is
+--- a/unix/unix/src/metal/macdrv.rs
++++ b/unix/unix/src/metal/macdrv.rs
+@@ -18,7 +18,7 @@ use objc2_core_graphics::CGColorSpace;
+ use super::{
+     bounded_cast,
+     layer::{
+-        DisplayCaps, LayerAttachRequest, PresentPacing, ScreenPixels, apply_shared_settings,
++        DisplayCaps, LayerAttachRequest, PresentPacing, ScreenPixels, apply_shared_settings, set_window_alpha,
+         backing_pixels, micro_hz, min_present_duration, mode_rate_left_to_the_panel,
+         natural_drawable_size, pack_pacing, unpack_pacing,
+     },
+@@ -280,6 +280,7 @@ fn finish_attach(
+         request.height,
+         &request.pacing,
+         hint.panel_max_hz,
++        request.window_alpha,
+         LayerColorConfig {
+             mode,
+             color_space: request.color_space,
+@@ -938,6 +939,7 @@ pub fn set_display_sync_enabled(
+     layer_handle: MetalHandle<CAMetalLayerKind>,
+     pacing: &PresentPacing,
+     clock_micro_hz: u32,
++    window_alpha: bool,
+ ) {
+     let layer_addr =
+         usize::try_from(layer_handle.raw()).expect("a 64-bit host addresses every layer pointer");
+@@ -967,9 +969,16 @@ pub fn set_display_sync_enabled(
+         pacing.max_fps,
+         pacing.mode_hz,
+     );
+-    if att.request_refresh() {
+-        run_on_main_thread_async(move || refresh_attachment_on_main(&att));
+-    }
++    let refresh = att.request_refresh();
++    run_on_main_thread_async(move || {
++        let mtm = MainThreadMarker::new().expect("the closure runs on the main thread");
++        if let Some(layer) = attachment::retain_layer(&att, mtm) {
++            set_window_alpha(&layer, window_alpha);
++        }
++        if refresh {
++            refresh_attachment_on_main(&att);
++        }
++    });
+ }
+ 
+ /// Gather the `NSScreen` properties of the screen the bound view lives on.
+@@ -1308,6 +1317,7 @@ fn configure_metal_layer(
+     height: u32,
+     pacing: &PresentPacing,
+     panel_max_hz: f64,
++    window_alpha: bool,
+     color: LayerColorConfig,
+ ) -> f64 {
+     // Hop to AppKit's main thread for the entire CALayer configuration
+@@ -1340,6 +1350,7 @@ fn configure_metal_layer(
+             device_handle,
+             width,
+             height,
++            window_alpha,
+             LayerColorRefs {
+                 mode: color.mode,
+                 color_space: color.color_space,
+@@ -1357,6 +1368,7 @@ fn configure_metal_layer_inner(
+     device_handle: u64,
+     width: u32,
+     height: u32,
++    window_alpha: bool,
+     color: LayerColorRefs<'_>,
+ ) {
+     use objc2_quartz_core::CAMetalLayer;
+@@ -1381,6 +1393,7 @@ fn configure_metal_layer_inner(
+     layer.setDevice(device.as_deref());
+     let cs_label = apply_layer_color(&layer, color);
+     apply_shared_settings(&layer);
++    set_window_alpha(&layer, window_alpha);
+     crate::hud_state::show_row(&layer);
+     //
+     // Confirm the install. `colorspace` is the label the SDR/HDR
+--- a/unix/unix/src/metal/present.msl
++++ b/unix/unix/src/metal/present.msl
+@@ -19,6 +19,13 @@ vertex VsOut mtld3d_present_vs(uint vid [[vertex_id]]) {
+     return out;
+ }
+ 
++// The alpha of a frame. It counts only where a window lets something show
++// through (`set_window_alpha`). Windows adds a color to that however low its
++// alpha is; the window server here shows none that is brighter than its alpha.
++inline float frame_alpha(float4 encoded) {
++    return saturate(max(encoded.a, max3(encoded.r, encoded.g, encoded.b)));
++}
++
+ // SDR present: sample and write, no colour transform. The source and the
+ // drawable are both gamma-encoded 8-bit, so the only work is the resample
+ // the sampler does. At matching extents every fragment lands on its own
+@@ -34,6 +41,18 @@ fragment float4 mtld3d_present_ps_copy(
+     return src.sample(s, in.uv);
+ }
+ 
++// The same with the alpha of a frame, for the drawable alone: guests read what
++// the stage above copies.
++fragment float4 mtld3d_present_ps_frame(
++    VsOut in [[stage_in]],
++    texture2d<float> src [[texture(0)]]
++) {
++    constexpr sampler s(coord::normalized, filter::linear,
++                        address::clamp_to_edge);
++    float4 sample = src.sample(s, in.uv);
++    return float4(sample.rgb, frame_alpha(sample));
++}
++
+ // ── Gamma ramp ──
+ //
+ // D3D9's gamma ramp maps each 8-bit code to a 16-bit display level. It is the
+@@ -66,7 +85,7 @@ fragment float4 mtld3d_present_ps_copy_gamma(
+     constexpr sampler s(coord::normalized, filter::linear,
+                         address::clamp_to_edge);
+     float4 sample = src.sample(s, in.uv);
+-    return float4(apply_gamma_ramp(sample.rgb, lut), sample.a);
++    return float4(apply_gamma_ramp(sample.rgb, lut), frame_alpha(sample));
+ }
+ 
+ // Readback resolve for the single-precision float formats: the same copy with
+@@ -121,7 +140,7 @@ fragment float4 mtld3d_present_ps_hdr_passthrough(
+     constexpr sampler s(coord::normalized, filter::linear,
+                         address::clamp_to_edge);
+     float4 sample = src.sample(s, in.uv);
+-    return float4(srgb_eotf(sample.rgb), sample.a);
++    return float4(srgb_eotf(sample.rgb), frame_alpha(sample));
+ }
+ 
+ fragment float4 mtld3d_present_ps_hdr_passthrough_gamma(
+@@ -132,7 +151,7 @@ fragment float4 mtld3d_present_ps_hdr_passthrough_gamma(
+     constexpr sampler s(coord::normalized, filter::linear,
+                         address::clamp_to_edge);
+     float4 sample = src.sample(s, in.uv);
+-    return float4(srgb_eotf(apply_gamma_ramp(sample.rgb, lut)), sample.a);
++    return float4(srgb_eotf(apply_gamma_ramp(sample.rgb, lut)), frame_alpha(sample));
+ }
+ 
+ // BT.709 linear-light → LMS (combined BT.709 → BT.2020 → LMS).
+@@ -275,7 +294,7 @@ fragment float4 mtld3d_present_ps_hdr_bt2446(
+     constexpr sampler s(coord::normalized, filter::linear,
+                         address::clamp_to_edge);
+     float4 sample = src.sample(s, in.uv);
+-    return float4(bt2446_ictcp(srgb_eotf(sample.rgb), u), sample.a);
++    return float4(bt2446_ictcp(srgb_eotf(sample.rgb), u), frame_alpha(sample));
+ }
+ 
+ fragment float4 mtld3d_present_ps_hdr_bt2446_gamma(
+@@ -288,7 +307,7 @@ fragment float4 mtld3d_present_ps_hdr_bt2446_gamma(
+                         address::clamp_to_edge);
+     float4 sample = src.sample(s, in.uv);
+     float3 ramped = apply_gamma_ramp(sample.rgb, lut);
+-    return float4(bt2446_ictcp(srgb_eotf(ramped), u), sample.a);
++    return float4(bt2446_ictcp(srgb_eotf(ramped), u), frame_alpha(sample));
+ }
+ 
+ // ── Cursor sprite stages ──
+--- a/unix/unix/src/metal/present.rs
++++ b/unix/unix/src/metal/present.rs
+@@ -61,18 +61,20 @@ use crate::{
+ 
+ /// MSL source for the present-pass library.
+ ///
+-/// One library, one shared vertex stage and thirteen fragment entry points:
++/// One library, one shared vertex stage and fourteen fragment entry points:
+ /// the **three frame stages** below, their three cursor twins
+ /// (`mtld3d_cursor_ps_*`: the same colour transform, then straight alpha
+ /// premultiplied for the overlay window's compositor), a gamma twin of each
+ /// of those six (`*_gamma`: the D3D9 gamma ramp looked up before the
+-/// transform), and the nearest-texel readback copy
+-/// (`mtld3d_readback_ps_copy_nearest`). The frame stages:
++/// transform), and the two readback copies (`mtld3d_present_ps_copy`, which
++/// leaves the alpha alone, and the nearest-texel
++/// `mtld3d_readback_ps_copy_nearest`). The frame stages:
+ ///
+-/// - `mtld3d_present_ps_copy`: sample the source backbuffer and return it
+-///   unchanged. Source and destination are both gamma-encoded 8-bit, so
+-///   the sampler's resample is the entire pass: bit-exact at matching
+-///   extents, a bilinear stretch in either direction otherwise.
++/// - `mtld3d_present_ps_frame`: sample the source backbuffer and return its
++///   colour unchanged. Source and destination are both gamma-encoded 8-bit,
++///   so the sampler's resample is the entire pass: bit-exact at matching
++///   extents, a bilinear stretch in either direction otherwise. The alpha,
++///   here and in the other stages, is at least the brightest channel.
+ ///
+ /// - `mtld3d_present_ps_hdr_passthrough` — sample the source backbuffer,
+ ///   apply the sRGB → linear EOTF, return. Selected on the CPU side
+@@ -475,7 +477,7 @@ fn create(device: &ProtocolObject<dyn MTLDevice>) -> Option<PresentPipelines> {
+     let library = ensure_library(device)?;
+ 
+     let vs_name = NSString::from_str("mtld3d_present_vs");
+-    let ps_copy_name = NSString::from_str("mtld3d_present_ps_copy");
++    let ps_copy_name = NSString::from_str("mtld3d_present_ps_frame");
+     let ps_passthrough_name = NSString::from_str("mtld3d_present_ps_hdr_passthrough");
+     let ps_bt2446_name = NSString::from_str("mtld3d_present_ps_hdr_bt2446");
+     let cursor_copy_name = NSString::from_str("mtld3d_cursor_ps_copy");
+--- a/unix/unix/src/metal/presenter.rs
++++ b/unix/unix/src/metal/presenter.rs
+@@ -1026,6 +1026,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+         drop_unshown(state, seq);
+         return true;
+     };
++    super::layer::keep_last_picture(&layer, &drawable.texture());
+ 
+     let mut inner = state.lock();
+     let Ok((source, cb)) = present_inputs(&inner, queue, seq) else {
+--- a/unix/unix/src/metal/presenter/clock.rs
++++ b/unix/unix/src/metal/presenter/clock.rs
+@@ -657,6 +657,7 @@ fn show(
+     if !fits {
+         return Err("drop-size");
+     }
++    crate::metal::layer::keep_last_picture(&layer, &target);
+     let cb = diagnostics::command_buffer(queue).ok_or("drop-buffer")?;
+     let label = objc2_foundation::NSString::from_str(&format!("mtld3d-show-{:#x}", frame.seq));
+     cb.setLabel(Some(&label));
+--- a/windows/core/src/encoder_packet/metadata.rs
++++ b/windows/core/src/encoder_packet/metadata.rs
+@@ -43,7 +43,7 @@ pub struct LayerPacingRecord {
+     pub mode_hz: u16,
+     pub max_fps: u32,
+     pub clock_micro_hz: u32,
+-    pub pad0: u32,
++    pub window_alpha: u32,
+ }
+ 
+ impl LayerPacingRecord {
+@@ -56,7 +56,7 @@ impl LayerPacingRecord {
+             mode_hz: u16::try_from(pacing.mode_hz).unwrap_or(u16::MAX),
+             max_fps: pacing.max_fps,
+             clock_micro_hz: pacing.clock_micro_hz,
+-            pad0: 0,
++            window_alpha: u32::from(pacing.window_alpha),
+         }
+     }
+ }
+@@ -505,7 +505,7 @@ const _: () = {
+     assert!(core::mem::offset_of!(LayerPacingRecord, mode_hz) == 10);
+     assert!(core::mem::offset_of!(LayerPacingRecord, max_fps) == 12);
+     assert!(core::mem::offset_of!(LayerPacingRecord, clock_micro_hz) == 16);
+-    assert!(core::mem::offset_of!(LayerPacingRecord, pad0) == 20);
++    assert!(core::mem::offset_of!(LayerPacingRecord, window_alpha) == 20);
+     assert!(size_of::<GammaRecord>() == 24);
+     assert!(align_of::<GammaRecord>() == 8);
+     assert!(core::mem::offset_of!(GammaRecord, layer) == 0);
+--- a/windows/core/src/present.rs
++++ b/windows/core/src/present.rs
+@@ -9,7 +9,7 @@
+ //! instead, at a rate the interval sets ([`clock_rate_for`]).
+ 
+ use mtld3d_types::{
+-    D3DMULTISAMPLE_NONE, D3DPRESENT_BACK_BUFFERS_MAX, D3DPRESENT_BACK_BUFFERS_MAX_EX,
++    D3DFMT_A1R5G5B5, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, D3DPRESENT_BACK_BUFFERS_MAX, D3DPRESENT_BACK_BUFFERS_MAX_EX,
+     D3DPRESENT_INTERVAL_DEFAULT, D3DPRESENT_INTERVAL_FOUR, D3DPRESENT_INTERVAL_IMMEDIATE,
+     D3DPRESENT_INTERVAL_ONE, D3DPRESENT_INTERVAL_THREE, D3DPRESENT_INTERVAL_TWO,
+     D3DPRESENT_PARAMETERS, D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER,
+@@ -56,12 +56,16 @@ impl DisplaySync {
+ /// `clock_micro_hz` is the rate of the present clock ([`clock_rate_for`]),
+ /// `0` for none. A clocked layer carries no ceiling and no mode rate: the
+ /// clock alone paces it.
++///
++/// `window_alpha` is no pacing but goes the same way at the same moments:
++/// whether the back buffer's alpha is the window's ([`shows_window_alpha`]).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct LayerPacing {
+     pub display_sync: bool,
+     pub max_fps: u32,
+     pub mode_hz: u32,
+     pub clock_micro_hz: u32,
++    pub window_alpha: bool,
+ }
+ 
+ /// Validate the swap-effect, back-buffer-count and presentation-interval fields.
+@@ -299,6 +303,7 @@ pub const fn layer_pacing_for(
+             max_fps: 0,
+             mode_hz: 0,
+             clock_micro_hz,
++            window_alpha: false,
+         };
+     }
+     LayerPacing {
+@@ -306,9 +311,21 @@ pub const fn layer_pacing_for(
+         max_fps: effective_max_fps(interval, refresh_hz, configured),
+         mode_hz: if display_sync { mode_hz } else { 0 },
+         clock_micro_hz: 0,
++        window_alpha: false,
+     }
+ }
+ 
++/// Whether a window with an extended frame shows through where the back buffer's alpha is 0.
++///
++/// So for a windowed device whose back buffer holds alpha. A FLIPEX swap
++/// chain is a flip model one, which the desktop shows opaque.
++#[must_use]
++pub const fn shows_window_alpha(windowed: bool, format: u32, swap_effect: u32) -> bool {
++    windowed
++        && matches!(format, D3DFMT_A8R8G8B8 | D3DFMT_A1R5G5B5)
++        && swap_effect != D3DSWAPEFFECT_FLIPEX
++}
++
+ /// The pacing change a `Reset` leaves queued, given the pacing the layer holds.
+ ///
+ /// `held` is the value the layer was last handed and `want` the value the
+@@ -322,6 +339,7 @@ pub const fn queued_pacing(held: LayerPacing, want: LayerPacing) -> Option<Layer
+         && want.max_fps == held.max_fps
+         && want.mode_hz == held.mode_hz
+         && want.clock_micro_hz == held.clock_micro_hz
++        && want.window_alpha == held.window_alpha
+     {
+         None
+     } else {
+--- a/windows/d3d9/src/device.rs
++++ b/windows/d3d9/src/device.rs
+@@ -18333,7 +18333,7 @@ pub fn resolve_layer_pacing(
+ ) -> LayerPacing {
+     use mtld3d_core::present::{
+         DisplaySync, display_sync_for, interval_divisor, layer_pacing_for, paced_interval,
+-        requested_mode_rate,
++        requested_mode_rate, shows_window_alpha,
+     };
+     let vsync = std::env::var("EXEVERY_VSYNC").ok();
+     let interval = paced_interval(pp.presentation_interval, vsync.as_deref());
+@@ -18359,11 +18359,14 @@ pub fn resolve_layer_pacing(
+     } else {
+         0
+     };
+-    layer_pacing_for(
+-        interval,
+-        refresh_hz,
+-        max_fps,
+-        requested_mode_rate(pp),
+-        cfg.present_clock_micro_hz,
+-    )
++    LayerPacing {
++        window_alpha: shows_window_alpha(pp.windowed != 0, pp.back_buffer_format, pp.swap_effect),
++        ..layer_pacing_for(
++            interval,
++            refresh_hz,
++            max_fps,
++            requested_mode_rate(pp),
++            cfg.present_clock_micro_hz,
++        )
++    }
+ }
+--- a/windows/d3d9/src/direct3d9.rs
++++ b/windows/d3d9/src/direct3d9.rs
+@@ -2235,7 +2235,7 @@ pub fn attach_metal_layer(
+         mode_hz: pacing.mode_hz,
+         clock_micro_hz: pacing.clock_micro_hz,
+         direct3d,
+-        reserved: 0,
++        window_alpha: u32::from(pacing.window_alpha),
+     };
+     if hwnd != 0 {
+         unix_call(&mut layer_params);
+@@ -2280,6 +2280,7 @@ pub const fn attached_pacing(layer_params: &AttachMetalLayerParams) -> LayerPaci
+         max_fps: layer_params.max_fps,
+         mode_hz: layer_params.mode_hz,
+         clock_micro_hz: layer_params.clock_micro_hz,
++        window_alpha: layer_params.window_alpha != 0,
+     }
+ }
+ 

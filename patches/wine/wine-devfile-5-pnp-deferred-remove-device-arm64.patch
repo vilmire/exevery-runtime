@@ -1,0 +1,318 @@
+ntoskrnl: Hold IRP_MN_REMOVE_DEVICE until the device's files are closed.
+
+On Windows a device the bus stops reporting gets IRP_MN_SURPRISE_REMOVAL at
+once: its interfaces are disabled and new opens fail with
+STATUS_NO_SUCH_DEVICE. IRP_MN_REMOVE_DEVICE comes only once every file object
+opened on the devnode is gone. Wine sent both IRPs back to back, so the driver
+deleted a device that user mode still had handles to.
+
+File objects now reference their device and count in ReferenceCount until they
+are freed. A surprise-removed devnode waits on a list, and the PnP thread sends
+the remove once its files are gone or its bus driver stops.
+
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -404,6 +404,13 @@ NTSTATUS WINAPI ObOpenObjectByPointer( void *obj, ULONG attr, ACCESS_STATE *acce
+ 
+ static void *create_file_object( HANDLE handle );
+ 
++/* a file object, with what the I/O manager keeps about it privately */
++struct wine_file_object
++{
++    FILE_OBJECT file;
++    DEVICE_OBJECT *device;  /* device the file was opened on, referenced while the file exists */
++};
++
+ static const WCHAR file_type_name[] = {'F','i','l','e',0};
+ 
+ static struct _OBJECT_TYPE file_type = {
+@@ -416,7 +423,7 @@ POBJECT_TYPE IoFileObjectType = &file_type;
+ static void *create_file_object( HANDLE handle )
+ {
+     FILE_OBJECT *file;
+-    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 ))) return NULL;
++    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(struct wine_file_object), 0 ))) return NULL;
+     file->Type = 5;  /* MSDN */
+     file->Size = sizeof(*file);
+     return file;
+@@ -556,7 +563,10 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
+     DEVICE_OBJECT *device = wine_server_get_ptr( context->params.create.device );
+     HANDLE handle = wine_server_ptr_handle( context->params.create.file );
+ 
+-    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 )))
++    /* the I/O manager refuses to open a device that is being removed */
++    if (pnp_device_removed( device )) return STATUS_NO_SUCH_DEVICE;
++
++    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(struct wine_file_object), 0 )))
+         return STATUS_NO_MEMORY;
+ 
+     TRACE( "device %p -> file %p\n", device, file );
+@@ -564,6 +574,11 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
+     file->Type = 5;  /* MSDN */
+     file->Size = sizeof(*file);
+     file->DeviceObject = device;
++    /* every file object counts in the device's ReferenceCount, which keeps
++     * IRP_MN_REMOVE_DEVICE back until the last of them is gone */
++    ((struct wine_file_object *)file)->device = device;
++    ObReferenceObject( device );
++    InterlockedIncrement( &device->ReferenceCount );
+ 
+     device = IoGetAttachedDevice( device );
+ 
+@@ -856,8 +871,18 @@ static NTSTATUS dispatch_volume( struct dispatch_context *context )
+ static NTSTATUS dispatch_free( struct dispatch_context *context )
+ {
+     void *obj = wine_server_get_ptr( context->params.free.obj );
++    struct object_header *header = (struct object_header *)obj - 1;
++    DEVICE_OBJECT *device = NULL;
++
+     TRACE( "freeing %p object\n", obj );
++    if (header->type == IoFileObjectType) device = ((struct wine_file_object *)obj)->device;
+     free_kernel_object( obj );
++    if (device)
++    {
++        InterlockedDecrement( &device->ReferenceCount );
++        pnp_device_file_freed();
++        ObDereferenceObject( device );
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -108,6 +108,8 @@ void ObReferenceObject( void *obj );
+ 
+ void pnp_manager_start(void);
+ void pnp_manager_stop_driver( struct wine_driver *driver );
++BOOL pnp_device_removed( DEVICE_OBJECT *device );
++void pnp_device_file_freed(void);
+ void pnp_manager_stop(void);
+ 
+ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name );
+@@ -140,5 +142,6 @@ struct wine_device
+ 
+     DEVICE_POWER_STATE device_power_state;  /* as last set by PoSetPowerState */
+     SYSTEM_POWER_STATE system_power_state;
++    BOOL removed;                /* surprise-removed: no new file may be opened on it */
+ };
+ #endif
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -42,6 +42,16 @@ static CONDITION_VARIABLE invalidated_devices_cv = CONDITION_VARIABLE_INIT;
+ static DEVICE_OBJECT **invalidated_devices;
+ static size_t invalidated_devices_count;
+ 
++/* surprise-removed devices waiting for their files to go away before
++ * IRP_MN_REMOVE_DEVICE, guarded by invalidated_devices_cs */
++struct pending_removal
++{
++    struct list entry;
++    DEVICE_OBJECT *device;
++    BOOL ready;   /* no file is open any more */
++};
++static struct list pending_removals = LIST_INIT( pending_removals );
++
+ static inline const char *debugstr_propkey( const DEVPROPKEY *id )
+ {
+     if (!id) return "(null)";
+@@ -730,6 +740,88 @@ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
+     send_pnp_irp( device, code );
+ }
+ 
++static void mark_device_removed( DEVICE_OBJECT *device )
++{
++    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    ULONG i;
++
++    wine_device->removed = TRUE;
++    if (wine_device->children)
++    {
++        for (i = 0; i < wine_device->children->Count; ++i)
++            mark_device_removed( wine_device->children->Objects[i] );
++    }
++}
++
++/* is the device, or the devnode it is stacked on, being removed? */
++BOOL pnp_device_removed( DEVICE_OBJECT *device )
++{
++    while (device->DeviceObjectExtension->AttachedTo)
++        device = device->DeviceObjectExtension->AttachedTo;
++    return CONTAINING_RECORD(device, struct wine_device, device_obj)->removed;
++}
++
++/* files open on the device stacks of a devnode and of its children */
++static LONG count_device_files( DEVICE_OBJECT *device )
++{
++    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    DEVICE_OBJECT *stacked;
++    LONG count = 0;
++    ULONG i;
++
++    for (stacked = device; stacked; stacked = stacked->AttachedDevice)
++        count += stacked->ReferenceCount;
++    if (wine_device->children)
++    {
++        for (i = 0; i < wine_device->children->Count; ++i)
++            count += count_device_files( wine_device->children->Objects[i] );
++    }
++    return count;
++}
++
++static void disable_device_interfaces( DEVICE_OBJECT *device )
++{
++    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    struct device_interface *iface;
++    ULONG i;
++
++    if (wine_device->children)
++    {
++        for (i = 0; i < wine_device->children->Count; ++i)
++            disable_device_interfaces( wine_device->children->Objects[i] );
++    }
++
++    WINE_RB_FOR_EACH_ENTRY( iface, &device_interfaces, struct device_interface, entry )
++    {
++        if (iface->device == device && iface->enabled)
++            IoSetDeviceInterfaceState( &iface->symbolic_link, FALSE );
++    }
++}
++
++/* called when a file object opened on a device is freed */
++void pnp_device_file_freed(void)
++{
++    struct pending_removal *removal;
++    BOOL wake = FALSE;
++
++    EnterCriticalSection( &invalidated_devices_cs );
++    LIST_FOR_EACH_ENTRY( removal, &pending_removals, struct pending_removal, entry )
++    {
++        if (!removal->ready && !count_device_files( removal->device ))
++            removal->ready = wake = TRUE;
++    }
++    LeaveCriticalSection( &invalidated_devices_cs );
++
++    if (wake) WakeConditionVariable( &invalidated_devices_cv );
++}
++
++static void finish_device_removal( DEVICE_OBJECT *device )
++{
++    TRACE( "Removing device %p, now that its files are closed.\n", device );
++    send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
++    ObDereferenceObject( device );
++}
++
+ static void remove_device( DEVICE_OBJECT *device )
+ {
+     struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
+@@ -745,6 +837,40 @@ static void remove_device( DEVICE_OBJECT *device )
+     send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
+ }
+ 
++/* The bus no longer reports the device: as on Windows it gets
++ * IRP_MN_SURPRISE_REMOVAL now, its interfaces go away and no file may be
++ * opened on it any more, but IRP_MN_REMOVE_DEVICE waits for the files
++ * already open on it to be closed. */
++static void surprise_remove_device( DEVICE_OBJECT *device )
++{
++    struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    struct pending_removal *removal = NULL;
++
++    if (wine_device->dyn_data_key)
++    {
++        RegDeleteKeyW( wine_device->dyn_data_key, L"" );
++        RegCloseKey( wine_device->dyn_data_key );
++        wine_device->dyn_data_key = 0;
++    }
++
++    mark_device_removed( device );
++    send_remove_device_irp( device, IRP_MN_SURPRISE_REMOVAL );
++    disable_device_interfaces( device );
++
++    EnterCriticalSection( &invalidated_devices_cs );
++    if (count_device_files( device ) && (removal = malloc( sizeof(*removal) )))
++    {
++        TRACE( "Device %p still has open files, deferring its removal.\n", device );
++        ObReferenceObject( device );
++        removal->device = device;
++        removal->ready = FALSE;
++        list_add_tail( &pending_removals, &removal->entry );
++    }
++    LeaveCriticalSection( &invalidated_devices_cs );
++
++    if (!removal) send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
++}
++
+ static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *device )
+ {
+     ULONG i;
+@@ -823,7 +949,7 @@ static void handle_bus_relations( DEVICE_OBJECT *parent )
+             if (!device_in_list( relations, child ))
+             {
+                 TRACE("Removing device %p.\n", child);
+-                remove_device( child );
++                surprise_remove_device( child );
+             }
+             ObDereferenceObject( child );
+         }
+@@ -1824,12 +1950,34 @@ static DWORD CALLBACK device_enum_thread_proc(void *arg)
+ {
+     for (;;)
+     {
++        struct pending_removal *removal, *ready;
+         DEVICE_OBJECT *device;
+ 
+         EnterCriticalSection( &invalidated_devices_cs );
+ 
+-        while (!invalidated_devices_count)
++        for (;;)
++        {
++            ready = NULL;
++            LIST_FOR_EACH_ENTRY( removal, &pending_removals, struct pending_removal, entry )
++            {
++                if (removal->ready)
++                {
++                    ready = removal;
++                    break;
++                }
++            }
++            if (ready || invalidated_devices_count) break;
+             SleepConditionVariableCS( &invalidated_devices_cv, &invalidated_devices_cs, INFINITE );
++        }
++
++        if (ready)
++        {
++            list_remove( &ready->entry );
++            LeaveCriticalSection( &invalidated_devices_cs );
++            finish_device_removal( ready->device );
++            free( ready );
++            continue;
++        }
+ 
+         device = invalidated_devices[--invalidated_devices_count];
+ 
+@@ -1872,6 +2020,25 @@ void pnp_manager_start(void)
+ void pnp_manager_stop_driver( struct wine_driver *driver )
+ {
+     struct root_pnp_device *device, *next;
++    struct pending_removal *removal, *next_removal;
++    struct list removals = LIST_INIT( removals );
++
++    /* the bus driver is going away: its removed devices can't wait any longer */
++    EnterCriticalSection( &invalidated_devices_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( removal, next_removal, &pending_removals, struct pending_removal, entry )
++    {
++        if (removal->device->DriverObject != &driver->driver_obj) continue;
++        list_remove( &removal->entry );
++        list_add_tail( &removals, &removal->entry );
++    }
++    LeaveCriticalSection( &invalidated_devices_cs );
++
++    LIST_FOR_EACH_ENTRY_SAFE( removal, next_removal, &removals, struct pending_removal, entry )
++    {
++        list_remove( &removal->entry );
++        finish_device_removal( removal->device );
++        free( removal );
++    }
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( device, next, &driver->root_pnp_devices, struct root_pnp_device, entry )
+         remove_device( device->device );

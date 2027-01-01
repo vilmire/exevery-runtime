@@ -1,0 +1,232 @@
+ntdll, wineserver, kernelbase, wbemprox: memory counters of every process
+
+The counters of other processes, and of any process asked about through a real
+handle, were zero, and the idle process showed the caller's numbers. macOS tells
+them for every process of the same user. GetProcessMemoryInfo fills PrivateUsage
+for a caller that asks with PROCESS_MEMORY_COUNTERS_EX, and Win32_Process has a
+WorkingSetSize.
+
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -58,6 +58,7 @@
+ #include <unistd.h>
+ #ifdef HAVE_MACH_MACH_H
+ # include <mach/mach.h>
++# include <libproc.h>
+ #endif
+ 
+ #include "ntstatus.h"
+@@ -1015,37 +1016,39 @@
+ 
+ #if defined(HAVE_MACH_MACH_H)
+ 
++/* unix_pid is -1 for the calling process. The host shows these numbers for every process of the same user. */
+ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
+ {
+-#if defined(MACH_TASK_BASIC_INFO)
+-    struct mach_task_basic_info info;
+-    mach_msg_type_number_t infoCount;
+-#ifdef TASK_VM_INFO
+-    task_vm_info_data_t vm_info;
+-#endif
++#ifdef __APPLE__
++    pid_t pid = unix_pid == -1 ? getpid() : unix_pid;
++    struct rusage_info_v4 usage;
++    struct proc_taskinfo task;
+ 
+-    if (unix_pid != -1) return; /* FIXME: Retrieve information for other processes. */
++    if (proc_pid_rusage( pid, RUSAGE_INFO_V4, (rusage_info_t *)&usage )) return;
++    if (proc_pidinfo( pid, PROC_PIDTASKINFO, 0, &task, sizeof(task) ) != sizeof(task)) return;
+ 
+-    infoCount = MACH_TASK_BASIC_INFO_COUNT;
+-    if(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &infoCount) == KERN_SUCCESS)
+-    {
+-        pvmi->VirtualSize = info.resident_size + info.virtual_size;
+-        pvmi->PagefileUsage = info.virtual_size;
+-        pvmi->WorkingSetSize = info.resident_size;
+-        pvmi->PeakWorkingSetSize = info.resident_size_max;
+-    }
+-#ifdef TASK_VM_INFO
++    pvmi->VirtualSize = task.pti_resident_size + task.pti_virtual_size;
++    pvmi->WorkingSetSize = usage.ri_resident_size;
+     /* The commit charge is memory the process is charged for, not address space. The footprint
+      * is what the kernel charges the task (dirty and compressed pages), the counterpart of the
+      * RssAnon + VmSwap sum used on Linux. */
+-    infoCount = TASK_VM_INFO_COUNT;
+-    if (task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &infoCount ) == KERN_SUCCESS)
++    pvmi->PagefileUsage = usage.ri_phys_footprint;
++    pvmi->PeakPagefileUsage = max( usage.ri_lifetime_max_phys_footprint, usage.ri_phys_footprint );
++    pvmi->PrivateUsage = pvmi->PagefileUsage;
++    pvmi->PageFaultCount = task.pti_faults;
++
++    /* the host tells the peaks of address space and resident size only to the task itself */
++    pvmi->PeakVirtualSize = pvmi->VirtualSize;
++    pvmi->PeakWorkingSetSize = pvmi->WorkingSetSize;
++    if (pid == getpid())
+     {
+-        pvmi->PagefileUsage = vm_info.phys_footprint;
+-        pvmi->PeakPagefileUsage = pvmi->PagefileUsage;
++        struct mach_task_basic_info info;
++        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
++
++        if (task_info( mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count ) == KERN_SUCCESS)
++            pvmi->PeakWorkingSetSize = max( info.resident_size_max, usage.ri_resident_size );
+     }
+ #endif
+-#endif
+ }
+ 
+ #elif defined(linux)
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -3900,7 +3900,9 @@
+             nt_process->SessionId = server_process->session_id;
+             nt_process->HandleCount = server_process->handle_count;
+             get_thread_times( server_process->unix_pid, -1, &nt_process->KernelTime, &nt_process->UserTime );
+-            fill_vm_counters( &nt_process->vmCounters, server_process->unix_pid );
++            /* the idle process has no Unix process, and no memory */
++            if (server_process->unix_pid != -1)
++                fill_vm_counters( &nt_process->vmCounters, server_process->unix_pid );
+         }
+ 
+         pos = (pos + 7) & ~7;
+--- a/server/process.c
++++ b/server/process.c
+@@ -2052,6 +2052,26 @@
+             fclose( f );
+         }
+         else set_error( STATUS_ACCESS_DENIED );
++#elif defined(__APPLE__)
++        struct rusage_info_v4 usage;
++        struct proc_taskinfo task;
++
++        /* an ended process keeps zeros: its Unix pid may be another's by now */
++        if (process->running_threads)
++        {
++            if (!proc_pid_rusage( process->unix_pid, RUSAGE_INFO_V4, (rusage_info_t *)&usage ) &&
++                proc_pidinfo( process->unix_pid, PROC_PIDTASKINFO, 0, &task, sizeof(task) ) == sizeof(task))
++            {
++                /* as ntdll counts them for the calling process */
++                reply->virtual_size = task.pti_resident_size + task.pti_virtual_size;
++                reply->peak_virtual_size = reply->virtual_size;
++                reply->working_set_size = usage.ri_resident_size;
++                reply->peak_working_set_size = usage.ri_resident_size;
++                reply->pagefile_usage = usage.ri_phys_footprint;
++                reply->peak_pagefile_usage = max( usage.ri_lifetime_max_phys_footprint, usage.ri_phys_footprint );
++            }
++            else set_error( STATUS_ACCESS_DENIED );
++        }
+ #elif defined(HAVE_LIBPROCSTAT)
+         struct procstat *procstat;
+         unsigned int count;
+--- a/dlls/wbemprox/builtin.c
++++ b/dlls/wbemprox/builtin.c
+@@ -4292,11 +4292,45 @@
+     return executable_path;
+ }
+ 
++static SYSTEM_PROCESS_INFORMATION *get_process_list(void)
++{
++    ULONG size = 0x4000;
++    NTSTATUS status;
++    void *buffer;
++
++    for (;;)
++    {
++        if (!(buffer = malloc( size ))) return NULL;
++        status = NtQuerySystemInformation( SystemProcessInformation, buffer, size, NULL );
++        if (status != STATUS_INFO_LENGTH_MISMATCH) break;
++        free( buffer );
++        size *= 2;
++    }
++    if (!status) return buffer;
++    free( buffer );
++    return NULL;
++}
++
++static UINT64 get_working_set( const SYSTEM_PROCESS_INFORMATION *list, DWORD pid )
++{
++    const char *ptr = (const char *)list;
++
++    while (ptr)
++    {
++        const SYSTEM_PROCESS_INFORMATION *spi = (const SYSTEM_PROCESS_INFORMATION *)ptr;
++
++        if (HandleToUlong( spi->UniqueProcessId ) == pid) return spi->vmCounters.WorkingSetSize;
++        ptr = spi->NextEntryOffset ? ptr + spi->NextEntryOffset : NULL;
++    }
++    return 0;
++}
++
+ static enum fill_status fill_process( struct table *table, const struct expr *cond )
+ {
+     WCHAR handle[11];
+     struct record_process *rec;
+     PROCESSENTRY32W entry;
++    SYSTEM_PROCESS_INFORMATION *list = NULL;
+     HANDLE snap;
+     enum fill_status status = FILL_STATUS_FAILED;
+     UINT row = 0, offset = 0;
+@@ -4304,6 +4338,7 @@
+     snap = CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 );
+     if (snap == INVALID_HANDLE_VALUE) return FILL_STATUS_FAILED;
+ 
++    list = get_process_list();
+     entry.dwSize = sizeof(entry);
+     if (!Process32FirstW( snap, &entry )) goto done;
+     if (!resize_table( table, 8, sizeof(*rec) )) goto done;
+@@ -4327,6 +4362,7 @@
+         rec->process_id     = entry.th32ProcessID;
+         rec->pprocess_id    = entry.th32ParentProcessID;
+         rec->thread_count   = entry.cntThreads;
++        rec->workingsetsize = get_working_set( list, entry.th32ProcessID );
+         /* methods */
+         rec->create         = process_create;
+         rec->get_owner      = process_get_owner;
+@@ -4343,6 +4379,7 @@
+     table->num_rows = row;
+ 
+ done:
++    free( list );
+     CloseHandle( snap );
+     return status;
+ }
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -1882,6 +1882,12 @@
+     pmc->QuotaNonPagedPoolUsage = vmc.QuotaNonPagedPoolUsage;
+     pmc->PagefileUsage = vmc.PagefileUsage;
+     pmc->PeakPagefileUsage = vmc.PeakPagefileUsage;
++    if (count >= sizeof(PROCESS_MEMORY_COUNTERS_EX))
++    {
++        /* the private bytes are the commit charge */
++        ((PROCESS_MEMORY_COUNTERS_EX *)pmc)->PrivateUsage = vmc.PagefileUsage;
++        pmc->cb = sizeof(PROCESS_MEMORY_COUNTERS_EX);
++    }
+     return TRUE;
+ }
+ 
+--- a/include/psapi.h
++++ b/include/psapi.h
+@@ -45,6 +45,21 @@
+ } PROCESS_MEMORY_COUNTERS;
+ typedef PROCESS_MEMORY_COUNTERS *PPROCESS_MEMORY_COUNTERS;
+ 
++typedef struct _PROCESS_MEMORY_COUNTERS_EX {
++  DWORD  cb;
++  DWORD  PageFaultCount;
++  SIZE_T PeakWorkingSetSize;
++  SIZE_T WorkingSetSize;
++  SIZE_T QuotaPeakPagedPoolUsage;
++  SIZE_T QuotaPagedPoolUsage;
++  SIZE_T QuotaPeakNonPagedPoolUsage;
++  SIZE_T QuotaNonPagedPoolUsage;
++  SIZE_T PagefileUsage;
++  SIZE_T PeakPagefileUsage;
++  SIZE_T PrivateUsage;
++} PROCESS_MEMORY_COUNTERS_EX;
++typedef PROCESS_MEMORY_COUNTERS_EX *PPROCESS_MEMORY_COUNTERS_EX;
++
+ typedef union _PSAPI_WORKING_SET_EX_BLOCK {
+     ULONG_PTR Flags;
+     struct {

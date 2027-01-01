@@ -1,0 +1,307 @@
+Resolve in the pass that drew, as its store action.
+
+A resolve of a whole attachment right after the pass that drew it loaded and
+stored every sample again. It becomes the store action of that pass, unless a
+barrier since the pass began may have made something a resolve destination. The
+samples are not stored if they are cleared next.
+Switch: resolve (DXMT_D3D12_PASSES).
+
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index 14dfd9b..cdbe786 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -45,6 +45,9 @@ enum PassOption : uint32_t {
+   PassOptionClear = 1u << 0,
+   /* "merge": passes in a row on the same attachments become one */
+   PassOptionMerge = 1u << 1,
++  /* "resolve": a multisample resolve becomes the store action of the pass
++     that drew what it is about */
++  PassOptionResolve = 1u << 6,
+ };
+ 
+ uint32_t PassOptions();
+@@ -56,6 +59,9 @@ struct EncoderData {
+      that pass before an access of this one, or an access of that pass before
+      a write of this one */
+   bool hazard = false;
++  /* Since then, a barrier came that may have made something a resolve
++     destination: the pass before may have read it */
++  bool to_resolve_dest = false;
+   EncoderData *next = nullptr;
+   /* DXMT_D3D12_PASS_DUMP only */
+   framedump::EncoderDebug *dbg = nullptr;
+@@ -186,6 +192,7 @@ struct ComputeEncoderData : EncoderData {
+ struct ResolveEncoderData : EncoderData {
+   TextureViewRef src;
+   TextureViewRef dst;
++  WMTPixelFormat format = WMTPixelFormatInvalid; // of both views
+ 
+   ResolveEncoderData() {
+     type = EncoderType::Resolve;
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 1c87e85..c84177b 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -222,6 +222,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
+   EncoderType list_current_encoder_type_ = EncoderType::Null;
+   /* EncoderData::hazard of the next pass */
+   bool hazard_ = false;
++  bool to_resolve_dest_ = false;
+ 
+   /* state */
+ 
+@@ -385,7 +386,7 @@ public:
+ 
+     encoder_count = std::numeric_limits<size_t>::max();
+     visibility_result_count = 0;
+-    hazard_ = false;
++    hazard_ = to_resolve_dest_ = false;
+     record_error_ = S_OK;
+     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+       bundle_ = std::make_unique<BundleRecording>();
+@@ -444,11 +445,12 @@ public:
+     }
+ 
+     EndCommandListPass(profile::Split::ListEnd);
+-    if (hazard_) {
++    if (hazard_ || to_resolve_dest_) {
+       // for the first pass of the next command list
+       auto last = allocator_->AllocatePass<EncoderData>();
+       last->type = EncoderType::Null;
+       last->hazard = std::exchange(hazard_, false);
++      last->to_resolve_dest = std::exchange(to_resolve_dest_, false);
+       allocator_->InvalidateCurrentPass();
+     }
+     profile::count(profile::Counter::ListsClosed);
+@@ -521,6 +523,7 @@ public:
+     auto encoder = allocator_->AllocatePass<EncoderDataType>();
+     list_current_encoder_type_ = encoder->type;
+     encoder->hazard = std::exchange(hazard_, false);
++    encoder->to_resolve_dest = std::exchange(to_resolve_dest_, false);
+     if (list_current_encoder_type_ == EncoderType::Render)
+       vro_state_.beginEncoder();
+     return encoder;
+@@ -3080,6 +3083,7 @@ public:
+ 
+       resolve->src = src->view(src_view);
+       resolve->dst = dst->view(dst_view);
++      resolve->format = format;
+     }
+     EndCommandListPass(profile::Split::None);
+   };
+@@ -3197,6 +3201,9 @@ public:
+     // barriers; they tell which passes must stay apart
+     for (UINT i = 0; i < Count && !hazard_; i++)
+       hazard_ = IsHazard(barriers[i]);
++    for (UINT i = 0; i < Count; i++)
++      to_resolve_dest_ |= barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
++                          (barriers[i].Transition.StateAfter & D3D12_RESOURCE_STATE_RESOLVE_DEST);
+   };
+ 
+   /* Whether the barrier may stand between two draws: one of them wrote, or is
+@@ -4942,7 +4949,7 @@ public:
+         profile::count(profile::Counter::EnhancedBarriers, pBarrierGroups[i].NumBarriers);
+     // as ResourceBarrier()
+     if (NumBarrierGroups)
+-      hazard_ = true;
++      hazard_ = to_resolve_dest_ = true;
+   }
+ };
+ 
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 6425056..146c6b9 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -52,10 +52,11 @@ constexpr uint32_t kTimestampSamplesPerBuffer = 256u;
+ uint32_t
+ PassOptions() {
+   static const uint32_t options = [] {
+-    constexpr uint32_t kDefault = PassOptionClear | PassOptionMerge;
++    constexpr uint32_t kDefault = PassOptionClear | PassOptionMerge | PassOptionResolve;
+     constexpr std::pair<const char *, uint32_t> kNames[] = {
+         {"clear", PassOptionClear},
+         {"merge", PassOptionMerge},
++        {"resolve", PassOptionResolve},
+     };
+     auto value = env::getEnvVar("DXMT_D3D12_PASSES");
+     if (value.empty())
+@@ -981,11 +982,15 @@ private:
+   - Render passes that follow each other on the same attachments, which the later ones load, become one, if no barrier
+     between them may order an access of one after a write of the other (EncoderData::hazard).
+   - An attachment is not stored if a clear of all of it follows the pass.
++  - A resolve of all of an attachment right after the pass that drew it becomes its store action. The destination is
++    written while the pass runs then, so it must not have been anything else than a resolve destination since the pass
++    began: no barrier may have made it one (EncoderData::to_resolve_dest).
+   */
+   struct RecordedPass {
+     EncoderData *data;
+     uint32_t list;
+     bool hazard;
++    bool to_resolve_dest;
+   };
+   std::vector<RecordedPass> recorded_;
+ 
+@@ -1093,6 +1098,54 @@ private:
+     return same(a->depth, b->depth) && same(a->stencil, b->stencil);
+   }
+ 
++  /* The attachment of a render pass whose store action can do a resolve */
++  static int
++  ResolvedAttachment(const RenderEncoderData *pass, const ResolveEncoderData *resolve) {
++    if (pass->render_target_array_length > 1)
++      return -1;
++    for (unsigned i = 0; i < pass->colors.size(); i++) {
++      auto &color = pass->colors[i];
++      if (!color.attachment || color.attachment->allocation != resolve->src->allocation)
++        continue;
++      auto &x = color.attachment->key, &y = resolve->src->key;
++      auto descriptor = color.attachment->allocation->descriptor;
++      return x.array_start == y.array_start && x.mip_start == y.mip_start && !color.resolve_attachment &&
++                     color.store_action == WMTStoreActionStore && pass->color_formats[i] == resolve->format &&
++                     // all of it
++                     descriptor && descriptor->width() == pass->render_target_width &&
++                     descriptor->height() == pass->render_target_height
++                 ? int(i)
++                 : -1;
++    }
++    return -1;
++  }
++
++  /* How many resolves after recorded_[begin, end), which become one pass, its
++     store actions can do */
++  size_t
++  CountStoredResolves(size_t begin, size_t end) {
++    // what was read by the first of the passes may have become a destination before a later one
++    for (size_t i = begin + 1; i < end; i++)
++      if (recorded_[i].to_resolve_dest)
++        return 0;
++    size_t next = end;
++    uint32_t done = 0;
++    for (; next < recorded_.size() && recorded_[next].data->type == EncoderType::Resolve; next++) {
++      auto resolve = static_cast<const ResolveEncoderData *>(recorded_[next].data);
++      int i = ResolvedAttachment(static_cast<const RenderEncoderData *>(recorded_[begin].data), resolve);
++      if (recorded_[next].to_resolve_dest || i < 0 || (done & (1u << i)))
++        break;
++      // two resolves to one place stay in order
++      bool twice = false;
++      for (size_t j = end; j < next; j++)
++        twice |= static_cast<const ResolveEncoderData *>(recorded_[j].data)->dst->allocation == resolve->dst->allocation;
++      if (twice)
++        break;
++      done |= 1u << i;
++    }
++    return next - end;
++  }
++
+   /* Encodes the clears no render pass took. */
+   void
+   EncodePending(SubmissionBatch &batch) {
+@@ -1111,12 +1164,13 @@ private:
+     recorded_.clear();
+     pending_.clear();
+     for (uint32_t list = 0; list < lists.size(); list++) {
+-      bool hazard = false;
++      bool hazard = false, to_resolve_dest = false;
+       for (auto data = lists[list].entry; data; data = data->next) {
+         hazard |= data->hazard;
++        to_resolve_dest |= data->to_resolve_dest;
+         if (data->type == EncoderType::Null && data->next)
+           continue;
+-        recorded_.push_back({data, list, std::exchange(hazard, false)});
++        recorded_.push_back({data, list, std::exchange(hazard, false), std::exchange(to_resolve_dest, false)});
+       }
+     }
+ 
+@@ -1175,10 +1229,11 @@ private:
+                  !recorded_[end].hazard &&
+                  CanMerge(static_cast<RenderEncoderData *>(data), static_cast<RenderEncoderData *>(recorded_[end].data)))
+             end++;
+-        EncodeRenderPasses(batch, i, end, visibility_buffers[recorded.list]);
++        size_t resolves = options & PassOptionResolve ? CountStoredResolves(i, end) : 0;
++        EncodeRenderPasses(batch, i, end, end + resolves, visibility_buffers[recorded.list]);
+         if (dumping)
+           DumpRenderPass(batch, static_cast<RenderEncoderData *>(data), dump_index);
+-        i = end;
++        i = end + resolves;
+         continue;
+       }
+       EncodePending(batch);
+@@ -1186,7 +1241,7 @@ private:
+         ResolvePendingTimestamps(batch);
+       if (batch.profile)
+         profile::begin_pass(batch.profile, data);
+-      EncodePass(batch, data, visibility_buffers[recorded.list]);
++      EncodePass(batch, i, visibility_buffers[recorded.list]);
+       i++;
+     }
+     begin_lists(lists.size());
+@@ -1233,9 +1288,9 @@ private:
+   }
+ 
+   /* Encodes recorded_[begin, end), render passes on the same attachments, as
+-     one */
++     one, with the resolves recorded_[end, next) */
+   void
+-  EncodeRenderPasses(SubmissionBatch &batch, size_t begin, size_t end, WMT::Buffer visibility_buffer) {
++  EncodeRenderPasses(SubmissionBatch &batch, size_t begin, size_t end, size_t next, WMT::Buffer visibility_buffer) {
+     auto data = static_cast<const RenderEncoderData *>(recorded_[begin].data);
+     WMTRenderPassInfo render_pass_info;
+     WMT::InitializeRenderPassInfo(render_pass_info);
+@@ -1297,9 +1352,16 @@ private:
+           info.clear_color = clear->color;
+       }
+       if (color.attachment && info.store_action == WMTStoreActionStore &&
+-          IsOverwritten(end, color.attachment, color.depth_plane, true, 1))
++          IsOverwritten(next, color.attachment, color.depth_plane, true, 1))
+         info.store_action = WMTStoreActionDontCare;
+     }
++    for (size_t i = end; i < next; i++) {
++      auto resolve = static_cast<const ResolveEncoderData *>(recorded_[i].data);
++      auto &info = render_pass_info.colors[ResolvedAttachment(data, resolve)];
++      info.resolve_texture = resolve->dst.texture();
++      info.store_action = info.store_action == WMTStoreActionDontCare ? WMTStoreActionMultisampleResolve
++                                                                      : WMTStoreActionStoreAndMultisampleResolve;
++    }
+     if (data->depth.attachment) {
+       auto &info = render_pass_info.depth;
+       const ClearEncoderData *clear;
+@@ -1309,7 +1371,7 @@ private:
+           info.clear_depth = clear->depth_stencil.first;
+       }
+       if (info.store_action == WMTStoreActionStore &&
+-          IsOverwritten(end, data->depth.attachment, data->depth.depth_plane, false, 1))
++          IsOverwritten(next, data->depth.attachment, data->depth.depth_plane, false, 1))
+         info.store_action = WMTStoreActionDontCare;
+     }
+     if (data->stencil.attachment) {
+@@ -1321,7 +1383,7 @@ private:
+           info.clear_stencil = clear->depth_stencil.second;
+       }
+       if (info.store_action == WMTStoreActionStore &&
+-          IsOverwritten(end, data->stencil.attachment, data->stencil.depth_plane, false, 2))
++          IsOverwritten(next, data->stencil.attachment, data->stencil.depth_plane, false, 2))
+         info.store_action = WMTStoreActionDontCare;
+     }
+     EncodePending(batch);
+@@ -1365,7 +1427,8 @@ private:
+   }
+ 
+   void
+-  EncodePass(SubmissionBatch &batch, EncoderData *current, WMT::Buffer visibility_buffer) {
++  EncodePass(SubmissionBatch &batch, size_t index, WMT::Buffer visibility_buffer) {
++    auto current = recorded_[index].data;
+     auto &cmdbuf = batch.cmdbuf;
+     switch (current->type) {
+     case EncoderType::Null:
+@@ -1408,7 +1471,10 @@ private:
+       WMT::InitializeRenderPassInfo(info);
+       info.colors[0].texture = data->src.texture();
+       info.colors[0].load_action = WMTLoadActionLoad;
+-      info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
++      info.colors[0].store_action = (PassOptions() & PassOptionResolve) && !framedump::capturing() &&
++                                            IsOverwritten(index + 1, data->src, 0, true, 1)
++                                        ? WMTStoreActionMultisampleResolve
++                                        : WMTStoreActionStoreAndMultisampleResolve;
+       info.colors[0].resolve_texture = data->dst.texture();
+ 
+       auto encoder = cmdbuf.renderCommandEncoder(info);

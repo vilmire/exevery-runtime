@@ -1,0 +1,1613 @@
+Direct3D 11 tessellation followed by a geometry shader.
+
+Such a draw was dropped. Metal has no stage between the mesh function that
+evaluates the domain shader and the rasterizer, so the draw is captured first,
+as Direct3D 12 does for stream output: a count pass tells how many primitives
+and vertices each patch has, functions add them up, a write pass puts what the
+domain shader produces at its place in the order of the draw, and a geometry
+pipeline reads it as a list.
+
+The draw is divided into windows of about 32 MB of vertices or a million
+primitives, each written and drawn before the next, up to 64 windows. Patches
+past that are left out, which is logged once for each pipeline.
+
+diff --git a/src/airconv/air_type.cpp b/src/airconv/air_type.cpp
+index 9d064c53..f6e2dbc1 100644
+--- a/src/airconv/air_type.cpp
++++ b/src/airconv/air_type.cpp
+@@ -99,6 +99,8 @@ AirType::AirType(LLVMContext &context) : context(context) {
+       _int, // vertex capacity
+       _int, // primitive capacity
+       _int, // primitives captured
++      _int, // first patch
++      _int, // patch after the last
+     },
+     "dxmt_tessellation_capture"
+   );
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 80ae75b9..d95bfbb7 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -367,6 +367,11 @@ struct SM50_TESSELLATION_CAPTURE_RECORD {
+   /* the primitives captured, for the geometry stage that reads them; written
+      after the write pass */
+   uint32_t primitive_count;
++  /* the patches the write pass captures, from the first to the one after the
++     last: 0 and ~0u for all; it leaves out the object threadgroups whose first
++     patch is another */
++  uint32_t patch_begin;
++  uint32_t patch_end;
+ };
+ 
+ /* The vertex function of a geometry pipeline that reads the primitives a
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index cfccfa42..21a0dc87 100644
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -919,13 +919,18 @@ convert_dxbc_vertex_hull_shader(
+     llvm::Value *meshgroup_to_dispatch = air.getInt3(1, 1, 1);
+     llvm::Value *workloads_to_dispatch = builder.CreateLoad(types._int, workload_count);
+     if (capture) {
+-      // the count pass runs no mesh threadgroup
+-      workloads_to_dispatch = builder.CreateSelect(
+-          builder.CreateICmpEQ(
+-              builder.CreateExtractValue(capture_record, {5}), builder.getInt32(SM50_TESSELLATION_CAPTURE_COUNT)
+-          ),
+-          builder.getInt32(0), workloads_to_dispatch
++      // the count pass runs no mesh threadgroup, the write pass those of the
++      // patches it is for
++      auto left_out = builder.CreateICmpEQ(
++          builder.CreateExtractValue(capture_record, {5}), builder.getInt32(SM50_TESSELLATION_CAPTURE_COUNT)
++      );
++      left_out = builder.CreateOr(
++          left_out, builder.CreateICmpULT(capture_first_patch, builder.CreateExtractValue(capture_record, {9}))
++      );
++      left_out = builder.CreateOr(
++          left_out, builder.CreateICmpUGE(capture_first_patch, builder.CreateExtractValue(capture_record, {10}))
+       );
++      workloads_to_dispatch = builder.CreateSelect(left_out, builder.getInt32(0), workloads_to_dispatch);
+       builder.CreateStore(
+           capture_first_patch,
+           builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(kPayloadCaptureFirstPatch)})
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index e205e8fc..90053bd2 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -1760,6 +1760,13 @@ public:
+     });
+   }
+ 
++  /* Where a tessellation draw has the bytes drawTessellationGeometry() takes,
++     if it takes any */
++  uint64_t
++  PreAllocateTessellationGeometry() {
++    return tess_geometry_ ? PreAllocateArgumentBuffer(kTessellationGeometryArgumentSize, 32) : 0;
++  }
++
+   void
+   TessellationDraw(
+       UINT NumControlPoint, UINT VertexCount, UINT InstanceCount, UINT StartVertexLocation,
+@@ -1767,7 +1774,8 @@ public:
+   ) {
+     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_ARGUMENTS), 32);
+     auto max_object_threadgroups = max_object_threadgroups_;
+-    EmitDraw([=](ArgumentEncodingContext &enc) {
++    EmitDraw([=, geometry = tess_geometry_,
++              geometry_offset = PreAllocateTessellationGeometry()](ArgumentEncodingContext &enc) {
+       uint32_t VertexCountPerInstance = VertexCount;
+       if (Auto && !DrawAutoVertexCount(enc, VertexCountPerInstance))
+         return;
+@@ -1792,6 +1800,12 @@ public:
+ 
+       enc.bumpVisibilityResultOffset();
+       enc.resolveRenderPassBarrier();
++      if (geometry)
++        return enc.drawTessellationGeometry(
++            {PatchPerObjectInstance, InstanceCount, nullptr, enc.getFinalArgumentBuffer(),
++             enc.getFinalArgumentBufferOffset(draw_arguments_offset), 0, {}, 0, NumControlPoint},
++            geometry_offset
++        );
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw>();
+       cmd.type = WMTRenderCommandDXMTTessellationMeshDraw;
+       cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+@@ -1810,7 +1824,8 @@ public:
+     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
+     auto draw_arguments_offset = PreAllocateArgumentBuffer(sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), 32);
+     auto max_object_threadgroups = max_object_threadgroups_;
+-    EmitDraw([=](ArgumentEncodingContext &enc) {
++    EmitDraw([=, geometry = tess_geometry_,
++              geometry_offset = PreAllocateTessellationGeometry()](ArgumentEncodingContext &enc) {
+       DXMT_DRAW_INDEXED_ARGUMENTS *draw_argument = enc.getMappedArgumentBuffer<DXMT_DRAW_INDEXED_ARGUMENTS>(draw_arguments_offset);
+       draw_argument->BaseVertex = BaseVertexLocation;
+       draw_argument->IndexCount = IndexCountPerInstance;
+@@ -1834,6 +1849,13 @@ public:
+       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
+       enc.bumpVisibilityResultOffset();
+       enc.resolveRenderPassBarrier();
++      if (geometry)
++        return enc.drawTessellationGeometry(
++            {PatchPerObjectInstance, InstanceCount, nullptr, enc.getFinalArgumentBuffer(),
++             enc.getFinalArgumentBufferOffset(draw_arguments_offset), 0, index_buffer,
++             IndexBufferOffset + index_sub_offset, NumControlPoint},
++            geometry_offset
++        );
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw_indexed>();
+       cmd.type = WMTRenderCommandDXMTTessellationMeshDrawIndexed;
+       cmd.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
+@@ -2201,7 +2223,8 @@ public:
+   ) {
+     auto max_object_threadgroups = max_object_threadgroups_;
+     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+-      EmitDraw([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
++      EmitDraw([=, ArgBuffer = bindable->buffer(), geometry = tess_geometry_,
++                geometry_offset = PreAllocateTessellationGeometry()](ArgumentEncodingContext &enc) {
+         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
+             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_ARGUMENTS), ResourceAccess::Read
+         );
+@@ -2215,8 +2238,16 @@ public:
+             buffer->buffer(), buffer->gpuAddress() + buffer_offset,
+             AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup,
+             dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
+-            dispatch_arg.offset, max_object_threadgroups);
++            dispatch_arg.offset,
++            geometry ? std::min<uint64_t>(max_object_threadgroups, kTessellationGeometryIndirectThreadgroups)
++                     : max_object_threadgroups);
+         enc.resolveRenderPassBarrier();
++        if (geometry)
++          return enc.drawTessellationGeometry(
++              {0, 0, &dispatch_arg, buffer->buffer(), buffer_offset + AlignedByteOffsetForArgs,
++               buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs, {}, 0, NumControlPoint},
++              geometry_offset
++          );
+         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw_indirect>();
+         cmd.type = WMTRenderCommandDXMTTessellationMeshDrawIndirect;
+         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+@@ -2238,7 +2269,8 @@ public:
+     auto max_object_threadgroups = max_object_threadgroups_;
+ 
+     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+-      EmitDraw([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
++      EmitDraw([=, ArgBuffer = bindable->buffer(), geometry = tess_geometry_,
++                geometry_offset = PreAllocateTessellationGeometry()](ArgumentEncodingContext &enc) {
+         auto [buffer, buffer_offset] = enc.access<PipelineStage::Vertex>(
+             ArgBuffer, AlignedByteOffsetForArgs, sizeof(DXMT_DRAW_INDEXED_ARGUMENTS), ResourceAccess::Read
+         );
+@@ -2253,8 +2285,16 @@ public:
+             buffer->buffer(), buffer->gpuAddress() + buffer_offset,
+             AlignedByteOffsetForArgs, NumControlPoint, PatchPerGroup,
+             dispatch_arg.gpu_buffer, dispatch_arg.gpu_address,
+-            dispatch_arg.offset, max_object_threadgroups);
++            dispatch_arg.offset,
++            geometry ? std::min<uint64_t>(max_object_threadgroups, kTessellationGeometryIndirectThreadgroups)
++                     : max_object_threadgroups);
+         enc.resolveRenderPassBarrier();
++        if (geometry)
++          return enc.drawTessellationGeometry(
++              {0, 0, &dispatch_arg, buffer->buffer(), buffer_offset + AlignedByteOffsetForArgs,
++               buffer->gpuAddress() + buffer_offset + AlignedByteOffsetForArgs, index_buffer, IndexBufferOffset + index_sub_offset, NumControlPoint},
++              geometry_offset
++          );
+         auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect>();
+         cmd.type = WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect;
+         cmd.dispatch_args_buffer = dispatch_arg.gpu_buffer;
+@@ -5477,12 +5517,12 @@ public:
+     if (Desc.SampleCount != 1)
+       return SM50_SHADER_DEPTH_BIAS_NONE;
+     // D3D biases triangles only, wireframe ones included
+-    if (Desc.HullShader) {
+-      // FinalizeTessellationRenderPipeline draws triangles only
+-    } else if (Desc.GeometryShader && Desc.GSPassthrough == ~0u) {
++    if (Desc.GeometryShader && Desc.GSPassthrough == ~0u) {
+       // The tokenized output topology has the value of D3D_PRIMITIVE_TOPOLOGY
+       if (Desc.GeometryShader->reflection().GeometryShader.OutputTopology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
+         return SM50_SHADER_DEPTH_BIAS_NONE;
++    } else if (Desc.HullShader) {
++      // FinalizeTessellationRenderPipeline draws triangles only
+     } else if (Desc.TopologyClass != WMTPrimitiveTopologyClassTriangle) {
+       return SM50_SHADER_DEPTH_BIAS_NONE;
+     }
+@@ -5518,7 +5558,10 @@ public:
+     if (!HS) {
+       return DrawCallStatus::Invalid;
+     }
+-    switch (HS->reflection().Tessellator.OutputPrimitive) {
++    auto GS = GetManagedShader<PipelineStage::Geometry>();
++    bool geometry = GS && GS->reflection().GeometryShader.GSPassThrough == ~0u;
++    // what a geometry shader makes of lines and points is drawn
++    switch (geometry ? MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW : HS->reflection().Tessellator.OutputPrimitive) {
+     case MTL_TESSELLATOR_OUTPUT_LINE:
+       EmitST([](ArgumentEncodingContext &enc) {
+         enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedTessellationOutputPrimitive);
+@@ -5535,8 +5578,12 @@ public:
+     if (!state_.ShaderStages[PipelineStage::Domain].Shader) {
+       return DrawCallStatus::Invalid;
+     }
+-    auto GS = GetManagedShader<PipelineStage::Geometry>();
+-    if (GS && GS->reflection().GeometryShader.GSPassThrough == ~0u) {
++    // Streaming out after tessellation is not implemented
++    if (geometry && (com_cast<IMTLD3D11StreamOutputLayout>(
++                         state_.ShaderStages[PipelineStage::Geometry].Shader.ptr()
++                     ) != nullptr ||
++                     !IsGeometryShaderAfterTessellator(HS, GS))) {
++      ERR_ONCE("Omitted draws with a geometry shader after tessellation: it streams out, or takes other primitives");
+       EmitST([](ArgumentEncodingContext &enc) {
+         enc.setCompatibilityFlag(FeatureCompatibility::UnsupportedGeometryTessellationDraw);
+       });
+@@ -5557,6 +5604,7 @@ public:
+       return DrawCallStatus::Invalid;
+     }
+ 
++    tess_geometry_ = geometry;
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
+       auto render_encoder = enc.currentRenderEncoder();
+       render_encoder->use_tessellation = 1;
+@@ -5564,6 +5612,7 @@ public:
+       pso->GetPipeline(&GraphicsPipeline); // may block
+       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
+       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
++      enc.tess_geometry = GraphicsPipeline.Geometry;
+       enc.currentRenderEncoder()->pso_valid = bool(GraphicsPipeline.PipelineState);
+       if (!GraphicsPipeline.PipelineState)
+         return;
+@@ -5589,6 +5638,12 @@ public:
+       state_.ShaderStages[PipelineStage::Domain].Samplers.set_dirty();
+       previous_render_pipeline_state = CommandBufferState::TessellationRenderPipelineReady;
+     }
++    if (geometry) {
++      // Tessellation without a geometry shader does not upload them
++      state_.ShaderStages[PipelineStage::Geometry].ConstantBuffers.set_dirty();
++      state_.ShaderStages[PipelineStage::Geometry].SRVs.set_dirty();
++      state_.ShaderStages[PipelineStage::Geometry].Samplers.set_dirty();
++    }
+ 
+     return DrawCallStatus::Tessellation;
+   }
+@@ -5824,6 +5879,11 @@ public:
+       UploadShaderStageResourceBinding<PipelineStage::Pixel, PipelineKind::Tessellation>();
+       UploadShaderStageResourceBinding<PipelineStage::Hull, PipelineKind::Tessellation>();
+       UploadShaderStageResourceBinding<PipelineStage::Domain, PipelineKind::Tessellation>();
++      if (tess_geometry_) {
++        UploadShaderStageResourceBinding<PipelineStage::Geometry, PipelineKind::Geometry>();
++        // The upload left the buffers of the geometry shader set
++        EmitST([](ArgumentEncodingContext &enc) { enc.bindMeshStage(PipelineStage::Domain); });
++      }
+     } else if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady) {
+       UploadShaderStageResourceBinding<PipelineStage::Vertex, PipelineKind::Geometry>();
+       UploadShaderStageResourceBinding<PipelineStage::Pixel, PipelineKind::Geometry>();
+@@ -6016,6 +6076,8 @@ protected:
+   MTLD3D11Device *device;
+   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
+   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
++  /* A geometry shader follows the tessellation of the current pipeline */
++  bool tess_geometry_ = false;
+   /* ShaderDepthBias of the last pipeline */
+   bool shader_depth_bias_ = false;
+   /* IndexBufferFormat of the last tessellation or geometry pipeline: their
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 380d375c..32872aa3 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -54,6 +54,8 @@ struct MTL_COMPILED_TESSELLATION_MESH_PIPELINE {
+   WMT::RenderPipelineState PipelineState;
+   uint32_t NumControlPointOutputElement;
+   uint32_t ThreadsPerPatch;
++  /* Of a pipeline with a geometry shader, whose geometry_pso is PipelineState */
++  dxmt::TessellationGeometryPipeline Geometry = {};
+ };
+ 
+ namespace std {
+@@ -193,4 +195,16 @@ CreateGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDes
+ std::unique_ptr<MTLCompiledTessellationMeshPipeline>
+ CreateTessellationMeshPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
+ 
++/* The largest tessellation factor the shaders of a tessellation pipeline are
++   compiled for */
++uint32_t GetMaxPotentialTessFactor(MTLD3D11Device *pDevice, const MTL_GRAPHICS_PIPELINE_DESC *pDesc);
++
++/* Whether a geometry shader that is not a pass-through takes the primitives
++   the tessellator of a hull shader makes */
++bool IsGeometryShaderAfterTessellator(ManagedShader HullShader, ManagedShader GeometryShader);
++
++/* With such a geometry shader, see TessellationGeometryPipeline */
++std::unique_ptr<MTLCompiledTessellationMeshPipeline>
++CreateTessellationGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
++
+ }; // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index adfa929b..22616cf5 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -706,7 +706,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc)});
++    auto [iter, inserted] = pipelines_ts_.insert({*pDesc, pDesc->GeometryShader && pDesc->GSPassthrough == ~0u
++                                                              ? CreateTessellationGeometryPipeline(device, pDesc)
++                                                              : CreateTessellationMeshPipeline(device, pDesc)});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated tessellation pipeline");
+     } else {
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 6828a49b..9e1ed07f 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -29,6 +29,30 @@ namespace dxmt {
+ 
+ static dxmt::mutex ts_global_mutex;
+ 
++uint32_t
++GetMaxPotentialTessFactor(MTLD3D11Device *pDevice, const MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
++  auto &domain_reflection = pDesc->DomainShader->reflection();
++  uint32_t max_potential_factor = domain_reflection.PostTessellator.MaxPotentialTessFactor;
++
++  if (!pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
++    // indeed this value might be too conservative
++    max_potential_factor = std::min(8u, max_potential_factor);
++  }
++  auto expected_tess_factor = pDesc->HullShader->reflection().Tessellator.MaxFactor;
++  if (uint32_t tess_factor_config = Config::getInstance().getOption<int32_t>("d3d11.maxTessFactor", 0u);
++      tess_factor_config >= 4 && tess_factor_config <= 64) {
++    expected_tess_factor = tess_factor_config;
++    max_potential_factor = std::min(tess_factor_config, max_potential_factor);
++  }
++  if ((float)max_potential_factor < expected_tess_factor) {
++    WARN(
++        "maxtessfactor(", expected_tess_factor, ") is too large for a mesh pipeline. Clamping to ",
++        max_potential_factor
++    );
++  }
++  return max_potential_factor;
++}
++
+ class MTLCompiledTessellationPipelineImpl: public MTLCompiledTessellationMeshPipeline {
+ public:
+   MTLCompiledTessellationPipelineImpl(MTLD3D11Device *pDevice,
+@@ -50,35 +74,17 @@ public:
+     }
+ 
+     hull_reflection = pDesc->HullShader->reflection();
+-    auto &domain_reflection = pDesc->DomainShader->reflection();
+-    uint32_t max_potential_factor = domain_reflection.PostTessellator.MaxPotentialTessFactor;
+-
+-    if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
+-      // indeed this value might be too conservative
+-      max_potential_factor = std::min(8u, max_potential_factor);
+-    }
+-    auto expected_tess_factor = hull_reflection.Tessellator.MaxFactor;
+-    if (uint32_t tess_factor_config = Config::getInstance().getOption<int32_t>("d3d11.maxTessFactor", 0u);
+-        tess_factor_config >= 4 && tess_factor_config <= 64) {
+-      expected_tess_factor = tess_factor_config;
+-      max_potential_factor = std::min(tess_factor_config, max_potential_factor);
+-    }
+-    if ((float)max_potential_factor < expected_tess_factor) {
+-      WARN(
+-          "maxtessfactor(", expected_tess_factor, ") is too large for a mesh pipeline. Clamping to ",
+-          max_potential_factor
+-      );
+-    }
++    uint32_t max_potential_factor = GetMaxPotentialTessFactor(pDevice, pDesc);
+ 
+     VertexHullShader =
+         pDesc->HullShader->get_shader(ShaderVariantTessellationVertexHull{
+             pDesc->InputLayout,
+             pDesc->VertexShader, pDesc->IndexBufferFormat,
+-            max_potential_factor});
++            max_potential_factor, false});
+     DomainShader =
+         pDesc->DomainShader->get_shader(ShaderVariantTessellationDomain{
+             pDesc->HullShader, pDesc->GSPassthrough,
+-            max_potential_factor, !pDesc->RasterizationEnabled});
++            max_potential_factor, !pDesc->RasterizationEnabled, false});
+     if (pDesc->PixelShader) {
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+diff --git a/src/d3d11/d3d11_pipeline_tsgs.cpp b/src/d3d11/d3d11_pipeline_tsgs.cpp
+new file mode 100644
+index 00000000..e7b253e5
+--- /dev/null
++++ b/src/d3d11/d3d11_pipeline_tsgs.cpp
+@@ -0,0 +1,257 @@
++
++#include "Metal.hpp"
++#include "airconv_public.h"
++#include "d3d11_device.hpp"
++#include "d3d11_pipeline.hpp"
++#include "d3d11_shader.hpp"
++#include "log/log.hpp"
++#include "thread.hpp"
++#include <algorithm>
++
++namespace dxmt {
++
++/* D3D10_SB_PRIMITIVE */
++enum : uint32_t { kPrimitivePoint = 1, kPrimitiveLine = 2, kPrimitiveTriangle = 3 };
++
++bool
++IsGeometryShaderAfterTessellator(ManagedShader HullShader, ManagedShader GeometryShader) {
++  uint32_t primitive = GeometryShader->reflection().GeometryShader.Primitive;
++  switch (HullShader->reflection().Tessellator.OutputPrimitive) {
++  case MTL_TESSELLATOR_OUTPUT_POINT:
++    return primitive == kPrimitivePoint;
++  case MTL_TESSELLATOR_OUTPUT_LINE:
++    return primitive == kPrimitiveLine;
++  case MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW:
++  case MTL_TESSELLATOR_TRIANGLE_CCW:
++    return primitive == kPrimitiveTriangle;
++  default:
++    return false;
++  }
++}
++
++class MTLCompiledTessellationGeometryPipelineImpl : public MTLCompiledTessellationMeshPipeline {
++public:
++  MTLCompiledTessellationGeometryPipelineImpl(MTLD3D11Device *pDevice, const MTL_GRAPHICS_PIPELINE_DESC *pDesc)
++      : num_rtvs(pDesc->NumColorAttachments),
++        depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
++        pBlendState(pDesc->BlendState),
++        RasterizationEnabled(pDesc->RasterizationEnabled),
++        SampleCount(pDesc->SampleCount),
++        ShaderDepthBias(pDesc->ShaderDepthBias) {
++    if (pDesc->RasterizationEnabled && !pDesc->PixelShader)
++      num_rtvs = 0;
++    uint32_t unorm_output_reg_mask = 0;
++    for (unsigned i = 0; i < num_rtvs; i++) {
++      rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
++      unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(pDesc->ColorAttachmentFormats[i])) << i);
++    }
++
++    hull_reflection = pDesc->HullShader->reflection();
++    geometry_.max_factor = GetMaxPotentialTessFactor(pDevice, pDesc);
++    geometry_.registers = pDesc->DomainShader->reflection().PostTessellator.MaxOutputRegister;
++    // as get_vertex_primitive_count_in_warp in dxbc_converter_gs.cpp has it
++    switch (hull_reflection.Tessellator.OutputPrimitive) {
++    case MTL_TESSELLATOR_OUTPUT_POINT:
++      geometry_.vertices_per_primitive = 1;
++      geometry_.warp_vertices = 32;
++      break;
++    case MTL_TESSELLATOR_OUTPUT_LINE:
++      geometry_.vertices_per_primitive = 2;
++      geometry_.warp_vertices = 32;
++      break;
++    default:
++      geometry_.vertices_per_primitive = 3;
++      geometry_.warp_vertices = 30;
++      break;
++    }
++    geometry_.warp_primitives = geometry_.warp_vertices / geometry_.vertices_per_primitive;
++
++    VertexHullShader = pDesc->HullShader->get_shader(ShaderVariantTessellationVertexHull{
++        pDesc->InputLayout, pDesc->VertexShader, pDesc->IndexBufferFormat, geometry_.max_factor, true});
++    DomainShader = pDesc->DomainShader->get_shader(
++        ShaderVariantTessellationDomain{pDesc->HullShader, ~0u, geometry_.max_factor, true, true});
++    input_variant_ = {nullptr, pDesc->GeometryShader, SM50_INDEX_BUFFER_FORMAT_NONE, false, false, 1, true};
++    geometry_variant_ = {pDesc->DomainShader, false, 0, SM50_GEOMETRY_STREAM_OUTPUT_WRITE, false, 1, true};
++    SetInvocations(pDesc->GeometryShader->reflection().GeometryShader.InvocationsPerThreadgroup);
++    if (pDesc->PixelShader) {
++      PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
++          pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
++          depth_stencil_format == WMTPixelFormatInvalid,
++          unorm_output_reg_mask, pDesc->ShaderDepthBias});
++      ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
++    } else {
++      PixelShader = nullptr;
++      ps_valid_render_targets = 0;
++    }
++  }
++
++  void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
++    ready_.wait(false, std::memory_order_acquire);
++    geometry_.capture_pso = state_capture_;
++    geometry_.geometry_pso = state_geometry_;
++    *pPipeline = {state_geometry_, hull_reflection.NumOutputElement, hull_reflection.ThreadsPerPatch, geometry_};
++  }
++
++  ThreadpoolWork *RunThreadpoolWork() {
++
++    WMT::Reference<WMT::Error> err;
++    MTL_COMPILED_SHADER vhs, ds, input, gs, ps;
++
++    if (!VertexHullShader->GetShader(&vhs))
++      return VertexHullShader;
++    if (!DomainShader->GetShader(&ds))
++      return DomainShader;
++    if (!vhs.Function || !ds.Function) {
++      ERR("Failed to create tess-geometry PSO, which skips its draws: Invalid ",
++          vhs.Function ? "domain" : "vertex-hull", " shader.");
++      return this;
++    }
++    if (!InputFunction->GetShader(&input))
++      return InputFunction;
++    if (!GeometryShader->GetShader(&gs))
++      return GeometryShader;
++    if (!input.Function || !gs.Function) {
++      if (geometry_.invocations > 1)
++        return RetryAlone("Invalid geometry shader");
++      ERR("Failed to create tess-geometry PSO, which skips its draws: Invalid geometry shader.");
++      return this;
++    }
++    if (PixelShader) {
++      if (!PixelShader->GetShader(&ps))
++        return PixelShader;
++      if (!ps.Function) {
++        ERR("Failed to create tess-geometry PSO, which skips its draws: Invalid pixel shader.");
++        return this;
++      }
++    }
++
++    bool payload_reserved = !device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7);
++    if (!state_capture_) {
++      WMTMeshRenderPipelineInfo info;
++      WMT::InitializeMeshRenderPipelineInfo(info);
++      info.object_function = vhs.Function;
++      info.mesh_function = ds.Function;
++      // as d3d11_pipeline_ts.cpp has them
++      info.payload_memory_length = payload_reserved ? 16384 : 0;
++      info.immutable_object_buffers =
++          (1 << 16) | (1 << 21) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30);
++      info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
++      info.mesh_tgsize_is_multiple_of_sgwidth = true;
++      info.object_tgsize_is_multiple_of_sgwidth = true;
++      info.rasterization_enabled = false;
++      state_capture_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++      if (!state_capture_) {
++        ERR("Failed to create tess-geometry capture PSO, which skips its draws: ", err.description().getUTF8String());
++        return this;
++      }
++    }
++
++    WMTMeshRenderPipelineInfo info;
++    WMT::InitializeMeshRenderPipelineInfo(info);
++
++    info.object_function = input.Function;
++    info.mesh_function = gs.Function;
++    info.payload_memory_length = payload_reserved ? 16256 : 0;
++    info.mesh_threads = geometry_.invocations;
++
++    info.immutable_object_buffers = (1 << 16)  | (1 << 21) | (1 << 29) | (1 << 30);
++    info.immutable_mesh_buffers = (1 << 29) | (1 << 30);
++    info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
++
++    WMT::Reference<WMT::Function> depth_bias_function;
++    if (PixelShader) {
++      info.fragment_function = ps.Function;
++    } else if (ShaderDepthBias) {
++      depth_bias_function = GetDepthBiasFragmentFunction(device_, ShaderDepthBias);
++      info.fragment_function = depth_bias_function;
++    }
++    info.rasterization_enabled = RasterizationEnabled;
++
++    for (unsigned i = 0; i < num_rtvs; i++) {
++      if (rtv_formats[i] == WMTPixelFormatInvalid)
++        continue;
++      info.colors[i].pixel_format = rtv_formats[i];
++    }
++
++    if (depth_stencil_format != WMTPixelFormatInvalid) {
++      info.depth_pixel_format = depth_stencil_format;
++    }
++    if (DepthStencilPlanarFlags(depth_stencil_format) & 2) {
++      info.stencil_pixel_format = depth_stencil_format;
++    }
++
++    if (pBlendState) {
++      pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
++    }
++    // Without a fragment function there was no coverage from alpha, and this
++    // one writes no alpha
++    if (depth_bias_function)
++      info.alpha_to_coverage_enabled = false;
++
++    info.raster_sample_count = SampleCount;
++
++    state_geometry_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++
++    if (!state_geometry_ && geometry_.invocations > 1)
++      return RetryAlone(err.description().getUTF8String());
++    if (!state_geometry_)
++      ERR("Failed to create tess-geometry PSO, which skips its draws: ", err.description().getUTF8String());
++    return this;
++  }
++
++  bool GetIsDone() { return ready_; }
++
++  void SetIsDone(bool state) {
++    ready_.store(state);
++    ready_.notify_all();
++  }
++
++private:
++  void SetInvocations(uint32_t invocations) {
++    geometry_.invocations = std::max(invocations, 1u);
++    input_variant_.invocations = geometry_.invocations;
++    geometry_variant_.invocations = geometry_.invocations;
++    InputFunction = geometry_variant_.vertex_shader_handle->get_shader(input_variant_);
++    GeometryShader = input_variant_.geometry_shader_handle->get_shader(geometry_variant_);
++  }
++
++  /* As that of d3d11_pipeline_gs.cpp */
++  ThreadpoolWork *RetryAlone(const std::string &reason) {
++    WARN("Geometry shader invocations keep to a mesh threadgroup each, ", geometry_.invocations,
++         " in one failed: ", reason);
++    SetInvocations(1);
++    return RunThreadpoolWork();
++  }
++
++  UINT num_rtvs;
++  UINT ps_valid_render_targets;
++  WMTPixelFormat rtv_formats[8];
++  WMTPixelFormat depth_stencil_format;
++  MTLD3D11Device *device_;
++  std::atomic_bool ready_;
++  IMTLD3D11BlendState *pBlendState;
++  WMT::Reference<WMT::RenderPipelineState> state_capture_;
++  WMT::Reference<WMT::RenderPipelineState> state_geometry_;
++  bool RasterizationEnabled;
++  UINT SampleCount;
++  uint8_t ShaderDepthBias;
++
++  MTL_SHADER_REFLECTION hull_reflection;
++  TessellationGeometryPipeline geometry_ = {};
++  /* the function that reads what was captured, a variant of the domain shader */
++  ShaderVariantGeometryVertex input_variant_;
++  ShaderVariantGeometry geometry_variant_;
++
++  CompiledShader *VertexHullShader;
++  CompiledShader *DomainShader;
++  CompiledShader *InputFunction;
++  CompiledShader *GeometryShader;
++  CompiledShader *PixelShader;
++};
++
++std::unique_ptr<MTLCompiledTessellationMeshPipeline>
++CreateTessellationGeometryPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
++  return std::make_unique<MTLCompiledTessellationGeometryPipelineImpl>(pDevice, pDesc);
++}
++
++} // namespace dxmt
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 34c009ea..6e821861 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -10,6 +10,8 @@ namespace dxmt {
+ 
+ /* Salt of the geometry pipeline variants that stream out */
+ static constexpr char kGeometryStreamOutput[] = "geometry stream output, count and write passes";
++/* Of the variants that read what a tessellation capture wrote */
++static constexpr char kGeometryTessellationInput[] = "tessellation input";
+ 
+ SM50_SHADER_FLAG
+ getGlobalShaderFlag() {
+@@ -270,6 +272,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.vertex_shader_handle->sha1());
+   h.update(variant.index_buffer_format);
+   h.update(variant.max_potential_tess_factor);
++  h.update(variant.capture);
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   auto variant_digest = h.final();
+@@ -293,11 +296,17 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     pso_tess.next = common;
+     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
+ 
++    SM50_SHADER_TESSELLATION_CAPTURE_DATA capture;
++    capture.type = SM50_SHADER_TESSELLATION_CAPTURE;
++    capture.next = &ia_layout;
++    capture.rasterized = 0;
++
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileTessellationPipelineHull(
+             variant.vertex_shader_handle->handle(), shader->handle(), 
+-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia_layout, func_name,
++            variant.capture ? (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&capture
++                            : (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia_layout, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+       SM50FreeError(sm50_err);
+@@ -320,6 +329,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.gs_passthrough);
+   h.update(variant.rasterization_disabled);
+   h.update(variant.max_potential_tess_factor);
++  h.update(variant.capture);
+   auto variant_digest = h.final();
+   std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+@@ -333,11 +343,17 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     pso_tess.next = common;
+     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
+ 
++    SM50_SHADER_TESSELLATION_CAPTURE_DATA capture;
++    capture.type = SM50_SHADER_TESSELLATION_CAPTURE;
++    capture.next = &pso_tess;
++    capture.rasterized = 0;
++
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileTessellationPipelineDomain(
+             variant.hull_shader_handle->handle(), shader->handle(),
+-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&gs_passthrough, func_name,
++            variant.capture ? (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&capture
++                            : (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&gs_passthrough, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+       SM50FreeError(sm50_err);
+@@ -423,6 +439,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     h.update(variant.input_layout_handle->sha1());
+   if (variant.stream_output)
+     h.update(kGeometryStreamOutput);
++  if (variant.tessellation_input)
++    h.update(kGeometryTessellationInput);
+   auto variant_digest = h.final();
+   std::string func_name = "vsgs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+@@ -450,11 +468,18 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     geometry.strip_topology = variant.strip_topology;
+     geometry.invocations = variant.invocations;
+ 
++    SM50_SHADER_GEOMETRY_TESSELLATION_INPUT_DATA tessellation_input;
++    tessellation_input.type = SM50_SHADER_GEOMETRY_TESSELLATION_INPUT;
++    tessellation_input.next = &geometry;
++    if (variant.tessellation_input)
++      geometry.next = common;
++
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileGeometryPipelineVertex(
+             shader->handle(), variant.geometry_shader_handle->handle(),
+-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
++            variant.tessellation_input ? (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&tessellation_input
++                                       : (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+       SM50FreeError(sm50_err);
+@@ -483,6 +508,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     h.update(variant.stream_output_pass);
+     h.update(variant.rasterized);
+   }
++  if (variant.tessellation_input)
++    h.update(kGeometryTessellationInput);
+   auto variant_digest = h.final();
+   std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+@@ -504,11 +531,16 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     geometry.strip_topology = variant.strip_topology;
+     geometry.invocations = variant.invocations;
+ 
++    SM50_SHADER_GEOMETRY_TESSELLATION_INPUT_DATA tessellation_input;
++    tessellation_input.type = SM50_SHADER_GEOMETRY_TESSELLATION_INPUT;
++    tessellation_input.next = &geometry;
++
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+     if (SM50CompileGeometryPipelineGeometry(
+             variant.vertex_shader_handle->handle(), shader->handle(),
+-            (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
++            variant.tessellation_input ? (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&tessellation_input
++                                       : (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, func_name,
+             &compile_result, &sm50_err)) {
+       ERR("Failed to compile shader: ", SM50GetErrorMessageString(sm50_err));
+       SM50FreeError(sm50_err);
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index 11f0dd9b..cc4ce1d6 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -122,11 +122,13 @@ struct ShaderVariantTessellationVertexHull {
+   ManagedShader vertex_shader_handle;
+   SM50_INDEX_BUFFER_FORMAT index_buffer_format;
+   uint32_t max_potential_tess_factor;
++  /* SM50_SHADER_TESSELLATION_CAPTURE */
++  bool capture;
+   bool operator==(const this_type &rhs) const {
+     return input_layout_handle == rhs.input_layout_handle &&
+            vertex_shader_handle == rhs.vertex_shader_handle &&
+            index_buffer_format == rhs.index_buffer_format &&
+-           max_potential_tess_factor == rhs.max_potential_tess_factor;
++           max_potential_tess_factor == rhs.max_potential_tess_factor && capture == rhs.capture;
+   }
+ };
+ 
+@@ -136,11 +138,13 @@ struct ShaderVariantTessellationDomain {
+   uint32_t gs_passthrough;
+   uint32_t max_potential_tess_factor;
+   bool rasterization_disabled;
++  /* SM50_SHADER_TESSELLATION_CAPTURE */
++  bool capture;
+   bool operator==(const this_type &rhs) const {
+     return hull_shader_handle == rhs.hull_shader_handle &&
+            gs_passthrough == rhs.gs_passthrough &&
+            max_potential_tess_factor == rhs.max_potential_tess_factor &&
+-           rasterization_disabled == rhs.rasterization_disabled;
++           rasterization_disabled == rhs.rasterization_disabled && capture == rhs.capture;
+   }
+ };
+ 
+@@ -154,12 +158,14 @@ struct ShaderVariantGeometryVertex {
+   bool stream_output;
+   /* SM50_SHADER_PSO_GEOMETRY_SHADER_DATA */
+   uint32_t invocations;
++  /* SM50_SHADER_GEOMETRY_TESSELLATION_INPUT: the vertex shader is the domain shader */
++  bool tessellation_input = false;
+   bool operator==(const this_type &rhs) const {
+     return input_layout_handle == rhs.input_layout_handle &&
+            geometry_shader_handle == rhs.geometry_shader_handle &&
+            index_buffer_format == rhs.index_buffer_format &&
+            strip_topology == rhs.strip_topology && stream_output == rhs.stream_output &&
+-           invocations == rhs.invocations;
++           invocations == rhs.invocations && tessellation_input == rhs.tessellation_input;
+   }
+ };
+ 
+@@ -174,12 +180,14 @@ struct ShaderVariantGeometry {
+   bool rasterized;
+   /* SM50_SHADER_PSO_GEOMETRY_SHADER_DATA */
+   uint32_t invocations;
++  /* SM50_SHADER_GEOMETRY_TESSELLATION_INPUT: the vertex shader is the domain shader */
++  bool tessellation_input = false;
+   bool operator==(const this_type &rhs) const {
+     return vertex_shader_handle == rhs.vertex_shader_handle &&
+            strip_topology == rhs.strip_topology &&
+            stream_output_layout_handle == rhs.stream_output_layout_handle &&
+            stream_output_pass == rhs.stream_output_pass && rasterized == rhs.rasterized &&
+-           invocations == rhs.invocations;
++           invocations == rhs.invocations && tessellation_input == rhs.tessellation_input;
+   }
+ };
+ 
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 47238521..d889ef8e 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -21,6 +21,7 @@ d3d11_src = [
+   'd3d11_pipeline.cpp',
+   'd3d11_pipeline_gs.cpp',
+   'd3d11_pipeline_ts.cpp',
++  'd3d11_pipeline_tsgs.cpp',
+   'd3d11_enumerable.cpp',
+   'd3d11_pipeline_cache.cpp',
+   'd3d11_context_imm.cpp',
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 9e0fceb1..8fa265a7 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -1357,6 +1357,8 @@ public:
+     record.primitive_ids = take(primitive_ids_size);
+     record.vertex_capacity = vertex_capacity;
+     record.primitive_capacity = primitive_capacity;
++    record.patch_begin = 0;
++    record.patch_end = ~0u;
+     record.pass = SM50_TESSELLATION_CAPTURE_COUNT;
+     records[1] = record;
+     records[1].pass = SM50_TESSELLATION_CAPTURE_WRITE;
+diff --git a/src/d3d12/d3d12_stream_output.cpp b/src/d3d12/d3d12_stream_output.cpp
+index 8a510c61..79ece706 100644
+--- a/src/d3d12/d3d12_stream_output.cpp
++++ b/src/d3d12/d3d12_stream_output.cpp
+@@ -135,6 +135,8 @@ struct TessellationCaptureRecord {
+   uint vertex_capacity;
+   uint primitive_capacity;
+   uint primitive_count;
++  uint patch_begin;
++  uint patch_end;
+ };
+ 
+ struct TessellationCaptureTask {
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index b0fbb7c4..df9047f9 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -65,7 +65,11 @@ EmulatedCommandContext::EmulatedCommandContext(WMT::Device device, InternalComma
+        {std::pair{"so_draw_prologue", &so_draw_prologue}, std::pair{"so_draw_auto", &so_draw_auto},
+         std::pair{"so_geometry_prologue", &so_geometry_prologue},
+         std::pair{"so_geometry_block_sums", &so_geometry_block_sums},
+-        std::pair{"so_geometry_block_firsts", &so_geometry_block_firsts}}) {
++        std::pair{"so_geometry_block_firsts", &so_geometry_block_firsts},
++        std::pair{"tess_geometry_block_sums", &tess_geometry_block_sums},
++        std::pair{"tess_geometry_prologue", &tess_geometry_prologue},
++        std::pair{"tess_geometry_block_firsts", &tess_geometry_block_firsts},
++        std::pair{"tess_geometry_windows", &tess_geometry_windows}}) {
+     auto function = library.newFunction(name);
+     WMTRenderPipelineInfo info;
+     WMT::InitializeRenderPipelineInfo(info);
+diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
+index 8e5dafee..d8a1beb6 100644
+--- a/src/dxmt/dxmt_command.hpp
++++ b/src/dxmt/dxmt_command.hpp
+@@ -199,6 +199,29 @@ public:
+     return so_geometry_block_firsts;
+   }
+ 
++  /* The functions a draw with tessellation and a geometry shader runs after
++     its count pass, the first and the third of a point for each block, the
++     last of a point for each window (TESSELLATION_GEOMETRY_TASK) */
++  WMT::RenderPipelineState
++  tessellationGeometryBlockSums() {
++    return tess_geometry_block_sums;
++  }
++
++  WMT::RenderPipelineState
++  tessellationGeometryPrologue() {
++    return tess_geometry_prologue;
++  }
++
++  WMT::RenderPipelineState
++  tessellationGeometryBlockFirsts() {
++    return tess_geometry_block_firsts;
++  }
++
++  WMT::RenderPipelineState
++  tessellationGeometryWindows() {
++    return tess_geometry_windows;
++  }
++
+ private:
+   void setComputePipelineState(WMT::ComputePipelineState state, const WMTSize &threadgroup_size);
+ 
+@@ -232,6 +255,10 @@ private:
+   WMT::Reference<WMT::RenderPipelineState> so_geometry_prologue;
+   WMT::Reference<WMT::RenderPipelineState> so_geometry_block_sums;
+   WMT::Reference<WMT::RenderPipelineState> so_geometry_block_firsts;
++  WMT::Reference<WMT::RenderPipelineState> tess_geometry_block_sums;
++  WMT::Reference<WMT::RenderPipelineState> tess_geometry_prologue;
++  WMT::Reference<WMT::RenderPipelineState> tess_geometry_block_firsts;
++  WMT::Reference<WMT::RenderPipelineState> tess_geometry_windows;
+ };
+ 
+ class DepthStencilBlitContext {
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index 5eb2c869..e6619707 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -21,6 +21,7 @@
+ #include <metal_graphics>
+ #include <metal_texture>
+ #include <metal_math>
++#include <metal_integer>
+ #include "dxmt_command_constants.hpp"
+ 
+ using namespace metal;
+@@ -1024,4 +1025,177 @@ struct DXMTOcclusionQueryResolveInfo {
+   }
+   *info.resolve_dst = ulong2(accum, !!accum);
+   return;
+-}
+\ No newline at end of file
++}
++
++// SM50_TESSELLATION_CAPTURE_RECORD
++struct DXMTTessellationCaptureRecord {
++  ulong counts;
++  ulong firsts;
++  ulong vertices;
++  ulong indices;
++  ulong primitive_ids;
++  uint pass;
++  uint vertex_capacity;
++  uint primitive_capacity;
++  uint primitive_count;
++  uint patch_begin;
++  uint patch_end;
++};
++
++// TESSELLATION_GEOMETRY_WINDOW
++struct DXMTTessellationGeometryWindow {
++  DXMTTessellationCaptureRecord write;
++  DXMTTessellationCaptureRecord read;
++  uint write_threadgroups[4];
++  uint read_threadgroups[4];
++};
++
++// TESSELLATION_GEOMETRY_TASK; the counts, firsts and sums are of primitives
++// and vertices
++struct DXMTTessellationGeometryTask {
++  device const uint* dispatch;
++  device const uint* arguments;
++  device const uint2* counts;
++  device uint2* firsts;
++  device uint2* block_sums;
++  device DXMTTessellationGeometryWindow* windows;
++  device uint2* totals;
++  device uint* omitted;
++  ulong vertices;
++  ulong indices;
++  ulong primitive_ids;
++  uint vertex_size;
++  uint vertices_per_primitive;
++  uint window_vertices;
++  uint window_primitives;
++  uint vertex_capacity;
++  uint primitive_capacity;
++  uint window_count;
++  uint patches_per_threadgroup;
++  uint warp_primitives;
++  uint control_points;
++  uint threadgroups[2];
++};
++
++constant uint kTessellationGeometryBlock = 1024;
++
++static uint2
++tess_geometry_grid(constant DXMTTessellationGeometryTask& task) {
++  return task.dispatch ? uint2(task.dispatch[0], task.dispatch[1]) : uint2(task.threadgroups[0], task.threadgroups[1]);
++}
++
++static uint
++tess_geometry_patches(constant DXMTTessellationGeometryTask& task) {
++  uint2 grid = tess_geometry_grid(task);
++  return grid.x * grid.y * task.patches_per_threadgroup;
++}
++
++[[vertex]] void tess_geometry_block_sums(
++    constant DXMTTessellationGeometryTask& task [[buffer(kCustomBufferArgumentIndex0)]],
++    uint block [[vertex_id]]
++) {
++  uint2 sum = 0;
++  uint end = min(tess_geometry_patches(task), (block + 1) * kTessellationGeometryBlock);
++  for (uint i = block * kTessellationGeometryBlock; i < end; i++)
++    sum += task.counts[i];
++  task.block_sums[2 * block] = sum;
++}
++
++// Reads nothing it writes, so it may run more than once
++[[vertex]] void tess_geometry_prologue(
++    constant DXMTTessellationGeometryTask& task [[buffer(kCustomBufferArgumentIndex0)]]
++) {
++  uint patches = tess_geometry_patches(task);
++  // an indirect draw of more object threadgroups than there is room for has none
++  if (!patches && task.arguments && task.arguments[0] >= task.control_points && task.arguments[1])
++    *task.omitted = 1;
++  uint2 total = 0;
++  for (uint block = 0; block * kTessellationGeometryBlock < patches; block++) {
++    task.block_sums[2 * block + 1] = total;
++    total += task.block_sums[2 * block];
++  }
++  *task.totals = total;
++}
++
++[[vertex]] void tess_geometry_block_firsts(
++    constant DXMTTessellationGeometryTask& task [[buffer(kCustomBufferArgumentIndex0)]],
++    uint block [[vertex_id]]
++) {
++  uint begin = block * kTessellationGeometryBlock;
++  uint end = min(tess_geometry_patches(task), begin + kTessellationGeometryBlock);
++  if (begin >= end)
++    return;
++  uint2 first = task.block_sums[2 * block + 1];
++  for (uint i = begin; i < end; i++) {
++    task.firsts[i] = first;
++    first += task.counts[i];
++  }
++}
++
++// The window of an object threadgroup, by what the ones before it produce: so
++// one window has less than window_primitives and window_vertices, and what its
++// last threadgroup produces. It never decreases.
++static uint
++tess_geometry_window(constant DXMTTessellationGeometryTask& task, uint threadgroup_index) {
++  if (!task.window_vertices)
++    return 0;
++  uint2 first = task.firsts[threadgroup_index * task.patches_per_threadgroup];
++  ulong primitives = task.window_primitives, vertices = task.window_vertices;
++  return (uint)((first.x * vertices + first.y * primitives) / (primitives * vertices));
++}
++
++static uint
++tess_geometry_window_begin(constant DXMTTessellationGeometryTask& task, uint window, uint threadgroups) {
++  uint low = 0, high = threadgroups;
++  while (low < high) {
++    uint middle = low + (high - low) / 2;
++    if (tess_geometry_window(task, middle) < window)
++      low = middle + 1;
++    else
++      high = middle;
++  }
++  return low;
++}
++
++// Between the count pass and the others: which object threadgroups window
++// window_id takes, and what its write pass and its geometry draw read. The
++// firsts and the vertices of the primitives count from the start of the draw,
++// so the write pass is given addresses that far before the window's buffers.
++[[vertex]] void tess_geometry_windows(
++    constant DXMTTessellationGeometryTask& task [[buffer(kCustomBufferArgumentIndex0)]],
++    uint window_id [[vertex_id]]
++) {
++  uint2 grid = tess_geometry_grid(task);
++  uint threadgroups = grid.x * grid.y;
++  uint begin = tess_geometry_window_begin(task, window_id, threadgroups);
++  uint end = tess_geometry_window_begin(task, window_id + 1, threadgroups);
++  if (window_id + 1 == task.window_count && end < threadgroups)
++    *task.omitted = 1;
++  uint2 first = begin < threadgroups ? task.firsts[begin * task.patches_per_threadgroup] : *task.totals;
++  uint2 last = end < threadgroups ? task.firsts[end * task.patches_per_threadgroup] : *task.totals;
++  uint primitives = min(last.x - first.x, task.primitive_capacity);
++
++  DXMTTessellationCaptureRecord record;
++  record.counts = (ulong)task.counts;
++  record.firsts = (ulong)task.firsts;
++  record.vertices = task.vertices - (ulong)first.y * task.vertex_size;
++  record.indices = task.indices - (ulong)first.x * task.vertices_per_primitive * 4;
++  record.primitive_ids = task.primitive_ids - (ulong)first.x * 4;
++  record.pass = 1;
++  record.vertex_capacity = first.y + task.vertex_capacity;
++  record.primitive_capacity = first.x + task.primitive_capacity;
++  record.primitive_count = primitives;
++  record.patch_begin = begin * task.patches_per_threadgroup;
++  record.patch_end = end * task.patches_per_threadgroup;
++  device auto& window = task.windows[window_id];
++  window.write = record;
++  record.indices = task.indices;
++  record.primitive_ids = task.primitive_ids;
++  window.read = record;
++  window.write_threadgroups[0] = primitives ? grid.x : 0;
++  window.write_threadgroups[1] = primitives ? grid.y : 0;
++  window.write_threadgroups[2] = primitives ? 1 : 0;
++  window.read_threadgroups[0] = (primitives + task.warp_primitives - 1) / task.warp_primitives;
++  window.read_threadgroups[1] = primitives ? 1 : 0;
++  window.read_threadgroups[2] = primitives ? 1 : 0;
++}
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 9bfb54c7..ae084bfe 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -581,6 +581,221 @@ ArgumentEncodingContext::writeGeometryStreamOutput(const GeometryStreamOutputDra
+   }
+ }
+ 
++void
++ArgumentEncodingContext::bindMeshStage(PipelineStage stage) {
++  static constexpr uint8_t kIndices[2] = {SM50_BINDING_INDEX_CONSTANT_BUFFER, SM50_BINDING_INDEX_ARGUMENT_TABLE};
++  auto &offsets = mesh_stage_offsets_[stage == PipelineStage::Geometry];
++  for (unsigned i = 0; i < 2; i++) {
++    if (offsets[i] == ~0ull)
++      continue;
++    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
++    cmd.type = WMTRenderCommandSetMeshBufferOffset;
++    cmd.offset = offsets[i];
++    cmd.index = kIndices[i];
++  }
++}
++
++void
++ArgumentEncodingContext::drawTessellationGeometry(const TessellationGeometryDraw &draw, uint64_t argument_offset) {
++  auto &pipeline = tess_geometry;
++  uint32_t patches_per_threadgroup = 32 / tess_threads_per_patch;
++  uint64_t threadgroups = draw.dispatch ? kTessellationGeometryIndirectThreadgroups
++                                        : uint64_t(draw.patch_threadgroups) * draw.instances;
++  uint64_t patches = threadgroups * patches_per_threadgroup;
++
++  constexpr uint32_t kSlots = 1024;
++  if (!tess_omitted_) {
++    tess_omitted_ = std::make_unique<StreamOutputReadbackBlock>(device_, kSlots * sizeof(uint32_t));
++    memset(tess_omitted_->info.memory.get(), 0, kSlots * sizeof(uint32_t));
++  }
++  auto &omission = tess_omissions_
++                       .try_emplace(
++                           pipeline.geometry_pso.handle,
++                           TessellationGeometryOmission{std::min(uint32_t(tess_omissions_.size()), kSlots - 1), false}
++                       )
++                       .first->second;
++  bool too_many = patches > kTessellationGeometryMaxPatches;
++  if (!omission.told && (too_many || ((volatile uint32_t *)tess_omitted_->info.memory.get())[omission.slot])) {
++    omission.told = true;
++    setCompatibilityFlag(FeatureCompatibility::UnsupportedGeometryTessellationDraw);
++    ERR("Omitted patches of draws with tessellation and a geometry shader: more than ",
++        kTessellationGeometryMaxPatches, " patches or ", kTessellationGeometryMaxWindows, " times ",
++        kTessellationGeometryWindowBytes, " bytes of vertices or ", kTessellationGeometryWindowPrimitives, " primitives");
++  }
++  if (too_many)
++    return;
++
++  // The most a patch can produce: two triangles for each pair of points of a
++  // quad of the largest factor, and up to four more vertices for each of its
++  // rows, which the mesh workloads do not share
++  uint64_t factor = pipeline.max_factor + 2;
++  uint64_t vertices_per_patch = 2 * factor * factor + 4 * factor;
++  uint64_t primitives_per_patch = pipeline.vertices_per_primitive == 1 ? vertices_per_patch : 2 * factor * factor;
++  uint64_t vertex_size = std::max(pipeline.registers, 1u) * 16;
++  uint64_t vertices = patches * vertices_per_patch, primitives = patches * primitives_per_patch;
++  uint64_t window_vertices = kTessellationGeometryWindowBytes / vertex_size;
++  uint64_t window_primitives = kTessellationGeometryWindowPrimitives;
++  uint64_t windows = 1;
++  if (vertices > window_vertices || primitives > window_primitives) {
++    // A window is full with this much of both, in proportion
++    windows = std::min(
++        vertices / window_vertices + primitives / window_primitives + 2, kTessellationGeometryMaxWindows
++    );
++    vertices = window_vertices + patches_per_threadgroup * vertices_per_patch;
++    primitives = window_primitives + patches_per_threadgroup * primitives_per_patch;
++  } else {
++    window_vertices = window_primitives = 0;
++  }
++
++  constexpr uint64_t kAlignment = 256;
++  auto aligned = [](uint64_t size) { return align(size, kAlignment); };
++  uint64_t capture_size = aligned(vertices * vertex_size) +
++                          aligned(primitives * pipeline.vertices_per_primitive * sizeof(uint32_t)) +
++                          aligned(primitives * sizeof(uint32_t));
++  auto encoder = currentRenderEncoder();
++  if (tess_capture_encoder_ != encoder->id || tess_capture_size_ < capture_size) {
++    tess_capture_ = allocateTempBuffer1(capture_size, kAlignment);
++    tess_capture_size_ = capture_size;
++    tess_capture_encoder_ = encoder->id;
++  }
++  uint64_t blocks = (patches + kTessellationGeometryBlock - 1) / kTessellationGeometryBlock;
++  uint64_t windows_size = aligned(windows * sizeof(TESSELLATION_GEOMETRY_WINDOW));
++  uint64_t counts_size = aligned(patches * 2 * sizeof(uint32_t));
++  uint64_t sums_size = aligned(blocks * 4 * sizeof(uint32_t));
++  auto scratch = allocateTempBuffer1(windows_size + counts_size * 2 + sums_size + kAlignment, kAlignment);
++  if (!tess_capture_.gpu_buffer || !scratch.gpu_buffer) {
++    ERR_ONCE("Omitted a draw with tessellation and a geometry shader: no capture buffer");
++    tess_capture_encoder_ = 0;
++    return;
++  }
++
++  auto use = [&](WMT::Buffer buffer, WMTResourceUsage usage) {
++    auto &cmd = encodeRenderCommand<wmtcmd_render_useresource>();
++    cmd.type = WMTRenderCommandUseResource;
++    cmd.resource = buffer;
++    cmd.usage = usage;
++    cmd.stages = WMTRenderStagePreRaster;
++  };
++  auto read_write = WMTResourceUsage(WMTResourceUsageRead | WMTResourceUsageWrite);
++  use(tess_capture_.gpu_buffer, read_write);
++  use(scratch.gpu_buffer, read_write);
++  use(tess_omitted_->buffer, WMTResourceUsageWrite);
++  if (draw.dispatch) {
++    use(draw.dispatch->gpu_buffer, WMTResourceUsageRead);
++    use(draw.arguments, WMTResourceUsageRead);
++  }
++
++  uint64_t scratch_address = scratch.gpu_address + scratch.offset;
++  auto record = getMappedArgumentBuffer<SM50_TESSELLATION_CAPTURE_RECORD>(argument_offset);
++  *record = {};
++  record->counts = scratch_address + windows_size;
++  record->firsts = record->counts + counts_size;
++  record->pass = SM50_TESSELLATION_CAPTURE_COUNT;
++  uint64_t task_offset = argument_offset + kTessellationGeometryTaskOffset;
++  auto task = getMappedArgumentBuffer<TESSELLATION_GEOMETRY_TASK>(task_offset);
++  *task = {};
++  task->dispatch = draw.dispatch ? draw.dispatch->gpu_address + draw.dispatch->offset : 0;
++  task->threadgroups[0] = draw.patch_threadgroups;
++  task->threadgroups[1] = draw.instances;
++  task->arguments = draw.arguments_address;
++  task->counts = record->counts;
++  task->firsts = record->firsts;
++  task->block_sums = record->firsts + counts_size;
++  task->totals = task->block_sums + sums_size;
++  task->windows = scratch_address;
++  task->omitted = tess_omitted_->info.gpu_address + omission.slot * sizeof(uint32_t);
++  task->vertices = tess_capture_.gpu_address + tess_capture_.offset;
++  task->indices = task->vertices + aligned(vertices * vertex_size);
++  task->primitive_ids = task->indices + aligned(primitives * pipeline.vertices_per_primitive * sizeof(uint32_t));
++  task->vertex_size = vertex_size;
++  task->vertices_per_primitive = pipeline.vertices_per_primitive;
++  task->window_vertices = window_vertices;
++  task->window_primitives = window_primitives;
++  task->vertex_capacity = vertices;
++  task->primitive_capacity = primitives;
++  task->window_count = windows;
++  task->patches_per_threadgroup = patches_per_threadgroup;
++  task->warp_primitives = pipeline.warp_primitives;
++  task->control_points = draw.control_points;
++
++  auto set_pso = [&](WMT::RenderPipelineState pso) {
++    auto &cmd = encodeRenderCommand<wmtcmd_render_setpso>();
++    cmd.type = WMTRenderCommandSetPSO;
++    cmd.pso = pso;
++  };
++  auto set_buffer = [&](WMTRenderCommandType type, WMT::Buffer buffer, uint64_t offset, uint8_t index) {
++    auto &cmd = encodeRenderCommand<wmtcmd_render_setbuffer>();
++    cmd.type = type;
++    cmd.buffer = buffer;
++    cmd.offset = offset;
++    cmd.index = index;
++  };
++  auto set_record = [&](WMT::Buffer buffer, uint64_t offset) {
++    set_buffer(WMTRenderCommandSetObjectBuffer, buffer, offset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
++    set_buffer(WMTRenderCommandSetMeshBuffer, buffer, offset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
++  };
++  auto draw_indirect = [&](WMT::Buffer buffer, uint64_t offset, WMTSize object_threadgroup, uint32_t mesh_threads) {
++    auto &cmd = encodeRenderCommand<wmtcmd_render_draw_meshthreadgroups_indirect>();
++    cmd.type = WMTRenderCommandDrawMeshThreadgroupsIndirect;
++    cmd.indirect_args_buffer = buffer;
++    cmd.indirect_args_offset = offset;
++    cmd.object_threadgroup_size = object_threadgroup;
++    cmd.mesh_threadgroup_size = {mesh_threads, 1, 1};
++  };
++  WMTSize patch_threadgroup = {tess_threads_per_patch, patches_per_threadgroup, 1};
++
++  set_buffer(
++      WMTRenderCommandSetObjectBuffer, draw.arguments, draw.arguments_offset, SM50_BINDING_INDEX_DRAW_ARGUMENTS
++  );
++  if (draw.index_buffer)
++    set_buffer(
++        WMTRenderCommandSetObjectBuffer, draw.index_buffer, draw.index_buffer_offset, SM50_BINDING_INDEX_INDEX_BUFFER
++    );
++  bindMeshStage(PipelineStage::Domain);
++  set_pso(pipeline.capture_pso);
++  set_record(getFinalArgumentBuffer(), getFinalArgumentBufferOffset(argument_offset));
++  if (draw.dispatch) {
++    draw_indirect(draw.dispatch->gpu_buffer, draw.dispatch->offset, patch_threadgroup, 32);
++  } else {
++    auto &cmd = encodeRenderCommand<wmtcmd_render_draw_meshthreadgroups>();
++    cmd.type = WMTRenderCommandDrawMeshThreadgroups;
++    cmd.threadgroup_per_grid = {draw.patch_threadgroups, draw.instances, 1};
++    cmd.object_threadgroup_size = patch_threadgroup;
++    cmd.mesh_threadgroup_size = {32, 1, 1};
++  }
++  encodePreRasterBarrier();
++  encodeStreamOutputFunction(emulated_cmd.tessellationGeometryBlockSums(), task_offset, blocks);
++  encodeStreamOutputFunction(emulated_cmd.tessellationGeometryPrologue(), task_offset);
++  encodeStreamOutputFunction(emulated_cmd.tessellationGeometryBlockFirsts(), task_offset, blocks);
++  encodeStreamOutputFunction(emulated_cmd.tessellationGeometryWindows(), task_offset, windows);
++
++  for (uint64_t window = 0; window < windows; window++) {
++    uint64_t offset = scratch.offset + window * sizeof(TESSELLATION_GEOMETRY_WINDOW);
++    if (window) {
++      // the geometry draw before reads what this write pass overwrites
++      encodePreRasterBarrier();
++      bindMeshStage(PipelineStage::Domain);
++    }
++    set_pso(pipeline.capture_pso);
++    set_record(scratch.gpu_buffer, offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, write));
++    draw_indirect(
++        scratch.gpu_buffer, offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, write_threadgroups), patch_threadgroup, 32
++    );
++    encodePreRasterBarrier();
++    set_pso(pipeline.geometry_pso);
++    set_record(scratch.gpu_buffer, offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, read));
++    bindMeshStage(PipelineStage::Geometry);
++    draw_indirect(
++        scratch.gpu_buffer, offset + offsetof(TESSELLATION_GEOMETRY_WINDOW, read_threadgroups),
++        {pipeline.warp_vertices, 1, 1}, pipeline.invocations
++    );
++  }
++
++  // What the draws after this one expect
++  bindMeshStage(PipelineStage::Domain);
++  set_buffer(WMTRenderCommandSetObjectBuffer, getFinalArgumentBuffer(), 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++}
++
+ void
+ ArgumentEncodingContext::beginStreamOutputQuery(Rc<StreamOutputQuery> &&query) {
+   // A command list that executes again begins the query it holds again
+@@ -679,6 +894,7 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+     auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+     cmd.offset = getFinalArgumentBufferOffset(offset);
+     cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
++    recordMeshStageOffset<stage>(0, cmd.offset);
+     if constexpr (stage == PipelineStage::Vertex) {
+       if constexpr (kind == PipelineKind::Geometry)
+         cmd.type = WMTRenderCommandSetObjectBufferOffset;
+@@ -867,6 +1083,7 @@ ArgumentEncodingContext::encodeShaderResources(
+     auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+     cmd.offset = getFinalArgumentBufferOffset(offset);
+     cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
++    recordMeshStageOffset<stage>(1, cmd.offset);
+     if constexpr (stage == PipelineStage::Vertex) {
+       if constexpr (kind == PipelineKind::Geometry)
+         cmd.type = WMTRenderCommandSetObjectBufferOffset;
+@@ -1087,6 +1304,8 @@ ArgumentEncodingContext::startRenderPass(
+   encoder_info->allocated_argbuf_offset = offset;
+   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
+   encoder_current = encoder_info;
++  for (auto &offsets : mesh_stage_offsets_)
++    offsets[0] = offsets[1] = ~0ull;
+ 
+   currentFrameStatistics().render_pass_count++;
+ 
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 3e83b3a1..6f2c4c96 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #pragma once
++#include <unordered_map>
+ 
+ #include "Metal.hpp"
+ #include "dxmt_buffer.hpp"
+@@ -291,6 +292,108 @@ struct GeometryStreamOutputDraw {
+   uint32_t slot_streams[kStreamOutputSlots];
+ };
+ 
++/* Tessellation followed by a geometry shader. Metal has no stage between the
++   mesh function that evaluates the domain shader and the rasterizer, so such a
++   draw captures what the domain shader produces, in the order of the draw, and
++   draws that through a geometry pipeline which reads it as a list:
++
++   - the count pass of the capture pipeline writes how many primitives and
++     vertices each patch has (SM50_SHADER_TESSELLATION_CAPTURE);
++   - functions of dxmt_command.metal add them up into the position of each
++     patch, and divide the draw into windows of object threadgroups whose output
++     fits into the capture buffer;
++   - for each window, in order, the write pass captures its patches and the
++     geometry pipeline draws them. */
++struct TessellationGeometryPipeline {
++  WMT::RenderPipelineState capture_pso;
++  WMT::RenderPipelineState geometry_pso;
++  /* the largest tessellation factor, the output registers of the domain shader
++     and the vertices of a primitive it makes */
++  uint32_t max_factor;
++  uint32_t registers;
++  uint32_t vertices_per_primitive;
++  /* the vertices and primitives an object threadgroup of the geometry pipeline
++     reads, and the threads of its mesh threadgroups */
++  uint32_t warp_vertices;
++  uint32_t warp_primitives;
++  uint32_t invocations;
++};
++
++struct AllocatedTempBufferSlice;
++
++struct TessellationGeometryDraw {
++  /* the object threadgroups, of an indirect draw in dispatch */
++  uint32_t patch_threadgroups;
++  uint32_t instances;
++  AllocatedTempBufferSlice const *dispatch;
++  /* what SM50_BINDING_INDEX_DRAW_ARGUMENTS is to be, and of an indirect draw
++     its GPU address, which is otherwise 0 */
++  WMT::Buffer arguments;
++  uint64_t arguments_offset;
++  uint64_t arguments_address;
++  /* null without indices */
++  WMT::Buffer index_buffer;
++  uint64_t index_buffer_offset;
++  uint32_t control_points;
++};
++
++/* dxmt_command.metal has the same */
++struct TESSELLATION_GEOMETRY_WINDOW {
++  SM50_TESSELLATION_CAPTURE_RECORD write;
++  SM50_TESSELLATION_CAPTURE_RECORD read;
++  uint32_t write_threadgroups[4];
++  uint32_t read_threadgroups[4];
++};
++static_assert(sizeof(TESSELLATION_GEOMETRY_WINDOW) == 160);
++
++struct TESSELLATION_GEOMETRY_TASK {
++  /* the dispatch arguments of an indirect draw, or 0 for threadgroups */
++  uint64_t dispatch;
++  uint64_t arguments;
++  uint64_t counts;
++  uint64_t firsts;
++  uint64_t block_sums;
++  uint64_t windows;
++  uint64_t totals;
++  uint64_t omitted;
++  uint64_t vertices;
++  uint64_t indices;
++  uint64_t primitive_ids;
++  uint32_t vertex_size;
++  uint32_t vertices_per_primitive;
++  /* a window ends with the object threadgroup before which it has as much of
++     both, in proportion; 0 with one window */
++  uint32_t window_vertices;
++  uint32_t window_primitives;
++  /* what the capture buffer has room for: a window and one threadgroup more */
++  uint32_t vertex_capacity;
++  uint32_t primitive_capacity;
++  uint32_t window_count;
++  uint32_t patches_per_threadgroup;
++  uint32_t warp_primitives;
++  uint32_t control_points;
++  uint32_t threadgroups[2];
++};
++static_assert(sizeof(TESSELLATION_GEOMETRY_TASK) == 136);
++
++constexpr uint32_t kTessellationGeometryBlock = 1024;
++/* The patches whose counts one draw can have, see
++   kGeometryStreamOutputMaxMeshThreadgroups */
++constexpr uint64_t kTessellationGeometryMaxPatches = 2048 * uint64_t(kTessellationGeometryBlock);
++/* The object threadgroups of an indirect draw, of up to 32 patches */
++constexpr uint64_t kTessellationGeometryIndirectThreadgroups = 1 << 16;
++/* What a window captures, and how many of them a draw has at most: 2 GB of
++   vertices, or 67 million primitives */
++constexpr uint64_t kTessellationGeometryWindowBytes = 32 << 20;
++constexpr uint64_t kTessellationGeometryWindowPrimitives = 1 << 20;
++constexpr uint64_t kTessellationGeometryMaxWindows = 64;
++
++/* Bytes of the encoder's argument buffer such a draw takes: the record of its
++   count pass, then its TESSELLATION_GEOMETRY_TASK */
++constexpr size_t kTessellationGeometryTaskOffset = 64;
++constexpr size_t kTessellationGeometryArgumentSize = kTessellationGeometryTaskOffset + sizeof(TESSELLATION_GEOMETRY_TASK);
++static_assert(sizeof(SM50_TESSELLATION_CAPTURE_RECORD) == kTessellationGeometryTaskOffset);
++
+ /* A draw through the emulated stream output */
+ struct StreamOutputDraw {
+   /* stride of each slot the declaration writes, 0 for the others */
+@@ -802,6 +905,16 @@ public:
+   /* The pipeline of the pass that counts, of the geometry pipeline set last */
+   WMT::RenderPipelineState so_geometry_count_pso = {};
+ 
++  /* A draw through tess_geometry, which has kTessellationGeometryArgumentSize
++     bytes of the encoder's argument buffer at argument_offset */
++  void drawTessellationGeometry(const TessellationGeometryDraw &draw, uint64_t argument_offset);
++  /* The domain and the geometry shader have the same buffers of the mesh
++     stage: sets those of one of them */
++  void bindMeshStage(PipelineStage stage);
++
++  /* The tessellation pipeline set last, if a geometry shader follows it */
++  TessellationGeometryPipeline tess_geometry = {};
++
+   /* DrawAuto without stream output: the vertices from the offset of vertex
+      buffer 0 to its filled size. False when only the GPU knows the count;
+      drawAutoArguments() then makes the arguments of an indirect draw. */
+@@ -1198,6 +1311,31 @@ private:
+   uint32_t so_geometry_blocks_ = 0;
+   /* The flag so_geometry_prologue sets when it omits an indirect draw */
+   std::unique_ptr<StreamOutputReadbackBlock> so_geometry_omitted_;
++  /* What bindMeshStage sets for the domain and the geometry shader in this
++     encoder: the offsets of SM50_BINDING_INDEX_CONSTANT_BUFFER and
++     SM50_BINDING_INDEX_ARGUMENT_TABLE, or ~0 */
++  uint64_t mesh_stage_offsets_[2][2];
++  template <PipelineStage stage>
++  void
++  recordMeshStageOffset(uint32_t index, uint64_t offset) {
++    if constexpr (stage == PipelineStage::Domain)
++      mesh_stage_offsets_[0][index] = offset;
++    else if constexpr (stage == PipelineStage::Geometry)
++      mesh_stage_offsets_[1][index] = offset;
++  }
++
++  /* The capture buffer of the draws of one encoder */
++  AllocatedTempBufferSlice tess_capture_ = {};
++  uint64_t tess_capture_size_ = 0;
++  uint64_t tess_capture_encoder_ = 0;
++  /* The flag of each pipeline (by geometry_pso) whose draws lost patches */
++  struct TessellationGeometryOmission {
++    uint32_t slot;
++    bool told;
++  };
++  std::unordered_map<obj_handle_t, TessellationGeometryOmission> tess_omissions_;
++  std::unique_ptr<StreamOutputReadbackBlock> tess_omitted_;
++
+   /* The readback slot of the counters of a draw the GPU counts, or 0 */
+   uint64_t streamOutputCountersAddress();
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2ddd6312..1fbd352a 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2454,6 +2454,12 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA32 {
+   uint32_t max_potential_tess_factor;
+ };
+ 
++struct SM50_SHADER_TESSELLATION_CAPTURE_DATA32 {
++  uint32_t next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint32_t rasterized;
++};
++
+ struct SM50_SHADER_ROOT_SIGNATURE_DATA32 {
+   uint32_t next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+@@ -2580,6 +2586,25 @@ sm50_compilation_argument32_convert(
+       data->max_potential_tess_factor = src->max_potential_tess_factor;
+       break;
+     }
++    case SM50_SHADER_TESSELLATION_CAPTURE: {
++      struct SM50_SHADER_TESSELLATION_CAPTURE_DATA32 *src = (void *)args32;
++      struct SM50_SHADER_TESSELLATION_CAPTURE_DATA *data = malloc(sizeof(struct SM50_SHADER_TESSELLATION_CAPTURE_DATA));
++      last_arg->next = data;
++      last_arg = (void *)data;
++      last_arg->next = NULL;
++      data->type = src->type;
++      data->rasterized = src->rasterized;
++      break;
++    }
++    case SM50_SHADER_GEOMETRY_TESSELLATION_INPUT: {
++      struct SM50_SHADER_GEOMETRY_TESSELLATION_INPUT_DATA *data =
++          malloc(sizeof(struct SM50_SHADER_GEOMETRY_TESSELLATION_INPUT_DATA));
++      last_arg->next = data;
++      last_arg = (void *)data;
++      last_arg->next = NULL;
++      data->type = args32->type;
++      break;
++    }
+     case SM50_SHADER_ROOT_SIGNATURE:
+     case SM50_SHADER_ROOT_SIGNATURE2: {
+       struct SM50_SHADER_ROOT_SIGNATURE_DATA32 *src = (void *)args32;

@@ -1,0 +1,170 @@
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -1439,6 +1439,7 @@ static struct
+     {
+         char   type;                        /* first letter of the name */
+         UINT64 l1i, l1d, l2, cpus_per_l2;
++        UINT   mhz;                         /* highest clock, 0 if unknown */
+     } info[MAX_PERF_LEVELS];
+ } host_cores;
+ 
+@@ -1462,6 +1463,30 @@ static BOOL get_entry_number( io_registry_entry_t entr
+     if (value) CFRelease( value );
+     *ret = number;
+     return ok;
++}
++
++/* the highest of the clock states that the power manager has for a cluster: pairs of clock and voltage, the
++ * clock in Hz on older chips and in kHz on newer ones */
++static UINT get_cluster_mhz( io_registry_entry_t pmgr, char type )
++{
++    CFStringRef key;
++    CFTypeRef data;
++    UINT64 max = 0;
++
++    if (type == 'E') key = CFSTR("voltage-states1-sram");
++    else if (type == 'P') key = CFSTR("voltage-states5-sram");
++    else return 0;
++    if (!(data = IORegistryEntryCreateCFProperty( pmgr, key, kCFAllocatorDefault, 0 ))) return 0;
++    if (CFGetTypeID( data ) == CFDataGetTypeID())
++    {
++        const UINT *states = (const UINT *)CFDataGetBytePtr( data );
++        CFIndex i, count = CFDataGetLength( data ) / (2 * sizeof(UINT));
++
++        for (i = 0; i < count; i++) if (states[2 * i] > max) max = states[2 * i];
++    }
++    CFRelease( data );
++    max = max > 100000000 ? max / 1000000 : max / 1000;
++    return max >= 500 && max <= 20000 ? max : 0;
+ }
+ 
+ static void init_host_cores(void)
+@@ -1469,7 +1494,7 @@ static void init_host_cores(void)
+     UINT64 levels = 0;
+     size_t size = sizeof(levels);
+     unsigned int i, found = 0;
+-    io_registry_entry_t cpus, cpu;
++    io_registry_entry_t cpus, cpu, pmgr;
+     io_iterator_t iter;
+ 
+     if (sysctlbyname( "hw.nperflevels", &levels, &size, NULL, 0 )) return;
+@@ -1517,6 +1542,12 @@ static void init_host_cores(void)
+ 
+     while (found < MAXIMUM_PROCESSORS && host_cores.level[found] != 0xff) found++;
+     if (found < cpu_count) return;
++
++    if ((pmgr = IORegistryEntryFromPath( 0, "IODeviceTree:/arm-io/pmgr" )))
++    {
++        for (i = 0; i < levels; i++) host_cores.info[i].mhz = get_cluster_mhz( pmgr, host_cores.info[i].type );
++        IOObjectRelease( pmgr );
++    }
+     host_cores.count = levels;
+ }
+ 
+@@ -1540,6 +1571,18 @@ static void set_efficiency_classes(void)
+         for (cpu = 0; !(info->Processor.GroupMask[0].Mask & ((ULONG_PTR)1 << cpu)); cpu++) /* nothing */;
+         info->Processor.EfficiencyClass = host_cores.count - 1 - host_cores.level[cpu];
+     }
++}
++
++/* the highest clock of the core that a processor is, or of the fastest core with cpu == ~0u; 0 if unknown */
++static UINT get_host_mhz( unsigned int cpu )
++{
++    unsigned int i, mhz = 0;
++
++    get_host_cores();
++    if (!host_cores.count) return 0;
++    if (cpu != ~0u) return host_cores.info[host_cores.level[cpu]].mhz;
++    for (i = 0; i < host_cores.count; i++) mhz = max( mhz, host_cores.info[i].mhz );
++    return mhz;
+ }
+ 
+ /* Every processor is a core of its own here. Cores of one level share a level 2 cache in groups. */
+@@ -2281,6 +2324,10 @@ static WORD append_smbios_processor( struct smbios_buf
+     proc.family         = family ? min( family, 0xfe ) : 2; /* unknown */
+     proc.vendor         = ADD_STR( vendor );
+     proc.id             = cpu_id;
++#ifdef __APPLE__
++    proc.max_speed      = get_host_mhz( ~0u );
++    proc.cur_speed      = proc.max_speed;
++#endif
+     proc.version        = ADD_STR( version );
+     proc.status         = 0x41; /* cpu enabled */
+     proc.upgrade        = 2;  /* unknown */
+@@ -6244,9 +6291,11 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_
+                 maxMhz = currentMhz;
+ 
+             for(i = 0; i < out_cpus; i++) {
+-                cpu_power[i].CurrentMhz = currentMhz;
+-                cpu_power[i].MaxMhz = maxMhz;
+-                cpu_power[i].MhzLimit = maxMhz;
++                ULONG mhz = get_host_mhz( i );
++
++                cpu_power[i].CurrentMhz = mhz ? mhz : currentMhz;
++                cpu_power[i].MaxMhz = mhz ? mhz : maxMhz;
++                cpu_power[i].MhzLimit = cpu_power[i].MaxMhz;
+                 cpu_power[i].Number = i;
+                 cpu_power[i].MaxIdleState = 0;     /* FIXME */
+                 cpu_power[i].CurrentIdleState = 0; /* FIXME */
+--- a/dlls/wbemprox/builtin.c
++++ b/dlls/wbemprox/builtin.c
+@@ -4549,33 +4549,19 @@ static WCHAR *get_processor_name( UINT index, const ch
+     if (!ret) ret = wcsdup( L"Unknown CPU" );
+     return ret;
+ }
+-static UINT get_processor_currentclockspeed( UINT index )
++/* Cores of one package differ in speed; the package has that of its fastest ones. */
++static UINT get_processor_clockspeed( BOOL current )
+ {
++    UINT i, ret = 0, count = NtCurrentTeb()->Peb->NumberOfProcessors;
+     PROCESSOR_POWER_INFORMATION *info;
+-    UINT ret = 1000, size = NtCurrentTeb()->Peb->NumberOfProcessors * sizeof(PROCESSOR_POWER_INFORMATION);
+-    NTSTATUS status;
+-
+-    if ((info = malloc( size )))
++
++    if ((info = malloc( count * sizeof(*info) )))
+     {
+-        status = NtPowerInformation( ProcessorInformation, NULL, 0, info, size );
+-        if (!status) ret = info[index].CurrentMhz;
+-        free( info );
+-    }
+-    return ret;
+-}
+-static UINT get_processor_maxclockspeed( UINT index )
+-{
+-    PROCESSOR_POWER_INFORMATION *info;
+-    UINT ret = 1000, size = NtCurrentTeb()->Peb->NumberOfProcessors * sizeof(PROCESSOR_POWER_INFORMATION);
+-    NTSTATUS status;
+-
+-    if ((info = malloc( size )))
+-    {
+-        status = NtPowerInformation( ProcessorInformation, NULL, 0, info, size );
+-        if (!status) ret = info[index].MaxMhz;
++        if (!NtPowerInformation( ProcessorInformation, NULL, 0, info, count * sizeof(*info) ))
++            for (i = 0; i < count; i++) ret = max( ret, current ? info[i].CurrentMhz : info[i].MaxMhz );
+         free( info );
+     }
+-    return ret;
++    return ret ? ret : 1000;
+ }
+ 
+ static enum fill_status fill_cache_memory( struct table *table, const struct expr *cond )
+@@ -4687,7 +4673,7 @@ static enum fill_status fill_processor( struct table *
+         rec->architecture           = info.ProcessorArchitecture;
+         rec->caption                = get_processor_caption( i );
+         rec->cpu_status             = proc->status;
+-        rec->currentclockspeed      = get_processor_currentclockspeed( i );
++        rec->currentclockspeed      = get_processor_clockspeed( TRUE );
+         rec->datawidth              = rec->addresswidth;
+         rec->description            = get_processor_caption( i );
+         swprintf( device_id, ARRAY_SIZE( device_id ), L"CPU%u", i );
+@@ -4695,7 +4681,7 @@ static enum fill_status fill_processor( struct table *
+         rec->family                 = proc->family;
+         rec->level                  = info.ProcessorLevel;
+         rec->manufacturer           = get_processor_manufacturer( i, buf, len );
+-        rec->maxclockspeed          = get_processor_maxclockspeed( i );
++        rec->maxclockspeed          = get_processor_clockspeed( FALSE );
+         rec->name                   = get_processor_name( i, buf, len );
+         rec->num_cores              = proc->core_count2;
+         rec->num_logical_processors = proc->thread_count2;

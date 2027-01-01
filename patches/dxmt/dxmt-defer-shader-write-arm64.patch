@@ -1,0 +1,199 @@
+Keep lossless compression on render targets that also allow UAVs.
+
+Metal drops lossless compression from a texture with ShaderWrite usage. A D3D11
+render target with D3D11_BIND_UNORDERED_ACCESS got that usage at creation,
+whether or not a shader ever wrote to it.
+
+Such 2D textures (not shared, no CPU access) are now created without it. The
+first shader write, through a UAV binding, a UAV clear or MetalFX's output,
+moves the contents to an allocation that allows it, in command order.
+DXMT_DEFER_SHADER_WRITE=0 turns this off.
+
+From Recall (https://github.com/AsherJN/recall).
+
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -927,6 +927,7 @@
+   STDMETHODCALLTYPE
+   ClearUnorderedAccessViewUint(D3D11UnorderedAccessView *pUAV, const UINT Values[4]) {
+     InvalidateCurrentPass(true);
++    EnsureShaderWrite(pUAV->texture());
+     SwitchToComputeEncoder();
+     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
+     pUAV->GetDesc(&desc);
+@@ -1000,6 +1001,7 @@
+   STDMETHODCALLTYPE
+   ClearUnorderedAccessViewFloat(D3D11UnorderedAccessView *pUAV, const FLOAT Values[4])  {
+     InvalidateCurrentPass(true);
++    EnsureShaderWrite(pUAV->texture());
+     SwitchToComputeEncoder();
+     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
+     pUAV->GetDesc(&desc);
+@@ -1151,8 +1153,9 @@
+     }
+ 
+     if (auto expected = com_cast<ID3D11UnorderedAccessView>(pView)) {
+-      InvalidateCurrentPass(true);
+       auto uav = static_cast<D3D11UnorderedAccessView *>(expected.ptr());
++      EnsureShaderWrite(uav->texture()); // its copy is a pass of its own, closed below
++      InvalidateCurrentPass(true);
+       D3D11_UNORDERED_ACCESS_VIEW_DESC1 desc;
+       uav->GetDesc1(&desc);
+       if (desc.ViewDimension != D3D11_UAV_DIMENSION_BUFFER) {
+@@ -2985,6 +2988,7 @@
+             enc.bindOutputBuffer<PipelineStage::Compute>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+           });
+         } else {
++          EnsureShaderWrite(pUAV->texture());
+           EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
+             enc.bindOutputTexture<PipelineStage::Compute>(Slot, forward_rc(texture), viewId);
+           });
+@@ -3356,6 +3360,7 @@
+               enc.bindOutputBuffer<PipelineStage::Pixel>(Slot, forward_rc(buffer), viewId, forward_rc(counter), slice);
+             });
+           } else {
++            EnsureShaderWrite(pUAV->texture());
+             EmitST([=, texture = pUAV->texture(), viewId = pUAV->viewId()](ArgumentEncodingContext &enc) mutable {
+               enc.bindOutputTexture<PipelineStage::Pixel>(Slot, forward_rc(texture), viewId);
+             });
+@@ -5182,6 +5187,48 @@
+   }
+ 
+   /**
++  First UAV use of a texture created without ShaderWrite (Texture::deferShaderWrite): its contents
++  move to an allocation that allows shader writes, in stream order before that use. Requests made
++  before the encode thread gets to the first are no-ops.
++  */
++  void
++  EnsureShaderWrite(const Rc<Texture> &texture) {
++    if (likely(!texture || !texture->shaderWriteDeferred()))
++      return;
++    SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
++    EmitOP([texture = texture](ArgumentEncodingContext &enc) {
++      if (!texture->shaderWriteDeferred())
++        return;
++      WARN("Texture ", texture->width(), "x", texture->height(), " moved to a shader-writable allocation");
++      unsigned levels = texture->miplevelCount(), slices = texture->arrayLength();
++      auto flags = texture->current()->flags();
++      WMT::Texture source;
++      for (unsigned slice = 0; slice < slices; slice++)
++        for (unsigned level = 0; level < levels; level++)
++          source = enc.access(texture, level, slice, ResourceAccess::Read);
++      texture->restoreShaderWrite();
++      auto _ = texture->rename(texture->allocate(flags));
++      for (unsigned slice = 0; slice < slices; slice++) {
++        for (unsigned level = 0; level < levels; level++) {
++          auto destination = enc.access(texture, level, slice, ResourceAccess::Write);
++          auto &copy = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_texture>();
++          copy.type = WMTBlitCommandCopyFromTextureToTexture;
++          copy.src = source;
++          copy.src_slice = slice;
++          copy.src_level = level;
++          copy.src_origin = {0, 0, 0};
++          copy.src_size = {std::max(texture->width() >> level, 1u), std::max(texture->height() >> level, 1u),
++                           std::max(texture->depth() >> level, 1u)};
++          copy.dst = destination;
++          copy.dst_slice = slice;
++          copy.dst_level = level;
++          copy.dst_origin = {0, 0, 0};
++        }
++      }
++    });
++  }
++
++  /**
+   Switch to compute encoder and set all states (expect for pipeline state)
+   */
+   void
+@@ -6135,6 +6182,8 @@
+     if (!scaler->scaler())
+       return E_FAIL;
+ 
++    // MetalFX and the sharpening pass write the output without a UAV binding.
++    ctx_->EnsureShaderWrite(output);
+     ctx_->InvalidateCurrentPass();
+     ctx_->EmitOP([input = std::move(input), output = std::move(output),
+                   depth = std::move(depth),
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "com/com_pointer.hpp"
++#include "util_env.hpp"
+ #include "d3d11_device.hpp"
+ #include "d3d11_enumerable.hpp"
+ #include "d3d11_view.hpp"
+@@ -454,7 +455,20 @@
+   }
+   bool single_subresource = info.mipmap_level_count == 1 && info.array_length == 1 &&
+                             !(finalDesc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE);
++  auto shared_flag =
++      D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++  // Texture::deferShaderWrite; DXMT_DEFER_SHADER_WRITE=0 turns it off.
++  static const bool defer_shader_write = env::getEnvVar("DXMT_DEFER_SHADER_WRITE") != "0";
++  WMTTextureUsage deferred_usage = (WMTTextureUsage)0;
++  if (defer_shader_write && tag::dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D &&
++      (finalDesc.BindFlags & D3D11_BIND_RENDER_TARGET) && (finalDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
++      !finalDesc.CPUAccessFlags && !(finalDesc.MiscFlags & shared_flag)) {
++    deferred_usage = (WMTTextureUsage)(info.usage & (WMTTextureUsageShaderWrite | WMTTextureUsageShaderAtomic));
++    info.usage = (WMTTextureUsage)(info.usage & ~deferred_usage);
++  }
+   auto texture = Rc<Texture>(new Texture(info, pDevice->GetMTLDevice()));
++  if (deferred_usage)
++    texture->deferShaderWrite(deferred_usage);
+ 
+   MTL_DXGI_FORMAT_DESC format_desc;
+   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
+@@ -478,8 +492,6 @@
+     }
+   };
+ 
+-  auto shared_flag =
+-      D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+   if (finalDesc.MiscFlags & shared_flag) {
+     if (!(pDevice->GetLocalD3DKMT() & 0xc0000000)) {
+       ERR("DeviceTexture: Invalid device handle");
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -298,6 +298,31 @@
+ 
+   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);
+ 
++  /**
++  2D render targets that D3D11 also allows UAVs on are created without ShaderWrite usage, which
++  keeps Apple's lossless compression. The first UAV use moves the contents to an allocation that allows shader writes; see
++  MTLD3D11ContextImpl::EnsureShaderWrite.
++  */
++  void
++  deferShaderWrite(WMTTextureUsage deferred) {
++    deferred_usage_ = deferred;
++    shader_write_deferred_.store(true, std::memory_order_release);
++  }
++
++  bool
++  shaderWriteDeferred() const {
++    return shader_write_deferred_.load(std::memory_order_acquire);
++  }
++
++  /**
++  \warning encode thread only; allocations made afterwards allow shader writes
++  */
++  void
++  restoreShaderWrite() {
++    info_.usage = (WMTTextureUsage)(info_.usage | deferred_usage_);
++    shader_write_deferred_.store(false, std::memory_order_release);
++  }
++
+   Texture(const WMTTextureInfo &info, WMT::Device device);
+ 
+   Texture(unsigned bytes_per_image, unsigned bytes_per_row, const WMTTextureInfo &info, WMT::Device device);
+@@ -312,6 +337,8 @@
+   Rc<TextureAllocation> current_;
+   uint32_t version_ = 0;
+   std::atomic<uint32_t> refcount_ = {0u};
++  std::atomic<bool> shader_write_deferred_ = {false};
++  WMTTextureUsage deferred_usage_ = (WMTTextureUsage)0;
+ 
+   small_vector<TextureViewDescriptor, 4> viewDescriptors_;
+   dxmt::shared_mutex mutex_;

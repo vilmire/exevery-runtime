@@ -1,0 +1,733 @@
+combase: release the references of client processes that end
+
+An object stayed until its server ended when a client was killed or ended
+without releasing it. The server now counts the references of each client
+process, waits for the end of the process and releases what is left, in the
+apartment of the object. As on Windows this happens after three missed pings of
+two minutes, or at once with COMGLB_FAST_RUNDOWN. References that were marshaled
+and not picked up yet, those of tables, and objects marked with
+MSHLFLAGS_NOPING are kept.
+
+Clients tell the server about references that come or go with marshaled data. The
+call does not enter an apartment, so it does not wait for a busy one.
+
+diff --git a/dlls/combase/apartment.c b/dlls/combase/apartment.c
+--- a/dlls/combase/apartment.c
++++ b/dlls/combase/apartment.c
+@@ -1163,6 +1163,54 @@ static HRESULT apartment_hostobject(struct apartment *apt, const struct host_obj
+     return hr;
+ }
+ 
++/* releases what a process that has ended held, each object in its apartment */
++void apartment_rundown_client(DWORD pid)
++{
++    struct apartment *apt, **found;
++    unsigned int i, count = 0;
++
++    EnterCriticalSection(&apt_cs);
++    LIST_FOR_EACH_ENTRY(apt, &apts, struct apartment, entry) count++;
++    if ((found = malloc(count * sizeof(*found))))
++    {
++        count = 0;
++        LIST_FOR_EACH_ENTRY(apt, &apts, struct apartment, entry)
++        {
++            apartment_addref(apt);
++            found[count++] = apt;
++        }
++    }
++    LeaveCriticalSection(&apt_cs);
++    if (!found) return;
++
++    for (i = 0; i < count; i++)
++    {
++        apt = found[i];
++        if (stub_managers_end_client(apt, pid))
++        {
++            if (!apt->multi_threaded)
++            {
++                if (!PostMessageW(apartment_getwindow(apt), DM_RUNDOWN, 0, 0))
++                    WARN("cannot reach apartment %s, error %lu\n", wine_dbgstr_longlong(apt->oxid), GetLastError());
++            }
++            else
++            {
++                struct tlsdata *tlsdata;
++
++                if (SUCCEEDED(com_get_tlsdata(&tlsdata)))
++                {
++                    BOOL joined = !tlsdata->apt && SUCCEEDED(enter_apartment(tlsdata, COINIT_MULTITHREADED));
++
++                    if (tlsdata->apt == apt) stub_managers_rundown(apt);
++                    if (joined) leave_apartment(tlsdata);
++                }
++            }
++        }
++        apartment_release(apt);
++    }
++    free(found);
++}
++
+ struct dispatch_params;
+ 
+ static LRESULT CALLBACK apartment_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+@@ -1172,6 +1220,13 @@ static LRESULT CALLBACK apartment_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LP
+     case DM_EXECUTERPC:
+         rpc_execute_call((struct dispatch_params *)lParam);
+         return 0;
++    case DM_RUNDOWN:
++    {
++        struct apartment *apt = com_get_current_apt();
++
++        if (apt) stub_managers_rundown(apt);
++        return 0;
++    }
+     case DM_HOSTOBJECT:
+         return apartment_hostobject(com_get_current_apt(), (const struct host_object_params *)lParam);
+     default:
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -453,6 +453,11 @@ static ULONG WINAPI global_options_Release(IGlobalOptions *iface)
+     return refcount;
+ }
+ 
++BOOL com_has_fast_rundown(void)
++{
++    return !!(global_options[COMGLB_RO_SETTINGS] & COMGLB_FAST_RUNDOWN);
++}
++
+ static HRESULT WINAPI global_options_Set(IGlobalOptions *iface, GLOBALOPT_PROPERTIES property, ULONG_PTR value)
+ {
+     TRACE("%p, %u, %Ix.\n", iface, property, value);
+@@ -460,8 +465,8 @@ static HRESULT WINAPI global_options_Set(IGlobalOptions *iface, GLOBALOPT_PROPER
+     if (property < COMGLB_EXCEPTION_HANDLING || property > COMGLB_PROPERTIES_RESERVED3)
+         return E_INVALIDARG;
+ 
+-    if (value)
+-        FIXME("Property %u is kept, but does not change anything.\n", property);
++    if (property == COMGLB_RO_SETTINGS ? value & ~COMGLB_FAST_RUNDOWN : value)
++        FIXME("Property %u is kept, but %#Ix does not change anything.\n", property, value);
+     global_options[property] = value;
+ 
+     return S_OK;
+diff --git a/dlls/combase/combase_private.h b/dlls/combase/combase_private.h
+--- a/dlls/combase/combase_private.h
++++ b/dlls/combase/combase_private.h
+@@ -60,6 +60,7 @@ HRESULT open_appidkey_from_clsid(REFCLSID clsid, REGSAM access, HKEY *subkey);
+ /* DCOM messages used by the apartment window (not compatible with native) */
+ #define DM_EXECUTERPC   (WM_USER + 0) /* WPARAM = 0, LPARAM = (struct dispatch_params *) */
+ #define DM_HOSTOBJECT   (WM_USER + 1) /* WPARAM = 0, LPARAM = (struct host_object_params *) */
++#define DM_RUNDOWN      (WM_USER + 2) /* WPARAM = 0, LPARAM = 0 */
+ 
+ #define CHARS_IN_GUID 39
+ 
+@@ -94,6 +95,7 @@ struct tlsdata
+     DWORD             spies_lock;
+     DWORD             cancelcount;
+     CO_MTA_USAGE_COOKIE implicit_mta_cookie; /* mta referenced by roapi from sta thread */
++    DWORD             client_pid;    /* process that makes the present call to IRemUnknown */
+ };
+ 
+ extern HRESULT WINAPI InternalTlsAllocData(struct tlsdata **data);
+@@ -136,6 +138,7 @@ void rpc_unregister_channel_hooks(void);
+ 
+ struct dispatch_params;
+ void rpc_execute_call(struct dispatch_params *params);
++void rpc_change_client_refs(OXID oxid, const IPID *ipid, LONG refs);
+ 
+ enum class_reg_data_origin
+ {
+@@ -177,6 +180,8 @@ IUnknown *com_get_registered_class_object(const struct apartment *apartment, REF
+ void apartment_revoke_all_classes(const struct apartment *apt);
+ struct apartment * apartment_findfromoxid(OXID oxid);
+ struct apartment * apartment_findfromtid(DWORD tid);
++void apartment_rundown_client(DWORD pid);
++BOOL com_has_fast_rundown(void);
+ 
+ /* private flag indicating that the caller does not want to notify the stub
+  * when the proxy disconnects or is destroyed */
+@@ -226,6 +231,14 @@ struct ifstub
+     IRpcChannelBuffer*chan;       /* channel passed to IRpcStubBuffer::Invoke (RO) */
+ };
+ 
++/* external references that belong to another process */
++struct client_refs
++{
++    struct list       entry;      /* entry in stub_manager->clients list (CS stub_manager->lock) */
++    DWORD             pid;        /* 0 when the process has ended (CS stub_manager->lock) */
++    ULONG             refs;       /* (CS stub_manager->lock) */
++};
++
+ /* stub managers hold refs on the object and each interface stub */
+ struct stub_manager
+ {
+@@ -235,6 +248,7 @@ struct stub_manager
+     struct apartment *apt;        /* owning apt (RO) */
+ 
+     ULONG             extrefs;    /* number of 'external' references (CS lock) */
++    struct list       clients;    /* those of them that other processes hold (CS lock) */
+     ULONG             refs;       /* internal reference count (CS apt->cs) */
+     ULONG             weakrefs;   /* number of weak references (CS lock) */
+     OID               oid;        /* apartment-scoped unique identifier (RO) */
+@@ -271,4 +285,7 @@ HRESULT ipid_get_dispatch_params(const IPID *ipid, struct apartment **stub_apt,
+         IID *iid, IUnknown **iface);
+ HRESULT ipid_get_dest_context(const IPID *ipid, MSHCTX *dest_context, void **dest_context_data);
+ HRESULT start_apartment_remote_unknown(struct apartment *apt);
++void stub_manager_change_client_refs(const IPID *ipid, DWORD pid, LONG refs);
++BOOL stub_managers_end_client(struct apartment *apt, DWORD pid);
++void stub_managers_rundown(struct apartment *apt);
+ void get_process_secret(GUID *process_secret);
+diff --git a/dlls/combase/marshal.c b/dlls/combase/marshal.c
+--- a/dlls/combase/marshal.c
++++ b/dlls/combase/marshal.c
+@@ -703,6 +703,18 @@ HRESULT WINAPI CoReleaseMarshalData(IStream *stream)
+     return hr;
+ }
+ 
++/* the server releases the references of a process that ends, so it has to know whose they are */
++static void change_client_refs(const STDOBJREF *std, LONG refs)
++{
++    struct apartment *apt;
++
++    if (!refs || (std->flags & (SORF_NOPING | SORFP_NOLIFETIMEMGMT))) return;
++    if ((apt = apartment_findfromoxid(std->oxid)))
++        apartment_release(apt);
++    else
++        rpc_change_client_refs(std->oxid, &std->ipid, refs);
++}
++
+ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_data,
+         IStream *stream, REFIID riid, void **ppv, BOOL dest_context_known)
+ {
+@@ -775,8 +787,11 @@ static HRESULT std_unmarshal_interface(MSHCTX dest_context, void *dest_context_d
+         }
+     }
+     else
++    {
+         TRACE("Treating unmarshal from OXID %s as inter-process\n",
+             wine_dbgstr_longlong(obj.std.oxid));
++        change_client_refs(&obj.std, obj.std.cPublicRefs);
++    }
+ 
+     if (hres == S_OK)
+         hres = unmarshal_object(&obj.std, apt, dest_context,
+@@ -1190,6 +1205,7 @@ static HRESULT WINAPI Proxy_MarshalInterface(
+                 cPublicRefs = InterlockedCompareExchange(
+                     (LONG *)&ifproxy->refs, cPublicRefsNew, cPublicRefsOld);
+             } while (cPublicRefs != cPublicRefsOld);
++            change_client_refs(&stdobjref, -(LONG)stdobjref.cPublicRefs);
+         }
+ 
+         /* normal and table-strong marshaling need at least one reference */
+@@ -1211,7 +1227,10 @@ static HRESULT WINAPI Proxy_MarshalInterface(
+                     /* table-strong marshaling doesn't give the refs to the
+                      * client that unmarshals the STDOBJREF */
+                     if (mshlflags != MSHLFLAGS_TABLESTRONG)
++                    {
+                         stdobjref.cPublicRefs = rif.cPublicRefs;
++                        change_client_refs(&stdobjref, -(LONG)rif.cPublicRefs);
++                    }
+                 }
+                 else
+                     ERR("IRemUnknown_RemAddRef returned with %#lx, hrref = %#lx\n", hr, hrref);
+@@ -1257,6 +1276,7 @@ static HRESULT WINAPI Proxy_MarshalInterface(
+             {
+                 OBJREF objref;
+ 
++                change_client_refs(&qiresults->std, -(LONG)qiresults->std.cPublicRefs);
+                 fill_std_objref(&objref, riid, &qiresults->std);
+                 hr = IStream_Write(pStm, &objref, FIELD_OFFSET(OBJREF,
+                             u_objref.u_standard.saResAddr.aStringArray), NULL);
+diff --git a/dlls/combase/rpc.c b/dlls/combase/rpc.c
+--- a/dlls/combase/rpc.c
++++ b/dlls/combase/rpc.c
+@@ -30,6 +30,7 @@
+ #include "wine/debug.h"
+ #include "wine/exception.h"
+ 
++#include "dcom.h"
+ #include "combase_private.h"
+ 
+ #include "irpcss.h"
+@@ -110,6 +111,7 @@ struct dispatch_params
+     BOOL               bypass_rpcrt; /* bypass RPC runtime? */
+     RPC_STATUS         status; /* status (out) */
+     HRESULT            hr; /* hresult (out) */
++    DWORD              client_pid; /* process that calls IRemUnknown */
+ };
+ 
+ struct message_state
+@@ -1876,6 +1878,7 @@ void rpc_execute_call(struct dispatch_params *params)
+     ORPC_EXTENT_ARRAY orpc_ext_array;
+     WIRE_ORPC_EXTENT *first_wire_orpc_extent;
+     GUID old_causality_id;
++    DWORD old_client_pid;
+     struct tlsdata *tlsdata;
+     struct apartment *apt;
+ 
+@@ -1971,7 +1974,10 @@ void rpc_execute_call(struct dispatch_params *params)
+     old_causality_id = tlsdata->causality_id;
+     tlsdata->causality_id = orpcthis.cid;
+     tlsdata->pending_call_count_server++;
++    old_client_pid = tlsdata->client_pid;
++    tlsdata->client_pid = params->client_pid;
+     params->hr = IRpcStubBuffer_Invoke(params->stub, params->msg, params->chan);
++    tlsdata->client_pid = old_client_pid;
+     tlsdata->pending_call_count_server--;
+     tlsdata->causality_id = old_causality_id;
+ 
+@@ -2024,6 +2030,9 @@ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
+     params->hr = S_OK;
+     params->handle = NULL;
+     params->bypass_rpcrt = FALSE;
++    params->client_pid = 0;
++    if (IsEqualIID(&params->iid, &IID_IRundown))
++        I_RpcBindingInqLocalClientPID(msg->Handle, &params->client_pid);
+ 
+     /* Note: this is the important difference between STAs and MTAs - we
+      * always execute RPCs to STAs in the thread that originally created the
+@@ -2152,6 +2161,134 @@ void rpc_unregister_interface(REFIID riid, BOOL wait)
+     LeaveCriticalSection(&csRegIf);
+ }
+ 
++/* A client tells the server that it has got references with an interface pointer, or has given
++ * some of its own away. The interface is ours and not one of COM: a call to an apartment would
++ * have to wait until the apartment looks for messages. */
++struct client_refs_message
++{
++    IPID ipid;
++    LONG refs;
++};
++
++static const RPC_SYNTAX_IDENTIFIER client_refs_syntax =
++    {{0x2f0c3a5e,0x7a55,0x4c0b,{0x9d,0x3b,0x6e,0x51,0xc4,0x0a,0x8f,0x27}},{1,0}};
++
++static void __RPC_STUB dispatch_client_refs(RPC_MESSAGE *msg)
++{
++    struct client_refs_message change;
++    ULONG pid;
++
++    if (msg->BufferLength < sizeof(change))
++        RpcRaiseException(RPC_X_BAD_STUB_DATA);
++
++    memcpy(&change, msg->Buffer, sizeof(change));
++    if (I_RpcBindingInqLocalClientPID(msg->Handle, &pid) == RPC_S_OK)
++        stub_manager_change_client_refs(&change.ipid, pid, change.refs);
++
++    msg->BufferLength = sizeof(DWORD);
++    if (I_RpcGetBuffer(msg) == RPC_S_OK)
++        *(DWORD *)msg->Buffer = 0;
++}
++
++static BOOL WINAPI register_client_refs(INIT_ONCE *once, void *param, void **context)
++{
++    static RPC_DISPATCH_FUNCTION table[1] = { dispatch_client_refs };
++    static RPC_DISPATCH_TABLE dispatch = { 1, table };
++    static RPC_SERVER_INTERFACE server_interface;
++    RPC_STATUS status;
++    HMODULE module;
++
++    /* clients may call, and end, after the last CoUninitialize */
++    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++            (const WCHAR *)register_client_refs, &module);
++
++    server_interface.Length = sizeof(server_interface);
++    server_interface.InterfaceId = client_refs_syntax;
++    server_interface.DispatchTable = &dispatch;
++    status = RpcServerRegisterIfEx((RPC_IF_HANDLE)&server_interface, NULL, NULL,
++            RPC_IF_AUTOLISTEN, RPC_C_LISTEN_MAX_CALLS_DEFAULT, NULL);
++    if (status != RPC_S_OK)
++        ERR("RpcServerRegisterIfEx failed with error %ld\n", status);
++    return TRUE;
++}
++
++static RPC_STATUS send_client_refs(RPC_BINDING_HANDLE bind, const struct client_refs_message *change)
++{
++    RPC_CLIENT_INTERFACE client_interface = { sizeof(client_interface) };
++    RPC_MESSAGE msg = { 0 };
++    RPC_STATUS status;
++
++    client_interface.InterfaceId = client_refs_syntax;
++    msg.Handle = bind;
++    msg.DataRepresentation = NDR_LOCAL_DATA_REPRESENTATION;
++    msg.RpcInterfaceInformation = &client_interface;
++    msg.BufferLength = sizeof(*change);
++    if ((status = I_RpcGetBuffer(&msg)) != RPC_S_OK) return status;
++    memcpy(msg.Buffer, change, sizeof(*change));
++    status = I_RpcSendReceive(&msg);
++    I_RpcFreeBuffer(&msg);
++    return status;
++}
++
++struct client_refs_binding
++{
++    OXID               oxid;
++    RPC_BINDING_HANDLE bind;
++};
++
++static void free_client_refs_binding(struct client_refs_binding *binding)
++{
++    if (!binding) return;
++    RpcBindingFree(&binding->bind);
++    free(binding);
++}
++
++static struct client_refs_binding *create_client_refs_binding(OXID oxid)
++{
++    struct client_refs_binding *binding;
++    WCHAR endpoint[200], *string_binding;
++    RPC_STATUS status;
++
++    if (!(binding = malloc(sizeof(*binding)))) return NULL;
++    binding->oxid = oxid;
++    get_rpc_endpoint(endpoint, &oxid);
++    status = RpcStringBindingComposeW(NULL, rpctransportW, NULL, endpoint, NULL, &string_binding);
++    if (status == RPC_S_OK)
++    {
++        status = RpcBindingFromStringBindingW(string_binding, &binding->bind);
++        RpcStringFreeW(&string_binding);
++    }
++    if (status == RPC_S_OK) return binding;
++    free(binding);
++    return NULL;
++}
++
++/* refs is negative for references that were given away */
++void rpc_change_client_refs(OXID oxid, const IPID *ipid, LONG refs)
++{
++    /* interface pointers often come in a row from the same server */
++    static struct client_refs_binding *last;
++    struct client_refs_message change = { *ipid, refs };
++    struct client_refs_binding *binding;
++    RPC_STATUS status = RPC_S_SERVER_UNAVAILABLE;
++
++    binding = InterlockedExchangePointer((void **)&last, NULL);
++    if (binding && binding->oxid == oxid)
++        status = send_client_refs(binding->bind, &change);
++    if (status == RPC_S_SERVER_UNAVAILABLE)
++    {
++        free_client_refs_binding(binding);
++        if ((binding = create_client_refs_binding(oxid)))
++            status = send_client_refs(binding->bind, &change);
++    }
++
++    if (status == RPC_S_OK)
++        binding = InterlockedExchangePointer((void **)&last, binding);
++    else /* the object works without this, it is just not released for us */
++        WARN("oxid %s, error %ld\n", wine_dbgstr_longlong(oxid), status);
++    free_client_refs_binding(binding);
++}
++
+ /* get the info for an OXID, including the IPID for the rem unknown interface
+  * and the string binding */
+ HRESULT rpc_resolve_oxid(OXID oxid, OXID_INFO *oxid_info)
+@@ -2179,9 +2316,11 @@ void rpc_start_remoting(struct apartment *apt)
+ {
+     if (!InterlockedExchange(&apt->remoting_started, TRUE))
+     {
++        static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+         WCHAR endpoint[200];
+         RPC_STATUS status;
+ 
++        InitOnceExecuteOnce(&once, register_client_refs, NULL, NULL);
+         get_rpc_endpoint(endpoint, &apt->oxid);
+ 
+         status = RpcServerUseProtseqEpW(
+diff --git a/dlls/combase/stubmanager.c b/dlls/combase/stubmanager.c
+--- a/dlls/combase/stubmanager.c
++++ b/dlls/combase/stubmanager.c
+@@ -188,6 +188,7 @@ static struct stub_manager *new_stub_manager(struct apartment *apt, IUnknown *ob
+     if (!sm) return NULL;
+ 
+     list_init(&sm->ifstubs);
++    list_init(&sm->clients);
+ 
+     InitializeCriticalSectionEx(&sm->lock, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     sm->lock.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": stub_manager");
+@@ -270,6 +271,12 @@ static void stub_manager_delete(struct stub_manager *m)
+         stub_manager_delete_ifstub(m, ifstub);
+     }
+ 
++    while ((cursor = list_head(&m->clients)))
++    {
++        list_remove(cursor);
++        free(LIST_ENTRY(cursor, struct client_refs, entry));
++    }
++
+     if(m->extern_conn)
+         IExternalConnection_Release(m->extern_conn);
+ 
+@@ -526,6 +533,209 @@ static HRESULT ipid_to_stub_manager(const IPID *ipid, struct apartment **stub_ap
+     return ipid_to_ifstub(ipid, stub_apt, stub, &ifstub);
+ }
+ 
++/*****************************************************************************
++ *
++ * Rundown: a process that ends does not release what it holds. Its references
++ * are counted, and released for it.
++ */
++
++/* Windows gives up a client after three pings of two minutes that did not come */
++#define RUNDOWN_DELAY (6 * 60 * 1000)
++
++struct client_process
++{
++    struct list entry;    /* entry in client_processes (CS client_processes_cs) */
++    DWORD       pid;
++    HANDLE      process;  /* also keeps the id from being given to another process */
++    HANDLE      wait;
++    HANDLE      timer;
++};
++
++static struct list client_processes = LIST_INIT(client_processes);
++
++static CRITICAL_SECTION client_processes_cs;
++static CRITICAL_SECTION_DEBUG client_processes_cs_debug =
++{
++    0, 0, &client_processes_cs,
++    { &client_processes_cs_debug.ProcessLocksList, &client_processes_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": client_processes_cs") }
++};
++static CRITICAL_SECTION client_processes_cs = { &client_processes_cs_debug, -1, 0, 0, 0, 0 };
++
++static void CALLBACK client_process_rundown(void *arg, BOOLEAN timeout)
++{
++    struct client_process *client = arg;
++
++    TRACE("pid %#lx\n", client->pid);
++
++    EnterCriticalSection(&client_processes_cs);
++    list_remove(&client->entry);
++    LeaveCriticalSection(&client_processes_cs);
++
++    apartment_rundown_client(client->pid);
++
++    /* without waiting, as this is the callback itself */
++    if (client->timer) DeleteTimerQueueTimer(NULL, client->timer, NULL);
++    UnregisterWaitEx(client->wait, NULL);
++    CloseHandle(client->process);
++    free(client);
++}
++
++static void CALLBACK client_process_ended(void *arg, BOOLEAN timeout)
++{
++    struct client_process *client = arg;
++
++    TRACE("pid %#lx\n", client->pid);
++
++    /* the wait handle is stored under this lock */
++    EnterCriticalSection(&client_processes_cs);
++    LeaveCriticalSection(&client_processes_cs);
++
++    if (com_has_fast_rundown() || !CreateTimerQueueTimer(&client->timer, NULL, client_process_rundown, client,
++            RUNDOWN_DELAY, 0, WT_EXECUTEONLYONCE | WT_EXECUTELONGFUNCTION))
++        client_process_rundown(client, FALSE);
++}
++
++/* returns FALSE if the end of the process will not be known */
++static BOOL watch_client_process(DWORD pid)
++{
++    struct client_process *client;
++
++    EnterCriticalSection(&client_processes_cs);
++    LIST_FOR_EACH_ENTRY(client, &client_processes, struct client_process, entry)
++    {
++        if (client->pid == pid)
++        {
++            LeaveCriticalSection(&client_processes_cs);
++            return TRUE;
++        }
++    }
++
++    if ((client = calloc(1, sizeof(*client))))
++    {
++        client->pid = pid;
++        if (!(client->process = OpenProcess(SYNCHRONIZE, FALSE, pid)) ||
++            !RegisterWaitForSingleObject(&client->wait, client->process, client_process_ended, client,
++                INFINITE, WT_EXECUTEONLYONCE | WT_EXECUTELONGFUNCTION))
++        {
++            WARN("cannot watch process %#lx, error %lu\n", pid, GetLastError());
++            if (client->process) CloseHandle(client->process);
++            free(client);
++            client = NULL;
++        }
++        else
++            list_add_tail(&client_processes, &client->entry);
++    }
++    LeaveCriticalSection(&client_processes_cs);
++    return client != NULL;
++}
++
++/* notes that a process got references to an object, or gave some away */
++void stub_manager_change_client_refs(const IPID *ipid, DWORD pid, LONG refs)
++{
++    struct client_refs *client, *found = NULL;
++    struct stub_manager *m;
++    struct ifstub *ifstub;
++    struct apartment *apt;
++
++    if (!pid || pid == GetCurrentProcessId() || !refs) return;
++    if (ipid_to_ifstub(ipid, &apt, &m, &ifstub) != S_OK) return;
++
++    /* an object that asks for no pings outlives its clients */
++    if (!(ifstub->flags & MSHLFLAGS_NOPING) && (refs < 0 || watch_client_process(pid)))
++    {
++        EnterCriticalSection(&m->lock);
++        LIST_FOR_EACH_ENTRY(client, &m->clients, struct client_refs, entry)
++        {
++            if (client->pid != pid) continue;
++            found = client;
++            break;
++        }
++        if (!found && refs > 0 && (found = calloc(1, sizeof(*found))))
++        {
++            found->pid = pid;
++            list_add_tail(&m->clients, &found->entry);
++        }
++        if (found)
++        {
++            if (refs < 0 && found->refs <= -(ULONG)refs)
++            {
++                list_remove(&found->entry);
++                free(found);
++            }
++            else
++                found->refs += refs;
++        }
++        LeaveCriticalSection(&m->lock);
++        TRACE("oid %s, pid %#lx, %+ld refs\n", wine_dbgstr_longlong(m->oid), pid, refs);
++    }
++
++    stub_manager_int_release(m);
++    apartment_release(apt);
++}
++
++/* marks the references of a process that has ended, returns whether there are any */
++BOOL stub_managers_end_client(struct apartment *apt, DWORD pid)
++{
++    struct client_refs *client;
++    struct stub_manager *m;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection(&apt->cs);
++    LIST_FOR_EACH_ENTRY(m, &apt->stubmgrs, struct stub_manager, entry)
++    {
++        EnterCriticalSection(&m->lock);
++        LIST_FOR_EACH_ENTRY(client, &m->clients, struct client_refs, entry)
++        {
++            if (client->pid != pid) continue;
++            client->pid = 0;
++            ret = TRUE;
++        }
++        LeaveCriticalSection(&m->lock);
++    }
++    LeaveCriticalSection(&apt->cs);
++    return ret;
++}
++
++/* releases the marked references; called in the apartment, as objects may go */
++void stub_managers_rundown(struct apartment *apt)
++{
++    struct client_refs *client, *next;
++    struct stub_manager *m;
++    ULONG refs;
++
++    do
++    {
++        refs = 0;
++        EnterCriticalSection(&apt->cs);
++        LIST_FOR_EACH_ENTRY(m, &apt->stubmgrs, struct stub_manager, entry)
++        {
++            EnterCriticalSection(&m->lock);
++            LIST_FOR_EACH_ENTRY_SAFE(client, next, &m->clients, struct client_refs, entry)
++            {
++                if (client->pid) continue;
++                refs += client->refs;
++                list_remove(&client->entry);
++                free(client);
++            }
++            LeaveCriticalSection(&m->lock);
++            if (refs)
++            {
++                stub_manager_int_addref(m);
++                break;
++            }
++        }
++        LeaveCriticalSection(&apt->cs);
++
++        if (refs)
++        {
++            TRACE("oid %s, %lu refs\n", wine_dbgstr_longlong(m->oid), refs);
++            stub_manager_ext_release(m, refs, FALSE, TRUE);
++            stub_manager_int_release(m);
++        }
++    } while (refs);
++}
++
+ /* gets the apartment, stub and channel of an object. the caller must
+  * release the references to all objects (except iface) if the function
+  * returned success, otherwise no references are returned. */
+@@ -704,6 +914,12 @@ static ULONG WINAPI Rundown_Release(IRundown *iface)
+     return refs;
+ }
+ 
++static DWORD get_client_pid(void)
++{
++    struct tlsdata *tlsdata;
++    return SUCCEEDED(com_get_tlsdata(&tlsdata)) ? tlsdata->client_pid : 0;
++}
++
+ static HRESULT WINAPI Rundown_RemQueryInterface(IRundown *iface,
+     REFIPID ripid, ULONG cRefs, USHORT cIids, IID *iids /* [size_is(cIids)] */,
+     REMQIRESULT **ppQIResults /* [size_is(,cIids)] */)
+@@ -714,7 +930,7 @@ static HRESULT WINAPI Rundown_RemQueryInterface(IRundown *iface,
+     struct apartment *apt;
+     struct stub_manager *stubmgr;
+     struct ifstub *ifstub;
+-    DWORD dest_context;
++    DWORD dest_context, client_pid = get_client_pid();
+     void *dest_context_data;
+ 
+     TRACE("%p, %s, %ld, %d, %p, %p.\n", iface, debugstr_guid(ripid), cRefs, cIids, iids, ppQIResults);
+@@ -731,7 +947,10 @@ static HRESULT WINAPI Rundown_RemQueryInterface(IRundown *iface,
+         HRESULT hrobj = marshal_object(apt, &(*ppQIResults)[i].std, &iids[i],
+                                        stubmgr->object, dest_context, dest_context_data, MSHLFLAGS_NORMAL);
+         if (hrobj == S_OK)
++        {
+             successful_qis++;
++            stub_manager_change_client_refs(&(*ppQIResults)[i].std.ipid, client_pid, (*ppQIResults)[i].std.cPublicRefs);
++        }
+         (*ppQIResults)[i].hResult = hrobj;
+     }
+ 
+@@ -751,6 +970,7 @@ static HRESULT WINAPI Rundown_RemAddRef(IRundown *iface,
+     REMINTERFACEREF* InterfaceRefs /* [size_is(cInterfaceRefs)] */,
+     HRESULT *pResults /* [size_is(cInterfaceRefs)] */)
+ {
++    DWORD client_pid = get_client_pid();
+     HRESULT hr = S_OK;
+     USHORT i;
+ 
+@@ -769,6 +989,7 @@ static HRESULT WINAPI Rundown_RemAddRef(IRundown *iface,
+         }
+ 
+         stub_manager_ext_addref(stubmgr, InterfaceRefs[i].cPublicRefs, FALSE);
++        stub_manager_change_client_refs(&InterfaceRefs[i].ipid, client_pid, InterfaceRefs[i].cPublicRefs);
+         if (InterfaceRefs[i].cPrivateRefs)
+             FIXME("Adding %ld refs securely not implemented\n", InterfaceRefs[i].cPrivateRefs);
+ 
+@@ -783,6 +1004,7 @@ static HRESULT WINAPI Rundown_RemRelease(IRundown *iface,
+     USHORT cInterfaceRefs,
+     REMINTERFACEREF* InterfaceRefs /* [size_is(cInterfaceRefs)] */)
+ {
++    DWORD client_pid = get_client_pid();
+     HRESULT hr = S_OK;
+     USHORT i;
+ 
+@@ -801,6 +1023,7 @@ static HRESULT WINAPI Rundown_RemRelease(IRundown *iface,
+             break;
+         }
+ 
++        stub_manager_change_client_refs(&InterfaceRefs[i].ipid, client_pid, -(LONG)InterfaceRefs[i].cPublicRefs);
+         stub_manager_ext_release(stubmgr, InterfaceRefs[i].cPublicRefs, FALSE, TRUE);
+         if (InterfaceRefs[i].cPrivateRefs)
+             FIXME("Releasing %ld refs securely not implemented\n", InterfaceRefs[i].cPrivateRefs);

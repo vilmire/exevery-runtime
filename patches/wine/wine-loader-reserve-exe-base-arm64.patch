@@ -1,0 +1,129 @@
+loader: Keep the area of 64-bit executables free on arm64 macOS.
+
+A 64-bit executable is normally linked for 0x140000000, and one without
+relocations can only load there. The loader reserved the space below 4 GB and
+below itself, but not that area. Before main() runs, malloc places its first
+regions between about 0x11c000000 and 0x15c000000, and when one lay inside the
+executable's range the program did not start.
+
+Reserve from 0x140000000 up to the first host mapping above it, normally the
+guard region of the main thread's stack. When less than 512 MB is free there,
+exec again for a new layout, as is already done for a loader too close to 4 GB.
+
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -38,6 +38,8 @@
+ #ifdef __APPLE__
+ # include <mach-o/dyld.h>
+ # include <mach-o/ldsyms.h>
++# include <mach/mach.h>
++# include <mach/mach_vm.h>
+ # include <spawn.h>
+ #endif
+ 
+@@ -84,31 +86,68 @@
+  * The kernel slides the loader by a random amount above 4GB and covers the area from 4GB up
+  * to it with the same kind of replaceable mapping. Wine only maps over such a mapping in a
+  * reserved area, so reserve that area too: executables at 0x100000000 without relocations,
+- * as old x64 linkers made them, can only load there. */
++ * as old x64 linkers made them, can only load there.
++ * Most 64-bit executables are linked for 0x140000000, and one without relocations can only
++ * load there too. Nothing keeps the host out of that area, so it is reserved as well, up to
++ * the first host mapping above it, normally the guard region of the main thread's stack. */
++#define EXE_BASE      ((char *)0x140000000)
++#define EXE_AREA_MIN  0x20000000  /* see exec_with_4k_pages */
++
+ static struct wine_preload_info low_reserve[] =
+ {
+     { (void *)0x10000, 0x100000000 - 0x10000 },  /* 64KB - 4GB */
+-    { (void *)0x100000000, 0 },                   /* 4GB - loader, set in init_reserved_areas */
++    { 0, 0 },                                     /* 4GB - loader, set in init_reserved_areas */
++    { 0, 0 },                                     /* EXE_BASE area, set in init_reserved_areas */
+     { 0, 0 }                                      /* end of list */
+ };
+-/* ntdll stops at the first entry of size 0, so the 4GB - loader entry, which stays 0 when
+- * it cannot be mapped, must remain the last one before the terminator. */
++/* ntdll stops at the first entry of size 0, so init_reserved_areas only fills in an entry
++ * once its area is mapped, and leaves no gap. */
+ 
+ const __attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = NULL;
+ 
++/* return how much is free from EXE_BASE up to the first mapping above it, in 64KB units */
++static size_t get_free_exe_area(void)
++{
++    mach_vm_address_t addr = (mach_vm_address_t)EXE_BASE;
++    mach_vm_size_t size;
++    natural_t depth = 0;
++    vm_region_submap_info_data_64_t info;
++    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++
++    if (mach_vm_region_recurse( mach_task_self(), &addr, &size, &depth,
++                                (vm_region_recurse_info_t)&info, &count )) return 0;
++    if (addr <= (mach_vm_address_t)EXE_BASE) return 0;
++    return (addr - (mach_vm_address_t)EXE_BASE) & ~(size_t)0xffff;
++}
++
+ static void init_reserved_areas(void)
+ {
+     char *loader = (char *)((uintptr_t)&_mh_execute_header & ~(uintptr_t)0xffff);
++    struct wine_preload_info *area = low_reserve + 1;
++    char *low = (char *)0x100000000;
++    size_t size;
+ 
+     if (mmap( low_reserve[0].addr, low_reserve[0].size, PROT_NONE,
+               MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0 ) != low_reserve[0].addr)
+         return;
+     wine_main_preload_info = low_reserve;
+ 
+-    if (loader > (char *)low_reserve[1].addr &&
+-        mmap( low_reserve[1].addr, loader - (char *)low_reserve[1].addr, PROT_NONE,
+-              MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0 ) == low_reserve[1].addr)
+-        low_reserve[1].size = loader - (char *)low_reserve[1].addr;
++    if (loader > low && mmap( low, loader - low, PROT_NONE,
++                              MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0 ) == low)
++    {
++        area->addr = low;
++        area->size = loader - low;
++        area++;
++    }
++
++    /* no other thread runs yet, so the area is still free */
++    if ((size = get_free_exe_area()) &&
++        mmap( EXE_BASE, size, PROT_NONE,
++              MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0 ) == EXE_BASE)
++    {
++        area->addr = EXE_BASE;
++        area->size = size;
++    }
+ }
+ 
+ #else
+@@ -220,7 +259,7 @@
+ 
+ static const char exec_marker[] = "__WINE_4K_EXEC";
+ #define MIN_LOADER_GAP  0x2000000  /* see exec_with_4k_pages */
+-#define MAX_SLIDE_EXECS 8
++#define MAX_SLIDE_EXECS 24
+ 
+ /* exec the loader with 4K pages and exec_marker set to value; returns an error on failure */
+ static int exec_self_4k( char *argv[], const char *value, const char **call )
+@@ -271,6 +310,9 @@
+  * kernel put it less than 32MB above 4GB, too close for most executables at 0x100000000 (see
+  * init_reserved_areas). The slide is random up to about 80MB and falls into one of three
+  * bands, the lowest of which ends at 16MB, so that happens for about one start in three.
++ * It does the same when the host mapped something less than EXE_AREA_MIN above EXE_BASE:
++ * malloc puts its first regions at a random place between about 0x11c000000 and 0x15c000000
++ * before main() runs, which is in that area for almost every other start.
+  * __WINE_4K_EXEC marks a re-exec'd loader, so that it stops instead of exec'ing again if the
+  * page size did not change, and counts the execs for a new slide, so that every loader tries
+  * at most MAX_SLIDE_EXECS of them. It is removed at once, so no child inherits it. If an exec
+@@ -285,7 +327,8 @@
+     if (sysconf( _SC_PAGESIZE ) == 0x1000)
+     {
+         if (slide_execs >= MAX_SLIDE_EXECS ||
+-            (char *)&_mh_execute_header - (char *)0x100000000 >= MIN_LOADER_GAP)
++            ((char *)&_mh_execute_header - (char *)0x100000000 >= MIN_LOADER_GAP &&
++             get_free_exe_area() >= EXE_AREA_MIN))
+             return;
+         snprintf( buffer, sizeof(buffer), "%d", slide_execs + 1 );
+         err = exec_self_4k( argv, buffer, &call );

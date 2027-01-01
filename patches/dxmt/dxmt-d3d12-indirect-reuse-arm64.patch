@@ -1,0 +1,910 @@
+Record ExecuteIndirect without an indirect command buffer for each call.
+
+The calls of an allocator share indirect command buffers, which it keeps after
+Reset() and which have room only for the bindings the resolvers set. The
+resolver copies root arguments and vertex buffers for each command on the GPU,
+only of the kind the signature changes. A count buffer sets how many commands
+run. Up to 8 plain draws without a count buffer need no indirect command
+buffer. Vertex buffers a signature sets go to the entry of their slot among
+those the pipeline reads.
+
+DXMT_D3D12_INDIRECT_DRAWS=0 turns off the direct draws,
+DXMT_D3D12_INDIRECT_REUSE=0 the sharing.
+
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index 88de18a..faa0e26 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "d3d12_command_allocator.hpp"
+ #include "com/com_pointer.hpp"
++#include "util_env.hpp"
+ 
+ namespace dxmt {
+ 
+@@ -68,7 +69,12 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+   encoder_last = nullptr;
+   encoder_count_ = 0;
+ 
+-  icb_.clear();
++  std::erase_if(icb_, [](auto &commands) { return !commands.used; });
++  for (auto &commands : icb_) {
++    commands.used = 0;
++    commands.encoder = nullptr;
++  }
++  argument_batch_ = {};
+ 
+   copy_temp_allocator_.free_blocks(copy_temp_version_++);
+ 
+@@ -192,39 +198,79 @@ MTLD3D12CommandAllocatorImpl::FreeGPUHeapChunk(GPUHeapChunk &Chunk) {
+   Chunk = {};
+ }
+ 
+-IndirectComputeCommandData *
+-MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
+-  WMTIndirectCommandBufferInfo info;
+-  info.inherit_buffers = !pCmdSig->UpdateRootArguments;
++/* Count commands: the last ones of what is used of the buffer returned */
++MTLD3D12CommandAllocatorImpl::IndirectCommands &
++MTLD3D12CommandAllocatorImpl::AllocateIndirectCommands(
++    WMTIndirectCommandType Type, bool InheritBuffers, uint32_t Count
++) {
++  /* DXMT_D3D12_INDIRECT_REUSE=0: a buffer of its own for each call, as before */
++  static const bool reuse = env::getEnvVar("DXMT_D3D12_INDIRECT_REUSE") != "0";
++  uint32_t capacity = reuse ? 64 : Count;
++  for (auto &commands : icb_) {
++    if (!reuse)
++      break;
++    if (commands.type != Type || commands.inherit_buffers != InheritBuffers)
++      continue;
++    if (commands.capacity - commands.used >= Count) {
++      commands.used += Count;
++      return commands;
++    }
++    capacity = std::max(capacity, std::min(commands.capacity * 2, 8192u));
++  }
++  capacity = std::max(capacity, Count);
++
++  /* No more bindings than the resolvers set: a command takes room for each */
++  bool compute = Type == WMTIndirectCommandTypeConcurrentDispatch;
++  bool mesh = Type == WMTIndirectCommandTypeDrawMeshThreadgroups;
++  WMTIndirectCommandBufferInfo info{};
++  info.type = Type;
++  info.inherit_buffers = InheritBuffers;
+   info.inherit_pso = 1;
+-  info.inherit_cull_mode = 0;
+-  info.inherit_fill_mode = 0;
+-  info.inherit_front_facing = 0;
+-  info.inherit_depth_bias = 0;
+-  info.inherit_depth_clip_mode = 0;
+-  info.inherit_depth_stencil_state = 0;
+-  info.support_color_attachment_mapping = 0;
+-  info.support_dynamic_attribute_stride = 0;
+-  info.support_ray_tracing = 0;
+-  info.type = WMTIndirectCommandTypeConcurrentDispatch;
+-  info.max_vertex_buffer_binding = 0;
+-  info.max_fragment_buffer_binding = 0;
+-  info.max_object_buffer_binding = 0;
+-  info.max_mesh_buffer_binding = 0;
+-  info.max_kernel_buffer_binding = 31;
+-  info.max_kernel_threadgroup_memory_binding = 0;
+-  info.max_object_threadgroup_memory_binding = 0;
+-  info.gpu_resource_id = 0;
+-
+-  auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(info, MaxCount, WMTResourceStorageModeShared);
++  if (!compute) {
++    info.inherit_cull_mode = 1;
++    info.inherit_fill_mode = 1;
++    info.inherit_front_facing = 1;
++    info.inherit_depth_bias = 1;
++    info.inherit_depth_clip_mode = 1;
++    info.inherit_depth_stencil_state = 1;
++  }
++  if (!InheritBuffers) {
++    static_assert(SM50_BINDING_INDEX_ROOT_ARGUMENTS < 2 && SM50_BINDING_INDEX_STATIC_SAMPLERS < 2);
++    if (compute) {
++      info.max_kernel_buffer_binding = 2;
++    } else {
++      info.max_fragment_buffer_binding = 2;
++      if (mesh) {
++        info.max_object_buffer_binding = SM50_BINDING_INDEX_MESH_GROUP_OFFSET + 1;
++        info.max_mesh_buffer_binding = SM50_BINDING_INDEX_MESH_GROUP_OFFSET + 1;
++      } else {
++        info.max_vertex_buffer_binding = SM50_BINDING_INDEX_VERTEX_BUFFER + 1;
++      }
++    }
++  }
++  auto buffer = device_->GetMTLDevice().newIndirectCommandBuffer(
++      info, capacity,
++      compute ? WMTResourceStorageModeShared
++              : (WMTResourceOptions)(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked)
++  );
+   profile::count(profile::Counter::IndirectCommandBuffers);
+-  profile::count(profile::Counter::IndirectCommandBufferCommands, MaxCount);
++  profile::count(profile::Counter::IndirectCommandBufferCommands, capacity);
++  return icb_.emplace_back(
++      IndirectCommands{std::move(buffer), info.gpu_resource_id, Type, InheritBuffers, capacity, Count, nullptr}
++  );
++}
++
++IndirectComputeCommandData *
++MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
++  auto &icb = AllocateIndirectCommands(WMTIndirectCommandTypeConcurrentDispatch, !pCmdSig->UpdateRootArguments, MaxCount);
++  uint32_t first = icb.used - MaxCount;
+ 
+   auto heap = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
+ 
+   auto data = reinterpret_cast<IndirectComputeCommandData *>(heap.ptr);
+ 
+-  data->cmd_buf = info.gpu_resource_id;
++  data->cmd_buf = icb.gpu_resource_id;
++  data->icb_base = first;
+   data->max_count = MaxCount;
+   data->tgsize_x = pPSO->threadgroup_size.width;
+   data->tgsize_y = pPSO->threadgroup_size.height;
+@@ -237,6 +283,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
+     data->rootsig_qwords = 0;
+     data->rootsig_qwords_stride = 0;
+     data->static_samplers = 0;
++    data->rootsig_template = 0;
+   }
+ 
+   {
+@@ -247,7 +294,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
+     auto &cmd_use_icb = EncodeComputeCommand<wmtcmd_compute_useresource>();
+     cmd_use_icb.type = WMTComputeCommandUseResource;
+     cmd_use_icb.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
+-    cmd_use_icb.resource = icb;
++    cmd_use_icb.resource = icb.buffer;
+ 
+     auto &cmd_setpso_res = EncodeComputeCommand<wmtcmd_compute_setpso>();
+     cmd_setpso_res.type = WMTComputeCommandSetPSO;
+@@ -272,19 +319,17 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
+ 
+   auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands>();
+   cmd.type = WMTComputeCommandExecuteCommandsInBuffer;
+-  cmd.indirect_command_buffer = icb;
+-  cmd.location = 0;
++  cmd.indirect_command_buffer = icb.buffer;
++  cmd.location = first;
+   cmd.length = MaxCount;
+ 
+-  icb_.push_back(std::move(icb));
+-
+   return data;
+ }
+ 
+ IndirectRenderCommandData *
+ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
+     MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount,
+-    D3D12_PRIMITIVE_TOPOLOGY Topology
++    D3D12_PRIMITIVE_TOPOLOGY Topology, bool HasCountBuffer
+ ) {
+   // a mesh shader pipeline binds its stages like the emulated ones
+   bool use_emulated_mesh = pPSO->is_geometry || pPSO->is_tess || pPSO->is_mesh;
+@@ -331,52 +376,44 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
+   data->flags = cmd_flags;
+   data->vertex_increment_per_warp = 0;
+   data->vertex_per_warp = 0;
++  data->rootsig_template = 0;
++  data->vertex_template = 0;
++  data->range = 0;
++  data->icb_base = 0;
++  data->vertex_slot_mask = pPSO->slot_mask;
+ 
+   if (!use_emulated_mesh || device_->mesh_icb_supported) {
+-    WMTIndirectCommandBufferInfo info;
+-    info.inherit_buffers = !encode_binding;
+-    info.inherit_pso = 1;
+-    info.inherit_cull_mode = 1;
+-    info.inherit_fill_mode = 1;
+-    info.inherit_front_facing = 1;
+-    info.inherit_depth_bias = 1;
+-    info.inherit_depth_clip_mode = 1;
+-    info.inherit_depth_stencil_state = 1;
+-    info.support_color_attachment_mapping = 0;
+-    info.support_dynamic_attribute_stride = 0;
+-    info.support_ray_tracing = 0;
+-    info.type = use_emulated_mesh ? WMTIndirectCommandTypeDrawMeshThreadgroups
++    auto type = use_emulated_mesh ? WMTIndirectCommandTypeDrawMeshThreadgroups
+                 : pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? WMTIndirectCommandTypeDrawIndexed
+                                                                                     : WMTIndirectCommandTypeDraw;
+-    info.max_vertex_buffer_binding = 31;
+-    info.max_fragment_buffer_binding = 31;
+-    info.max_object_buffer_binding = 31;
+-    info.max_mesh_buffer_binding = 31;
+-    info.max_kernel_buffer_binding = 0;
+-    info.max_kernel_threadgroup_memory_binding = 0;
+-    info.max_object_threadgroup_memory_binding = 0;
+-    info.gpu_resource_id = 0;
+-    auto icb = device_->GetMTLDevice().newIndirectCommandBuffer(
+-        info, CommandCount, WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked
+-    );
+-
+-    profile::count(profile::Counter::IndirectCommandBuffers);
+-    profile::count(profile::Counter::IndirectCommandBufferCommands, CommandCount);
+-
+-    data->cmd_buf = info.gpu_resource_id;
+-
+-    auto &cmd_use_icb = EncodeRenderPrepassCommand<wmtcmd_compute_useresource>();
+-    cmd_use_icb.type = WMTComputeCommandUseResource;
+-    cmd_use_icb.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
+-    cmd_use_icb.resource = icb;
+-
+-    auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands>();
+-    cmd.type = WMTRenderCommandExecuteCommandsInBuffer;
+-    cmd.indirect_command_buffer = icb;
+-    cmd.location = 0;
+-    cmd.length = CommandCount;
++    auto &icb = AllocateIndirectCommands(type, !encode_binding, CommandCount);
++    data->cmd_buf = icb.gpu_resource_id;
++    data->icb_base = icb.used - CommandCount;
++
++    if (icb.encoder != encoder_current) {
++      auto &cmd_use_icb = EncodeRenderPrepassCommand<wmtcmd_compute_useresource>();
++      cmd_use_icb.type = WMTComputeCommandUseResource;
++      cmd_use_icb.usage = WMTResourceUsageRead | WMTResourceUsageWrite;
++      cmd_use_icb.resource = icb.buffer;
++      icb.encoder = encoder_current;
++    }
+ 
+-    icb_.push_back(std::move(icb));
++    if (HasCountBuffer) {
++      // only as many commands run as the count buffer says
++      auto range = AllocateGPUHeap(sizeof(uint32_t) * 2, 16);
++      data->range = range.address;
++      auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands_indirect>();
++      cmd.type = WMTRenderCommandExecuteCommandsInBufferIndirect;
++      cmd.indirect_command_buffer = icb.buffer;
++      cmd.range_buffer = range.buffer;
++      cmd.range_offset = range.offset;
++    } else {
++      auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands>();
++      cmd.type = WMTRenderCommandExecuteCommandsInBuffer;
++      cmd.indirect_command_buffer = icb.buffer;
++      cmd.location = data->icb_base;
++      cmd.length = CommandCount;
++    }
+   }
+ 
+   auto &cmd_setpso_res = EncodeRenderPrepassCommand<wmtcmd_compute_setpso>();
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 1903e13..82dd5df 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -64,6 +64,8 @@ struct IndirectComputeCommandData {
+   uint32_t tgsize_x;
+   uint32_t tgsize_y;
+   uint32_t tgsize_z;
++  uint64_t rootsig_template;
++  uint32_t icb_base;
+ };
+ 
+ constexpr uint32_t kIndirectRenderCommandFlagIsGeometry = 1 << 0;
+@@ -106,6 +108,28 @@ struct IndirectRenderCommandData {
+   uint32_t mesh_threadgroup_size[3];
+   /* the threadgroup offset its object and mesh functions read: zeros */
+   uint64_t mesh_group_offset;
++  /* What the resolver starts the root arguments and vertex buffers of a
++     command from. Where the signature sets none of them, all commands share
++     one copy (a stride of 0) and these are not read. */
++  uint64_t rootsig_template;
++  uint64_t vertex_template;
++  /* where the resolver writes the range of commands to run, if not all */
++  uint64_t range;
++  uint32_t icb_base; // the first command in cmd_buf
++  uint32_t vertex_slot_mask;
++};
++
++/* One command of argument_resolver */
++struct IndirectArgumentRecord {
++  uint64_t arguments;
++  uint64_t rootsig_template;
++  uint64_t rootsig_qwords;
++  uint64_t vertex_template;
++  uint64_t vertex_buffer;
++  uint32_t rootsig_size;
++  uint32_t vertex_size; // bytes
++  uint32_t index;
++  uint32_t vertex_slot_mask;
+ };
+ 
+ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllocator> {
+@@ -144,7 +168,30 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+ 
+   small_vector<EncoderData, 64> encoder_lists_;
+ 
+-  small_vector<WMT::Reference<WMT::IndirectCommandBuffer>, 4> icb_;
++  /* Indirect command buffers, shared by the ExecuteIndirect() calls of a cycle
++     and used again after Reset(); one not used for a whole cycle goes. Making
++     one for each call took most of the time of recording it. */
++  struct IndirectCommands {
++    WMT::Reference<WMT::IndirectCommandBuffer> buffer;
++    uint64_t gpu_resource_id;
++    WMTIndirectCommandType type;
++    bool inherit_buffers;
++    uint32_t capacity;
++    uint32_t used;
++    const void *encoder; // the last pass that declared it
++  };
++  std::vector<IndirectCommands> icb_;
++
++  IndirectCommands &AllocateIndirectCommands(WMTIndirectCommandType Type, bool InheritBuffers, uint32_t Count);
++
++  /* The dispatch of argument_resolver that takes further records */
++  struct {
++    const void *encoder = nullptr;
++    WMT::ComputePipelineState resolver{};
++    IndirectArgumentRecord *records = nullptr;
++    wmtcmd_compute_dispatch *dispatch = nullptr;
++    uint32_t count = 0;
++  } argument_batch_;
+ 
+   /* objects the recorded commands use that nothing else may keep alive
+      (acceleration structures replaced at their address) */
+@@ -260,6 +307,33 @@ public:
+     return *storage;
+   }
+ 
++  /* A record of one command for pCmdSig->argument_resolver, which runs before
++     the current render pass */
++  IndirectArgumentRecord &
++  EncodeIndirectArguments(MTLD3D12CommandSignature *pCmdSig) {
++    constexpr uint32_t kBatch = 64;
++    auto &batch = argument_batch_;
++    if (batch.encoder != encoder_current || batch.resolver.handle != pCmdSig->argument_resolver.handle ||
++        batch.count == kBatch) {
++      auto heap = AllocateGPUHeap(sizeof(IndirectArgumentRecord) * kBatch, 16);
++      auto &cmd_setpso = EncodeRenderPrepassCommand<wmtcmd_compute_setpso>();
++      cmd_setpso.type = WMTComputeCommandSetPSO;
++      cmd_setpso.pso = pCmdSig->argument_resolver;
++      cmd_setpso.threadgroup_size = {32, 1, 1};
++      auto &cmd_records = EncodeRenderPrepassCommand<wmtcmd_compute_setbuffer>();
++      cmd_records.type = WMTComputeCommandSetBuffer;
++      cmd_records.buffer = heap.buffer;
++      cmd_records.offset = heap.offset;
++      cmd_records.index = 30;
++      auto &cmd_dispatch = EncodeRenderPrepassCommand<wmtcmd_compute_dispatch>();
++      cmd_dispatch.type = WMTComputeCommandDispatchThreads;
++      batch = {encoder_current, pCmdSig->argument_resolver, (IndirectArgumentRecord *)heap.ptr, &cmd_dispatch, 0};
++    }
++    auto &record = batch.records[batch.count++];
++    batch.dispatch->size = {batch.count, 1, 1};
++    return record;
++  }
++
+   template <typename cmd_struct>
+   cmd_struct &
+   EncodeRenderPrepassCommand() {
+@@ -356,7 +430,7 @@ public:
+ 
+   IndirectRenderCommandData * EncodeIndirectRenderCommand(
+       MTLD3D12CommandSignature *pCmdSig, MTLD3D12GraphicsPipelineState *pPSO, size_t MaxCount,
+-      D3D12_PRIMITIVE_TOPOLOGY Topology
++      D3D12_PRIMITIVE_TOPOLOGY Topology, bool HasCountBuffer
+   );
+ };
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index d6ee8a7..d8b9742 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -24,6 +24,7 @@
+ #include "d3d12_profile.hpp"
+ #include "d3d12_occlusion_query.hpp"
+ #include "com/com_pointer.hpp"
++#include "util_env.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_command_constants.hpp"
+@@ -3996,8 +3997,10 @@ public:
+       cmd->argument_buffer = ArgBufferAddress;
+ 
+       if (sig->UpdateRootArguments) {
++        // the resolver fills them in from the template
++        cmd->rootsig_template = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_).address;
+         cmd->rootsig_qwords =
+-            EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_, MaxCommandCount).address;
++            allocator_->AllocateGPUHeap(sizeof(uint64_t) * rootsig_compute_->UploadQwords * MaxCommandCount, 64).address;
+         cmd->rootsig_qwords_stride = rootsig_compute_->UploadQwords;
+         cmd->static_samplers = EncodeStaticSamplers(rootsig_compute_.ptr()).address;
+       }
+@@ -4011,6 +4014,8 @@ public:
+       return;
+     // before the render pass, which a count buffer under predication ends
+     CountBufferAddress = PredicatedCountBuffer(CountBufferAddress, MaxCommandCount);
++    if (!CountBufferAddress && ExecuteIndirectDraws(sig, MaxCommandCount, arg_buffer, ArgBufferOffset, primitive_type))
++      return;
+     // PreDraw takes a mesh shader pipeline only for a mesh dispatch, which
+     // binds its stages like the emulated ones
+     bool encode_binding = sig->UpdateRootArguments || sig->UpdateIndexBuffer || sig->UpdateVertexBuffers ||
+@@ -4060,7 +4065,9 @@ public:
+     InvalidateRootArgumentBindings();
+ 
+     BumpVisibilityResultOffset();
+-    auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount, topology_);
++    auto cmd = allocator_->EncodeIndirectRenderCommand(
++        sig, pso_graphics_.ptr(), MaxCommandCount, topology_, CountBufferAddress != 0
++    );
+     cmd->max_count_buffer = CountBufferAddress;
+     cmd->argument_buffer = ArgBufferAddress;
+     cmd->primitive_type = primitive_type;
+@@ -4092,15 +4099,113 @@ public:
+     }
+     if (!encode_binding)
+       return;
+-    cmd->rootsig_qwords =
+-        EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount).address;
+-    cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
++    /* A copy for each command, which the resolver fills in, only of what the
++       signature changes; the commands share the rest */
++    auto RootArgs = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
++    cmd->rootsig_template = cmd->rootsig_qwords = RootArgs.address;
++    cmd->rootsig_qwords_stride = 0;
++    if (sig->UpdateRootArguments) {
++      cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
++      cmd->rootsig_qwords =
++          allocator_->AllocateGPUHeap(sizeof(uint64_t) * rootsig_graphics_->UploadQwords * MaxCommandCount, 64).address;
++    }
+     cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr()).address;
+-    auto [VertexBuffers, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
+-    cmd->vertex_buffer = VertexBuffers.address;
+-    cmd->vertex_argbuf_stride = VBStride;
++    auto [VertexBuffers, VBStride] = PopulateVertexBufferTable(1);
++    cmd->vertex_template = cmd->vertex_buffer = VertexBuffers.address;
++    cmd->vertex_argbuf_stride = 0;
++    if (sig->UpdateVertexBuffers) {
++      cmd->vertex_argbuf_stride = VBStride;
++      cmd->vertex_buffer = allocator_->AllocateGPUHeap(uint64_t(VBStride) * MaxCommandCount, 16).address;
++    }
+   };
+ 
++  /* A few commands without a count buffer: draws that read their arguments
++     where the application put them, with the root arguments and vertex buffers
++     the signature sets written by a dispatch shared with the calls around this
++     one. For so few an indirect command buffer costs more than it saves.
++     Returns false when the commands need one. */
++  bool
++  ExecuteIndirectDraws(
++      MTLD3D12CommandSignature *sig, UINT MaxCommandCount, MTLD3D12Resource *pArgBuffer, UINT64 ArgBufferOffset,
++      WMTPrimitiveType Primitive
++  ) {
++    /* DXMT_D3D12_INDIRECT_DRAWS: the most commands drawn this way, 0 for none */
++    static const UINT max_draws = [] {
++      auto value = env::getEnvVar("DXMT_D3D12_INDIRECT_DRAWS");
++      return value.empty() ? 8u : (UINT)std::strtoul(value.c_str(), nullptr, 10);
++    }();
++    bool indexed = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
++    if (MaxCommandCount > max_draws || (!indexed && sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW) ||
++        sig->UpdateIndexBuffer || (indexed && !index_buffer_address))
++      return false;
++    if (!pso_graphics_ || pso_graphics_->is_geometry || pso_graphics_->is_tess || pso_graphics_->is_tess_geometry ||
++        pso_graphics_->is_mesh || pso_graphics_->is_stream_output)
++      return false;
++    if ((sig->UpdateRootArguments || sig->UpdateVertexBuffers) && !sig->argument_resolver)
++      return false;
++    if (PreDraw() != DrawCallStatus::Ordinary)
++      return true;
++    if (sig->UpdateRootArguments && !root_args_.ptr)
++      return true;
++    BumpVisibilityResultOffset();
++
++    auto arguments = pArgBuffer->buffer->current();
++    auto root_args = root_args_;
++    GPUHeapAllocation vertex_template{};
++    size_t vertex_size = 0;
++    if (sig->UpdateVertexBuffers)
++      std::tie(vertex_template, vertex_size) = PopulateVertexBufferTable(1);
++
++    for (unsigned i = 0; i < MaxCommandCount; i++) {
++      auto offset = ArgBufferOffset + uint64_t(i) * sig->ByteStride;
++      if (sig->argument_resolver) {
++        auto &record = allocator_->EncodeIndirectArguments(sig);
++        record = {};
++        record.arguments = arguments->gpuAddress() + offset;
++        record.index = i;
++        if (sig->UpdateRootArguments) {
++          root_args_ = allocator_->AllocateGPUHeap(sizeof(uint64_t) * rootsig_graphics_->UploadQwords, 64);
++          record.rootsig_template = root_args.address;
++          record.rootsig_qwords = root_args_.address;
++          record.rootsig_size = rootsig_graphics_->UploadQwords;
++          BindGraphicsRootArguments(false);
++        }
++        // a pipeline that reads no vertex buffer has no table to change
++        if (vertex_size) {
++          auto table = allocator_->AllocateGPUHeap(vertex_size, 16);
++          record.vertex_template = vertex_template.address;
++          record.vertex_buffer = table.address;
++          record.vertex_size = vertex_size;
++          record.vertex_slot_mask = pso_graphics_->slot_mask;
++          auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++          cmd.type = WMTRenderCommandSetVertexBuffer;
++          cmd.buffer = table.buffer;
++          cmd.offset = table.offset;
++          cmd.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
++          dirty_state_.set(DirtyState::VertexBuffer);
++        }
++      }
++      if (indexed) {
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
++        cmd.type = WMTRenderCommandDrawIndexedIndirect;
++        cmd.primitive_type = Primitive;
++        cmd.index_type = index_type;
++        cmd.index_buffer = index_buffer;
++        cmd.index_buffer_offset = index_offset;
++        cmd.indirect_args_buffer = arguments->buffer();
++        cmd.indirect_args_offset = offset + sig->DrawArgumentsOffset;
++      } else {
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
++        cmd.type = WMTRenderCommandDrawIndirect;
++        cmd.primitive_type = Primitive;
++        cmd.indirect_args_buffer = arguments->buffer();
++        cmd.indirect_args_offset = offset + sig->DrawArgumentsOffset;
++      }
++    }
++    root_args_ = root_args; // the next draw binds them again
++    return true;
++  }
++
+   void
+   ExecuteIndirectMeshUnroll(IndirectRenderCommandData *cmd, UINT MaxCommandCount) {
+     auto IBArgs = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS) * MaxCommandCount, 32);
+@@ -4110,6 +4215,9 @@ public:
+     unsigned Parts = mesh ? kIndirectMeshParts : 1;
+     auto DrawArgs = allocator_->AllocateGPUHeap(sizeof(D3D12_DISPATCH_ARGUMENTS) * MaxCommandCount * Parts, 32);
+     cmd->static_samplers = DrawArgs.address;
++    // the resolver copies these over those of each command
++    cmd->rootsig_template = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_).address;
++    cmd->vertex_template = std::get<0>(PopulateVertexBufferTable(1)).address;
+     auto RootArgs = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
+     cmd->rootsig_qwords = RootArgs.address;
+     cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
+diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
+index f2d3282..8b7a701 100644
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -43,6 +43,8 @@ struct dxmt_compute_command_data {
+   device ulong * rootsig_qwords;
+   uint rootsig_qwords_stride;
+   packed_uint3 tgsize;
++  device ulong * rootsig_template;
++  uint icb_base;
+ };
+ 
+ struct d3d12_draw_arguments {
+@@ -108,6 +110,23 @@ struct dxmt_render_command_data {
+   packed_uint3 object_threadgroup_size;
+   packed_uint3 mesh_threadgroup_size;
+   device uint4 * mesh_group_offset;
++  device ulong * rootsig_template;
++  device dxmt_vertex_buffer * vertex_template;
++  device uint * range;
++  uint icb_base;
++  uint vertex_slot_mask;
++};
++
++struct dxmt_argument_record {
++  device char * argument_buffer;
++  device ulong * rootsig_template;
++  device ulong * rootsig_qwords;
++  device ulong * vertex_template;
++  device ulong * vertex_buffer;
++  uint rootsig_size;
++  uint vertex_size;
++  uint index;
++  uint vertex_slot_mask;
+ };
+ 
+ )";
+@@ -139,6 +158,8 @@ public:
+       return S_OK;
+     }
+     std::stringstream source;
++    std::stringstream updates; // sets the root arguments and vertex buffers of a command
++    DrawArgumentsOffset = 0;
+     D3D12_INDIRECT_ARGUMENT_TYPE side_effect = ~(D3D12_INDIRECT_ARGUMENT_TYPE){};
+     UpdateRootArguments = false;
+     UpdateVertexBuffers = false;
+@@ -190,6 +211,7 @@ public:
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
+         UpdateVertexBuffers = true;
++        DrawArgumentsOffset += sizeof(D3D12_VERTEX_BUFFER_VIEW);
+         source << "d3d12_vertex_buffer_view vb_" << i << ";\n";
+         break;
+       }
+@@ -197,11 +219,13 @@ public:
+         if (ib_index != ~0u)
+           return E_INVALIDARG;
+         ib_index = i;
++        DrawArgumentsOffset += sizeof(D3D12_INDEX_BUFFER_VIEW);
+         source << "d3d12_index_buffer_view ib;\n";
+         break;
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: {
+         UpdateRootArguments = true;
++        DrawArgumentsOffset += arg.Constant.Num32BitValuesToSet * sizeof(uint32_t);
+         for (unsigned j = 0; j < arg.Constant.Num32BitValuesToSet; j++) {
+           source << "uint constant_" << i << "_" << j << ";\n";
+         }
+@@ -213,16 +237,19 @@ public:
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW: {
+         UpdateRootArguments = true;
++        DrawArgumentsOffset += sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
+         source << "ulong cb_" << i << ";\n";
+         break;
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW: {
+         UpdateRootArguments = true;
++        DrawArgumentsOffset += sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
+         source << "ulong srv_" << i << ";\n";
+         break;
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
+         UpdateRootArguments = true;
++        DrawArgumentsOffset += sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
+         source << "ulong uav_" << i << ";\n";
+         break;
+       }
+@@ -251,8 +278,20 @@ public:
+     source << "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>("
+               "command_data.argument_buffer + i * "
+            << pDesc->ByteStride << ")[0];\n";
++    if (!is_compute) {
++      // what is past the range does not run, so it need not be reset either
++      source << "if (command_data.range) {\n"
++                "  if (i == 0) {\n"
++                "    command_data.range[0] = command_data.icb_base;\n"
++                "    command_data.range[1] = min(ulong(count), command_data.max_count) * "
++             << (is_mesh ? kIndirectMeshParts : 1)
++             << ";\n"
++                "  }\n"
++                "  if (i >= count) return;\n"
++                "}\n";
++    }
+     if (is_compute) {
+-      source << "compute_command cmd(command_data.cmd_buf, i);\n";
++      source << "compute_command cmd(command_data.cmd_buf, command_data.icb_base + i);\n";
+       source << "cmd.reset();\n";
+     } else {
+       source << "bool is_geometry = command_data.flags & " << kIndirectRenderCommandFlagIsGeometry << ";\n";
+@@ -265,14 +304,14 @@ public:
+       if (is_mesh) {
+         // kIndirectMeshParts commands (or draw arguments) per indirect command
+         source << "constexpr uint P = " << kIndirectMeshParts << ";\n";
+-        source << "render_command cmd(command_data.cmd_buf, i * P);\n";
++        source << "render_command cmd(command_data.cmd_buf, command_data.icb_base + i * P);\n";
+         if (mesh_icb_supported)
+-          source << "for (uint p = 0; p < P; p++) render_command(command_data.cmd_buf, i * P + p).reset();\n";
++          source << "for (uint p = 0; p < P; p++) render_command(command_data.cmd_buf, command_data.icb_base + i * P + p).reset();\n";
+         else
+           source << "for (uint p = 0; p < P; p++) "
+                     "reinterpret_cast<device packed_uint3 *>(command_data.static_samplers)[i * P + p] = 0;\n";
+       } else {
+-        source << "render_command cmd(command_data.cmd_buf, i);\n";
++        source << "render_command cmd(command_data.cmd_buf, command_data.icb_base + i);\n";
+         if (mesh_icb_supported) {
+           source << "cmd.reset();\n";
+         } else {
+@@ -285,10 +324,17 @@ public:
+     source << "if (i >= count) return;\n";
+     source << "device ulong * rootsig_qwords = command_data.rootsig_qwords + "
+               "(i * command_data.rootsig_qwords_stride);\n";
++    if (UpdateRootArguments)
++      source << "for (uint q = 0; q < command_data.rootsig_qwords_stride; q++) "
++                "rootsig_qwords[q] = command_data.rootsig_template[q];\n";
+     if (!is_compute) {
+       source << "device dxmt_vertex_buffer * vertex_buffer = "
+                 "reinterpret_cast<device dxmt_vertex_buffer *>(command_data.vertex_buffer + "
+-                "(i * command_data.vertex_argbuf_stride));\n";
++                "(i * command_data.vertex_argbuf_stride));\n"
++                "uint vertex_slot_mask = command_data.vertex_slot_mask;\n";
++      if (UpdateVertexBuffers)
++        source << "for (uint b = 0; b < command_data.vertex_argbuf_stride / sizeof(dxmt_vertex_buffer); b++) "
++                  "vertex_buffer[b] = command_data.vertex_template[b];\n";
+       source << "device dxmt_dynamic_ib_arguments * dyn_ib_args = &command_data.dyn_ib_args[i];\n";
+       // a mesh dispatch binds them in each of its commands (DISPATCH_MESH below)
+       if (mesh_icb_supported && !is_mesh)
+@@ -315,6 +361,8 @@ public:
+       }
+     }
+ 
++    source << "/*updates*/";
++
+     for (unsigned i = 0; i < pDesc->NumArgumentDescs; i++) {
+       auto &arg = pDesc->pArgumentDescs[i];
+       switch (arg.Type) {
+@@ -434,7 +482,7 @@ public:
+                   "  group_offset[0] = offset;\n"
+                   "  group_offset[1] = amplified ? uint4(0) : offset;\n";
+         if (mesh_icb_supported) {
+-          source << "  render_command part_cmd(command_data.cmd_buf, i * P + p);\n";
++          source << "  render_command part_cmd(command_data.cmd_buf, command_data.icb_base + i * P + p);\n";
+           source << emulated_bindings("part_cmd");
+           source << "  part_cmd.set_object_buffer(group_offset, " << SM50_BINDING_INDEX_MESH_GROUP_OFFSET << ");\n"
+                  << "  part_cmd.set_mesh_buffer(group_offset + 1, " << SM50_BINDING_INDEX_MESH_GROUP_OFFSET << ");\n"
+@@ -448,7 +496,9 @@ public:
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
+         auto slot = arg.VertexBuffer.Slot;
+-        source << "vertex_buffer[" << slot << "] = {arg.vb_" << i << ".buffer,arg.vb_" << i
++        // the table has the slots the pipeline reads, one after the other
++        updates << "if (vertex_slot_mask & " << (1u << slot) << "u) vertex_buffer[popcount(vertex_slot_mask & "
++                << ((1u << slot) - 1) << "u)] = {arg.vb_" << i << ".buffer,arg.vb_" << i
+                << ".stride_in_bytes,arg.vb_" << i << ".size_in_bytes};\n";
+         break;
+       }
+@@ -466,7 +516,7 @@ public:
+           return E_INVALIDARG;
+         auto offset = rootsig->SlotQwordOffsets[parameter_index];
+         for (unsigned j = 0; j < arg.Constant.Num32BitValuesToSet; j++) {
+-          source << "reinterpret_cast<device uint *>(rootsig_qwords + " << offset << ")["
++          updates << "reinterpret_cast<device uint *>(rootsig_qwords + " << offset << ")["
+                  << (j + arg.Constant.DestOffsetIn32BitValues) << "] = arg.constant_" << i << "_" << j << ";\n";
+         }
+         break;
+@@ -480,7 +530,7 @@ public:
+           return E_INVALIDARG;
+         auto offset = rootsig->SlotQwordOffsets[parameter_index];
+         // i is the index of the command the resolver thread writes
+-        source << "reinterpret_cast<device uint *>(rootsig_qwords + " << offset << ")["
++        updates << "reinterpret_cast<device uint *>(rootsig_qwords + " << offset << ")["
+                << arg.Constant.DestOffsetIn32BitValues << "] = i;\n";
+         break;
+       }
+@@ -492,7 +542,7 @@ public:
+         if (parameter_index >= rootsig->ParameterSlots)
+           return E_INVALIDARG;
+         auto offset = rootsig->SlotQwordOffsets[parameter_index];
+-        source << "rootsig_qwords[" << offset << "] = arg.cb_" << i << ";\n";
++        updates << "rootsig_qwords[" << offset << "] = arg.cb_" << i << ";\n";
+         break;
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW: {
+@@ -503,7 +553,7 @@ public:
+         if (parameter_index >= rootsig->ParameterSlots)
+           return E_INVALIDARG;
+         auto offset = rootsig->SlotQwordOffsets[parameter_index];
+-        source << "rootsig_qwords[" << offset << "] = arg.srv_" << i << ";\n";
++        updates << "rootsig_qwords[" << offset << "] = arg.srv_" << i << ";\n";
+         break;
+       }
+       case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
+@@ -514,7 +564,7 @@ public:
+         if (parameter_index >= rootsig->ParameterSlots)
+           return E_INVALIDARG;
+         auto offset = rootsig->SlotQwordOffsets[parameter_index];
+-        source << "rootsig_qwords[" << offset << "] = arg.uav_" << i << ";\n";
++        updates << "rootsig_qwords[" << offset << "] = arg.uav_" << i << ";\n";
+         break;
+       }
+       default:
+@@ -524,8 +574,29 @@ public:
+ 
+     source << "};\n";
+ 
++    bool has_argument_resolver =
++        (side_effect == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW || side_effect == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) &&
++        (UpdateRootArguments || UpdateVertexBuffers) && !UpdateIndexBuffer;
++    if (has_argument_resolver) {
++      source << "[[kernel]] void resolve_indirect_arguments([[thread_position_in_grid]] uint t, "
++                "const device dxmt_argument_record *records [[buffer(30)]]) {\n"
++                "dxmt_argument_record record = records[t];\n"
++                "uint i = record.index;\n"
++                "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>(record.argument_buffer)[0];\n"
++                "device ulong * rootsig_qwords = record.rootsig_qwords;\n"
++                "for (uint q = 0; q < record.rootsig_size; q++) rootsig_qwords[q] = record.rootsig_template[q];\n"
++                "for (uint q = 0; q < record.vertex_size / 8; q++) record.vertex_buffer[q] = record.vertex_template[q];\n"
++                "device dxmt_vertex_buffer * vertex_buffer = "
++                "reinterpret_cast<device dxmt_vertex_buffer *>(record.vertex_buffer);\n"
++                "uint vertex_slot_mask = record.vertex_slot_mask;\n"
++             << updates.str() << "(void)i; (void)vertex_buffer; (void)vertex_slot_mask;\n}\n";
++    }
++    auto text = source.str();
++    constexpr std::string_view kUpdates = "/*updates*/";
++    text.replace(text.find(kUpdates), kUpdates.size(), updates.str());
++
+     WMT::Reference<WMT::Error> err;
+-    auto lib = device_->GetMTLDevice().newLibraryWithSource(source.view(), err);
++    auto lib = device_->GetMTLDevice().newLibraryWithSource(text, err);
+ 
+     if (!lib) {
+       ERR("Failed to compile command signature resolve shader: ", err.description().getUTF8String());
+@@ -546,6 +617,15 @@ public:
+       return E_FAIL;
+     }
+ 
++    if (has_argument_resolver) {
++      // ExecuteIndirect() does without if this fails
++      auto arguments = lib.newFunction("resolve_indirect_arguments");
++      if (arguments)
++        argument_resolver = device_->GetMTLDevice().newComputePipelineState(arguments, err);
++      if (!argument_resolver)
++        ERR("Failed to compile command signature argument resolver");
++    }
++
+     return S_OK;
+   };
+ 
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 08a69d5..b8d16d3 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -161,7 +161,13 @@ public:
+   UINT UpdateVertexBuffers : 1;
+   UINT UpdateIndexBuffer   : 1;
+ 
++  /* Where the arguments of the draw are in a command */
++  UINT DrawArgumentsOffset;
++
+   WMT::Reference<WMT::ComputePipelineState> resolver;
++  /* Only sets the root arguments and vertex buffers of commands, for draws
++     that need no indirect command buffer; null if the signature sets none */
++  WMT::Reference<WMT::ComputePipelineState> argument_resolver;
+ 
+   virtual void AddRefPrivate() = 0;
+   virtual void ReleasePrivate() = 0;
+diff --git a/src/d3d12/d3d12_profile.cpp b/src/d3d12/d3d12_profile.cpp
+index b807d70..2ba90b2 100644
+--- a/src/d3d12/d3d12_profile.cpp
++++ b/src/d3d12/d3d12_profile.cpp
+@@ -800,6 +800,10 @@ count_render(Pass &pass, const wmtcmd_base *command) {
+     case WMTRenderCommandDraw:
+     case WMTRenderCommandDrawIndexed:
+       break;
++    case WMTRenderCommandExecuteCommandsInBufferIndirect:
++      pass.icb_executions++;
++      use_pipeline(pass, pipeline, 1);
++      continue;
+     case WMTRenderCommandExecuteCommandsInBuffer:
+       pass.icb_executions++;
+       pass.icb_commands += ((const wmtcmd_render_executecommands *)command)->length;
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2af1671..1cd5608 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1411,6 +1411,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+       [encoder dispatchThreadsPerTile:MTLSizeMake(body->width, body->height, 1)];
+       break;
+     }
++    case WMTRenderCommandExecuteCommandsInBufferIndirect: {
++      struct wmtcmd_render_executecommands_indirect *body = (struct wmtcmd_render_executecommands_indirect *)next;
++      [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
++                        indirectBuffer:(id<MTLBuffer>)body->range_buffer
++                  indirectBufferOffset:body->range_offset];
++      break;
++    }
+     case WMTRenderCommandExecuteCommandsInBuffer: {
+       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
+       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 88ef383..d27e42e 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1236,6 +1236,7 @@ enum WMTRenderCommandType : uint16_t {
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  WMTRenderCommandExecuteCommandsInBufferIndirect,
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1627,6 +1628,16 @@ struct wmtcmd_render_dispatch_threads_per_tile {
+   uint32_t height;
+ };
+ 
++/* the range (two uint32_t, location and length) is read on the GPU */
++struct wmtcmd_render_executecommands_indirect {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t indirect_command_buffer;
++  obj_handle_t range_buffer;
++  uint64_t range_offset;
++};
++
+ struct wmtcmd_render_executecommands {
+   enum WMTRenderCommandType type;
+   uint16_t reserved[3];

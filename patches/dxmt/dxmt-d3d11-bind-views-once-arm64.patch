@@ -1,0 +1,207 @@
+Bind the views of one call with one command.
+
+PSSetShaderResources recorded a command for every slot and took two references
+more than the binding needs. The encoding thread then took a shared lock and
+copied a view descriptor for each texture of each argument table, only to learn
+whether the view is an array; the view key says so now. bindSampler moves the
+reference it is given.
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 0a2d0cf..89d81d5 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4064,6 +4064,17 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+ 
++    // One command for all views of the call: a game sets several at once for a new material
++    struct BINDING {
++      Rc<Buffer> buffer;
++      Rc<Texture> texture;
++      uint64_t viewId;
++      BufferSlice slice;
++      uint32_t slot;
++    };
++    uint8_t replaced_slots[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
++    uint32_t num_replaced = 0;
++
+     auto &ShaderStage = state_.ShaderStages[Stage];
+     for (unsigned slot = StartSlot; slot < StartSlot + NumViews; slot++) {
+       auto pView = static_cast<D3D11ShaderResourceView *>(ppShaderResourceViews[slot - StartSlot]);
+@@ -4073,17 +4084,9 @@ public:
+         if (!replaced)
+           continue;
+         entry.SRV = pView;
+-        EnsureViewFormat(pView->texture());
+-        if (auto buffer = entry.SRV->buffer()) {
+-          EmitST([=, buffer = std::move(buffer), viewId = pView->viewId(),
+-                slice = pView->bufferSlice()](ArgumentEncodingContext &enc) mutable {
+-            enc.bindBuffer<Stage>(slot, forward_rc(buffer), viewId, slice);
+-          });
+-        } else {
+-          EmitST([=, texture = pView->texture(), viewId = pView->viewId()](ArgumentEncodingContext &enc) mutable {
+-            enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
+-          });
+-        }
++        if (pView->texture_ && unlikely(pView->texture_->viewFormatPending()))
++          EnsureViewFormat(pView->texture());
++        replaced_slots[num_replaced++] = slot;
+       } else {
+         // BIND NULL
+         if (ShaderStage.SRVs.unbind(slot)) {
+@@ -4093,6 +4096,30 @@ public:
+         }
+       }
+     }
++
++    if (num_replaced) {
++      auto bindings = AllocateCommandData<BINDING>(num_replaced);
++      for (uint32_t i = 0; i < num_replaced; i++) {
++        auto &binding = bindings[i];
++        auto pView = ShaderStage.SRVs[replaced_slots[i]].SRV.ptr();
++        binding.slot = replaced_slots[i];
++        binding.viewId = pView->viewId();
++        if (pView->buffer_) {
++          binding.buffer = pView->buffer();
++          binding.slice = pView->bufferSlice();
++        } else {
++          binding.texture = pView->texture();
++        }
++      }
++      EmitST([bindings = std::move(bindings)](ArgumentEncodingContext &enc) mutable {
++        for (auto &binding : bindings.span()) {
++          if (binding.buffer)
++            enc.bindBuffer<Stage>(binding.slot, forward_rc(binding.buffer), binding.viewId, binding.slice);
++          else
++            enc.bindTexture<Stage>(binding.slot, forward_rc(binding.texture), binding.viewId);
++        }
++      });
++    }
+   }
+ 
+   template <PipelineStage Stage>
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 2557fe8..9bfb54c 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -792,10 +792,10 @@ ArgumentEncodingContext::encodeShaderResources(
+         } else if (srv.texture.ptr()) {
+           assert(arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_MINLOD_CLAMP);
+           auto viewIdChecked = srv.texture->checkViewUseArray(srv.viewId, arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE_ARRAY);
+-          encoded_buffer[arg.StructurePtrOffset] =
+-              access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read).gpuResourceID;
++          auto &view = access<stage>(srv.texture, viewIdChecked, ResourceAccess::Read);
++          encoded_buffer[arg.StructurePtrOffset] = view.gpuResourceID;
+           encoded_buffer[arg.StructurePtrOffset + 1] = TextureMetadata(srv.texture->arrayLength(viewIdChecked), 0);
+-          makeResident<stage, kind>(srv.texture.ptr(), viewIdChecked);
++          makeResident<stage, kind>(view);
+         } else {
+           encoded_buffer[arg.StructurePtrOffset] = 0;
+           encoded_buffer[arg.StructurePtrOffset + 1] = 0;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 44dcbf9..d320eb5 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -664,10 +664,10 @@ public:
+ 
+   template <PipelineStage stage>
+   void
+-  bindSampler(unsigned slot, Rc<Sampler> sampler) {
++  bindSampler(unsigned slot, Rc<Sampler> &&sampler) {
+     unsigned idx = slot + 16 * unsigned(stage);
+     auto &entry = sampler_[idx];
+-    entry.sampler = sampler;
++    entry.sampler = std::move(sampler);
+   }
+ 
+   template <PipelineStage stage>
+@@ -863,10 +863,13 @@ public:
+   template <PipelineStage stage, PipelineKind kind>
+   void
+   makeResident(Texture *texture, uint64_t viewId, bool read = true, bool write = false) {
+-    auto allocation = texture->current();
++    makeResident<stage, kind>(texture->view(viewId, texture->current()), read, write);
++  }
++  template <PipelineStage stage, PipelineKind kind>
++  void
++  makeResident(TextureView &view, bool read = true, bool write = false) {
+     uint64_t encoder_id = currentEncoder()->id;
+     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
+-    auto &view = texture->view(viewId, allocation);
+     if (CheckResourceResidency(view.residency, encoder_id, requested)) {
+       makeResident<stage, kind>(view.texture, requested);
+     };
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index cd1e197..6afa38d 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -293,12 +293,11 @@ Texture::view(TextureViewKey key, TextureAllocation* allocation) {
+   return *allocation->cached_view_[key.index];
+ }
+ 
+-TextureViewKey Texture::checkViewUseArray(TextureViewKey key, bool isArray) {
++TextureViewKey Texture::createViewUseArray(TextureViewKey key, bool isArray) {
+   std::shared_lock<dxmt::shared_mutex> shared_lock(mutex_);
+   auto view = viewDescriptors_[key.index];
+   shared_lock = {};
+-  static constexpr uint32_t ARRAY_TYPE_MASK = 0b0101001010;
+-  if (unlikely(bool((1 << uint32_t(view.type)) & ARRAY_TYPE_MASK) != isArray)) {
++  if (IsArrayTextureType(view.type) != isArray) {
+     // TODO: this process can be cached
+     auto new_view_desc = view;
+     switch (view.type) {
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index 2664a59..df9887a 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -25,6 +25,7 @@
+ #include "rc/util_rc_ptr.hpp"
+ #include "thread.hpp"
+ #include "util_flags.hpp"
++#include "util_likely.hpp"
+ #include "util_svector.hpp"
+ 
+ namespace dxmt {
+@@ -55,10 +56,17 @@ struct TextureViewDescriptor {
+   uint32_t arraySize       : 12 = 1;
+ };
+ 
++constexpr bool
++IsArrayTextureType(WMTTextureType type) {
++  constexpr uint32_t ARRAY_TYPE_MASK = 0b0101001010;
++  return (1u << uint32_t(type)) & ARRAY_TYPE_MASK;
++}
++
+ struct TextureViewKey {
+   union {
+     struct {
+-      uint64_t index       : 28;
++      uint64_t index       : 27;
++      uint64_t is_array    : 1;
+       uint64_t mip_count   : 4;
+       uint64_t mip_start   : 4;
+       uint64_t array_start : 12;
+@@ -77,6 +85,7 @@ struct TextureViewKey {
+     mip_end = descriptor.firstMiplevel + descriptor.miplevelCount;
+     array_end = descriptor.firstArraySlice + descriptor.arraySize;
+     mip_count = total_mip_count;
++    is_array = IsArrayTextureType(descriptor.type);
+     this->index = index;
+   }
+   TextureViewKey(uint64_t impl) {
+@@ -297,7 +306,14 @@ public:
+   TextureView &view(TextureViewKey key);
+   TextureView &view(TextureViewKey key, TextureAllocation *allocation);
+ 
+-  TextureViewKey checkViewUseArray(TextureViewKey key, bool isArray);
++  TextureViewKey
++  checkViewUseArray(TextureViewKey key, bool isArray) {
++    // The key tells: this runs for every texture of every argument table, and the descriptors need a lock
++    if (likely(key.is_array == isArray))
++      return key;
++    return createViewUseArray(key, isArray);
++  }
++  TextureViewKey createViewUseArray(TextureViewKey key, bool isArray);
+   TextureViewKey checkViewUseFormat(TextureViewKey key, WMTPixelFormat format);
+ 
+   Rc<TextureAllocation> rename(Rc<TextureAllocation> &&newAllocation);

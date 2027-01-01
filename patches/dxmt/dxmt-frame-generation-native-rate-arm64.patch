@@ -1,0 +1,1200 @@
+Connect frame generation to Exevery's rendering extension.
+
+The extension decides the pacing and the model's size, and holds the shaders
+(src/render).
+
+diff --git a/src/winemetal/unix/frame_generation.c b/src/winemetal/unix/frame_generation.c
+new file mode 100644
+--- /dev/null
++++ b/src/winemetal/unix/frame_generation.c
+@@ -0,0 +1,1038 @@
++/*
++ * Frame generation at present time (Exevery, dxmt-frame-generation-arm64).
++ * Built as Objective-C without ARC, like the rest of winemetal.so's unix side.
++ * Nothing here is exported: classes are hidden, functions are static or
++ * hidden. See frame_generation.h.
++ *
++ * Per game frame N (worker thread, serial):
++ *   1. the game's command buffer that rendered N into our texture completes;
++ *   2. N is converted to 4:2:0 video-range tiles (the only format the model
++ *      takes), on the GPU;
++ *   3. VideoToolbox interpolates each tile between N-1 and N at phases
++ *      k/M (it runs on the Neural Engine, not the GPU);
++ *   4. M-1 inserted frames are composed back to RGB into real drawables and
++ *      presented at now, now+D/M, ...; N itself is copied into a drawable and
++ *      presented at now+(M-1)D/M, D being the game's measured frame interval.
++ * N is shown (M-1)/M of a game frame plus the processing time later than
++ * without frame generation: the price of interpolating instead of guessing.
++ */
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#import <Cocoa/Cocoa.h>
++#import <CoreVideo/CoreVideo.h>
++#import <IOSurface/IOSurface.h>
++#import <VideoToolbox/VideoToolbox.h>
++#include <dlfcn.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++#include "frame_generation.h"
++#include "stats_overlay.h"
++#include <limits.h>
++
++static const struct exevery_render_api *render_api;
++static exevery_capture_present_v1_fn render_capture;
++
++static void
++exevery_render_load(void) {
++  static dispatch_once_t once;
++  static char image_anchor;
++  dispatch_once(&once, ^{
++    Dl_info info;
++    char image[PATH_MAX], path[PATH_MAX];
++    if (!dladdr(&image_anchor, &info) || !realpath(info.dli_fname, image))
++      return;
++    /* DXMT can be loaded through the renderer directory's symlink. */
++    char *name = strrchr(image, '/');
++    if (!name)
++      return;
++    *name = 0;
++    int len = snprintf(path, sizeof(path), "%s/libexevery_render.dylib", image);
++    if (len < 0 || (size_t)len >= sizeof(path))
++      return;
++    void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
++    if (!module)
++      return;
++    exevery_render_api_v2_fn get = (exevery_render_api_v2_fn)dlsym(module, "exevery_render_api_v2");
++    const struct exevery_render_api *candidate = get ? get() : NULL;
++    if (candidate && candidate->fg_create && candidate->fg_destroy && candidate->fg_set_multiplier &&
++        candidate->fg_decide && candidate->fg_account && candidate->fg_plan && candidate->fg_pipelines &&
++        candidate->overlay_draw)
++      render_api = candidate;
++    render_capture = (exevery_capture_present_v1_fn)dlsym(module, "exevery_capture_present_v1");
++    if (!render_api && !render_capture)
++      dlclose(module);
++  });
++}
++
++const struct exevery_render_api *
++exevery_render_api(void) {
++  exevery_render_load();
++  return render_api;
++}
++
++exevery_capture_present_v1_fn
++exevery_render_capture(void) {
++  exevery_render_load();
++  return render_capture;
++}
++
++static const struct exevery_render_api *fg_render_api;
++
++#define FG_HIDDEN __attribute__((visibility("hidden")))
++#define FG_SLOTS 4
++#define FG_MAX_INSERTED 3
++
++/* ---------------------------------------------------------------- config */
++
++/* 0 off, 1 auto (fill the display), 2..4 fixed. The launch's DXMT_FRAME_GENERATION
++   ("auto" or 1 for auto), then whatever the stats
++   overlay's settings card sets while the game runs (dxmt_fg_set_multiplier). */
++static atomic_int fg_multiplier;
++/* The layer's displaySyncEnabled as DXMT asked for it, put back when frame
++   generation is turned off. */
++static atomic_bool fg_sync_requested = true;
++/* What frame generation is doing, for the stats overlay (dxmt_fg_state). */
++static atomic_int fg_state;
++static atomic_bool fg_too_slow; /* backed off: the model cannot keep up here */
++static FILE *fg_stats;
++static pthread_mutex_t fg_stats_lock = PTHREAD_MUTEX_INITIALIZER;
++static unsigned fg_stats_lines;
++
++static double
++fg_now(void) {
++  return CACurrentMediaTime();
++}
++
++/* VideoToolbox, CoreVideo and CoreMedia are loaded when frame generation is
++   turned on, not linked: winemetal.so keeps the libraries it always linked
++   (the ARM64 build checks that), and a process that never turns it on never
++   loads them. */
++static struct {
++  Class config, processor, frame, params;
++  CVReturn (*pb_create)(CFAllocatorRef, size_t, size_t, OSType, CFDictionaryRef, CVPixelBufferRef *);
++  void (*pb_release)(CVPixelBufferRef);
++  size_t (*pb_plane_w)(CVPixelBufferRef, size_t);
++  size_t (*pb_plane_h)(CVPixelBufferRef, size_t);
++  IOSurfaceRef (*pb_iosurface)(CVPixelBufferRef);
++  CMTime (*time_make)(int64_t, int32_t);
++} fg_api;
++
++static bool
++fg_load_api(void) {
++  void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_LOCAL);
++  void *cv = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_NOW | RTLD_LOCAL);
++  void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_NOW | RTLD_LOCAL);
++  if (!vt || !cv || !cm)
++    return false;
++  fg_api.config = NSClassFromString(@"VTLowLatencyFrameInterpolationConfiguration");
++  fg_api.processor = NSClassFromString(@"VTFrameProcessor");
++  fg_api.frame = NSClassFromString(@"VTFrameProcessorFrame");
++  fg_api.params = NSClassFromString(@"VTLowLatencyFrameInterpolationParameters");
++  fg_api.pb_create = dlsym(cv, "CVPixelBufferCreate");
++  fg_api.pb_release = dlsym(cv, "CVPixelBufferRelease");
++  fg_api.pb_plane_w = dlsym(cv, "CVPixelBufferGetWidthOfPlane");
++  fg_api.pb_plane_h = dlsym(cv, "CVPixelBufferGetHeightOfPlane");
++  fg_api.pb_iosurface = dlsym(cv, "CVPixelBufferGetIOSurface");
++  fg_api.time_make = dlsym(cm, "CMTimeMake");
++  return fg_api.config && fg_api.processor && fg_api.frame && fg_api.params && fg_api.pb_create &&
++         fg_api.pb_release && fg_api.pb_plane_w && fg_api.pb_plane_h && fg_api.pb_iosurface && fg_api.time_make &&
++         ((BOOL (*)(id, SEL))objc_msgSend)(fg_api.config, @selector(isSupported));
++}
++
++/* The frameworks are loaded the first time frame generation is turned on,
++   at launch or later from the settings card. */
++static bool
++fg_api_ready(void) {
++  static dispatch_once_t once;
++  static bool ready;
++  dispatch_once(&once, ^{
++    fg_render_api = exevery_render_api();
++    ready = fg_render_api && fg_load_api();
++    if (!ready)
++      fprintf(stderr, "dxmt-fg: frame interpolation is not available here; off\n");
++  });
++  return ready;
++}
++
++static void
++fg_init_config(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    const char *s = getenv("DXMT_FRAME_GENERATION");
++    int m = s ? (!strcmp(s, "auto") ? 1 : atoi(s)) : 0;
++    if (m < 1 || m > 4)
++      m = 0;
++    if (m && !fg_api_ready())
++      m = 0;
++    atomic_store(&fg_multiplier, m);
++    /* %p in the path is the process id: a game's launcher and the game
++       present from different processes. */
++    const char *p = getenv("DXMT_PRESENT_STATS");
++    if (p && *p) {
++      char path[1024];
++      const char *pp = strstr(p, "%p");
++      if (pp)
++        snprintf(path, sizeof(path), "%.*s%d%s", (int)(pp - p), p, (int)getpid(), pp + 2);
++      else
++        snprintf(path, sizeof(path), "%s", p);
++      fg_stats = fopen(path, "a");
++    }
++  });
++}
++
++static void
++fg_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++
++static void
++fg_log(const char *fmt, ...) {
++  va_list ap;
++  char line[512];
++  va_start(ap, fmt);
++  vsnprintf(line, sizeof(line), fmt, ap);
++  va_end(ap);
++  fprintf(stderr, "dxmt-fg: %s\n", line);
++  if (fg_stats) {
++    pthread_mutex_lock(&fg_stats_lock);
++    fprintf(fg_stats, "# %.6f %s\n", fg_now(), line);
++    fflush(fg_stats);
++    pthread_mutex_unlock(&fg_stats_lock);
++  }
++}
++
++/* One line per drawable the display took (or dropped: time 0).
++   kind: n normal present, r real frame through frame generation,
++   i inserted frame. The third column is when the game called Present for
++   that frame (n, r), so presented minus it is the same latency with and
++   without frame generation; for i it is the time the frame was due. */
++static void
++fg_stats_record(char kind, double presented, double scheduled) {
++  if (!fg_stats)
++    return;
++  pthread_mutex_lock(&fg_stats_lock);
++  fprintf(fg_stats, "%c %.6f %.6f\n", kind, presented, scheduled);
++  if (++fg_stats_lines % 240 == 0)
++    fflush(fg_stats);
++  pthread_mutex_unlock(&fg_stats_lock);
++}
++
++static void
++fg_watch_presented(id<MTLDrawable> drawable, char kind, double scheduled) {
++  if (!fg_stats)
++    return;
++  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
++    fg_stats_record(kind, d.presentedTime, scheduled);
++  }];
++}
++
++/* ------------------------------------------------------------ the pool */
++
++/* Everything sized for one drawable size and format: the stand-in textures
++   the game renders into, their 4:2:0 tiles, the model's output tiles and the
++   VideoToolbox session. Replaced as a whole when the layer changes. */
++FG_HIDDEN
++@interface DXMTFGPool : NSObject {
++@public
++  int width, height;
++  MTLPixelFormat format;
++  id owner; /* the DXMTFGLayer that built it; not retained */
++  dispatch_semaphore_t free_slots;
++  bool busy[FG_SLOTS]; /* guarded by @synchronized(self) */
++  id<MTLTexture> src[FG_SLOTS];
++  bool yuv_valid[FG_SLOTS];
++  unsigned attempt;
++  struct exevery_fg_plan plan;
++  struct exevery_fg_pipelines pipelines;
++  struct exevery_fg_request request;
++  CVPixelBufferRef yuv[FG_SLOTS][EXEVERY_FG_PLAN_CAPACITY];
++  id<MTLTexture> yuv_y[FG_SLOTS][EXEVERY_FG_PLAN_CAPACITY], yuv_c[FG_SLOTS][EXEVERY_FG_PLAN_CAPACITY];
++  CVPixelBufferRef out[FG_MAX_INSERTED][EXEVERY_FG_PLAN_CAPACITY];
++  id<MTLTexture> out_y[FG_MAX_INSERTED][EXEVERY_FG_PLAN_CAPACITY], out_c[FG_MAX_INSERTED][EXEVERY_FG_PLAN_CAPACITY];
++  VTFrameProcessor *proc[EXEVERY_FG_PLAN_CAPACITY];
++  int session_frames;
++  int built_m; /* the multiplier it was built for: its inserted-frame buffers */
++}
++@end
++
++@implementation DXMTFGPool
++- (void)dealloc {
++  for (int s = 0; s < FG_SLOTS; s++) {
++    [src[s] release];
++    for (int t = 0; t < EXEVERY_FG_PLAN_CAPACITY; t++) {
++      [yuv_y[s][t] release];
++      [yuv_c[s][t] release];
++      if (yuv[s][t])
++        fg_api.pb_release(yuv[s][t]);
++    }
++  }
++  for (int k = 0; k < FG_MAX_INSERTED; k++)
++    for (int t = 0; t < EXEVERY_FG_PLAN_CAPACITY; t++) {
++      [out_y[k][t] release];
++      [out_c[k][t] release];
++      if (out[k][t])
++        fg_api.pb_release(out[k][t]);
++    }
++  for (int t = 0; t < EXEVERY_FG_PLAN_CAPACITY; t++)
++    if (proc[t]) {
++      [proc[t] endSession];
++      [proc[t] release];
++    }
++  if (free_slots)
++    dispatch_release(free_slots);
++  [pipelines.convert release];
++  [pipelines.compose release];
++  [pipelines.sampler release];
++  [super dealloc];
++}
++@end
++
++static void
++fg_free_slot(DXMTFGPool *p, int slot) {
++  if (!p || slot < 0)
++    return;
++  @synchronized(p) {
++    p->busy[slot] = false;
++  }
++  dispatch_semaphore_signal(p->free_slots);
++}
++
++/* The stand-in drawable DXMT renders into. DXMT asks it for its texture and
++   nothing else. */
++FG_HIDDEN
++@interface DXMTFGDrawable : NSObject {
++@public
++  DXMTFGPool *pool;
++  int slot;
++  bool presented;
++}
++- (id<MTLTexture>)texture;
++@end
++
++@implementation DXMTFGDrawable
++- (id<MTLTexture>)texture {
++  return pool->src[slot];
++}
++- (void)dealloc {
++  /* Rendered into but never presented (a device reset, an exception): give
++     the slot back. */
++  if (!presented)
++    fg_free_slot(pool, slot);
++  [pool release];
++  [super dealloc];
++}
++@end
++
++/* --------------------------------------------------------- layer state */
++
++FG_HIDDEN
++@interface DXMTFGLayer : NSObject {
++@public
++  CAMetalLayer *layer; /* not retained: the layer owns us */
++  id<MTLDevice> device;
++  id<MTLCommandQueue> queue;
++  struct exevery_fg_pipelines pipelines;
++  MTLPixelFormat compose_format;
++  dispatch_queue_t worker;
++  pthread_mutex_t lock;
++  DXMTFGPool *pool;      /* guarded by lock */
++  bool setting_up;       /* guarded by lock */
++  int want_w, want_h;    /* the size being set up */
++  struct exevery_fg_request want_request;
++  _Atomic(struct exevery_fg_request) pool_request;
++  unsigned requested;  /* guarded by lock */
++  atomic_uint refresh;
++  /* A size and multiplier whose pool could not be built: not tried again until
++     either changes, rather than on every frame. Guarded by lock. */
++  int fail_w, fail_h, fail_m;
++  MTLPixelFormat fail_format;
++  MTLPixelFormat want_format;
++  unsigned attempt;
++  atomic_bool disabled;         /* the model cannot run here at all */
++  atomic_int pending;    /* rendered frames waiting for the worker */
++  /* worker-only state */
++  DXMTFGPool *prev_pool;
++  int prev_slot;
++  double prev_done;
++  struct exevery_fg_policy *policy;
++  double chain_at; /* when the next game frame's first inserted frame is due */
++  id<MTLCommandBuffer> last_cb; /* our last copy/compose; the queue runs in order */
++  int64_t frame_no;
++  double t_interp_sum, t_gpu_sum;
++  int t_n, inserted_n, real_n, skipped_n;
++}
++@end
++
++@implementation DXMTFGLayer
++- (void)dealloc {
++  fg_render_api->fg_destroy(policy);
++  [pipelines.convert release];
++  [pipelines.compose release];
++  [pipelines.sampler release];
++  [super dealloc];
++}
++@end
++
++static char fg_layer_key;
++
++static bool
++fg_same_request(struct exevery_fg_request a, struct exevery_fg_request b) {
++  return a.multiplier == b.multiplier && a.token == b.token;
++}
++
++static CVPixelBufferRef
++fg_new_420v(int w, int h) {
++  CVPixelBufferRef pb = NULL;
++  NSDictionary *attrs = @{
++    @"IOSurfaceProperties" : @{}, /* kCVPixelBufferIOSurfacePropertiesKey */
++    @"MetalCompatibility" : @YES, /* kCVPixelBufferMetalCompatibilityKey */
++  };
++  if (fg_api.pb_create(NULL, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, (CFDictionaryRef)attrs, &pb))
++    return NULL;
++  return pb;
++}
++
++static id<MTLTexture>
++fg_plane_texture(id<MTLDevice> device, CVPixelBufferRef pb, int plane) {
++  MTLTextureDescriptor *d = [MTLTextureDescriptor
++      texture2DDescriptorWithPixelFormat:plane ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm
++                                   width:fg_api.pb_plane_w(pb, plane)
++                                  height:fg_api.pb_plane_h(pb, plane)
++                               mipmapped:NO];
++  d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++  d.storageMode = MTLStorageModeShared;
++  return [device newTextureWithDescriptor:d iosurface:fg_api.pb_iosurface(pb) plane:plane];
++}
++
++static bool
++fg_format_supported(MTLPixelFormat f) {
++  switch (f) {
++  case MTLPixelFormatBGRA8Unorm:
++  case MTLPixelFormatRGBA8Unorm:
++  case MTLPixelFormatBGR10A2Unorm:
++  case MTLPixelFormatRGB10A2Unorm:
++    return true;
++  default:
++    /* sRGB and float (EDR/HDR) layers keep presenting the normal way. */
++    return false;
++  }
++}
++
++static bool
++fg_build_pipelines(DXMTFGLayer *st, MTLPixelFormat format) {
++  if (st->pipelines.convert && st->pipelines.compose && st->compose_format == format)
++    return true;
++  if (!fg_render_api->fg_pipelines(st->device, format, &st->pipelines)) {
++    fg_log("could not build Metal pipelines");
++    return false;
++  }
++  st->compose_format = format;
++  return true;
++}
++
++/* Builds a pool for w x h. Runs on the worker, so it waits for the frames
++   already handed over; the session start can take seconds the first time a
++   size is seen (the model is compiled), and until the pool is published the
++   game presents the normal way. */
++static DXMTFGPool *
++fg_build_pool(DXMTFGLayer *st, int w, int h, MTLPixelFormat format,
++              struct exevery_fg_request request) API_AVAILABLE(macos(26.0)) {
++  if (!fg_build_pipelines(st, format))
++    return nil;
++  for (;; st->attempt++) {
++    DXMTFGPool *p = [[DXMTFGPool alloc] init];
++    if (!p)
++      return nil;
++    p->width = w;
++    p->height = h;
++    p->format = format;
++    p->attempt = st->attempt;
++    p->request = request;
++    enum exevery_fg_plan_result result = fg_render_api->fg_plan(request, p->attempt, w, h, &p->plan);
++    if (result != EXEVERY_FG_PLANNED) {
++      [p release];
++      if (result == EXEVERY_FG_NO_MORE_PLANS) {
++        atomic_store(&st->disabled, true);
++        fg_log("frame interpolation is unavailable");
++      } else {
++        fg_log("could not prepare frame interpolation for this drawable");
++      }
++      return nil;
++    }
++    int tiles = p->plan.tile_count;
++    p->built_m = request.multiplier;
++    p->session_frames = p->plan.session_frames;
++    VTLowLatencyFrameInterpolationConfiguration *cfg = [(VTLowLatencyFrameInterpolationConfiguration *)[fg_api.config alloc]
++         initWithFrameWidth:p->plan.tile_width
++                frameHeight:p->plan.tile_height
++        numberOfInterpolatedFrames:p->session_frames];
++    NSError *err = nil;
++    BOOL ok = cfg != nil;
++    for (int t = 0; t < tiles && ok; t++) {
++      p->proc[t] = [(VTFrameProcessor *)[fg_api.processor alloc] init];
++      ok = [p->proc[t] startSessionWithConfiguration:cfg error:&err];
++    }
++    [cfg release];
++    if (!ok) {
++      fg_log("could not start a frame interpolation session");
++      [p release];
++      continue;
++    }
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                                                 width:w
++                                                                                height:h
++                                                                             mipmapped:NO];
++    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++    d.storageMode = MTLStorageModePrivate;
++    bool good = true;
++    for (int s = 0; s < FG_SLOTS && good; s++) {
++      p->src[s] = [st->device newTextureWithDescriptor:d];
++      for (int t = 0; t < tiles && good; t++) {
++        p->yuv[s][t] = fg_new_420v(p->plan.tile_width, p->plan.tile_height);
++        good = p->src[s] && p->yuv[s][t];
++        if (good) {
++          p->yuv_y[s][t] = fg_plane_texture(st->device, p->yuv[s][t], 0);
++          p->yuv_c[s][t] = fg_plane_texture(st->device, p->yuv[s][t], 1);
++        }
++      }
++    }
++    int inserted = p->built_m - 1;
++    for (int k = 0; k < inserted && good; k++)
++      for (int t = 0; t < tiles && good; t++) {
++        p->out[k][t] = fg_new_420v(p->plan.tile_width, p->plan.tile_height);
++        good = p->out[k][t] != NULL;
++        if (good) {
++          p->out_y[k][t] = fg_plane_texture(st->device, p->out[k][t], 0);
++          p->out_c[k][t] = fg_plane_texture(st->device, p->out[k][t], 1);
++        }
++      }
++    if (!good) {
++      fg_log("out of memory for %dx%d", w, h);
++      [p release];
++      return nil;
++    }
++    p->pipelines = (struct exevery_fg_pipelines){[st->pipelines.convert retain],
++        [st->pipelines.compose retain], [st->pipelines.sampler retain]};
++    p->free_slots = dispatch_semaphore_create(FG_SLOTS);
++    p->owner = st;
++    fg_log("frame interpolation ready");
++    return p;
++  }
++}
++
++static void
++fg_set_pool(DXMTFGLayer *st, DXMTFGPool *p) {
++  pthread_mutex_lock(&st->lock);
++  DXMTFGPool *old = st->pool;
++  st->pool = [p retain];
++  st->setting_up = false;
++  pthread_mutex_unlock(&st->lock);
++  [old release];
++}
++
++static void
++fg_start_setup(DXMTFGLayer *st, int w, int h, MTLPixelFormat format,
++               struct exevery_fg_request request) API_AVAILABLE(macos(26.0)) {
++  st->setting_up = true;
++  st->want_w = w;
++  st->want_h = h;
++  st->want_format = format;
++  st->want_request = request;
++  [st retain];
++  dispatch_async(st->worker, ^{
++    /* Every frame of the old pool was taken before this block ran. */
++    if (st->last_cb) {
++      [st->last_cb waitUntilCompleted];
++      [st->last_cb release];
++      st->last_cb = nil;
++    }
++    fg_free_slot(st->prev_pool, st->prev_slot);
++    [st->prev_pool release];
++    st->prev_pool = nil;
++    st->prev_slot = -1;
++    st->prev_done = 0;
++    DXMTFGPool *p = fg_build_pool(st, w, h, format, request);
++    if (!p) {
++      pthread_mutex_lock(&st->lock);
++      st->fail_w = w;
++      st->fail_h = h;
++      st->fail_m = request.multiplier;
++      st->fail_format = format;
++      pthread_mutex_unlock(&st->lock);
++    }
++    fg_set_pool(st, p);
++    [p release];
++    [st release];
++  });
++}
++
++static DXMTFGLayer *
++fg_layer_state(CAMetalLayer *layer) {
++  DXMTFGLayer *st = objc_getAssociatedObject(layer, &fg_layer_key);
++  if (st)
++    return st;
++  @synchronized(layer) {
++    st = objc_getAssociatedObject(layer, &fg_layer_key);
++    if (st)
++      return st;
++    st = [[DXMTFGLayer alloc] init];
++    if (!st)
++      return nil;
++    st->requested = atomic_load(&fg_multiplier);
++    st->policy = fg_render_api->fg_create(st->requested, &st->pool_request);
++    if (!st->policy) {
++      [st release];
++      return nil;
++    }
++    atomic_init(&st->refresh, 60);
++    atomic_init(&st->disabled, false);
++    st->layer = layer;
++    st->device = [layer.device retain];
++    st->queue = [st->device newCommandQueue];
++    st->worker = dispatch_queue_create("dxmt.frame-generation", DISPATCH_QUEUE_SERIAL);
++    dispatch_set_target_queue(st->worker, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
++    pthread_mutex_init(&st->lock, NULL);
++    st->prev_slot = -1;
++    /* NSScreen is read on the main thread (winemac runs its run loop). */
++    [st retain];
++    dispatch_async(dispatch_get_main_queue(), ^{
++      NSInteger hz = NSScreen.mainScreen.maximumFramesPerSecond;
++      if (hz > 0)
++        atomic_store_explicit(&st->refresh, (unsigned)hz, memory_order_relaxed);
++      fg_log("display %ld Hz", (long)hz);
++      [st release];
++    });
++    objc_setAssociatedObject(layer, &fg_layer_key, st, OBJC_ASSOCIATION_RETAIN);
++    [st release];
++    fg_log("frame interpolation enabled for a layer");
++  }
++  return st;
++}
++
++/* ------------------------------------------------------------- the hooks */
++
++bool
++dxmt_fg_display_sync(bool requested) {
++  fg_init_config();
++  atomic_store(&fg_sync_requested, requested);
++  return atomic_load(&fg_multiplier) ? true : requested;
++}
++
++int
++dxmt_fg_state(void) {
++  if (!atomic_load(&fg_multiplier))
++    return DXMT_FG_OFF;
++  int s = atomic_load(&fg_state);
++  return s == DXMT_FG_RUNNING && atomic_load(&fg_too_slow) ? DXMT_FG_TOO_SLOW : s;
++}
++
++int
++dxmt_fg_multiplier(void) {
++  fg_init_config();
++  return atomic_load(&fg_multiplier);
++}
++
++bool
++dxmt_fg_set_multiplier(int m) {
++  fg_init_config();
++  if (m < 1 || m > 4)
++    m = 0;
++  if (m && !fg_api_ready())
++    return false;
++  atomic_store(&fg_multiplier, m);
++  fg_log("set to x%d", m);
++  return true;
++}
++
++/* displaySyncEnabled follows the setting: on while frame generation runs, so
++   the paced frames land on refreshes, else what DXMT asked for. */
++static char fg_sync_key;
++
++static void
++fg_apply_display_sync(CAMetalLayer *layer, int m) {
++  NSNumber *applied = objc_getAssociatedObject(layer, &fg_sync_key);
++  bool want = m ? true : atomic_load(&fg_sync_requested);
++  if (applied && applied.boolValue == want)
++    return;
++  objc_setAssociatedObject(layer, &fg_sync_key, @(want), OBJC_ASSOCIATION_RETAIN);
++  if (applied) {
++    [layer retain];
++    dispatch_async(dispatch_get_main_queue(), ^{
++      layer.displaySyncEnabled = want;
++      [layer release];
++    });
++  }
++}
++
++id
++dxmt_fg_next_drawable(CAMetalLayer *layer) {
++  fg_init_config();
++  int m = atomic_load(&fg_multiplier);
++  if (layer)
++    fg_apply_display_sync(layer, m);
++  if (!m || !layer.device)
++    return nil;
++  if (@available(macOS 26.0, *)) {
++    DXMTFGLayer *st = fg_layer_state(layer);
++    if (!st || atomic_load(&st->disabled)) {
++      atomic_store(&fg_state, DXMT_FG_FAILED);
++      return nil;
++    }
++    CGSize size = layer.drawableSize;
++    int w = (int)size.width, h = (int)size.height;
++    MTLPixelFormat format = layer.pixelFormat;
++    pthread_mutex_lock(&st->lock);
++    if (st->requested != (unsigned)m) {
++      st->requested = m;
++      fg_render_api->fg_set_multiplier(st->policy, m);
++      atomic_store(&fg_too_slow, false);
++      fg_log("now x%d", m);
++    }
++    if (w < 64 || h < 64 || !fg_format_supported(format)) {
++      pthread_mutex_unlock(&st->lock);
++      return nil;
++    }
++    struct exevery_fg_request request = atomic_load_explicit(&st->pool_request, memory_order_acquire);
++    DXMTFGPool *p = st->pool;
++    if (!p || p->width != w || p->height != h || p->format != format || !fg_same_request(p->request, request)) {
++      if (!st->setting_up && st->fail_w == w && st->fail_h == h && st->fail_format == format &&
++          st->fail_m == (int)request.multiplier) {
++        pthread_mutex_unlock(&st->lock);
++        atomic_store(&fg_state, DXMT_FG_FAILED);
++        return nil;
++      }
++      atomic_store(&fg_state, DXMT_FG_STARTING);
++      if (!st->setting_up || st->want_w != w || st->want_h != h || st->want_format != format ||
++          !fg_same_request(st->want_request, request))
++        fg_start_setup(st, w, h, format, request);
++      pthread_mutex_unlock(&st->lock);
++      return nil;
++    }
++    [p retain];
++    pthread_mutex_unlock(&st->lock);
++    /* The game waits here when the worker is behind, as it would in a real
++       nextDrawable when the display is. */
++    if (dispatch_semaphore_wait(p->free_slots, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2))) {
++      [p release];
++      return nil;
++    }
++    /* A free slot is one that is neither the previous frame nor in flight. */
++    int slot = -1;
++    @synchronized(p) {
++      static int next;
++      for (int i = 0; i < FG_SLOTS; i++) {
++        int s = (next + i) % FG_SLOTS;
++        if (!p->busy[s]) {
++          slot = s;
++          break;
++        }
++      }
++      if (slot >= 0) {
++        next = slot + 1;
++        p->busy[slot] = true;
++      }
++    }
++    if (slot < 0) {
++      dispatch_semaphore_signal(p->free_slots);
++      [p release];
++      return nil;
++    }
++    atomic_store(&fg_state, DXMT_FG_RUNNING);
++    DXMTFGDrawable *d = [[DXMTFGDrawable alloc] init];
++    d->pool = p; /* the reference taken above */
++    d->slot = slot;
++    p->yuv_valid[slot] = false;
++    return [d autorelease];
++  }
++  return nil;
++}
++
++static void fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after, double called);
++static void fg_encode_input(DXMTFGPool *p, id<MTLCommandBuffer> cb, int slot);
++
++bool
++dxmt_fg_present(id<MTLCommandBuffer> cmdbuf, id drawable, double after) {
++  dxmt_overlay_frame_rendered();
++  if (![drawable isKindOfClass:[DXMTFGDrawable class]]) {
++    fg_init_config();
++    fg_watch_presented(drawable, 'n', fg_now());
++    dxmt_overlay_draw(cmdbuf, [(id<CAMetalDrawable>)drawable texture], drawable);
++    return false;
++  }
++  DXMTFGDrawable *d = drawable;
++  d->presented = true;
++  double called = fg_now();
++  DXMTFGPool *p = [d->pool retain];
++  int slot = d->slot;
++  DXMTFGLayer *st = [p->owner retain];
++  /* Convert the input on the same command buffer as the game render. */
++  fg_encode_input(p, cmdbuf, slot);
++  [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++    double done = fg_now();
++    /* Counted once rendered, not when presented: a GPU-bound game always has
++       its next frame in flight, and counting that one skipped every
++       interpolation. */
++    atomic_fetch_add(&st->pending, 1);
++    dispatch_async(st->worker, ^{
++      atomic_fetch_sub(&st->pending, 1);
++      fg_process(st, p, slot, done, after, called);
++      [p release];
++      [st release];
++    });
++  }];
++  return true;
++}
++
++/* ------------------------------------------------------------ the worker */
++
++static void
++fg_encode_input(DXMTFGPool *p, id<MTLCommandBuffer> cb, int slot) {
++  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++  [enc setComputePipelineState:p->pipelines.convert];
++  [enc setTexture:p->src[slot] atIndex:0];
++  int tiles = p->plan.tile_count;
++  for (int t = 0; t < tiles; t++) {
++    const struct exevery_fg_tile *tile = &p->plan.tiles[t];
++    [enc setTexture:p->yuv_y[slot][t] atIndex:1];
++    [enc setTexture:p->yuv_c[slot][t] atIndex:2];
++    [enc setBytes:tile->conversion_parameters length:sizeof(tile->conversion_parameters) atIndex:0];
++    [enc dispatchThreads:MTLSizeMake(p->plan.tile_width / 2, p->plan.tile_height / 2, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++  }
++  [enc endEncoding];
++  p->yuv_valid[slot] = true;
++}
++
++static id<CAMetalDrawable>
++fg_next_real_drawable(DXMTFGLayer *st, DXMTFGPool *p) {
++  id<CAMetalDrawable> d = [st->layer nextDrawable];
++  if (d && (d.texture.width != (NSUInteger)p->width || d.texture.height != (NSUInteger)p->height ||
++            d.texture.pixelFormat != p->format))
++    return nil; /* the layer changed under us; the next frame sets up again */
++  return d;
++}
++
++static void
++fg_present_real(DXMTFGLayer *st, DXMTFGPool *p, int slot, double at, double called) {
++  @autoreleasepool {
++    id<CAMetalDrawable> d = fg_next_real_drawable(st, p);
++    if (!d) {
++      st->skipped_n++;
++      return;
++    }
++    id<MTLCommandBuffer> cb = [st->queue commandBuffer];
++    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++    [blit copyFromTexture:p->src[slot] toTexture:d.texture];
++    [blit endEncoding];
++    dxmt_overlay_draw(cb, d.texture, d);
++    fg_watch_presented(d, 'r', called);
++    if (at > 0)
++      [cb presentDrawable:d atTime:at];
++    else
++      [cb presentDrawable:d];
++    [cb commit];
++    [st->last_cb release];
++    st->last_cb = [cb retain];
++    st->real_n++;
++  }
++}
++
++static void
++fg_present_inserted(DXMTFGLayer *st, DXMTFGPool *p, int k, double at) {
++  @autoreleasepool {
++    id<CAMetalDrawable> d = fg_next_real_drawable(st, p);
++    if (!d) {
++      st->skipped_n++;
++      return;
++    }
++    id<MTLCommandBuffer> cb = [st->queue commandBuffer];
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = d.texture;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++    [enc setRenderPipelineState:p->pipelines.compose];
++    [enc setFragmentSamplerState:p->pipelines.sampler atIndex:0];
++    int tiles = p->plan.tile_count;
++    for (int t = 0; t < tiles; t++) {
++      const struct exevery_fg_tile *tile = &p->plan.tiles[t];
++      [enc setVertexBytes:tile->composition_parameters length:sizeof(tile->composition_parameters) atIndex:0];
++      [enc setFragmentBytes:tile->composition_parameters length:sizeof(tile->composition_parameters) atIndex:0];
++      [enc setFragmentTexture:p->out_y[k][t] atIndex:0];
++      [enc setFragmentTexture:p->out_c[k][t] atIndex:1];
++      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
++    }
++    [enc endEncoding];
++    dxmt_overlay_draw(cb, d.texture, d);
++    fg_watch_presented(d, 'i', at);
++    [cb presentDrawable:d atTime:at];
++    [cb commit];
++    [st->last_cb release];
++    st->last_cb = [cb retain];
++    st->inserted_n++;
++  }
++}
++
++/* Interpolates every tile between prev and cur at phases k/m, all tiles at
++   once. */
++static bool
++fg_interpolate(DXMTFGLayer *st, DXMTFGPool *p, int prev, int cur, int m) API_AVAILABLE(macos(26.0)) {
++  NSMutableArray *phases = [NSMutableArray arrayWithCapacity:m - 1];
++  for (int k = 1; k < m; k++)
++    [phases addObject:@((double)k / m)];
++  int tiles = p->plan.tile_count;
++  __block atomic_long failure = 0;
++  dispatch_group_t group = dispatch_group_create();
++  for (int t = 0; t < tiles; t++) {
++    @autoreleasepool {
++      VTFrameProcessorFrame *pf =
++          [[(VTFrameProcessorFrame *)[fg_api.frame alloc] initWithBuffer:p->yuv[prev][t]
++                                   presentationTimeStamp:fg_api.time_make(st->frame_no - 1, 1)] autorelease];
++      VTFrameProcessorFrame *sf =
++          [[(VTFrameProcessorFrame *)[fg_api.frame alloc] initWithBuffer:p->yuv[cur][t]
++                                   presentationTimeStamp:fg_api.time_make(st->frame_no, 1)] autorelease];
++      NSMutableArray *dst = [NSMutableArray arrayWithCapacity:m - 1];
++      for (int k = 1; k < m; k++)
++        [dst addObject:[[(VTFrameProcessorFrame *)[fg_api.frame alloc]
++                                  initWithBuffer:p->out[k - 1][t]
++                           presentationTimeStamp:fg_api.time_make(st->frame_no * m - m + k, m)] autorelease]];
++      VTLowLatencyFrameInterpolationParameters *params =
++          [[(VTLowLatencyFrameInterpolationParameters *)[fg_api.params alloc] initWithSourceFrame:sf
++                                                                   previousFrame:pf
++                                                              interpolationPhase:phases
++                                                               destinationFrames:dst] autorelease];
++      if (!params) {
++        atomic_store(&failure, VTFrameProcessorInvalidParameterError);
++        continue;
++      }
++      dispatch_group_enter(group);
++      [p->proc[t] processWithParameters:params
++                      completionHandler:^(id<VTFrameProcessorParameters> done, NSError *err) {
++                        if (err)
++                          atomic_store(&failure, err.code ? err.code : -1);
++                        dispatch_group_leave(group);
++                      }];
++    }
++  }
++  bool timed_out = dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4)) != 0;
++  dispatch_release(group);
++  long code = atomic_load(&failure);
++  if (!timed_out && !code)
++    return true;
++  fg_log("frame interpolation failed: %s %ld", timed_out ? "timed out" : "error", code);
++  if (timed_out || code == VTFrameProcessorUnknownError || code == VTFrameProcessorUnsupportedResolution ||
++      code == VTFrameProcessorInitializationFailed) {
++    /* A timed-out call may still write to this pool. */
++    st->attempt = p->attempt + 1;
++    pthread_mutex_lock(&st->lock);
++    DXMTFGPool *cur_pool = st->pool;
++    st->pool = nil;
++    st->setting_up = false;
++    pthread_mutex_unlock(&st->lock);
++    if (timed_out)
++      [cur_pool retain]; /* leaked on purpose: a late completion may still write into it */
++    [cur_pool release];
++    if (!p->plan.has_next)
++      atomic_store(&st->disabled, true);
++  }
++  return false;
++}
++
++static void
++fg_report_activity(enum exevery_fg_activity activity) {
++  if (activity == EXEVERY_FG_KEEP)
++    return;
++  atomic_store(&fg_too_slow, activity == EXEVERY_FG_PAUSED);
++  fg_log(activity == EXEVERY_FG_PAUSED ? "frame interpolation paused" : "frame interpolation resumed");
++}
++
++static void
++fg_process(DXMTFGLayer *st, DXMTFGPool *p, int slot, double done, double after, double called) {
++  pthread_mutex_lock(&st->lock);
++  bool current = st->pool == p;
++  pthread_mutex_unlock(&st->lock);
++  if (!current) {
++    fg_free_slot(p, slot);
++    return;
++  }
++  double dt = st->prev_done > 0 ? done - st->prev_done : 0;
++  /* The copies and compositions queued for the last frame read the previous
++     frame's texture and the model's output tiles, both about to be reused:
++     on a GPU the game keeps busy they can still be waiting. Shown with a
++     newer frame half written over them, a real frame came out mixed. */
++  if (st->last_cb) {
++    [st->last_cb waitUntilCompleted];
++    [st->last_cb release];
++    st->last_cb = nil;
++  }
++  st->frame_no++;
++  double now = fg_now();
++  struct exevery_fg_decision decision = fg_render_api->fg_decide(st->policy, dt, after, now,
++      atomic_load_explicit(&st->refresh, memory_order_relaxed), p->built_m);
++  fg_report_activity(decision.activity);
++  int m = decision.multiplier;
++  bool behind = atomic_load(&st->pending) > 0;
++  dxmt_overlay_note_frame_generation(decision.requested, m);
++  bool can = st->prev_pool == p && st->prev_slot >= 0 && decision.frame_interval > 0 &&
++             decision.model_multiplier >= 2 && !behind;
++  if (@available(macOS 26.0, *)) {
++    if (can) {
++      double t0 = fg_now(), gpu = 0;
++      if (!p->yuv_valid[st->prev_slot] || !p->yuv_valid[slot]) {
++        id<MTLCommandBuffer> cb = [st->queue commandBuffer];
++        if (!p->yuv_valid[st->prev_slot])
++          fg_encode_input(p, cb, st->prev_slot);
++        if (!p->yuv_valid[slot])
++          fg_encode_input(p, cb, slot);
++        [cb commit];
++        [cb waitUntilCompleted];
++        gpu = cb.GPUEndTime - cb.GPUStartTime;
++      }
++      if (fg_interpolate(st, p, st->prev_slot, slot, decision.model_multiplier)) {
++        double t1 = fg_now();
++        double cost = t1 - t0;
++        st->t_interp_sum += cost;
++        st->t_gpu_sum += gpu;
++        st->t_n++;
++        fg_report_activity(fg_render_api->fg_account(st->policy, cost, t1));
++        double step = decision.present_interval;
++        double earliest = t1 + decision.display_interval;
++        double base = st->chain_at;
++        if (base < earliest || base > earliest + decision.frame_interval)
++          base = earliest;
++        for (int k = 1; k < m; k++)
++          fg_present_inserted(st, p, k - 1, base + (k - 1) * step);
++        fg_present_real(st, p, slot, base + (m - 1) * step, called);
++        st->chain_at = base + m * step;
++      } else {
++        st->chain_at = 0;
++        fg_present_real(st, p, slot, 0, called);
++      }
++    } else {
++      st->chain_at = 0;
++      if (behind)
++        st->skipped_n++;
++      fg_present_real(st, p, slot, 0, called);
++    }
++  }
++  if (st->t_n >= 120) {
++    fg_log("x%d: interval %.2f ms (%.1f fps), interpolate %.2f ms (extra conversion GPU %.2f ms), %d inserted, %d real, %d "
++           "skipped",
++           m, decision.frame_interval * 1000, decision.frame_interval > 0 ? 1 / decision.frame_interval : 0, st->t_interp_sum / st->t_n * 1000,
++           st->t_gpu_sum / st->t_n * 1000, st->inserted_n, st->real_n, st->skipped_n);
++    st->t_interp_sum = st->t_gpu_sum = 0;
++    st->t_n = st->inserted_n = st->real_n = st->skipped_n = 0;
++  }
++  /* This frame is the next one's previous; the old previous is free. */
++  if (st->prev_pool)
++    fg_free_slot(st->prev_pool, st->prev_slot);
++  if (st->prev_pool != p) {
++    [st->prev_pool release];
++    st->prev_pool = [p retain];
++  }
++  st->prev_slot = slot;
++  st->prev_done = done;
++}
+diff --git a/src/winemetal/unix/frame_generation.h b/src/winemetal/unix/frame_generation.h
+new file mode 100644
+--- /dev/null
++++ b/src/winemetal/unix/frame_generation.h
+@@ -0,0 +1,45 @@
++/*
++ * Frame generation at present time (Exevery, dxmt-frame-generation-arm64).
++ *
++ * With DXMT_FRAME_GENERATION=2|3|4 the game's presents are intercepted in the
++ * unix side: MetalLayer_nextDrawable hands DXMT a stand-in drawable whose
++ * texture is ours, and MTLCommandBuffer_presentDrawable* hands that texture to
++ * a worker that interpolates between it and the previous frame with
++ * VideoToolbox (VTLowLatencyFrameInterpolation) and presents the inserted
++ * frames and the real one to the real layer, paced over the game's frame
++ * interval. Off, nothing here runs.
++ */
++#ifndef DXMT_FRAME_GENERATION_H
++#define DXMT_FRAME_GENERATION_H
++
++#include <stdbool.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
++#include "exevery_render_abi.h"
++
++/* The ARM64 runtime extension is shared by frame generation and the overlay. */
++__attribute__((visibility("hidden"))) const struct exevery_render_api *exevery_render_api(void);
++__attribute__((visibility("hidden"))) exevery_capture_present_v1_fn exevery_render_capture(void);
++
++/* A stand-in drawable for the layer, or nil: present the normal way. */
++__attribute__((visibility("hidden"))) id dxmt_fg_next_drawable(CAMetalLayer *layer);
++
++/* True when the drawable was a stand-in and the present is ours. For any
++   other drawable it records the present for DXMT_PRESENT_STATS and returns
++   false; the caller presents it as before. */
++__attribute__((visibility("hidden"))) bool dxmt_fg_present(id<MTLCommandBuffer> cmdbuf, id drawable, double after);
++
++/* The layer's displaySyncEnabled: on while frame generation is on, so the
++   paced frames land on refreshes and do not tear. */
++__attribute__((visibility("hidden"))) bool dxmt_fg_display_sync(bool requested);
++
++/* The multiplier now (0 off, 1 auto: fill the display, 2..4 fixed), and a new one from the stats overlay's
++   settings card while the game runs. Setting fails when VideoToolbox frame
++   interpolation is not available here. */
++__attribute__((visibility("hidden"))) int dxmt_fg_multiplier(void);
++__attribute__((visibility("hidden"))) bool dxmt_fg_set_multiplier(int m);
++
++/* What it is doing, so the overlay shows that and not just the setting. */
++__attribute__((visibility("hidden"))) int dxmt_fg_state(void);
++
++#endif
+diff --git a/src/winemetal/unix/exevery_render_abi.h b/src/winemetal/unix/exevery_render_abi.h
+new file mode 100644
+--- /dev/null
++++ b/src/winemetal/unix/exevery_render_abi.h
+@@ -0,0 +1,97 @@
++/* Copyright 2026 Exevery. Interface for the ARM64 runtime's rendering extension. */
++#ifndef EXEVERY_RENDER_ABI_H
++#define EXEVERY_RENDER_ABI_H
++
++#include <stdbool.h>
++#include <CoreGraphics/CoreGraphics.h>
++
++#include <stdatomic.h>
++#include <stdint.h>
++
++struct exevery_fg_policy;
++
++struct exevery_fg_request {
++  uint32_t multiplier;
++  uint32_t token;
++};
++
++enum exevery_fg_activity { EXEVERY_FG_KEEP, EXEVERY_FG_ACTIVE, EXEVERY_FG_PAUSED };
++
++struct exevery_fg_decision {
++  int multiplier;
++  int model_multiplier;
++  int requested;
++  double frame_interval;
++  double display_interval;
++  double present_interval;
++  enum exevery_fg_activity activity;
++};
++
++enum exevery_fg_plan_result { EXEVERY_FG_PLANNED, EXEVERY_FG_NO_PLAN, EXEVERY_FG_NO_MORE_PLANS };
++enum { EXEVERY_FG_PLAN_CAPACITY = 16 };
++
++struct exevery_fg_tile {
++  uint32_t conversion_parameters[4];
++  uint32_t composition_parameters[12];
++};
++
++struct exevery_fg_plan {
++  int tile_count;
++  int tile_width, tile_height;
++  int session_frames;
++  bool has_next;
++  struct exevery_fg_tile tiles[EXEVERY_FG_PLAN_CAPACITY];
++};
++
++enum { OV_TOP_LEFT, OV_TOP_RIGHT, OV_BOTTOM_LEFT, OV_BOTTOM_RIGHT };
++enum {
++  OV_ITEM_FPS = 1, OV_ITEM_GRAPH = 2, OV_ITEM_TIMES = 4, OV_ITEM_METALFX = 8,
++  OV_ITEM_FG = 16, OV_ITEM_LOAD = 32, OV_ITEM_ENGINE = 64, OV_ITEMS_ALL = 127,
++};
++enum { OV_RING = 512, OV_GAME_ROWS = 3, OV_N_ITEMS = 7, OV_N_MFX_SCALES = 4 };
++enum { DXMT_FG_OFF, DXMT_FG_STARTING, DXMT_FG_RUNNING, DXMT_FG_FAILED, DXMT_FG_TOO_SLOW };
++
++struct exevery_overlay_panel {
++  double rendered, shown, mean_ms, low;
++  double gaps_ms[OV_RING];
++  unsigned n_gaps;
++  bool mfx, mfx_temporal;
++  int mfx_in_h, mfx_out_h;
++  int items, corner, size, bg, settings_row, target_h;
++  bool full, settings;
++  bool mfx_live, mfx_off, mfx_next, fg_unavailable;
++  int mfx_scale, fg_requested, fg_current, fg_state, fg_multiplier;
++  bool fg_inserting;
++  double cpu, gpu;
++  const char *device_name;
++};
++
++#ifdef __OBJC__
++#import <Metal/Metal.h>
++
++struct exevery_fg_pipelines {
++  id<MTLComputePipelineState> convert;
++  id<MTLRenderPipelineState> compose;
++  id<MTLSamplerState> sampler;
++};
++
++struct exevery_render_api {
++  struct exevery_fg_policy *(*fg_create)(int requested, _Atomic(struct exevery_fg_request) *);
++  void (*fg_destroy)(struct exevery_fg_policy *);
++  void (*fg_set_multiplier)(struct exevery_fg_policy *, int requested);
++  struct exevery_fg_decision (*fg_decide)(struct exevery_fg_policy *, double dt, double after,
++                                         double now, unsigned refresh, int built_multiplier);
++  enum exevery_fg_activity (*fg_account)(struct exevery_fg_policy *, double cost, double now);
++  enum exevery_fg_plan_result (*fg_plan)(struct exevery_fg_request, unsigned attempt, int width, int height,
++                                        struct exevery_fg_plan *);
++  /* New pipelines are retained and released by the caller. */
++  bool (*fg_pipelines)(id<MTLDevice>, MTLPixelFormat, struct exevery_fg_pipelines *);
++  /* Retained premultiplied RGBA bitmap. */
++  CGContextRef (*overlay_draw)(const struct exevery_overlay_panel *);
++};
++
++typedef const struct exevery_render_api *(*exevery_render_api_v2_fn)(void);
++typedef void (*exevery_capture_present_v1_fn)(id<MTLCommandBuffer>, id drawable, NSString *directory);
++#endif
++
++#endif

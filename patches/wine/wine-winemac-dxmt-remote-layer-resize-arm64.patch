@@ -1,0 +1,145 @@
+winemac.drv: Resize a layer another process hosts with its window.
+
+The CAMetalLayer of macdrv_create_offscreen_swapchain kept the bounds it was
+made with. The window's owner sizes the view that hosts it
+(place_remote_layers), never the layer inside, and the rendering process did not
+resize it either. Chromium makes such a window small and sizes it afterwards, so
+its layer stayed 1x1.
+
+- macdrv_client_surface_update: for such a surface (remote), give the layer the
+  window's client size whenever it changes (macdrv_swapchain_set_bounds, on the
+  main thread, without animation).
+- macdrv_dxmt_update_remote_layer: client_surface_update for a handle of
+  macdrv_dxmt_create_remote_layer, which DXMT calls on every frame of such a
+  layer, as win32u's Vulkan present does for its surfaces.
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index a27eb65..bab59b1 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -4407,6 +4407,25 @@ - (CAMetalLayer*) layer
+     return offscreen_layer;
+ }
+ 
++/* The layer keeps the size it was made with unless told otherwise: the
++ * window's owner sizes the view that hosts it (place_remote_layers), not the
++ * layer in it. A window made small and sized later, as Chromium does with
++ * the window its GPU process presents into, kept a 1x1 layer and showed
++ * nothing. */
++- (void) setOffscreenBounds:(CGRect)bounds
++{
++    CAMetalLayer *layer = [offscreen_layer retain];
++    CGRect mac_bounds = cgrect_mac_from_win(bounds);
++
++    OnMainThreadAsync(^{
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [layer setBounds:mac_bounds];
++        [CATransaction commit];
++        [layer release];
++    });
++}
++
+ - (void) dealloc
+ {
+     if (context_id) macdrv_release_remote_layer(hwnd, context_id);
+@@ -4450,6 +4469,15 @@ - (void) dealloc
+ }
+ }
+ 
++__attribute__((visibility("hidden"))) void macdrv_swapchain_set_bounds(id<WineMetalSwapChain> swapchain, CGRect bounds)
++{
++@autoreleasepool
++{
++    if ([(id)swapchain isKindOfClass:[CAContextSwapChain class]])
++        [(CAContextSwapChain*)swapchain setOffscreenBounds:bounds];
++}
++}
++
+ void macdrv_destroy_swapchain(id<WineMetalSwapChain> swapchain)
+ {
+ @autoreleasepool
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 1751f33..90b455d 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -305,6 +305,8 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+     bool                    presented;          /* has presented a frame */
+     bool                    hidden;             /* see update_client_view_hidden, guarded by the window data lock */
+     unsigned int            hidden_serial;      /* see update_client_view_hidden, guarded by the window data lock */
++    bool                    remote;             /* metal_swapchain is an offscreen layer another process hosts */
++    RECT                    remote_rect;        /* size given to that layer, see macdrv_client_surface_update */
+ };
+ 
+ extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 3ce8c2f..c7a07a8 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -553,6 +553,7 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
+ extern WineMetalSwapChain_id macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds);
+ extern CAMetalLayer *macdrv_swapchain_get_layer(WineMetalSwapChain_id swapchain);
+ extern void macdrv_destroy_swapchain(WineMetalSwapChain_id swapchain);
++extern void macdrv_swapchain_set_bounds(WineMetalSwapChain_id swapchain, CGRect bounds);
+ extern void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id);
+ extern void macdrv_window_release_ca_layer_host_view(WineWindow *window, unsigned int context_id);
+ extern void macdrv_view_create_ca_layer_host(WineContentView *view, unsigned int context_id);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index fb8a2c5..47e7a40 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1952,6 +1952,26 @@ static void macdrv_client_surface_update(struct client_surface *client)
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
++    /* A layer another process hosts (macdrv_create_offscreen_swapchain) takes
++     * the size of the window's client area, which the window's owner may
++     * change at any time; its owner only places the view that hosts it. */
++    if (surface->remote && surface->metal_swapchain)
++    {
++        RECT size = client->monitor_rect;
++
++        OffsetRect(&size, -size.left, -size.top);
++        if (!IsRectEmpty(&size) && !EqualRect(&size, &surface->remote_rect))
++        {
++            TRACE("remote layer size %s\n", wine_dbgstr_rect(&size));
++            surface->remote_rect = size;
++            macdrv_swapchain_set_bounds(surface->metal_swapchain, cgrect_from_rect(size));
++        }
++        /* The rest places this process's own client view, which a remote
++         * surface never shows; DXMT calls this for every frame, and finding
++         * the client view above costs a window list from the server. */
++        return;
++    }
++
+     /* The client views of a toplevel's child windows share a superview, so
+      * order them as their windows are ordered. Raising the view on every
+      * update instead swaps the views of child windows that present in turn. */
+@@ -2097,6 +2117,8 @@ bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface
+ 
+         if (!NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return false;
+         surface->metal_swapchain = macdrv_create_offscreen_swapchain(hwnd, cgrect_from_rect(rect));
++        surface->remote = surface->metal_swapchain != NULL;
++        surface->remote_rect = rect;
+     }
+ 
+     return surface->metal_swapchain != NULL;
+@@ -3686,6 +3708,18 @@ __attribute__((visibility("default"))) void macdrv_dxmt_release_remote_layer(voi
+     if (handle) client_surface_release(handle);
+ }
+ 
++/***********************************************************************
++ *              macdrv_dxmt_update_remote_layer
++ *
++ * Bring a layer of macdrv_dxmt_create_remote_layer up to its window's size,
++ * as the Vulkan driver does for its surfaces on every present. DXMT calls
++ * it for every frame of such a layer.
++ */
++__attribute__((visibility("default"))) void macdrv_dxmt_update_remote_layer(void *handle)
++{
++    if (handle) client_surface_update(handle);
++}
++
+ __attribute__((visibility("default"))) const struct macdrv_functions_table macdrv_functions =
+ {
+     dxmt_init_display_devices,

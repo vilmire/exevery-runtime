@@ -1,0 +1,3559 @@
+server, ntdll, ntoskrnl: Ask network filter drivers about flows, redirection and datagrams.
+
+More of what fwpkclnt.sys has layers for, each asked about only while a driver
+host has a filter for it:
+
+- a connection that has been made, or the first datagram between a socket and
+  an address, before any data;
+- the end of a connection, a listening socket or one for datagrams, and an
+  address that is bound no more. Nobody waits for an answer to these, and the
+  program may be gone, so the path of its image comes with them;
+- a connection before it is made: a host may let it go to another address, and
+  the next host sees that one;
+- each datagram of a UDP socket. ntdll shows the server what a program sends,
+  and what a socket receives is taken out of it by the server, waits there for
+  the drivers and then for the program.
+
+A driver host can also send a datagram for a program or let it receive one, and
+get a list of the sockets that have an address. The hosts are asked about a
+datagram one after the other: one that takes it and injects it again does so
+before the next one sees it.
+
+What waits in the server is limited: 256 datagrams or 1 MB for a socket, and as
+many connections as the program lets a listening socket keep. The system keeps
+the rest until there is room.
+
+A thread that sends a datagram waits for the drivers each time, also with a
+socket that does not block and for an overlapped send. Windows would keep the
+datagram and return at once.
+
+The operations have 16 bits in the mask now, so those of IPv6 begin at 16.
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6989,7 +6989,7 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, 
+         /* a driver has to allow it first */
+         while (status == STATUS_MORE_PROCESSING_REQUIRED &&
+                (device == FILE_DEVICE_NETWORK || device == FILE_DEVICE_BEEP) &&
+-               !(status = sock_wait_filter( handle, NULL, 0 )));
++               !(status = sock_wait_filter( handle )));
+     }
+     return status;
+ }
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -119,6 +119,7 @@ struct async_recv_ioctl
+     int unix_flags;
+     unsigned int count;
+     BOOL icmp_over_dgram;
++    BOOL filtered;              /* the server has the data */
+     struct iovec iov[1];
+ };
+ 
+@@ -133,6 +134,7 @@ struct async_send_ioctl
+     unsigned int count;
+     unsigned int iov_cursor;
+     int fd;
++    struct WS_sockaddr_in6 redirect;  /* where a network filter driver lets it go */
+     struct iovec iov[1];
+ };
+ 
+@@ -801,10 +803,57 @@ static ssize_t fixup_icmp_over_dgram( struct msghdr *h
+     memcpy( buf, &ip_h, min( sizeof(ip_h), buf_len ));
+ 
+     return recv_len;
++}
++
++/* Takes a datagram that network filter drivers have allowed, as recvmsg() would. */
++static NTSTATUS recv_filtered_datagram( struct async_recv_ioctl *async, struct msghdr *hdr, struct WS_sockaddr_in6 *addr,
++                                        unsigned int *addr_len, ssize_t *ret )
++{
++    const data_size_t max_size = sizeof(*addr) + hdr->msg_controllen + 65536;
++    data_size_t control_len, total, left, size;
++    unsigned int status, i;
++    char *buffer, *ptr;
++
++    if (!(buffer = malloc( max_size ))) return STATUS_NO_MEMORY;
++    SERVER_START_REQ( get_net_datagram )
++    {
++        req->handle = wine_server_obj_handle( async->handle );
++        req->peek   = !!(async->unix_flags & MSG_PEEK);
++        wine_server_set_reply( req, buffer, max_size );
++        status         = wine_server_call( req );
++        *addr_len      = reply->addr_len;
++        control_len    = reply->control_len;
++        total          = reply->total;
++        hdr->msg_flags = reply->msg_flags;
++    }
++    SERVER_END_REQ;
++
++    if (!status)
++    {
++        memcpy( addr, buffer, min( *addr_len, sizeof(*addr) ));
++        ptr = buffer + *addr_len;
++        control_len = min( control_len, hdr->msg_controllen );
++        memcpy( hdr->msg_control, ptr, control_len );
++        hdr->msg_controllen = control_len;
++        ptr += control_len;
++        for (i = 0, left = total; i < async->count && left; i++)
++        {
++            size = min( left, async->iov[i].iov_len );
++            if ((status = virtual_uninterrupted_write_memory( async->iov[i].iov_base, ptr, size ))) break;
++            ptr += size;
++            left -= size;
++        }
++        if (left) hdr->msg_flags |= MSG_TRUNC;
++        *ret = total - left;
++    }
++    free( buffer );
++    return status;
+ }
+ 
+ static NTSTATUS try_recv( int fd, struct async_recv_ioctl *async, ULONG_PTR *size )
+ {
++    struct WS_sockaddr_in6 filtered_addr;
++    unsigned int filtered_len = 0;
+     char control_buffer[512];
+     union unix_sockaddr unix_addr;
+     struct msghdr hdr;
+@@ -822,7 +871,11 @@ static NTSTATUS try_recv( int fd, struct async_recv_io
+     hdr.msg_control = control_buffer;
+     hdr.msg_controllen = sizeof(control_buffer);
+ 
+-    while ((ret = virtual_locked_recvmsg( fd, &hdr, async->unix_flags )) < 0 && errno == EINTR);
++    if (async->filtered)
++    {
++        if ((status = recv_filtered_datagram( async, &hdr, &filtered_addr, &filtered_len, &ret ))) return status;
++    }
++    else while ((ret = virtual_locked_recvmsg( fd, &hdr, async->unix_flags )) < 0 && errno == EINTR);
+ 
+     if (ret < 0)
+     {
+@@ -884,7 +937,15 @@ static NTSTATUS try_recv( int fd, struct async_recv_io
+      * MSDN says that the address is ignored for connection-oriented sockets, so
+      * don't try to translate it.
+      */
+-    if (async->addr && hdr.msg_namelen)
++    if (async->filtered)
++    {
++        if (async->addr && filtered_len)
++        {
++            memcpy( async->addr, &filtered_addr, min( *async->addr_len, filtered_len ));
++            *async->addr_len = filtered_len;
++        }
++    }
++    else if (async->addr && hdr.msg_namelen)
+         *async->addr_len = sockaddr_from_unix( &unix_addr, async->addr, *async->addr_len );
+ 
+     *size = ret;
+@@ -903,6 +964,8 @@ static BOOL async_recv_proc( void *user, ULONG_PTR *in
+         if ((*status = server_get_unix_fd( async->handle, 0, &fd, &needs_close, NULL, NULL )))
+             return TRUE;
+ 
++        async->filtered = *info != 0;
++        *info = 0;
+         *status = try_recv( fd, async, info );
+         TRACE( "got status %#x, %#lx bytes read\n", *status, *info );
+         if (needs_close) close( fd );
+@@ -957,6 +1020,7 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event
+         wait_handle = wine_server_ptr_handle( reply->wait );
+         options     = reply->options;
+         nonblocking = reply->nonblocking;
++        async->filtered = reply->filtered;
+     }
+     SERVER_END_REQ;
+ 
+@@ -965,7 +1029,7 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event
+ 
+     if (status == STATUS_ALERTED)
+     {
+-        ULONG_PTR information;
++        ULONG_PTR information = 0;
+ 
+         status = try_recv( fd, async, &information );
+         if (status == STATUS_DEVICE_NOT_READY && (force_async || !nonblocking))
+@@ -1199,30 +1263,95 @@ static void sock_save_icmp_id( struct async_send_ioctl
+     SERVER_END_REQ;
+ }
+ 
+-/* Waits until the drivers that filter connections have decided about what the
+- * server answered with STATUS_MORE_PROCESSING_REQUIRED: the operation of this
+- * socket that is waiting, or, with an address, a datagram to it. The operation
+- * is then tried again. */
+-NTSTATUS sock_wait_filter( HANDLE handle, const struct WS_sockaddr *addr, int addr_len )
++/* Waits until the drivers that filter connections have decided about the
++ * operation of this socket that the server answered with
++ * STATUS_MORE_PROCESSING_REQUIRED. It is then tried again. */
++NTSTATUS sock_wait_filter( HANDLE handle )
+ {
+     unsigned int status;
+     HANDLE event;
+ 
+-    for (;;)
++    SERVER_START_REQ( wait_net_classify )
+     {
+-        SERVER_START_REQ( wait_net_classify )
++        req->handle = wine_server_obj_handle( handle );
++        status = wine_server_call( req );
++        event = wine_server_ptr_handle( reply->event );
++    }
++    SERVER_END_REQ;
++    if (status != STATUS_PENDING) return status;
++    NtWaitForSingleObject( event, FALSE, NULL );
++    NtClose( event );
++    return STATUS_SUCCESS;
++}
++
++/* Waits until the drivers have decided about a datagram. If they want to see
++ * its data the server sends it; *done is then set. */
++static NTSTATUS sock_filter_datagram( struct async_send_ioctl *async, BOOL *done )
++{
++    unsigned int status, state, id = 0, i;
++    size_t addr_len = async->addr ? async->addr_len : 0, size = 0, pos;
++    BOOL with_data = FALSE;
++    char *data = NULL;
++    HANDLE event;
++
++    *done = FALSE;
++    for (i = 0; i < async->count; i++) size += async->iov[i].iov_len;
++    async->sent_len = 0;
++    for (;;)
++    {
++        SERVER_START_REQ( filter_net_datagram )
+         {
+-            req->handle = wine_server_obj_handle( handle );
+-            if (addr) wine_server_add_data( req, addr, addr_len );
++            req->handle    = wine_server_obj_handle( async->handle );
++            req->id        = id;
++            req->addr_len  = addr_len;
++            req->with_data = with_data;
++            if (!id)
++            {
++                if (with_data) wine_server_add_data( req, data, addr_len + size );
++                else if (addr_len) wine_server_add_data( req, async->addr, addr_len );
++            }
++            wine_server_set_reply( req, &async->redirect, sizeof(async->redirect) );
+             status = wine_server_call( req );
+             event = wine_server_ptr_handle( reply->event );
++            state = reply->state;
++            id    = reply->id;
+         }
+         SERVER_END_REQ;
+-        if (status != STATUS_PENDING) return status;
+-        NtWaitForSingleObject( event, FALSE, NULL );
+-        NtClose( event );
+-        if (!addr) return STATUS_SUCCESS;
++
++        if (status == STATUS_PENDING)
++        {
++            NtWaitForSingleObject( event, FALSE, NULL );
++            NtClose( event );
++            continue;
++        }
++        if (status) break;
++        if ((state & WINE_NET_DATAGRAM_SHOW) && !with_data)
++        {
++            /* no datagram is larger, and the system refuses this one */
++            if (size > 65535) break;
++            if (!(data = malloc( addr_len + size + 1 ))) return STATUS_NO_MEMORY;
++            if (addr_len) memcpy( data, async->addr, addr_len );
++            for (i = 0, pos = addr_len; i < async->count; pos += async->iov[i++].iov_len)
++            {
++                if (!async->iov[i].iov_len) continue;
++                if (virtual_uninterrupted_read_memory( async->iov[i].iov_base, data + pos, async->iov[i].iov_len ) == async->iov[i].iov_len) continue;
++                free( data );
++                return STATUS_ACCESS_VIOLATION;
++            }
++            with_data = TRUE;
++            continue;
++        }
++        if (state & WINE_NET_DATAGRAM_DONE)
++        {
++            async->sent_len = size;
++            *done = TRUE;
++        }
++        else if ((state & WINE_NET_DATAGRAM_REDIRECTED) && async->addr)
++            async->addr = (const struct WS_sockaddr *)&async->redirect;
++        break;
+     }
++    free( data );
++    return status;
+ }
+ 
+ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+@@ -1246,9 +1375,22 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event
+ 
+     if (status == STATUS_MORE_PROCESSING_REQUIRED)
+     {
+-        /* a connected socket was asked about when it was connected */
+-        if (!async->addr || !(status = sock_wait_filter( handle, async->addr, async->addr_len )))
+-            return sock_send( handle, event, apc, apc_user, io, fd, async, server_flags | SERVER_SOCKET_IO_FILTERED );
++        BOOL done;
++
++        if (!(status = sock_filter_datagram( async, &done )))
++        {
++            int needs_close, unused_fd;
++
++            if (!done) return sock_send( handle, event, apc, apc_user, io, fd, async, server_flags | SERVER_SOCKET_IO_FILTERED );
++            if (!(status = server_get_unix_fd( handle, 0, &unused_fd, &needs_close, NULL, &options )))
++            {
++                if (needs_close) close( unused_fd );
++                file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, async->sent_len );
++            }
++            if (async->fd != -1) close( async->fd );
++            release_fileio( &async->io );
++            return status;
++        }
+         wait_handle = 0;
+         options = 0;
+     }
+@@ -1942,6 +2084,23 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_
+                 status = sock_errno_to_status( errno );
+                 break;
+             }
++            if (!value)
++            {
++                struct timeval held = { 0 };
++                socklen_t len = sizeof(held);
++
++                /* network filter drivers look at datagrams in the server, which says so with this option */
++                if (!getsockopt( fd, SOL_SOCKET, SO_RCVTIMEO, &held, &len ) && held.tv_sec)
++                {
++                    SERVER_START_REQ( get_net_datagram )
++                    {
++                        req->handle = wine_server_obj_handle( handle );
++                        req->peek   = 1;
++                        if (!wine_server_call( req )) value = reply->total;
++                    }
++                    SERVER_END_REQ;
++                }
++            }
+             *(int *)out_buffer = value;
+             if (needs_close) close( fd );
+             file_complete_async( handle, options, event, apc, apc_user, io, STATUS_SUCCESS, 0 );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -392,7 +392,7 @@ struct WS_sockaddr;
+                                         UINT in_size, void *out_buffer, UINT out_size );
+ extern NTSTATUS serial_FlushBuffersFile( int fd );
+ struct WS_sockaddr;
+-extern NTSTATUS sock_wait_filter( HANDLE handle, const struct WS_sockaddr *addr, int addr_len );
++extern NTSTATUS sock_wait_filter( HANDLE handle );
+ extern NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io,
+                             UINT code, void *in_buffer, UINT in_size, void *out_buffer, UINT out_size );
+ extern NTSTATUS sock_read( HANDLE handle, int fd, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+diff --git a/dlls/ntoskrnl.exe/net_filter.h b/dlls/ntoskrnl.exe/net_filter.h
+--- a/dlls/ntoskrnl.exe/net_filter.h
++++ b/dlls/ntoskrnl.exe/net_filter.h
+@@ -26,7 +26,7 @@ NTSTATUS WINAPI __wine_set_net_filter( ULONG mask )
+     return status;
+ }
+ 
+-/* Waits for the next question, a struct wine_net_classify or wine_net_stream;
++/* Waits for the next question, a struct wine_net_classify, wine_net_datagram or wine_net_stream;
+  * fails when there are no filters any more. */
+ NTSTATUS WINAPI __wine_get_net_classify( void *question, ULONG max_size, ULONG *ret_size )
+ {
+@@ -82,3 +82,48 @@ NTSTATUS WINAPI __wine_put_net_stream( ULONG id, ULONG
+     SERVER_END_REQ;
+     return status;
+ }
++
++/* Lets a connection go elsewhere; its verdict is still to come. */
++NTSTATUS WINAPI __wine_put_net_redirect( ULONG id, const struct wine_net_redirect *redirect )
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ( put_net_classify )
++    {
++        req->id      = id;
++        req->verdict = 0;
++        wine_server_add_data( req, redirect, sizeof(*redirect) );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/* Sends a datagram for a program or lets it receive one; the data follows the structure. */
++NTSTATUS WINAPI __wine_inject_net_datagram( const struct wine_net_datagram *datagram, ULONG size )
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ( inject_net_datagram )
++    {
++        wine_server_add_data( req, datagram, size );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/* The sockets that have an address, a struct wine_net_classify each */
++NTSTATUS WINAPI __wine_get_net_endpoints( void *buffer, ULONG max_size, ULONG *count )
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ( get_net_endpoints )
++    {
++        wine_server_set_reply( req, buffer, max_size );
++        status = wine_server_call( req );
++        *count = reply->count;
++    }
++    SERVER_END_REQ;
++    return status;
++}
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -2229,8 +2229,11 @@
+ 
+ @ stdcall __wine_get_input_events(long ptr ptr)
+ @ stdcall __wine_get_net_classify(ptr long ptr)
++@ stdcall __wine_get_net_endpoints(ptr long ptr)
++@ stdcall __wine_inject_net_datagram(ptr long)
+ @ stdcall __wine_put_input_events(long ptr long)
+ @ stdcall __wine_put_net_classify(long long)
++@ stdcall __wine_put_net_redirect(long ptr)
+ @ stdcall __wine_put_net_stream(long long long long long long long ptr)
+ @ stdcall __wine_set_file_filter(ptr long)
+ @ stdcall __wine_set_input_route(long ptr long long)
+diff --git a/include/wine/net_filter.h b/include/wine/net_filter.h
+--- a/include/wine/net_filter.h
++++ b/include/wine/net_filter.h
+@@ -1,13 +1,18 @@
+ /* Connections that a driver host allows or blocks. SPDX-License-Identifier: LGPL-2.1-or-later */
+ #ifndef __WINE_NET_FILTER_H
+ #define __WINE_NET_FILTER_H
+-/* what a program is about to do; bits of the mask are 1 << value, IPv6 has them 8 higher */
++/* what a program is about to do; bits of the mask are 1 << value, IPv6 has them 16 higher */
+ #define WINE_NET_BIND    0
+ #define WINE_NET_LISTEN  1
+ #define WINE_NET_CONNECT 2
+ #define WINE_NET_ACCEPT  3
+ #define WINE_NET_STREAM  4        /* what a TCP connection carries */
+-#define WINE_NET_IPV6    8
++#define WINE_NET_ESTABLISHED 5    /* a TCP connection has been made, or a socket begins to exchange datagrams with an address */
++#define WINE_NET_RELEASE  6       /* the address is bound no more; no answer */
++#define WINE_NET_CLOSURE  7       /* the end of a connection, a listening socket or one for datagrams; no answer */
++#define WINE_NET_REDIRECT 8       /* before WINE_NET_CONNECT, which is about where it goes then */
++#define WINE_NET_DATAGRAM 9
++#define WINE_NET_IPV6     16
+ struct wine_net_classify
+ {
+     unsigned int   id;
+@@ -20,7 +25,44 @@ struct wine_net_classify
+     unsigned int   remote_scope;
+     unsigned char  local_address[16];
+     unsigned char  remote_address[16];
++    unsigned int   endpoint;         /* of the socket, never used again */
++    unsigned int   parent;           /* the listening one that it comes from */
++    unsigned int   flow;             /* the connection, also the id of its data; WINE_NET_STREAM_GONE tells of its end */
++    unsigned int   flags;
++    unsigned int   target_process;   /* with WINE_NET_REDIRECTED: who gets the connection, or 0 */
++    unsigned short original_port;    /* and where the program wanted it to go */
++    unsigned short reserved;
++    unsigned int   original_scope;
++    unsigned char  original_address[16];
+ };
++/* The path of the program follows what is told without a question, since the program may be gone. */
++#define WINE_NET_OUTBOUND   1        /* the program has begun it */
++#define WINE_NET_REDIRECTED 2
++/* where a host lets a connection go */
++struct wine_net_redirect
++{
++    unsigned short port;
++    unsigned short reserved;
++    unsigned int   scope;
++    unsigned char  address[16];
++    unsigned int   process;
++};
++/* who has injected a datagram; only that host knows what the values mean */
++struct wine_net_injection
++{
++    unsigned int   process;
++    unsigned int   own;              /* it is the host that is asked */
++    unsigned __int64 handle;
++    unsigned __int64 context;
++};
++/* A datagram, in a question and to be injected. Its data follows. */
++struct wine_net_datagram
++{
++    struct wine_net_classify classify;
++    unsigned int   injected;         /* how many times, the last one first */
++    unsigned int   if_index;         /* of one to be received */
++    struct wine_net_injection injections[4];
++};
+ /* The question about data. What the host has already heard of is not repeated. */
+ struct wine_net_stream
+ {
+@@ -55,4 +97,5 @@ struct wine_net_stream
+ #define WINE_NET_PERMIT 1
+ #define WINE_NET_BLOCK  2
+ #define WINE_NET_PEND   3            /* the driver answers later, whenever that is */
++#define WINE_NET_ABSORB 4            /* blocks a datagram, and the program does not learn of it */
+ #endif
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -2108,7 +2108,7 @@ struct recv_socket_reply
+     obj_handle_t wait;
+     unsigned int options;
+     int          nonblocking;
+-    char __pad_20[4];
++    int          filtered;
+ };
+ 
+ 
+@@ -6868,6 +6868,7 @@ struct put_net_classify_request
+     struct request_header __header;
+     unsigned int    id;
+     int             verdict;
++    /* VARARG(redirect,bytes); */
+     char __pad_20[4];
+ };
+ struct put_net_classify_reply
+@@ -6900,7 +6901,6 @@ struct wait_net_classify_request
+ {
+     struct request_header __header;
+     obj_handle_t    handle;
+-    /* VARARG(addr,bytes); */
+ };
+ struct wait_net_classify_reply
+ {
+@@ -6911,6 +6911,79 @@ struct wait_net_classify_reply
+ 
+ 
+ 
++struct filter_net_datagram_request
++{
++    struct request_header __header;
++    obj_handle_t    handle;
++    unsigned int    id;
++    data_size_t     addr_len;
++    int             with_data;
++    /* VARARG(data,bytes); */
++    char __pad_28[4];
++};
++struct filter_net_datagram_reply
++{
++    struct reply_header __header;
++    obj_handle_t    event;
++    unsigned int    id;
++    unsigned int    state;
++    /* VARARG(addr,bytes); */
++    char __pad_20[4];
++};
++
++#define WINE_NET_DATAGRAM_REDIRECTED 1
++#define WINE_NET_DATAGRAM_SHOW       2
++#define WINE_NET_DATAGRAM_DONE       4
++
++
++
++struct get_net_datagram_request
++{
++    struct request_header __header;
++    obj_handle_t    handle;
++    int             peek;
++    char __pad_20[4];
++};
++struct get_net_datagram_reply
++{
++    struct reply_header __header;
++    data_size_t     addr_len;
++    data_size_t     control_len;
++    int             msg_flags;
++    data_size_t     total;
++    /* VARARG(data,bytes); */
++};
++
++
++
++struct inject_net_datagram_request
++{
++    struct request_header __header;
++    /* VARARG(datagram,bytes); */
++    char __pad_12[4];
++};
++struct inject_net_datagram_reply
++{
++    struct reply_header __header;
++};
++
++
++
++struct get_net_endpoints_request
++{
++    struct request_header __header;
++    char __pad_12[4];
++};
++struct get_net_endpoints_reply
++{
++    struct reply_header __header;
++    unsigned int    count;
++    /* VARARG(endpoints,bytes); */
++    char __pad_12[4];
++};
++
++
++
+ struct get_kernel_modules_request
+ {
+     struct request_header __header;
+@@ -7282,6 +7355,10 @@ enum request
+     REQ_put_net_classify,
+     REQ_put_net_stream,
+     REQ_wait_net_classify,
++    REQ_filter_net_datagram,
++    REQ_get_net_datagram,
++    REQ_inject_net_datagram,
++    REQ_get_net_endpoints,
+     REQ_get_kernel_modules,
+     REQ_NB_REQUESTS
+ };
+@@ -7645,6 +7722,10 @@ union generic_request
+     struct put_net_classify_request put_net_classify_request;
+     struct put_net_stream_request put_net_stream_request;
+     struct wait_net_classify_request wait_net_classify_request;
++    struct filter_net_datagram_request filter_net_datagram_request;
++    struct get_net_datagram_request get_net_datagram_request;
++    struct inject_net_datagram_request inject_net_datagram_request;
++    struct get_net_endpoints_request get_net_endpoints_request;
+     struct get_kernel_modules_request get_kernel_modules_request;
+ };
+ union generic_reply
+@@ -8006,9 +8087,13 @@ union generic_reply
+     struct put_net_classify_reply put_net_classify_reply;
+     struct put_net_stream_reply put_net_stream_reply;
+     struct wait_net_classify_reply wait_net_classify_reply;
++    struct filter_net_datagram_reply filter_net_datagram_reply;
++    struct get_net_datagram_reply get_net_datagram_reply;
++    struct inject_net_datagram_reply inject_net_datagram_reply;
++    struct get_net_endpoints_reply get_net_endpoints_reply;
+     struct get_kernel_modules_reply get_kernel_modules_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 991
++#define SERVER_PROTOCOL_VERSION 992
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/async.c b/server/async.c
+--- a/server/async.c
++++ b/server/async.c
+@@ -789,6 +789,17 @@ void async_wake_up( struct async_queue *queue, unsigne
+     }
+ }
+ 
++/* what the client is told with STATUS_ALERTED */
++void async_set_alert_info( struct async_queue *queue, apc_param_t info )
++{
++    struct list *ptr = list_head( &queue->queue );
++    struct async *async;
++
++    if (!ptr) return;
++    async = LIST_ENTRY( ptr, struct async, queue_entry );
++    if (!async->terminated && async->iosb) async->iosb->result = info;
++}
++
+ static void iosb_dump( struct object *obj, int verbose );
+ static void iosb_destroy( struct object *obj );
+ 
+diff --git a/server/file.h b/server/file.h
+--- a/server/file.h
++++ b/server/file.h
+@@ -274,6 +274,7 @@ extern void async_wake_up( struct async_queue *queue, 
+ extern void async_request_complete_alloc( struct async *async, unsigned int status, data_size_t result,
+                                           data_size_t out_size, const void *out_data );
+ extern void async_wake_up( struct async_queue *queue, unsigned int status );
++extern void async_set_alert_info( struct async_queue *queue, apc_param_t info );
+ extern struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key );
+ extern void fd_copy_completion( struct fd *src, struct fd *dst );
+ extern struct iosb *async_get_iosb( struct async *async );
+diff --git a/server/net_datagram.h b/server/net_datagram.h
+new file mode 100644
+--- /dev/null
++++ b/server/net_datagram.h
+@@ -0,0 +1,967 @@
++/* Datagrams that network filter drivers look at. Included in sock.c.
++ *
++ * What a program sends comes here when a driver host has a filter for it and is
++ * sent from here when the drivers have allowed it. What a socket receives is
++ * taken out of it, waits here for the drivers and then for the program. The
++ * program hears only of a datagram that it may have.
++ * SPDX-License-Identifier: LGPL-2.1-or-later */
++
++#define NET_MAX_PEERS          64          /* addresses a socket remembers */
++#define NET_DATAGRAM_SIZE      0x10000     /* no datagram is larger */
++#define NET_MAX_WAITING        256         /* datagrams for a socket; the system keeps the others */
++#define NET_MAX_WAITING_SIZE   0x100000
++
++struct net_datagram
++{
++    struct list          entry;            /* in sock->datagrams or sock->sent */
++    struct sock         *sock;
++    struct net_peer     *peer;
++    struct net_classify *classify;         /* while the drivers look at it */
++    struct event        *event;            /* somebody waits for the answer */
++    struct thread       *thread;           /* that sender */
++    unsigned int         id;               /* of one that a program sends */
++    int                  outbound;
++    int                  verdict;          /* 0 until it is decided */
++    unsigned int         status;           /* of sending it, or an error to be received */
++    int                  msg_flags;
++    union unix_sockaddr  addr;
++    socklen_t            addr_len;
++    unsigned int         injected;
++    unsigned int         if_index;
++    int                  has_local;        /* it is known where it was sent to */
++    unsigned char        local[16];
++    struct wine_net_injection injections[ARRAY_SIZE(((struct wine_net_datagram *)0)->injections)];
++    data_size_t          control_size;
++    data_size_t          size;
++    /* the control data follows, then the data */
++};
++
++static int is_datagram_socket( const struct sock *sock )
++{
++    return sock->type == WS_SOCK_DGRAM && (!sock->proto || sock->proto == WS_IPPROTO_UDP) &&
++           (sock->family == WS_AF_INET || sock->family == WS_AF_INET6);
++}
++
++/* whether what the socket receives passes here */
++static int filters_net_datagrams( struct sock *sock )
++{
++    if (!list_empty( &sock->datagrams )) return 1;
++    return net_filter_mask && is_datagram_socket( sock ) &&
++           (net_filter_wants( sock, WINE_NET_DATAGRAM ) || net_filter_wants( sock, WINE_NET_ESTABLISHED ));
++}
++
++static struct net_flow *get_net_datagram_flow( struct net_datagram *packet ) { return packet->peer->flow; }
++
++static void free_net_peer( struct sock *sock, struct net_peer *peer )
++{
++    if (peer->classify) free_net_classify( peer->classify );
++    end_net_flow( peer->flow );
++    list_remove( &peer->entry );
++    sock->peer_count--;
++    free( peer );
++}
++
++static void free_net_datagram( struct net_datagram *packet )
++{
++    if (packet->classify) free_net_classify( packet->classify );
++    if (packet->peer) packet->peer->users--;
++    if (packet->event)
++    {
++        set_event( packet->event );
++        release_object( packet->event );
++    }
++    if (packet->thread) release_object( packet->thread );
++    if (packet->outbound) packet->sock->sent_count--;
++    else
++    {
++        packet->sock->datagram_count--;
++        packet->sock->datagram_size -= packet->size;
++    }
++    list_remove( &packet->entry );
++    free( packet );
++}
++
++static void free_net_datagrams( struct sock *sock )
++{
++    struct list *ptr;
++
++    while ((ptr = list_head( &sock->datagrams ))) free_net_datagram( LIST_ENTRY( ptr, struct net_datagram, entry ));
++    while ((ptr = list_head( &sock->sent ))) free_net_datagram( LIST_ENTRY( ptr, struct net_datagram, entry ));
++    while ((ptr = list_head( &sock->peers ))) free_net_peer( sock, LIST_ENTRY( ptr, struct net_peer, entry ));
++}
++
++static const unsigned char *get_net_datagram_data( const struct net_datagram *packet )
++{
++    return (const unsigned char *)(packet + 1) + packet->control_size;
++}
++
++static struct net_datagram *create_net_datagram( struct sock *sock, int outbound, const void *control, data_size_t control_size,
++                                                 const void *data, data_size_t size )
++{
++    static unsigned int last_id;
++    struct net_datagram *packet;
++
++    if (!(packet = mem_alloc( sizeof(*packet) + control_size + size ))) return NULL;
++    memset( packet, 0, sizeof(*packet) );
++    if (!++last_id) ++last_id;
++    packet->id = last_id;
++    packet->sock = sock;
++    packet->outbound = outbound;
++    packet->control_size = control_size;
++    packet->size = size;
++    if (control_size) memcpy( packet + 1, control, control_size );
++    if (size) memcpy( (char *)(packet + 1) + control_size, data, size );
++    if (outbound)
++    {
++        list_add_tail( &sock->sent, &packet->entry );
++        sock->sent_count++;
++    }
++    else
++    {
++        list_add_tail( &sock->datagrams, &packet->entry );
++        sock->datagram_count++;
++        sock->datagram_size += size;
++    }
++    return packet;
++}
++
++/* What the system would send from: a socket is mostly bound to no certain address. */
++static void get_net_route( struct sock *sock, struct net_peer *peer )
++{
++    static const unsigned char any[16];
++    union win_sockaddr remote, local;
++    union unix_sockaddr addr;
++    unsigned short port;
++    socklen_t len;
++    int fd;
++
++    get_net_address( &sock->addr.addr, peer->local, &port, &peer->local_scope );
++    if (sock->addr_len && memcmp( peer->local, any, sizeof(any) )) return;
++    memset( &remote, 0, sizeof(remote) );
++    if (sock->family == WS_AF_INET)
++    {
++        remote.in.sin_family = WS_AF_INET;
++        remote.in.sin_port = htons( peer->port ? peer->port : 9 );
++        memcpy( &remote.in.sin_addr, peer->address, 4 );
++        len = sockaddr_to_unix( &remote.addr, sizeof(remote.in), &addr );
++    }
++    else
++    {
++        remote.in6.sin6_family = WS_AF_INET6;
++        remote.in6.sin6_port = htons( peer->port ? peer->port : 9 );
++        remote.in6.sin6_scope_id = peer->scope;
++        memcpy( &remote.in6.sin6_addr, peer->address, 16 );
++        len = sockaddr_to_unix( &remote.addr, sizeof(remote.in6), &addr );
++    }
++    if (!len || (fd = socket( addr.addr.sa_family, SOCK_DGRAM, 0 )) == -1) return;
++    if (!connect( fd, &addr.addr, len ))
++    {
++        len = sizeof(addr);
++        if (!getsockname( fd, &addr.addr, &len ) && sockaddr_from_unix( &addr, &local.addr, sizeof(local) ) > 0)
++            get_net_address( &local.addr, peer->local, &port, &peer->local_scope );
++    }
++    close( fd );
++}
++
++static struct net_peer *get_net_peer( struct sock *sock, const struct WS_sockaddr *addr )
++{
++    unsigned char address[16] = {0};
++    unsigned short port = 0;
++    unsigned int scope = 0;
++    struct net_peer *peer;
++
++    if (!get_net_address( addr, address, &port, &scope )) return NULL;
++    LIST_FOR_EACH_ENTRY( peer, &sock->peers, struct net_peer, entry )
++    {
++        if (peer->port != port || peer->scope != scope || memcmp( peer->address, address, sizeof(address) )) continue;
++        list_remove( &peer->entry );
++        list_add_head( &sock->peers, &peer->entry );
++        return peer;
++    }
++    if (sock->peer_count >= NET_MAX_PEERS)
++    {
++        LIST_FOR_EACH_ENTRY_REV( peer, &sock->peers, struct net_peer, entry )
++        {
++            if (peer->users || (peer->classify && !peer->classify->verdict)) continue;
++            free_net_peer( sock, peer );
++            break;
++        }
++    }
++    if (!(peer = mem_alloc( sizeof(*peer) ))) return NULL;
++    memset( peer, 0, sizeof(*peer) );
++    if (!(peer->flow = create_net_flow()))
++    {
++        free( peer );
++        return NULL;
++    }
++    peer->port = port;
++    peer->scope = scope;
++    memcpy( peer->address, address, sizeof(address) );
++    get_net_route( sock, peer );
++    list_add_head( &sock->peers, &peer->entry );
++    sock->peer_count++;
++    return peer;
++}
++
++static int fill_net_peer( struct sock *sock, unsigned int operation, const struct net_peer *peer, int outbound,
++                          struct wine_net_classify *info )
++{
++    if (!fill_net_classify( sock, operation, &sock->addr.addr, NULL, info )) return 0;
++    memcpy( info->local_address, peer->local, sizeof(info->local_address) );
++    memcpy( info->remote_address, peer->address, sizeof(info->remote_address) );
++    info->local_scope = peer->local_scope;
++    info->remote_scope = peer->scope;
++    info->remote_port = peer->port;
++    info->process = sock->process_id;
++    info->flags = outbound ? WINE_NET_OUTBOUND : 0;
++    return 1;
++}
++
++/* The drivers hear of an address before its first datagram. Returns 0 while they have not answered. */
++static int check_net_peer( struct sock *sock, struct net_peer *peer, int outbound )
++{
++    struct wine_net_classify info;
++    int verdict;
++
++    if (peer->allowed) return WINE_NET_PERMIT;
++    if (!peer->classify)
++    {
++        struct net_classify *classify;
++
++        if (!fill_net_peer( sock, WINE_NET_ESTABLISHED, peer, outbound, &info ))
++        {
++            peer->allowed = 1;
++            return WINE_NET_PERMIT;
++        }
++        if (!(classify = new_net_classify( sock, &info, NET_CLASSIFY_PEER, peer->flow, NULL ))) return WINE_NET_BLOCK;
++        classify->peer = peer;
++        peer->classify = classify;
++    }
++    if (!(verdict = peer->classify->verdict)) return 0;
++    free_net_classify( peer->classify );
++    if (verdict == WINE_NET_PERMIT) peer->allowed = 1;
++    return verdict;
++}
++
++/* asks about one; its verdict is set if nobody has to be asked */
++static void ask_net_datagram( struct net_datagram *packet )
++{
++    struct wine_net_classify info;
++    struct net_classify *classify;
++
++    if (!fill_net_peer( packet->sock, WINE_NET_DATAGRAM, packet->peer, packet->outbound, &info ))
++    {
++        packet->verdict = WINE_NET_PERMIT;
++        return;
++    }
++    if (packet->has_local) memcpy( info.local_address, packet->local, sizeof(info.local_address) );
++    if (!(classify = new_net_classify( packet->sock, &info, NET_CLASSIFY_PACKET, packet->peer->flow, packet )))
++    {
++        packet->verdict = WINE_NET_BLOCK;
++        return;
++    }
++    if (classify->verdict)
++    {
++        packet->verdict = classify->verdict;
++        free_net_classify( classify );
++        return;
++    }
++    packet->classify = classify;
++}
++
++static data_size_t add_net_datagram( const struct net_datagram *packet, struct wine_net_datagram *question, data_size_t max )
++{
++    data_size_t size = sizeof(*question) + packet->size;
++    unsigned int i;
++    char *data;
++
++    if (size > max)
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        return 0;
++    }
++    question->injected = packet->injected;
++    question->if_index = packet->if_index;
++    memcpy( question->injections, packet->injections, sizeof(question->injections) );
++    for (i = 0; i < ARRAY_SIZE(question->injections); i++)
++        question->injections[i].own = question->injections[i].process == current->process->id;
++    if (!(data = set_reply_data_size( size ))) return 0;
++    memcpy( data, question, sizeof(*question) );
++    memcpy( data + sizeof(*question), get_net_datagram_data( packet ), packet->size );
++    return size;
++}
++
++static void send_net_datagram( struct net_datagram *packet )
++{
++    int fd = get_unix_fd( packet->sock->fd ), tries = 0;
++    socklen_t len = packet->addr_len;
++
++    for (;;)
++    {
++        if (sendto( fd, get_net_datagram_data( packet ), packet->size, 0, len ? &packet->addr.addr : NULL, len ) >= 0) return;
++        if (errno == EINTR) continue;
++        if (errno == EISCONN && len) len = 0;
++        /* the news of an earlier one; the program does not hear it either way */
++        else if (errno == ECONNREFUSED && !tries) tries++;
++        else break;
++    }
++    if (errno != EWOULDBLOCK && errno != ENOBUFS) packet->status = sock_get_ntstatus( errno );
++}
++
++/* The answer about one that is sent. Nobody but its sender keeps it. */
++static void finish_net_datagram( struct net_datagram *packet )
++{
++    if (packet->verdict == WINE_NET_PERMIT) send_net_datagram( packet );
++    else if (packet->verdict == WINE_NET_BLOCK) packet->status = STATUS_ACCESS_DENIED;
++    if (!packet->thread || packet->thread->state == TERMINATED) free_net_datagram( packet );
++    else if (packet->event) set_event( packet->event );
++}
++
++/* The answers that threads did not live to hear */
++static void free_unclaimed_datagrams( struct sock *sock )
++{
++    struct net_datagram *packet, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( packet, next, &sock->sent, struct net_datagram, entry )
++        if (packet->verdict && packet->thread && packet->thread->state == TERMINATED) free_net_datagram( packet );
++}
++
++static int has_net_datagram( struct sock *sock )
++{
++    struct list *ptr = list_head( &sock->datagrams );
++    return ptr && LIST_ENTRY( ptr, struct net_datagram, entry )->verdict == WINE_NET_PERMIT;
++}
++
++static void net_datagram_ready( void *private )
++{
++    struct sock *sock = private;
++
++    sock->signaled = 0;
++    if (sock->fd && has_net_datagram( sock )) sock_poll_event( sock->fd, POLLIN );
++    release_object( sock );
++}
++
++/* what the system would do for a descriptor that can be read */
++static void signal_net_datagram( struct sock *sock )
++{
++    if (sock->signaled) return;
++    if (add_timeout_user( 0, net_datagram_ready, grab_object( sock ))) sock->signaled = 1;
++    else release_object( sock );
++}
++
++static int has_room_for_datagrams( const struct sock *sock )
++{
++    return sock->datagram_count < NET_MAX_WAITING && sock->datagram_size < NET_MAX_WAITING_SIZE;
++}
++
++/* Somebody wants to know when there is something to read. The system need not
++ * say so while there is no room for more. */
++static int select_net_datagram( struct sock *sock, int events )
++{
++    if (has_net_datagram( sock )) signal_net_datagram( sock );
++    if (has_room_for_datagrams( sock )) return events;
++    sock->full = 1;
++    return events & ~POLLIN;
++}
++
++/* Asks about what the socket has received, one datagram after the other. */
++static void show_net_datagrams( struct sock *sock )
++{
++    struct net_datagram *packet, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( packet, next, &sock->datagrams, struct net_datagram, entry )
++    {
++        if (!packet->verdict && !packet->classify)
++        {
++            packet->verdict = check_net_peer( sock, packet->peer, 0 );
++            if (packet->verdict == WINE_NET_PERMIT)
++            {
++                packet->verdict = 0;
++                ask_net_datagram( packet );
++            }
++        }
++        if (!packet->verdict) break;
++        if (packet->verdict != WINE_NET_PERMIT) free_net_datagram( packet );
++    }
++}
++
++static void run_net_datagrams( struct sock *sock )
++{
++    show_net_datagrams( sock );
++    if (has_net_datagram( sock )) signal_net_datagram( sock );
++    if (has_room_for_datagrams( sock )) reselect_net_socket( sock );
++}
++
++static void net_datagram_decided( struct net_classify *classify )
++{
++    struct net_datagram *packet = classify->packet;
++    struct sock *sock = packet->sock;
++
++    packet->verdict = classify->verdict;
++    packet->classify = NULL;
++    classify->packet = NULL;
++    free_net_classify( classify );
++    if (packet->outbound) finish_net_datagram( packet );
++    else run_net_datagrams( sock );
++}
++
++/* Where a datagram was sent to, if the socket is told. The scope of its source
++ * says as well where it has come in. */
++static void get_net_destination( struct net_datagram *packet, struct msghdr *hdr )
++{
++    struct cmsghdr *cmsg;
++
++    if (packet->addr_len && packet->addr.addr.sa_family == AF_INET6) packet->if_index = packet->addr.in6.sin6_scope_id;
++    if (hdr->msg_flags & MSG_CTRUNC) return;
++    for (cmsg = CMSG_FIRSTHDR( hdr ); cmsg; cmsg = CMSG_NXTHDR( hdr, cmsg ))
++    {
++#ifdef IP_PKTINFO
++        if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO)
++        {
++            struct in_pktinfo info;
++
++            memcpy( &info, CMSG_DATA( cmsg ), sizeof(info) );
++            packet->if_index = info.ipi_ifindex;
++            memcpy( packet->local, &info.ipi_addr, 4 );
++            packet->has_local = 1;
++        }
++#endif
++#ifdef IPV6_PKTINFO
++        if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO)
++        {
++            struct in6_pktinfo info;
++
++            memcpy( &info, CMSG_DATA( cmsg ), sizeof(info) );
++            packet->if_index = info.ipi6_ifindex;
++            memcpy( packet->local, &info.ipi6_addr, 16 );
++            packet->has_local = 1;
++        }
++#endif
++    }
++}
++
++/* Tells ntdll that datagrams of the socket may be here, so that it asks only
++ * then. The descriptor does not block, so the option does nothing else. */
++static void mark_net_socket( struct sock *sock, int marked )
++{
++    struct timeval timeout = { marked, 0 };
++
++    if (sock->marked == marked) return;
++    if (!setsockopt( get_unix_fd( sock->fd ), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout) )) sock->marked = marked;
++}
++
++/* Takes what the socket has received. The caller looks whether there is something for the program. */
++static void take_net_datagrams( struct sock *sock )
++{
++    static char buffer[NET_DATAGRAM_SIZE];
++    int fd = get_unix_fd( sock->fd );
++
++    while (has_room_for_datagrams( sock ))
++    {
++        char control[512];
++        struct net_datagram *packet;
++        union unix_sockaddr addr;
++        union win_sockaddr remote;
++        struct msghdr hdr;
++        struct iovec iov;
++        ssize_t nr;
++
++        iov.iov_base = buffer;
++        iov.iov_len = sizeof(buffer);
++        memset( &hdr, 0, sizeof(hdr) );
++        hdr.msg_name = &addr;
++        hdr.msg_namelen = sizeof(addr);
++        hdr.msg_iov = &iov;
++        hdr.msg_iovlen = 1;
++        hdr.msg_control = control;
++        hdr.msg_controllen = sizeof(control);
++        if ((nr = recvmsg( fd, &hdr, 0 )) < 0)
++        {
++            int error = errno;
++
++            if (error == EINTR) continue;
++            if (error == EWOULDBLOCK) break;
++            if (!(packet = create_net_datagram( sock, 0, NULL, 0, NULL, 0 ))) break;
++            packet->status = sock_get_ntstatus( error );
++            packet->verdict = WINE_NET_PERMIT;
++            continue;
++        }
++        if (!(packet = create_net_datagram( sock, 0, control, hdr.msg_controllen, buffer, nr ))) break;
++        mark_net_socket( sock, 1 );
++        packet->msg_flags = hdr.msg_flags;
++        if (hdr.msg_namelen)
++        {
++            memcpy( &packet->addr, &addr, hdr.msg_namelen );
++            packet->addr_len = hdr.msg_namelen;
++            sockaddr_from_unix( &addr, &remote.addr, sizeof(remote) );
++            packet->peer = get_net_peer( sock, &remote.addr );
++        }
++        else if (sock->peer_addr_len) packet->peer = get_net_peer( sock, &sock->peer_addr.addr );
++        get_net_destination( packet, &hdr );
++        if (packet->peer) packet->peer->users++;
++        else free_net_datagram( packet );
++    }
++    clear_error();
++    show_net_datagrams( sock );
++}
++
++/* A datagram socket gets an address when it sends for the first time. */
++static int bind_datagram_socket( struct sock *sock )
++{
++    union unix_sockaddr unix_addr;
++    socklen_t unix_len;
++    int unix_fd = get_unix_fd( sock->fd ), bind_errno = 0;
++
++    unix_len = get_unix_sockaddr_any( &unix_addr, sock->family );
++    if (bind( unix_fd, &unix_addr.addr, unix_len ) < 0)
++        bind_errno = errno;
++
++    if (getsockname( unix_fd, &unix_addr.addr, &unix_len ) >= 0)
++    {
++        sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
++        sock->bound = 1;
++        sock->process_id = current->process->id;
++        if (is_datagram_socket( sock )) sock->closes = 1;
++    }
++    else if (!bind_errno) bind_errno = errno;
++    return bind_errno;
++}
++
++/* whether a datagram has to be shown to the drivers before it is sent */
++static int wants_net_datagram( struct sock *sock )
++{
++    if (!net_filter_mask || (sock->type != WS_SOCK_DGRAM && sock->type != WS_SOCK_RAW)) return 0;
++    if (net_filter_wants( sock, WINE_NET_CONNECT ) || net_filter_wants( sock, WINE_NET_REDIRECT )) return 1;
++    return is_datagram_socket( sock ) &&
++           (net_filter_wants( sock, WINE_NET_ESTABLISHED ) || net_filter_wants( sock, WINE_NET_DATAGRAM ));
++}
++
++/* Whether datagrams may go to an address that was not connected. *kept has to
++ * be waited for if the result is 0 and no error is set. */
++static int check_net_address( struct sock *sock, const struct wine_net_classify *info, struct net_classify **kept )
++{
++    struct net_classify *classify, *next, *found;
++    unsigned int count = 0;
++
++    LIST_FOR_EACH_ENTRY_SAFE( classify, next, &sock->classifies, struct net_classify, entry )
++    {
++        if (classify->kind != NET_CLASSIFY_ADDRESS || !classify->verdict || ++count <= 2 * NET_MAX_PEERS) continue;
++        LIST_FOR_EACH_ENTRY( found, &sock->classifies, struct net_classify, entry )
++            if (found->kind == NET_CLASSIFY_ADDRESS && found->verdict) break;
++        free_net_classify( found );
++        break;
++    }
++    *kept = NULL;
++    if (!(found = find_net_classify( sock, info, NET_CLASSIFY_ADDRESS )) &&
++        !(found = new_net_classify( sock, info, NET_CLASSIFY_ADDRESS, NULL, NULL ))) return 0;
++    if (!found->verdict)
++    {
++        *kept = found;
++        return 0;
++    }
++    if (found->verdict == WINE_NET_PERMIT)
++    {
++        found->used = 1;
++        *kept = found;
++        return 1;
++    }
++    free_net_classify( found );  /* the next one is asked about again */
++    set_error( STATUS_ACCESS_DENIED );
++    return 0;
++}
++
++static void set_net_address( union win_sockaddr *addr, const struct wine_net_redirect *target )
++{
++    if (addr->addr.sa_family == WS_AF_INET)
++    {
++        addr->in.sin_port = htons( target->port );
++        memcpy( &addr->in.sin_addr, target->address, 4 );
++    }
++    else
++    {
++        addr->in6.sin6_port = htons( target->port );
++        addr->in6.sin6_scope_id = target->scope;
++        memcpy( &addr->in6.sin6_addr, target->address, 16 );
++    }
++}
++
++/* What a program that got STATUS_MORE_PROCESSING_REQUIRED for a datagram asks
++ * until the drivers have allowed it. */
++DECL_HANDLER(filter_net_datagram)
++{
++    data_size_t size = get_req_data_size(), win_len;
++    const struct WS_sockaddr *addr = get_req_data();
++    struct net_classify *classify;
++    struct net_datagram *packet;
++    struct wine_net_classify info;
++    union win_sockaddr remote;
++    struct net_peer *peer;
++    struct sock *sock;
++    int verdict;
++
++    if (!(sock = (struct sock *)get_handle_obj( current->process, req->handle, 0, &sock_ops ))) return;
++    if (req->id)
++    {
++        LIST_FOR_EACH_ENTRY( packet, &sock->sent, struct net_datagram, entry )
++        {
++            if (packet->id != req->id || packet->injected) continue;
++            if (!packet->verdict) return_net_event( &packet->event, &reply->event );
++            else
++            {
++                reply->state = WINE_NET_DATAGRAM_DONE;
++                if (packet->status) set_error( packet->status );
++                free_net_datagram( packet );
++            }
++            goto done;
++        }
++        set_error( STATUS_CANCELLED );
++        goto done;
++    }
++    if (req->addr_len > size) goto invalid;
++    memset( &remote, 0, sizeof(remote) );
++    if (req->addr_len)
++    {
++        win_len = sock->family == WS_AF_INET6 ? sizeof(remote.in6) : sizeof(remote.in);
++        /* one that is not valid fails when it is sent */
++        if (req->addr_len < win_len || addr->sa_family != sock->family) goto done;
++        memcpy( &remote, addr, win_len );
++    }
++    else
++    {
++        if (!sock->peer_addr_len) goto done;
++        win_len = sock->peer_addr_len;
++        memcpy( &remote, &sock->peer_addr, sizeof(remote) );
++    }
++    /* a connected socket was asked about when it was connected */
++    if (req->addr_len)
++    {
++        struct wine_net_redirect target;
++        int redirected = 0;
++
++        if (fill_net_classify( sock, WINE_NET_REDIRECT, &sock->addr.addr, &remote.addr, &info ))
++        {
++            info.process = current->process->id;
++            info.flags = WINE_NET_OUTBOUND;
++            if (!check_net_address( sock, &info, &classify )) goto wait;
++            if ((redirected = classify->redirected))
++            {
++                target = classify->target;
++                set_net_address( &remote, &target );
++            }
++        }
++        if (fill_net_classify( sock, WINE_NET_CONNECT, &sock->addr.addr, addr, &info ))
++        {
++            info.process = current->process->id;
++            info.flags = WINE_NET_OUTBOUND;
++            if (redirected) apply_net_redirect( &info, &target );
++            if (!check_net_address( sock, &info, &classify )) goto wait;
++        }
++        if (redirected)
++        {
++            reply->state |= WINE_NET_DATAGRAM_REDIRECTED;
++            set_reply_data( &remote, min( win_len, get_reply_max_size() ));
++        }
++    }
++    if (!is_datagram_socket( sock ) || sock->wr_shutdown ||
++        !(net_filter_wants( sock, WINE_NET_ESTABLISHED ) || net_filter_wants( sock, WINE_NET_DATAGRAM ))) goto done;
++    if (!sock->bound && bind_datagram_socket( sock )) goto done;
++    if (!(peer = get_net_peer( sock, &remote.addr ))) goto done;
++    if (!(verdict = check_net_peer( sock, peer, 1 )))
++    {
++        classify = peer->classify;
++        goto wait;
++    }
++    if (verdict != WINE_NET_PERMIT)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        goto done;
++    }
++    if (!net_filter_wants( sock, WINE_NET_DATAGRAM )) goto done;
++    if (!req->with_data)
++    {
++        reply->state |= WINE_NET_DATAGRAM_SHOW;
++        goto done;
++    }
++    if (size - req->addr_len > NET_DATAGRAM_SIZE)
++    {
++        set_error( STATUS_BUFFER_OVERFLOW );
++        goto done;
++    }
++    free_unclaimed_datagrams( sock );
++    if (sock->sent_count >= NET_MAX_WAITING)
++    {
++        set_error( STATUS_INSUFFICIENT_RESOURCES );
++        goto done;
++    }
++    if (!(packet = create_net_datagram( sock, 1, NULL, 0, (const char *)get_req_data() + req->addr_len, size - req->addr_len )))
++        goto done;
++    if (req->addr_len) packet->addr_len = sockaddr_to_unix( &remote.addr, win_len, &packet->addr );
++    if (packet->addr_len && packet->addr.addr.sa_family == AF_INET && !packet->addr.in.sin_port)
++        packet->addr.in.sin_port = htons( 9 );  /* as ntdll does */
++    packet->thread = (struct thread *)grab_object( current );
++    packet->peer = peer;
++    peer->users++;
++    ask_net_datagram( packet );
++    if (!packet->verdict)
++    {
++        reply->id = packet->id;
++        return_net_event( &packet->event, &reply->event );
++        goto done;
++    }
++    finish_net_datagram( packet );  /* the thread is alive, so it stays */
++    reply->state = WINE_NET_DATAGRAM_DONE;
++    if (packet->status) set_error( packet->status );
++    free_net_datagram( packet );
++    goto done;
++
++wait:
++    if (classify) return_net_event( &classify->event, &reply->event );
++    goto done;
++invalid:
++    set_error( STATUS_INVALID_PARAMETER );
++done:
++    release_object( sock );
++}
++
++/* The next datagram that the program may have */
++DECL_HANDLER(get_net_datagram)
++{
++    struct net_datagram *packet;
++    data_size_t size, left, len;
++    union win_sockaddr addr;
++    struct sock *sock;
++    char *data;
++
++    if (!(sock = (struct sock *)get_handle_obj( current->process, req->handle, 0, &sock_ops ))) return;
++    if (!has_net_datagram( sock ))
++    {
++        if (!filters_net_datagrams( sock )) mark_net_socket( sock, 0 );
++        set_error( STATUS_DEVICE_NOT_READY );
++        goto done;
++    }
++    packet = LIST_ENTRY( list_head( &sock->datagrams ), struct net_datagram, entry );
++    if (packet->status)
++    {
++        set_error( packet->status );
++        if (!req->peek)
++        {
++            free_net_datagram( packet );
++            run_net_datagrams( sock );
++        }
++        goto done;
++    }
++    memset( &addr, 0, sizeof(addr) );
++    if (packet->addr_len) reply->addr_len = sockaddr_from_unix( &packet->addr, &addr.addr, sizeof(addr) );
++    reply->control_len = packet->control_size;
++    reply->msg_flags   = packet->msg_flags;
++    reply->total       = packet->size;
++    left = get_reply_max_size();
++    len = reply->addr_len + reply->control_len;
++    if (left >= len)
++    {
++        size = min( packet->size, left - len );
++        if (len + size && (data = set_reply_data_size( len + size )))
++        {
++            memcpy( data, &addr, reply->addr_len );
++            memcpy( data + reply->addr_len, packet + 1, packet->control_size );
++            memcpy( data + len, get_net_datagram_data( packet ), size );
++        }
++    }
++    else if (!req->peek)
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        goto done;
++    }
++    if (!req->peek)
++    {
++        free_net_datagram( packet );
++        run_net_datagrams( sock );
++    }
++done:
++    release_object( sock );
++}
++
++/* The program's socket for a datagram that a driver lets it receive. Several
++ * may have the port; the one that the datagram was taken from comes first. */
++static struct sock *find_datagram_socket( const struct wine_net_classify *info )
++{
++    static const unsigned char any[16];
++    int family = info->operation & WINE_NET_IPV6 ? WS_AF_INET6 : WS_AF_INET, best = 0;
++    struct sock *sock, *found = NULL;
++
++    LIST_FOR_EACH_ENTRY( sock, &net_socks, struct sock, net_entry )
++    {
++        unsigned char address[16] = {0};
++        unsigned short port = 0;
++        unsigned int scope = 0;
++        int own = info->endpoint && sock->endpoint == info->endpoint, score = own ? 9 : 1;
++
++        if (!sock->fd || !sock->bound || sock->family != family || !is_datagram_socket( sock )) continue;
++        get_net_address( &sock->addr.addr, address, &port, &scope );
++        if (port != info->local_port) continue;
++        if (memcmp( address, any, sizeof(any) ))
++        {
++            /* the destination may be a group or everybody */
++            if (memcmp( address, info->local_address, sizeof(address) ) && !own) continue;
++            score += 2;
++        }
++        if (sock->peer_addr_len)
++        {
++            memset( address, 0, sizeof(address) );
++            get_net_address( &sock->peer_addr.addr, address, &port, &scope );
++            if (port != info->remote_port || memcmp( address, info->remote_address, sizeof(address) )) continue;
++            score += 4;
++        }
++        if (score > best)
++        {
++            best = score;
++            found = sock;
++        }
++    }
++    return found;
++}
++
++/* the program may have asked for the address that a datagram was sent to */
++static socklen_t get_net_control( struct sock *sock, const struct wine_net_datagram *datagram, void *buffer, socklen_t size )
++{
++    struct msghdr hdr;
++    struct cmsghdr *cmsg;
++    int value = 0, fd = get_unix_fd( sock->fd );
++    socklen_t len = sizeof(value);
++
++    memset( &hdr, 0, sizeof(hdr) );
++    memset( buffer, 0, size );
++    hdr.msg_control = buffer;
++    hdr.msg_controllen = size;
++    cmsg = CMSG_FIRSTHDR( &hdr );
++#ifdef IP_PKTINFO
++    if (sock->family == WS_AF_INET && !getsockopt( fd, IPPROTO_IP, IP_PKTINFO, &value, &len ) && value)
++    {
++        struct in_pktinfo *info = (struct in_pktinfo *)CMSG_DATA( cmsg );
++
++        cmsg->cmsg_level = IPPROTO_IP;
++        cmsg->cmsg_type = IP_PKTINFO;
++        cmsg->cmsg_len = CMSG_LEN( sizeof(*info) );
++        info->ipi_ifindex = datagram->if_index;
++        memcpy( &info->ipi_addr, datagram->classify.local_address, 4 );
++        return CMSG_SPACE( sizeof(*info) );
++    }
++#endif
++#if defined(IPV6_RECVPKTINFO) && defined(IPV6_PKTINFO)
++    if (sock->family == WS_AF_INET6 && !getsockopt( fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &value, &len ) && value)
++    {
++        struct in6_pktinfo *info = (struct in6_pktinfo *)CMSG_DATA( cmsg );
++
++        cmsg->cmsg_level = IPPROTO_IPV6;
++        cmsg->cmsg_type = IPV6_PKTINFO;
++        cmsg->cmsg_len = CMSG_LEN( sizeof(*info) );
++        info->ipi6_ifindex = datagram->if_index;
++        memcpy( &info->ipi6_addr, datagram->classify.local_address, 16 );
++        return CMSG_SPACE( sizeof(*info) );
++    }
++#endif
++    return 0;
++}
++
++/* A driver sends a datagram for a program or lets it receive one. The filters
++ * are asked about it like about any other. */
++DECL_HANDLER(inject_net_datagram)
++{
++    const struct wine_net_datagram *datagram = get_req_data();
++    data_size_t size = get_req_data_size(), win_len;
++    struct sock *sock = NULL, *ptr;
++    struct net_datagram *packet;
++    struct wine_net_redirect remote;
++    union win_sockaddr addr;
++    char control[128];
++    socklen_t control_len = 0;
++    int outbound;
++
++    if (!current->process->is_driver_host)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return;
++    }
++    if (size < sizeof(*datagram) || size - sizeof(*datagram) > NET_DATAGRAM_SIZE || !datagram->injected)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    size -= sizeof(*datagram);
++    outbound = !!(datagram->classify.flags & WINE_NET_OUTBOUND);
++    if (outbound)
++    {
++        LIST_FOR_EACH_ENTRY( ptr, &net_socks, struct sock, net_entry )
++            if (ptr->endpoint == datagram->classify.endpoint && ptr->fd && ptr->bound && is_datagram_socket( ptr )) sock = ptr;
++    }
++    else sock = find_datagram_socket( &datagram->classify );
++    if (!sock || sock->family != (datagram->classify.operation & WINE_NET_IPV6 ? WS_AF_INET6 : WS_AF_INET))
++    {
++        set_error( STATUS_NOT_FOUND );
++        return;
++    }
++    if (outbound ? sock->sent_count >= NET_MAX_WAITING
++                 : sock->datagram_count >= 2 * NET_MAX_WAITING || sock->datagram_size >= 2 * NET_MAX_WAITING_SIZE)
++    {
++        set_error( STATUS_INSUFFICIENT_RESOURCES );
++        return;
++    }
++    if (!outbound) control_len = get_net_control( sock, datagram, control, sizeof(control) );
++    if (!(packet = create_net_datagram( sock, outbound, control, control_len, datagram + 1, size ))) return;
++    packet->injected = datagram->injected;
++    packet->if_index = datagram->if_index;
++    if (!outbound)
++    {
++        packet->has_local = 1;
++        memcpy( packet->local, datagram->classify.local_address, sizeof(packet->local) );
++        mark_net_socket( sock, 1 );
++    }
++    memcpy( packet->injections, datagram->injections, sizeof(packet->injections) );
++    packet->injections[0].process = current->process->id;
++    memset( &addr, 0, sizeof(addr) );
++    addr.addr.sa_family = sock->family;
++    win_len = sock->family == WS_AF_INET6 ? sizeof(addr.in6) : sizeof(addr.in);
++    remote.port = datagram->classify.remote_port;
++    remote.scope = datagram->classify.remote_scope;
++    memcpy( remote.address, datagram->classify.remote_address, sizeof(remote.address) );
++    set_net_address( &addr, &remote );
++    packet->addr_len = sockaddr_to_unix( &addr.addr, win_len, &packet->addr );
++    if (!(packet->peer = get_net_peer( sock, &addr.addr )))
++    {
++        free_net_datagram( packet );
++        return;
++    }
++    packet->peer->users++;
++    if (!outbound)
++    {
++        run_net_datagrams( sock );
++        return;
++    }
++    /* the driver has begun this flow; one that the program sends later is asked about */
++    ask_net_datagram( packet );
++    if (packet->verdict) finish_net_datagram( packet );
++}
++
++/* All sockets that have an address */
++DECL_HANDLER(get_net_endpoints)
++{
++    struct wine_net_classify *info;
++    unsigned int count = 0;
++    struct sock *sock;
++
++    if (!current->process->is_driver_host)
++    {
++        set_error( STATUS_ACCESS_DENIED );
++        return;
++    }
++    LIST_FOR_EACH_ENTRY( sock, &net_socks, struct sock, net_entry ) if (is_net_endpoint( sock )) count++;
++    reply->count = count;
++    if (count * sizeof(*info) > get_reply_max_size())
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        return;
++    }
++    if (!count || !(info = set_reply_data_size( count * sizeof(*info) ))) return;
++    LIST_FOR_EACH_ENTRY( sock, &net_socks, struct sock, net_entry )
++        if (is_net_endpoint( sock )) fill_net_connection( sock, WINE_NET_BIND, info++ );
++}
+diff --git a/server/net_filter.h b/server/net_filter.h
+--- a/server/net_filter.h
++++ b/server/net_filter.h
+@@ -5,9 +5,11 @@
+ 
+ #define NET_DEADLINE        (-10 * TICKS_PER_SEC)   /* for a question to be taken and its callbacks to return */
+ #define NET_FRESH           (2 * TICKS_PER_SEC)     /* an answer is good for one use, though filters have changed since */
+-#define NET_MAX_DATAGRAMS   64                      /* addresses a socket remembers as allowed */
++#define NET_MAX_NOTICES     4096                    /* what a host that takes nothing is told of */
+ 
+ /* a process whose drivers have filters */
++#define NET_MAX_BACKLOG 128               /* connections that wait for the drivers or for accept */
++
+ struct net_filter_host
+ {
+     struct list     entry;
+@@ -17,9 +19,51 @@ struct net_filter_host
+     struct list     queries;
+     struct list     ready;        /* questions about data, see net_stream.h */
+     struct list     gone;
+-    unsigned int    streams;      /* connections it has a stage in */
++    struct list     notices;
++    unsigned int    notice_count;
++    unsigned int    flows;        /* connections it has heard of */
++    unsigned int    number;       /* a later host has a higher one */
+ };
+ 
++/* a connection, or what a socket exchanges with one address by datagrams */
++struct net_flow
++{
++    struct list  entry;           /* in net_flows */
++    struct list  hosts;           /* that have heard of it, to be told when it ends */
++    unsigned int id;
++};
++
++struct net_flow_host
++{
++    struct list             entry;
++    struct net_filter_host *host;
++    unsigned int            given; /* answers about its data that are to come first */
++};
++
++/* an address with which a socket exchanges datagrams */
++struct net_peer
++{
++    struct list          entry;            /* in sock->peers, the last used first */
++    unsigned short       port;
++    unsigned int         scope;
++    unsigned char        address[16];
++    unsigned char        local[16];        /* our address on the way to it */
++    unsigned int         local_scope;
++    int                  allowed;          /* the drivers have heard of it */
++    unsigned int         users;            /* datagrams */
++    struct net_flow     *flow;
++    struct net_classify *classify;
++};
++
++enum net_classify_kind
++{
++    NET_CLASSIFY_ONCE,            /* a request that is made again when it is decided */
++    NET_CLASSIFY_ADDRESS,         /* datagrams to an address */
++    NET_CLASSIFY_PEER,            /* the beginning of such a flow */
++    NET_CLASSIFY_CONNECTION,      /* a connection that has been made */
++    NET_CLASSIFY_PACKET           /* one datagram, see net_datagram.h */
++};
++
+ /* something a program wants to do with a socket */
+ struct net_classify
+ {
+@@ -28,11 +72,17 @@ struct net_classify
+     struct list              queries;      /* one for each host that has not answered */
+     struct event            *event;        /* set when it is decided */
+     int                      verdict;      /* 0 until it is decided */
+-    int                      datagram;
++    enum net_classify_kind   kind;
+     int                      used;         /* a datagram has been sent on it */
+     unsigned int             generation;
+     timeout_t                decided;      /* when */
+     int                      acceptfd;     /* the connection that has arrived */
++    struct net_flow         *flow;         /* and what it becomes */
++    struct net_peer         *peer;
++    struct net_datagram     *packet;
++    unsigned int             asked;        /* number of the last host, when one is asked after the other */
++    int                      redirected;
++    struct wine_net_redirect target;
+     struct wine_net_classify info;
+ };
+ 
+@@ -52,16 +102,34 @@ struct net_stream_gone
+ {
+     struct list  entry;                   /* in net_filter_host.gone */
+     unsigned int id;
+-    int          given;                   /* answers that are to come first */
++    unsigned int given;                   /* answers that are to come first */
+ };
+ 
++/* tells a host what it is not asked about */
++struct net_notice
++{
++    struct list              entry;       /* in net_filter_host.notices */
++    data_size_t              path_len;
++    struct wine_net_classify info;        /* the path follows */
++};
++
+ static struct list net_filter_hosts = LIST_INIT( net_filter_hosts );
++static struct list net_flows = LIST_INIT( net_flows );
++static struct list net_socks = LIST_INIT( net_socks );  /* all sockets */
++static unsigned int last_net_endpoint;
+ static unsigned int net_filter_mask;       /* of all hosts */
+ static unsigned int net_filter_generation; /* what was allowed is asked again when filters change */
+ 
+ static void remove_net_filter_host( struct net_filter_host *host );
+ static void update_net_stages( struct net_filter_host *host, int gone );
+ static int get_net_stream_question( struct net_filter_host *host );
++static void end_net_stream_with( struct net_stream *stream, const struct wine_net_classify *info );
++static void net_datagram_decided( struct net_classify *classify );
++static void run_net_datagrams( struct sock *sock );
++static struct net_flow *get_net_datagram_flow( struct net_datagram *packet );
++static data_size_t add_net_datagram( const struct net_datagram *packet, struct wine_net_datagram *question, data_size_t max );
++static int net_filter_wants( struct sock *sock, unsigned int operation );
++static void end_net_connection( struct sock *sock );
+ 
+ static int get_net_address( const struct WS_sockaddr *addr, unsigned char *bytes, unsigned short *port, unsigned int *scope )
+ {
+@@ -83,6 +151,117 @@ static int get_net_address( const struct WS_sockaddr *
+     return 0;
+ }
+ 
++static struct net_flow *create_net_flow(void)
++{
++    static unsigned int last_id;
++    struct net_flow *flow;
++
++    if (!(flow = mem_alloc( sizeof(*flow) ))) return NULL;
++    if (!++last_id) ++last_id;
++    flow->id = last_id;
++    list_init( &flow->hosts );
++    list_add_tail( &net_flows, &flow->entry );
++    return flow;
++}
++
++static struct net_flow_host *get_net_flow_host( struct net_flow *flow, struct net_filter_host *host )
++{
++    struct net_flow_host *entry;
++
++    LIST_FOR_EACH_ENTRY( entry, &flow->hosts, struct net_flow_host, entry ) if (entry->host == host) return entry;
++    return NULL;
++}
++
++static int add_net_flow_host( struct net_flow *flow, struct net_filter_host *host )
++{
++    struct net_flow_host *entry;
++
++    if (get_net_flow_host( flow, host )) return 1;
++    if (!(entry = mem_alloc( sizeof(*entry) ))) return 0;
++    entry->host = host;
++    entry->given = 0;
++    list_add_tail( &flow->hosts, &entry->entry );
++    host->flows++;
++    return 1;
++}
++
++static void remove_net_flow_host( struct net_flow_host *entry )
++{
++    entry->host->flows--;
++    list_remove( &entry->entry );
++    free( entry );
++}
++
++static void end_net_flow( struct net_flow *flow )
++{
++    struct net_flow_host *entry, *next;
++    struct net_stream_gone *gone;
++
++    if (!flow) return;
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &flow->hosts, struct net_flow_host, entry )
++    {
++        if ((gone = mem_alloc( sizeof(*gone) )))
++        {
++            gone->id = flow->id;
++            gone->given = entry->given;
++            list_add_tail( &entry->host->gone, &gone->entry );
++        }
++        set_event( entry->host->event );
++        remove_net_flow_host( entry );
++    }
++    list_remove( &flow->entry );
++    free( flow );
++}
++
++/* whether the host may still speak of it */
++static int is_net_flow_known( struct net_filter_host *host, unsigned int id )
++{
++    struct net_flow *flow;
++
++    LIST_FOR_EACH_ENTRY( flow, &net_flows, struct net_flow, entry )
++        if (flow->id == id) return get_net_flow_host( flow, host ) != NULL;
++    return 0;
++}
++
++static void free_net_notice( struct net_filter_host *host, struct net_notice *notice )
++{
++    list_remove( &notice->entry );
++    host->notice_count--;
++    free( notice );
++}
++
++static void send_net_notice( const struct wine_net_classify *info )
++{
++    struct process *process = get_process_from_id( info->process );
++    struct net_filter_host *host;
++    struct net_notice *notice;
++    data_size_t len = 0;
++    WCHAR *path = NULL;
++
++    clear_error();  /* the program may be gone */
++    if (process && process->image)
++    {
++        struct unicode_str name = { process->image, process->imagelen };
++        path = get_native_file_name( name, &len );
++    }
++    if (process) release_object( process );
++    if (!path) len = 0;
++    LIST_FOR_EACH_ENTRY( host, &net_filter_hosts, struct net_filter_host, entry )
++    {
++        if (!(host->mask & (1u << info->operation)) || host->process->id == info->process) continue;
++        if (host->notice_count >= NET_MAX_NOTICES)
++            free_net_notice( host, LIST_ENTRY( list_head( &host->notices ), struct net_notice, entry ));
++        if (!(notice = mem_alloc( sizeof(*notice) + len ))) continue;
++        notice->info = *info;
++        notice->path_len = len;
++        if (len) memcpy( notice + 1, path, len );
++        list_add_tail( &host->notices, &notice->entry );
++        host->notice_count++;
++        set_event( host->event );
++    }
++    free( path );
++}
++
+ static void free_net_query( struct net_query *query )
+ {
+     if (query->deadline) remove_timeout_user( query->deadline );
+@@ -97,7 +276,22 @@ static void free_net_classify( struct net_classify *cl
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( query, next, &classify->queries, struct net_query, entry ) free_net_query( query );
+     list_remove( &classify->entry );
+-    if (classify->acceptfd != -1) close( classify->acceptfd );
++    if (classify->acceptfd != -1)
++    {
++        unsigned int operation = classify->info.operation & ~WINE_NET_IPV6;
++
++        close( classify->acceptfd );
++        /* the drivers have allowed one that the program never saw */
++        if ((operation == WINE_NET_ESTABLISHED || classify->verdict == WINE_NET_PERMIT) &&
++            net_filter_wants( classify->sock, WINE_NET_CLOSURE ))
++        {
++            classify->info.operation += WINE_NET_CLOSURE - operation;
++            send_net_notice( &classify->info );
++        }
++    }
++    end_net_flow( classify->flow );
++    if (classify->peer) classify->peer->classify = NULL;
++    if (classify->sock->establishing == classify) classify->sock->establishing = NULL;
+     if (classify->event)
+     {
+         set_event( classify->event );
+@@ -108,9 +302,9 @@ static void free_net_classifies( struct sock *sock )
+ 
+ static void free_net_classifies( struct sock *sock )
+ {
+-    struct net_classify *classify, *next;
++    struct list *ptr;
+ 
+-    LIST_FOR_EACH_ENTRY_SAFE( classify, next, &sock->classifies, struct net_classify, entry ) free_net_classify( classify );
++    while ((ptr = list_head( &sock->classifies ))) free_net_classify( LIST_ENTRY( ptr, struct net_classify, entry ));
+ }
+ 
+ /* whether one that was allowed waits to be accepted */
+@@ -136,23 +330,113 @@ static void signal_net_accept( struct sock *sock )
+     if (!add_timeout_user( 0, net_accept_ready, grab_object( sock ))) release_object( sock );
+ }
+ 
++static struct net_classify *new_net_classify( struct sock *sock, const struct wine_net_classify *info,
++                                              enum net_classify_kind kind, struct net_flow *flow,
++                                              struct net_datagram *packet );
++static int ask_next_net_host( struct net_classify *classify );
++
++/* There is room again for what the system has kept back. */
++static void reselect_net_socket( struct sock *sock )
++{
++    if (!sock->full || !sock->fd) return;
++    sock->full = 0;
++    sock_reselect( sock );
++}
++
++/* whether as many connections are here as the program lets wait */
++static int is_net_backlog_full( struct sock *sock )
++{
++    struct net_classify *classify;
++    unsigned int count = 0;
++
++    LIST_FOR_EACH_ENTRY( classify, &sock->classifies, struct net_classify, entry )
++        if (classify->acceptfd != -1 && ++count >= sock->backlog) return 1;
++    return 0;
++}
++
++static int select_net_connections( struct sock *sock, int events )
++{
++    if (!is_net_backlog_full( sock )) return events;
++    sock->full = 1;
++    return events & ~POLLIN;
++}
++
++/* A connection that has arrived may go on: to the next layer, or to the program. */
++static void next_net_connection( struct net_classify *classify )
++{
++    struct sock *sock = classify->sock;
++    struct net_classify *next;
++    struct wine_net_classify info = classify->info;
++    struct net_flow *flow;
++
++    if ((info.operation & ~WINE_NET_IPV6) == WINE_NET_ACCEPT && net_filter_wants( sock, WINE_NET_ESTABLISHED ))
++    {
++        info.operation += WINE_NET_ESTABLISHED - WINE_NET_ACCEPT;
++        if (!(flow = create_net_flow()) || !(next = new_net_classify( sock, &info, NET_CLASSIFY_CONNECTION, flow, NULL )))
++        {
++            end_net_flow( flow );
++            free_net_classify( classify );
++            return;
++        }
++        next->flow = flow;
++        next->acceptfd = classify->acceptfd;
++        classify->acceptfd = -1;
++        free_net_classify( classify );
++        if (!next->verdict) return;
++    }
++    signal_net_accept( sock );
++}
++
++/* a connection that this side has begun */
++static void net_connection_decided( void *private )
++{
++    struct sock *sock = private;
++
++    if (sock->fd && sock->state == SOCK_CONNECTING && sock->establishing && sock->establishing->verdict)
++        sock_poll_event( sock->fd, POLLOUT );
++    release_object( sock );
++}
++
++/* The classify may be gone afterwards. */
+ static void decide_net_classify( struct net_classify *classify, int verdict )
+ {
+     struct net_query *query, *next;
+     struct linger linger = { 1, 0 };
++    struct sock *sock = classify->sock;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( query, next, &classify->queries, struct net_query, entry ) free_net_query( query );
+     classify->verdict = verdict;
+     classify->decided = current_time;
+     if (classify->event) set_event( classify->event );
+-    if (classify->acceptfd == -1) return;
+-    if (verdict == WINE_NET_PERMIT)
++    switch (classify->kind)
+     {
+-        signal_net_accept( classify->sock );
++    case NET_CLASSIFY_ONCE:
++    case NET_CLASSIFY_ADDRESS:
+         return;
++    case NET_CLASSIFY_PEER:
++        run_net_datagrams( classify->sock );  /* one that has been received may wait for it */
++        return;
++    case NET_CLASSIFY_PACKET:
++        net_datagram_decided( classify );
++        return;
++    case NET_CLASSIFY_CONNECTION:
++        break;
+     }
+-    setsockopt( classify->acceptfd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger) );  /* close resets it */
+-    free_net_classify( classify );
++    if (classify == classify->sock->establishing)
++    {
++        if (!add_timeout_user( 0, net_connection_decided, grab_object( classify->sock ))) release_object( classify->sock );
++        return;
++    }
++    if (verdict == WINE_NET_PERMIT)
++    {
++        next_net_connection( classify );
++    }
++    else
++    {
++        setsockopt( classify->acceptfd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger) );  /* close resets it */
++        free_net_classify( classify );
++    }
++    if (!is_net_backlog_full( sock )) reselect_net_socket( sock );
+ }
+ 
+ static void answer_net_query( struct net_query *query, int verdict )
+@@ -161,8 +445,8 @@ static void answer_net_query( struct net_query *query,
+ 
+     free_net_query( query );
+     /* everyone has to allow it, and one is enough to block it */
+-    if (verdict == WINE_NET_BLOCK) decide_net_classify( classify, WINE_NET_BLOCK );
+-    else if (list_empty( &classify->queries )) decide_net_classify( classify, WINE_NET_PERMIT );
++    if (verdict == WINE_NET_BLOCK || verdict == WINE_NET_ABSORB) decide_net_classify( classify, verdict );
++    else if (list_empty( &classify->queries ) && !ask_next_net_host( classify )) decide_net_classify( classify, WINE_NET_PERMIT );
+ }
+ 
+ /* A host that has taken time for others is alive and has no room for more;
+@@ -212,6 +496,8 @@ static void remove_net_filter_host( struct net_filter_
+ /* what waits for this host goes on without it */
+ static void remove_net_filter_host( struct net_filter_host *host )
+ {
++    struct net_flow_host *entry;
++    struct net_flow *flow;
+     struct list *ptr;
+ 
+     list_remove( &host->entry );
+@@ -219,6 +505,9 @@ static void remove_net_filter_host( struct net_filter_
+     while ((ptr = list_head( &host->queries )))
+         answer_net_query( LIST_ENTRY( ptr, struct net_query, host_entry ), WINE_NET_PERMIT );
+     update_net_stages( host, 1 );
++    LIST_FOR_EACH_ENTRY( flow, &net_flows, struct net_flow, entry )
++        if ((entry = get_net_flow_host( flow, host ))) remove_net_flow_host( entry );
++    while ((ptr = list_head( &host->notices ))) free_net_notice( host, LIST_ENTRY( ptr, struct net_notice, entry ));
+     while ((ptr = list_head( &host->gone )))
+     {
+         list_remove( ptr );
+@@ -237,8 +526,9 @@ static void end_net_filter_host( struct net_filter_hos
+ 
+     while ((ptr = list_head( &host->queries )))
+         answer_net_query( LIST_ENTRY( ptr, struct net_query, host_entry ), WINE_NET_PERMIT );
++    while ((ptr = list_head( &host->notices ))) free_net_notice( host, LIST_ENTRY( ptr, struct net_notice, entry ));
+     update_net_stages( host, 0 );
+-    if (!host->streams && list_empty( &host->gone )) remove_net_filter_host( host );
++    if (!host->flows && list_empty( &host->gone )) remove_net_filter_host( host );
+ }
+ 
+ void net_filter_process_exit( struct process *process )
+@@ -247,66 +537,141 @@ void net_filter_process_exit( struct process *process 
+     if (host) remove_net_filter_host( host );
+ }
+ 
+-/* Asks every host that has a filter for the operation. */
+-static struct net_classify *new_net_classify( struct sock *sock, const struct wine_net_classify *info, int datagram )
++/* the question's id is that of the query */
++static int add_net_query( struct net_classify *classify, struct net_filter_host *host )
+ {
+     static unsigned int last_id;
++    struct net_query *query;
++
++    if (!(query = mem_alloc( sizeof(*query) ))) return 0;
++    if (!++last_id) ++last_id;
++    query->host = host;
++    query->classify = classify;
++    query->id = last_id;
++    query->given = 0;
++    query->deadline = add_timeout_user( NET_DEADLINE, net_query_deadline, query );
++    list_add_tail( &classify->queries, &query->entry );
++    list_add_tail( &host->queries, &query->host_entry );
++    set_event( host->event );
++    return 1;
++}
++
++static int is_net_host_asked( const struct net_filter_host *host, const struct wine_net_classify *info )
++{
++    return (host->mask & (1u << info->operation)) && host->process->id != info->process;
++}
++
++/* Where a connection goes is asked one host after the other: each sees what
++ * those before it have made of it. So are datagrams, because a driver that
++ * absorbs one injects it again, and two would do that at the same time. */
++static int is_net_asked_in_turn( const struct wine_net_classify *info )
++{
++    unsigned int operation = info->operation & ~WINE_NET_IPV6;
++    return operation == WINE_NET_REDIRECT || operation == WINE_NET_DATAGRAM;
++}
++
++/* Returns 0 if there is no other. */
++static int ask_next_net_host( struct net_classify *classify )
++{
+     struct net_filter_host *host;
++    struct net_flow *flow = classify->packet ? get_net_datagram_flow( classify->packet ) : NULL;
++
++    if (!is_net_asked_in_turn( &classify->info )) return 0;
++    LIST_FOR_EACH_ENTRY( host, &net_filter_hosts, struct net_filter_host, entry )
++    {
++        if (host->number <= classify->asked || !is_net_host_asked( host, &classify->info )) continue;
++        classify->asked = host->number;
++        return (!flow || add_net_flow_host( flow, host )) && add_net_query( classify, host );
++    }
++    return 0;
++}
++
++/* Asks every host that has a filter for the operation. */
++static struct net_classify *new_net_classify( struct sock *sock, const struct wine_net_classify *info,
++                                              enum net_classify_kind kind, struct net_flow *flow,
++                                              struct net_datagram *packet )
++{
++    struct net_filter_host *host;
+     struct net_classify *classify;
+ 
+     if (!(classify = mem_alloc( sizeof(*classify) ))) return NULL;
+     memset( classify, 0, sizeof(*classify) );
+     classify->sock = sock;
+     classify->info = *info;
+-    classify->datagram = datagram;
++    if (flow) classify->info.flow = flow->id;
++    classify->kind = kind;
+     classify->generation = net_filter_generation;
+     classify->acceptfd = -1;
+     list_init( &classify->queries );
+     list_add_tail( &sock->classifies, &classify->entry );
+-    LIST_FOR_EACH_ENTRY( host, &net_filter_hosts, struct net_filter_host, entry )
++    classify->packet = packet;
++    if (is_net_asked_in_turn( info )) ask_next_net_host( classify );
++    else LIST_FOR_EACH_ENTRY( host, &net_filter_hosts, struct net_filter_host, entry )
+     {
+-        struct net_query *query;
+-
+-        if (!(host->mask & (1 << info->operation)) || host->process->id == info->process) continue;
+-        if (!(query = mem_alloc( sizeof(*query) )))
++        if (!is_net_host_asked( host, info )) continue;
++        if ((flow && !add_net_flow_host( flow, host )) || !add_net_query( classify, host ))
+         {
+             free_net_classify( classify );
+             return NULL;
+         }
+-        query->host = host;
+-        query->classify = classify;
+-        query->id = ++last_id;
+-        query->given = 0;
+-        query->deadline = add_timeout_user( NET_DEADLINE, net_query_deadline, query );
+-        list_add_tail( &classify->queries, &query->entry );
+-        list_add_tail( &host->queries, &query->host_entry );
+-        set_event( host->event );
+     }
+     if (list_empty( &classify->queries )) classify->verdict = WINE_NET_PERMIT;
+     return classify;
+ }
+ 
+-static int fill_net_classify( struct sock *sock, unsigned int operation, const struct WS_sockaddr *local,
+-                              const struct WS_sockaddr *remote, struct wine_net_classify *info )
++static void apply_net_redirect( struct wine_net_classify *info, const struct wine_net_redirect *target )
+ {
++    info->original_port  = info->remote_port;
++    info->original_scope = info->remote_scope;
++    memcpy( info->original_address, info->remote_address, sizeof(info->original_address) );
++    info->remote_port    = target->port;
++    info->remote_scope   = target->scope;
++    memcpy( info->remote_address, target->address, sizeof(info->remote_address) );
++    info->target_process = target->process;
++    info->flags         |= WINE_NET_REDIRECTED;
++}
++
++static int fill_net_info( struct sock *sock, unsigned int operation, const struct WS_sockaddr *local,
++                          const struct WS_sockaddr *remote, struct wine_net_classify *info )
++{
+     memset( info, 0, sizeof(*info) );
+     if (sock->family == WS_AF_INET6) operation |= WINE_NET_IPV6;
+     else if (sock->family != WS_AF_INET) return 0;
+-    if (!(net_filter_mask & (1 << operation))) return 0;
+     info->operation = operation;
+-    info->protocol  = sock->proto;
++    info->protocol  = sock->proto ? sock->proto : sock->type == WS_SOCK_STREAM ? WS_IPPROTO_TCP : WS_IPPROTO_UDP;
++    info->endpoint  = sock->endpoint;
++    info->parent    = sock->parent;
+     if (local) get_net_address( local, info->local_address, &info->local_port, &info->local_scope );
+     if (remote && !get_net_address( remote, info->remote_address, &info->remote_port, &info->remote_scope )) return 0;
+     return 1;
+ }
+ 
++/* returns 0 if nobody has to be asked */
++static int fill_net_classify( struct sock *sock, unsigned int operation, const struct WS_sockaddr *local,
++                              const struct WS_sockaddr *remote, struct wine_net_classify *info )
++{
++    return net_filter_wants( sock, operation ) && fill_net_info( sock, operation, local, remote, info );
++}
++
++/* the same with the addresses of the socket, for what has to do with its connection */
++static int fill_net_connection( struct sock *sock, unsigned int operation, struct wine_net_classify *info )
++{
++    int connected = sock->state != SOCK_LISTENING && sock->peer_addr_len;
++
++    if (!fill_net_info( sock, operation, &sock->addr.addr, connected ? &sock->peer_addr.addr : NULL, info )) return 0;
++    if (connected && sock->redirected) apply_net_redirect( info, &sock->redirect );
++    if (connected && !sock->parent) info->flags |= WINE_NET_OUTBOUND;
++    info->process = sock->process_id;
++    return 1;
++}
++
+ /* Whether it is the same operation. The first datagram gives a socket its own
+  * address, which makes no other destination of it. */
+ static int same_net_classify( const struct net_classify *classify, const struct wine_net_classify *info )
+ {
+     struct wine_net_classify a = classify->info, b = *info;
+ 
+-    if (classify->datagram)
++    if (classify->kind == NET_CLASSIFY_ADDRESS)
+     {
+         a.local_port = b.local_port = 0;
+         a.local_scope = b.local_scope = 0;
+@@ -316,13 +681,13 @@ static int same_net_classify( const struct net_classif
+     return !memcmp( &a, &b, sizeof(a) );
+ }
+ 
+-static struct net_classify *find_net_classify( struct sock *sock, const struct wine_net_classify *info, int datagram )
++static struct net_classify *find_net_classify( struct sock *sock, const struct wine_net_classify *info, enum net_classify_kind kind )
+ {
+     struct net_classify *classify, *next;
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( classify, next, &sock->classifies, struct net_classify, entry )
+     {
+-        if (classify->acceptfd != -1 || classify->datagram != datagram || !same_net_classify( classify, info )) continue;
++        if (classify->kind != kind || !same_net_classify( classify, info )) continue;
+         if (!classify->verdict || classify->generation == net_filter_generation) return classify;
+         /* a driver may change its filters while it decides */
+         if (!classify->used && current_time - classify->decided < NET_FRESH) return classify;
+@@ -331,48 +696,221 @@ static struct net_classify *find_net_classify( struct 
+     return NULL;
+ }
+ 
+-/* Returns 1 if the program may go on. Otherwise the error is set; with
++/* Returns the permission. Otherwise the error is set; with
+  * STATUS_MORE_PROCESSING_REQUIRED ntdll waits for the drivers and asks again. */
+-static int check_net_filter( struct sock *sock, unsigned int operation, const struct WS_sockaddr *local,
+-                             const struct WS_sockaddr *remote )
++static struct net_classify *get_net_permission( struct sock *sock, const struct wine_net_classify *info )
+ {
+-    struct wine_net_classify info;
+     struct net_classify *classify;
+-    int verdict;
+ 
+-    if (!net_filter_mask || !fill_net_classify( sock, operation, local, remote, &info )) return 1;
+-    info.process = current->process->id;
+-    if (!(classify = find_net_classify( sock, &info, 0 )) && !(classify = new_net_classify( sock, &info, 0 ))) return 0;
+-    if (!(verdict = classify->verdict))
++    if (!(classify = find_net_classify( sock, info, NET_CLASSIFY_ONCE )) &&
++        !(classify = new_net_classify( sock, info, NET_CLASSIFY_ONCE, NULL, NULL ))) return NULL;
++    if (classify->verdict == WINE_NET_PERMIT) return classify;
++    if (!classify->verdict)
+     {
+         set_error( STATUS_MORE_PROCESSING_REQUIRED );
+-        return 0;
++        return NULL;
+     }
+     free_net_classify( classify );  /* once */
+-    if (verdict == WINE_NET_PERMIT) return 1;
+     set_error( STATUS_ACCESS_DENIED );
+-    return 0;
++    return NULL;
+ }
+ 
++/* Whether a socket may connect. The drivers may first let it go elsewhere;
++ * that answer is kept until the connection is allowed. */
++static int check_net_connect( struct sock *sock, const struct WS_sockaddr *remote, int *redirected, struct wine_net_redirect *target )
++{
++    struct net_classify *redirect = NULL, *connect = NULL;
++    struct wine_net_classify info;
++
++    if (!net_filter_mask) return 1;
++    if (fill_net_classify( sock, WINE_NET_REDIRECT, &sock->addr.addr, remote, &info ))
++    {
++        info.process = current->process->id;
++        info.flags = WINE_NET_OUTBOUND;
++        info.parent = 0;
++        if (!(redirect = get_net_permission( sock, &info ))) return 0;
++        if ((*redirected = redirect->redirected)) *target = redirect->target;
++    }
++    if (fill_net_classify( sock, WINE_NET_CONNECT, &sock->addr.addr, remote, &info ))
++    {
++        info.process = current->process->id;
++        info.flags = WINE_NET_OUTBOUND;
++        info.parent = 0;
++        if (*redirected) apply_net_redirect( &info, target );
++        if (!(connect = get_net_permission( sock, &info )))
++        {
++            if (get_error() != STATUS_MORE_PROCESSING_REQUIRED && redirect) free_net_classify( redirect );
++            return 0;
++        }
++    }
++    if (redirect) free_net_classify( redirect );
++    if (connect) free_net_classify( connect );
++    return 1;
++}
++
++/* Returns 1 if the program may go on, otherwise the error is set as above. */
++static int check_net_filter( struct sock *sock, unsigned int operation, const struct WS_sockaddr *local )
++{
++    struct wine_net_classify info;
++    struct net_classify *classify;
++
++    if (!net_filter_mask || !fill_net_classify( sock, operation, local, NULL, &info )) return 1;
++    info.process = current->process->id;
++    if (!(classify = get_net_permission( sock, &info ))) return 0;
++    free_net_classify( classify );  /* once */
++    return 1;
++}
++
+ static int net_filter_wants( struct sock *sock, unsigned int operation )
+ {
+     if (!net_filter_mask) return 0;
+     if (sock->family == WS_AF_INET6) operation |= WINE_NET_IPV6;
+     else if (sock->family != WS_AF_INET) return 0;
+     return (net_filter_mask >> operation) & 1;
++}
++
++static int wants_net_connections( struct sock *sock )
++{
++    return net_filter_wants( sock, WINE_NET_ACCEPT ) || net_filter_wants( sock, WINE_NET_ESTABLISHED );
++}
++
++/* A connection to another side has been made. Returns 1 if the program may
++ * have it, 0 while the drivers have not answered and -1 if it is blocked. */
++static int check_net_connection( struct sock *sock )
++{
++    struct wine_net_classify info;
++    int verdict;
++
++    if (!sock->establishing)
++    {
++        if (!is_tcp_socket( sock ) || !net_filter_wants( sock, WINE_NET_ESTABLISHED )) return 1;
++        fill_net_connection( sock, WINE_NET_ESTABLISHED, &info );
++        if (!sock->flow && !(sock->flow = create_net_flow())) return -1;
++        if (!(sock->establishing = new_net_classify( sock, &info, NET_CLASSIFY_CONNECTION, sock->flow, NULL ))) return -1;
++    }
++    if (!(verdict = sock->establishing->verdict)) return 0;
++    free_net_classify( sock->establishing );
++    return verdict == WINE_NET_PERMIT ? 1 : -1;
++}
++
++static int reopen_unix_socket( struct sock *sock, int unix_fd );
++
++/* The drivers do not let the program have its connection; the other side learns it like that. */
++static void reset_net_connection( struct sock *sock )
++{
++    struct linger linger = { 1, 0 }, old;
++    int unix_fd = get_unix_fd( sock->fd );
++    socklen_t len = sizeof(old);
++
++    end_net_connection( sock );
++#ifdef __APPLE__
++    if (!sock->no_stream && !getsockopt( unix_fd, SOL_SOCKET, SO_LINGER, &old, &len ) &&
++        !setsockopt( unix_fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger) ) && !reopen_unix_socket( sock, unix_fd ))
++    {
++        setsockopt( unix_fd, SOL_SOCKET, SO_LINGER, &old, sizeof(old) );
++        return;
++    }
++#endif
++    shutdown( unix_fd, SHUT_RDWR );
++}
++
++/* what the drivers have heard about is over */
++static void end_net_connection( struct sock *sock )
++{
++    struct wine_net_classify info;
++
++    if (sock->establishing) free_net_classify( sock->establishing );
++    end_net_flow( sock->flow );
++    sock->flow = NULL;
++    if (!sock->closes) return;
++    sock->closes = 0;
++    if (net_filter_wants( sock, WINE_NET_CLOSURE ) && fill_net_connection( sock, WINE_NET_CLOSURE, &info )) send_net_notice( &info );
++}
++
++/* The socket is closed. What it still sends belongs to its connection. */
++static void end_net_socket( struct sock *sock )
++{
++    struct wine_net_classify info;
++
++    if (sock->stream && sock->closes)
++    {
++        sock->closes = 0;
++        if (net_filter_wants( sock, WINE_NET_CLOSURE ) && fill_net_connection( sock, WINE_NET_CLOSURE, &info ))
++            end_net_stream_with( sock->stream, &info );
++    }
++    end_net_connection( sock );
++    if (!sock->releases || !net_filter_wants( sock, WINE_NET_RELEASE )) return;
++    fill_net_info( sock, WINE_NET_RELEASE, &sock->addr.addr, NULL, &info );
++    info.process = sock->binder_id;
++    send_net_notice( &info );
++}
++
++/* whether it is one that a driver can be told of */
++static int is_net_endpoint( struct sock *sock )
++{
++    return sock->bound && sock->fd && (sock->family == WS_AF_INET || sock->family == WS_AF_INET6);
+ }
+ 
++static void init_net_filter( struct sock *sock )
++{
++    list_init( &sock->classifies );
++    list_init( &sock->peers );
++    list_init( &sock->datagrams );
++    list_init( &sock->sent );
++    if (!++last_net_endpoint) ++last_net_endpoint;
++    sock->endpoint = last_net_endpoint;
++    sock->establishing = NULL;
++    sock->flow = NULL;
++    sock->stream = NULL;
++    sock->no_stream = 0;
++    sock->process_id = 0;
++    sock->binder_id = 0;
++    sock->parent = 0;
++    sock->peer_count = 0;
++    sock->datagram_count = 0;
++    sock->datagram_size = 0;
++    sock->sent_count = 0;
++    sock->signaled = 0;
++    sock->full = 0;
++    sock->marked = 0;
++    sock->backlog = NET_MAX_BACKLOG;
++    sock->closes = 0;
++    sock->releases = 0;
++    sock->redirected = 0;
++    list_add_tail( &net_socks, &sock->net_entry );
++}
++
++/* what goes from the listening socket to the one of the connection */
++struct net_accepted
++{
++    unsigned int     endpoint;    /* 0 if no driver was asked */
++    struct net_flow *flow;
++};
++
++static void take_net_accepted( struct sock *sock, struct sock *listener, struct net_accepted *accepted )
++{
++    end_net_connection( sock );
++    if (accepted->endpoint) sock->endpoint = accepted->endpoint;
++    sock->flow = accepted->flow;
++    sock->parent = listener->endpoint;
++    sock->process_id = listener->process_id;
++    sock->redirected = 0;
++    sock->closes = 1;
++}
++
+ /* Takes the connections that have arrived and asks about them. */
+ static void take_net_connections( struct sock *sock )
+ {
+     int fd;
+ 
+-    while (net_filter_wants( sock, WINE_NET_ACCEPT ) && (fd = accept( get_unix_fd( sock->fd ), NULL, NULL )) != -1)
++    while (wants_net_connections( sock ) && !is_net_backlog_full( sock ) && (fd = accept( get_unix_fd( sock->fd ), NULL, NULL )) != -1)
+     {
+         union unix_sockaddr unix_addr;
+         union win_sockaddr local, remote;
+         struct wine_net_classify info;
+         struct net_classify *classify;
++        struct net_flow *flow = NULL;
++        unsigned int operation = net_filter_wants( sock, WINE_NET_ACCEPT ) ? WINE_NET_ACCEPT : WINE_NET_ESTABLISHED;
+         socklen_t len;
+ 
+         fcntl( fd, F_SETFL, O_NONBLOCK );
+@@ -383,20 +921,26 @@ static void take_net_connections( struct sock *sock )
+         len = sizeof(unix_addr);
+         if (!getpeername( fd, &unix_addr.addr, &len )) sockaddr_from_unix( &unix_addr, &remote.addr, sizeof(remote) );
+         /* one that is gone already has no address; the program learns of it */
+-        fill_net_classify( sock, WINE_NET_ACCEPT, &local.addr, remote.addr.sa_family ? &remote.addr : NULL, &info );
++        fill_net_info( sock, operation, &local.addr, remote.addr.sa_family ? &remote.addr : NULL, &info );
+         info.process = sock->process_id;
+-        if (!(classify = new_net_classify( sock, &info, 0 )))
++        info.parent = sock->endpoint;
++        if (!++last_net_endpoint) ++last_net_endpoint;
++        info.endpoint = last_net_endpoint;
++        if ((operation == WINE_NET_ESTABLISHED && !(flow = create_net_flow())) ||
++            !(classify = new_net_classify( sock, &info, NET_CLASSIFY_CONNECTION, flow, NULL )))
+         {
++            end_net_flow( flow );
+             close( fd );
+             continue;
+         }
++        classify->flow = flow;
+         classify->acceptfd = fd;
+-        if (classify->verdict == WINE_NET_PERMIT) signal_net_accept( sock );
++        if (classify->verdict == WINE_NET_PERMIT) next_net_connection( classify );
+     }
+ }
+ 
+ /* the next connection that was allowed, or -1; *more: there are others */
+-static int get_net_connection( struct sock *sock, int *more )
++static int get_net_connection( struct sock *sock, struct net_accepted *accepted, int *more )
+ {
+     struct net_classify *classify, *next;
+     int fd = -1;
+@@ -412,14 +956,19 @@ static int get_net_connection( struct sock *sock, int 
+         }
+         fd = classify->acceptfd;
+         classify->acceptfd = -1;
++        accepted->endpoint = classify->info.endpoint;
++        accepted->flow = classify->flow;
++        classify->flow = NULL;
+         free_net_classify( classify );
+     }
++    if (fd != -1) reselect_net_socket( sock );
+     return fd;
+ }
+ 
+ /* the filters of the drivers of the current process have changed */
+ DECL_HANDLER(set_net_filter)
+ {
++    static unsigned int last_number;
+     struct net_filter_host *host = get_net_filter_host( current->process );
+     struct event *event;
+ 
+@@ -442,7 +991,10 @@ DECL_HANDLER(set_net_filter)
+         list_init( &host->queries );
+         list_init( &host->ready );
+         list_init( &host->gone );
+-        host->streams = 0;
++        list_init( &host->notices );
++        host->notice_count = 0;
++        host->flows = 0;
++        host->number = ++last_number;
+         list_add_tail( &net_filter_hosts, &host->entry );
+     }
+     host->mask = req->mask;
+@@ -455,8 +1007,12 @@ DECL_HANDLER(get_net_classify)
+ DECL_HANDLER(get_net_classify)
+ {
+     struct net_filter_host *host = get_net_filter_host( current->process );
+-    struct wine_net_classify info;
++    union { struct wine_net_classify classify; struct wine_net_datagram datagram; } info;
++    struct net_notice *notice;
+     struct net_query *query;
++    struct list *ptr;
++    data_size_t size;
++    char *data;
+ 
+     if (!host)
+     {
+@@ -465,16 +1021,34 @@ DECL_HANDLER(get_net_classify)
+     }
+     LIST_FOR_EACH_ENTRY( query, &host->queries, struct net_query, host_entry )
+     {
++        struct net_classify *classify = query->classify;
++
+         if (query->given) continue;
++        info.classify = classify->info;
++        info.classify.id = query->id;
++        if (classify->redirected) apply_net_redirect( &info.classify, &classify->target );
++        size = sizeof(info.classify);
++        if (classify->packet && !(size = add_net_datagram( classify->packet, &info.datagram, get_reply_max_size() ))) return;
+         query->given = 1;
+-        info = query->classify->info;
+-        info.id = query->id;
+-        set_reply_data( &info, min( sizeof(info), get_reply_max_size() ));
++        if (!classify->packet) set_reply_data( &info, min( size, get_reply_max_size() ));
+         return;
+     }
+     if (get_net_stream_question( host )) return;
+-    if (!host->mask && !host->streams && list_empty( &host->gone ))
++    if ((ptr = list_head( &host->notices )))
+     {
++        notice = LIST_ENTRY( ptr, struct net_notice, entry );
++        size = min( notice->path_len, get_reply_max_size() - sizeof(notice->info) );
++        if (get_reply_max_size() < sizeof(notice->info)) set_error( STATUS_BUFFER_TOO_SMALL );
++        else if ((data = set_reply_data_size( sizeof(notice->info) + size )))
++        {
++            memcpy( data, &notice->info, sizeof(notice->info) );
++            memcpy( data + sizeof(notice->info), notice + 1, size );
++            free_net_notice( host, notice );
++        }
++        return;
++    }
++    if (!host->mask && !host->flows && list_empty( &host->gone ))
++    {
+         remove_net_filter_host( host );
+         set_error( STATUS_PORT_DISCONNECTED );
+         return;
+@@ -495,61 +1069,41 @@ DECL_HANDLER(put_net_classify)
+             if (query->deadline) remove_timeout_user( query->deadline );
+             query->deadline = NULL;
+         }
+-        else answer_net_query( query, req->verdict == WINE_NET_BLOCK ? WINE_NET_BLOCK : WINE_NET_PERMIT );
++        else if (get_req_data_size())   /* the answer comes later */
++        {
++            if (get_req_data_size() != sizeof(query->classify->target) || (query->classify->info.operation & ~WINE_NET_IPV6) != WINE_NET_REDIRECT)
++            {
++                set_error( STATUS_INVALID_PARAMETER );
++                return;
++            }
++            memcpy( &query->classify->target, get_req_data(), sizeof(query->classify->target) );
++            query->classify->redirected = 1;
++        }
++        else answer_net_query( query, req->verdict == WINE_NET_BLOCK || req->verdict == WINE_NET_ABSORB ? req->verdict : WINE_NET_PERMIT );
+         return;
+     }
+     set_error( STATUS_NOT_FOUND );  /* the program has given up */
+ }
+ 
+-/* What a program that got STATUS_MORE_PROCESSING_REQUIRED waits for. With an
+- * address it is about a datagram to it, and the status is the answer. */
++static void return_net_event( struct event **event, obj_handle_t *handle )
++{
++    if (!*event && !(*event = create_event( NULL, empty_str, 0, 1, 0, NULL ))) return;
++    if ((*handle = alloc_handle_no_access_check( current->process, *event, SYNCHRONIZE, 0 ))) set_error( STATUS_PENDING );
++}
++
++/* What a program that got STATUS_MORE_PROCESSING_REQUIRED waits for before it tries again. */
+ DECL_HANDLER(wait_net_classify)
+ {
+-    const struct WS_sockaddr *addr = get_req_data();
+-    struct net_classify *classify, *next, *found = NULL;
+-    struct wine_net_classify info;
+-    unsigned int count = 0;
++    struct net_classify *classify;
+     struct sock *sock;
+ 
+     if (!(sock = (struct sock *)get_handle_obj( current->process, req->handle, 0, &sock_ops ))) return;
+-    if (get_req_data_size())
++    LIST_FOR_EACH_ENTRY( classify, &sock->classifies, struct net_classify, entry )
+     {
+-        if (get_req_data_size() < (addr->sa_family == WS_AF_INET6 ? sizeof(struct WS_sockaddr_in6) : sizeof(struct WS_sockaddr_in)) ||
+-            !fill_net_classify( sock, WINE_NET_CONNECT, &sock->addr.addr, addr, &info )) goto done;
+-        info.process = current->process->id;
+-        LIST_FOR_EACH_ENTRY_SAFE( classify, next, &sock->classifies, struct net_classify, entry )
+-            if (classify->datagram && classify->verdict && ++count > NET_MAX_DATAGRAMS)
+-            {
+-                free_net_classify( LIST_ENTRY( list_head( &sock->classifies ), struct net_classify, entry ));
+-                break;
+-            }
+-        if (!(found = find_net_classify( sock, &info, 1 )) && !(found = new_net_classify( sock, &info, 1 ))) goto done;
+-        if (found->verdict == WINE_NET_PERMIT)
+-        {
+-            if (found->generation == net_filter_generation) found->used = 1;
+-            else free_net_classify( found );
+-            goto done;
+-        }
+-        if (found->verdict == WINE_NET_BLOCK)
+-        {
+-            free_net_classify( found );  /* the next one is asked about again */
+-            set_error( STATUS_ACCESS_DENIED );
+-            goto done;
+-        }
+-    }
+-    else LIST_FOR_EACH_ENTRY( classify, &sock->classifies, struct net_classify, entry )
+-    {
+-        if (classify->verdict || classify->acceptfd != -1 || classify->datagram) continue;
++        if (classify->verdict || classify->kind != NET_CLASSIFY_ONCE) continue;
+         if (classify->info.process != current->process->id) continue;
+-        found = classify;
++        return_net_event( &classify->event, &reply->event );
+         break;
+     }
+-    if (found)
+-    {
+-        if (!found->event) found->event = create_event( NULL, empty_str, 0, 1, 0, NULL );
+-        if (found->event && (reply->event = alloc_handle_no_access_check( current->process, found->event, SYNCHRONIZE, 0 )))
+-            set_error( STATUS_PENDING );
+-    }
+-done:
+     release_object( sock );
+ }
+diff --git a/server/net_stream.h b/server/net_stream.h
+--- a/server/net_stream.h
++++ b/server/net_stream.h
+@@ -57,7 +57,10 @@ struct net_stream
+     int                      aborted;
+     int                      closed;
+     int                      outbound;    /* the program has opened the connection */
++    int                      notify;      /* the drivers have to hear of its closure */
++    struct net_flow         *flow;
+     struct timeout_user     *linger;
++    struct wine_net_classify closure;
+     struct wine_net_classify info;
+ };
+ 
+@@ -100,7 +103,7 @@ static int is_net_stage_active( const struct net_stage
+ 
+ static int is_net_stage_active( const struct net_stage *stage )
+ {
+-    return stage->host && (stage->host->mask & (1 << stage->stream->info.operation));
++    return stage->host && (stage->host->mask & (1u << stage->stream->info.operation));
+ }
+ 
+ /* more is kept only when a host asks for it */
+@@ -320,7 +323,7 @@ static void close_net_stream( struct net_stream *strea
+ static void close_net_stream( struct net_stream *stream )
+ {
+     struct linger linger = { 1, 0 };
+-    struct net_filter_host *host;
++    struct net_flow_host *host;
+     unsigned int i, d;
+ 
+     stream->closed = 1;
+@@ -330,18 +333,13 @@ static void close_net_stream( struct net_stream *strea
+     for (d = 0; d < 2; d++) stop_net_direction( &stream->dir[d] );
+     for (i = 0; i < stream->dir[0].count; i++)
+     {
+-        struct net_stream_gone *gone;
+-
+-        if (!(host = stream->dir[0].stages[i].host)) continue;
+-        host->streams--;
+-        if ((gone = mem_alloc( sizeof(*gone) )))
+-        {
+-            gone->id = stream->info.id;
+-            gone->given = stream->dir[0].stages[i].given + stream->dir[1].stages[i].given;
+-            list_add_tail( &host->gone, &gone->entry );
+-        }
+-        set_event( host->event );
++        /* the stages of a host are in the opposite place in the other direction */
++        if (!stream->dir[0].stages[i].host || !(host = get_net_flow_host( stream->flow, stream->dir[0].stages[i].host ))) continue;
++        host->given = stream->dir[0].stages[i].given + stream->dir[1].stages[stream->dir[1].count - 1 - i].given;
+     }
++    end_net_flow( stream->flow );
++    stream->flow = NULL;
++    if (stream->notify) send_net_notice( &stream->closure );
+     for (d = 0; d < 2; d++)
+     {
+         /* close resets the connection */
+@@ -350,6 +348,13 @@ static void close_net_stream( struct net_stream *strea
+         stream->fd[d] = NULL;
+     }
+     release_object( stream );
++}
++
++/* The program has closed its socket, so this tells the drivers when it is over. */
++static void end_net_stream_with( struct net_stream *stream, const struct wine_net_classify *info )
++{
++    stream->closure = *info;
++    stream->notify = 1;
+ }
+ 
+ /* to be called after every change; the stream may be gone afterwards */
+@@ -467,7 +472,6 @@ static struct net_stream *create_net_stream( struct so
+ 
+ static struct net_stream *create_net_stream( struct sock *sock, int real, int local, int outbound )
+ {
+-    static unsigned int last_id;
+     struct net_filter_host *host;
+     struct net_stream *stream;
+     unsigned int d, i, count = 0;
+@@ -479,10 +483,10 @@ static struct net_stream *create_net_stream( struct so
+         return NULL;
+     }
+     memset( &stream->obj + 1, 0, sizeof(*stream) - sizeof(stream->obj) );
+-    fill_net_classify( sock, WINE_NET_STREAM, &sock->addr.addr, &sock->peer_addr.addr, &stream->info );
+-    stream->info.process = sock->process_id;
+-    if (!++last_id) ++last_id;
+-    stream->info.id = last_id;
++    fill_net_connection( sock, WINE_NET_STREAM, &stream->info );
++    if (!(stream->flow = sock->flow)) stream->flow = create_net_flow();
++    sock->flow = NULL;
++    if (stream->flow) stream->info.id = stream->info.flow = stream->flow->id;
+     stream->outbound = outbound;
+     stream->fd[0] = create_anonymous_fd( &net_stream_fd_ops, real, &stream->obj, 0 );
+     stream->fd[1] = create_anonymous_fd( &net_stream_fd_ops, local, &stream->obj, 0 );
+@@ -490,16 +494,22 @@ static struct net_stream *create_net_stream( struct so
+     for (d = 0; d < 2; d++)
+         if ((stream->dir[d].stages = mem_alloc( (count + 1) * sizeof(struct net_stage) )))
+             memset( stream->dir[d].stages, 0, (count + 1) * sizeof(struct net_stage) );
+-    if (!stream->fd[0] || !stream->fd[1] || !stream->dir[0].stages || !stream->dir[1].stages)
++    if (!stream->flow || !stream->fd[0] || !stream->fd[1] || !stream->dir[0].stages || !stream->dir[1].stages)
+     {
++        end_net_flow( stream->flow );
+         release_object( stream );
+         return NULL;
+     }
+     i = 0;
+     LIST_FOR_EACH_ENTRY( host, &net_filter_hosts, struct net_filter_host, entry )
+     {
+-        if (!(host->mask & (1 << stream->info.operation)) || host->process->id == stream->info.process) continue;
+-        host->streams++;
++        if (!is_net_host_asked( host, &stream->info )) continue;
++        if (!add_net_flow_host( stream->flow, host ))
++        {
++            end_net_flow( stream->flow );
++            release_object( stream );
++            return NULL;
++        }
+         /* what comes in passes them in the opposite order */
+         stream->dir[WINE_NET_SEND].stages[i++].host = host;
+     }
+@@ -669,6 +679,11 @@ DECL_HANDLER(put_net_stream)
+         set_error( STATUS_PORT_DISCONNECTED );
+         return;
+     }
++    if (req->action == WINE_NET_STREAM_CHECK)
++    {
++        if (!is_net_flow_known( host, req->id )) set_error( STATUS_NOT_FOUND );
++        return;
++    }
+     LIST_FOR_EACH_ENTRY( stream, &net_streams, struct net_stream, entry )
+     {
+         if (stream->info.id != req->id) continue;
+@@ -687,7 +702,6 @@ DECL_HANDLER(put_net_stream)
+         set_error( STATUS_NOT_FOUND );
+         return;
+     }
+-    if (req->action == WINE_NET_STREAM_CHECK) return;
+     if (req->action == WINE_NET_STREAM_ABORT)
+     {
+         stream->aborted = 1;
+diff --git a/server/object.h b/server/object.h
+--- a/server/object.h
++++ b/server/object.h
+@@ -344,6 +344,7 @@ extern void init_threading(void);
+ 
+ /* symbolic link functions */
+ 
++extern WCHAR *get_native_file_name( struct unicode_str name, data_size_t *len );
+ extern data_size_t reply_native_file_name( struct unicode_str name, unsigned int overflow );
+ extern struct object *create_root_symlink( struct object *root, struct unicode_str name,
+                                            unsigned int attr, const struct security_descriptor *sd );
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1785,6 +1785,7 @@ enum server_fd_type
+     obj_handle_t wait;          /* handle to wait on for blocking recv */
+     unsigned int options;       /* device open options */
+     int          nonblocking;   /* is socket non-blocking? */
++    int          filtered;      /* the data comes from get_net_datagram */
+ @END
+ 
+ 
+@@ -4661,14 +4662,15 @@ enum inproc_sync_type
+ /* Get the next question for a network filter driver, with the data it is about; no data if there is none */
+ @REQ(get_net_classify)
+ @REPLY
+-    VARARG(classify,bytes);    /* struct wine_net_classify or wine_net_stream */
++    VARARG(classify,bytes);    /* struct wine_net_classify, wine_net_datagram or wine_net_stream */
+ @END
+ 
+ 
+ /* Answer a question */
+ @REQ(put_net_classify)
+     unsigned int    id;
+-    int             verdict;   /* WINE_NET_PERMIT, _BLOCK or _PEND */
++    int             verdict;   /* WINE_NET_PERMIT, _BLOCK, _ABSORB or _PEND */
++    VARARG(redirect,bytes);    /* struct wine_net_redirect; the verdict follows later */
+ @END
+ 
+ 
+@@ -4688,12 +4690,57 @@ enum inproc_sync_type
+ /* Get an event for what a network filter driver has not decided yet */
+ @REQ(wait_net_classify)
+     obj_handle_t    handle;    /* socket */
+-    VARARG(addr,bytes);        /* where a datagram goes */
++@REPLY
++    obj_handle_t    event;     /* with STATUS_PENDING */
++@END
++
++
++/* Ask whether a datagram may be sent; again after the event as long as it is STATUS_PENDING */
++@REQ(filter_net_datagram)
++    obj_handle_t    handle;    /* socket */
++    unsigned int    id;        /* of one that was shown */
++    data_size_t     addr_len;  /* 0: to where the socket is connected */
++    int             with_data;
++    VARARG(data,bytes);        /* the address, and the datagram */
+ @REPLY
+     obj_handle_t    event;     /* with STATUS_PENDING */
++    unsigned int    id;        /* and this for the next request */
++    unsigned int    state;     /* WINE_NET_DATAGRAM_* */
++    VARARG(addr,bytes);
+ @END
+ 
++#define WINE_NET_DATAGRAM_REDIRECTED 1 /* it goes to the address in the reply */
++#define WINE_NET_DATAGRAM_SHOW       2 /* the drivers want to see the data */
++#define WINE_NET_DATAGRAM_DONE       4 /* it was sent, or nobody is to know that it was not */
+ 
++
++/* Get the next datagram that network filter drivers have allowed */
++@REQ(get_net_datagram)
++    obj_handle_t    handle;    /* socket */
++    int             peek;
++@REPLY
++    data_size_t     addr_len;
++    data_size_t     control_len;
++    int             msg_flags; /* of recvmsg() */
++    data_size_t     total;
++    VARARG(data,bytes);        /* the address, the control data and the datagram */
++@END
++
++
++/* Send a datagram for a program or let it receive one */
++@REQ(inject_net_datagram)
++    VARARG(datagram,bytes);    /* struct wine_net_datagram and the data */
++@END
++
++
++/* Get the sockets that have an address */
++@REQ(get_net_endpoints)
++@REPLY
++    unsigned int    count;
++    VARARG(endpoints,bytes);   /* struct wine_net_classify */
++@END
++
++
+ /* List the images that drivers are made of, in all driver hosts */
+ @REQ(get_kernel_modules)
+ @REPLY
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -362,6 +362,10 @@ DECL_HANDLER(wait_net_classify);
+ DECL_HANDLER(put_net_classify);
+ DECL_HANDLER(put_net_stream);
+ DECL_HANDLER(wait_net_classify);
++DECL_HANDLER(filter_net_datagram);
++DECL_HANDLER(get_net_datagram);
++DECL_HANDLER(inject_net_datagram);
++DECL_HANDLER(get_net_endpoints);
+ DECL_HANDLER(get_kernel_modules);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+@@ -722,6 +726,10 @@ static const req_handler req_handlers[REQ_NB_REQUESTS]
+     (req_handler)req_put_net_classify,
+     (req_handler)req_put_net_stream,
+     (req_handler)req_wait_net_classify,
++    (req_handler)req_filter_net_datagram,
++    (req_handler)req_get_net_datagram,
++    (req_handler)req_inject_net_datagram,
++    (req_handler)req_get_net_endpoints,
+     (req_handler)req_get_kernel_modules,
+ };
+ 
+@@ -1149,6 +1157,7 @@ C_ASSERT( offsetof(struct recv_socket_reply, nonblocki
+ C_ASSERT( offsetof(struct recv_socket_reply, wait) == 8 );
+ C_ASSERT( offsetof(struct recv_socket_reply, options) == 12 );
+ C_ASSERT( offsetof(struct recv_socket_reply, nonblocking) == 16 );
++C_ASSERT( offsetof(struct recv_socket_reply, filtered) == 20 );
+ C_ASSERT( sizeof(struct recv_socket_reply) == 24 );
+ C_ASSERT( offsetof(struct send_socket_request, flags) == 12 );
+ C_ASSERT( offsetof(struct send_socket_request, async) == 16 );
+@@ -2691,6 +2700,27 @@ C_ASSERT( sizeof(struct wait_net_classify_reply) == 16
+ C_ASSERT( sizeof(struct wait_net_classify_request) == 16 );
+ C_ASSERT( offsetof(struct wait_net_classify_reply, event) == 8 );
+ C_ASSERT( sizeof(struct wait_net_classify_reply) == 16 );
++C_ASSERT( offsetof(struct filter_net_datagram_request, handle) == 12 );
++C_ASSERT( offsetof(struct filter_net_datagram_request, id) == 16 );
++C_ASSERT( offsetof(struct filter_net_datagram_request, addr_len) == 20 );
++C_ASSERT( offsetof(struct filter_net_datagram_request, with_data) == 24 );
++C_ASSERT( sizeof(struct filter_net_datagram_request) == 32 );
++C_ASSERT( offsetof(struct filter_net_datagram_reply, event) == 8 );
++C_ASSERT( offsetof(struct filter_net_datagram_reply, id) == 12 );
++C_ASSERT( offsetof(struct filter_net_datagram_reply, state) == 16 );
++C_ASSERT( sizeof(struct filter_net_datagram_reply) == 24 );
++C_ASSERT( offsetof(struct get_net_datagram_request, handle) == 12 );
++C_ASSERT( offsetof(struct get_net_datagram_request, peek) == 16 );
++C_ASSERT( sizeof(struct get_net_datagram_request) == 24 );
++C_ASSERT( offsetof(struct get_net_datagram_reply, addr_len) == 8 );
++C_ASSERT( offsetof(struct get_net_datagram_reply, control_len) == 12 );
++C_ASSERT( offsetof(struct get_net_datagram_reply, msg_flags) == 16 );
++C_ASSERT( offsetof(struct get_net_datagram_reply, total) == 20 );
++C_ASSERT( sizeof(struct get_net_datagram_reply) == 24 );
++C_ASSERT( sizeof(struct inject_net_datagram_request) == 16 );
++C_ASSERT( sizeof(struct get_net_endpoints_request) == 16 );
++C_ASSERT( offsetof(struct get_net_endpoints_reply, count) == 8 );
++C_ASSERT( sizeof(struct get_net_endpoints_reply) == 16 );
+ C_ASSERT( sizeof(struct get_kernel_modules_request) == 16 );
+ C_ASSERT( offsetof(struct get_kernel_modules_reply, total) == 8 );
+ C_ASSERT( sizeof(struct get_kernel_modules_reply) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -782,6 +782,7 @@ static void dump_recv_socket_reply( const struct recv_
+     fprintf( stderr, " wait=%04x", req->wait );
+     fprintf( stderr, ", options=%08x", req->options );
+     fprintf( stderr, ", nonblocking=%d", req->nonblocking );
++    fprintf( stderr, ", filtered=%d", req->filtered );
+ }
+ 
+ static void dump_send_socket_request( const struct send_socket_request *req )
+@@ -3933,6 +3934,7 @@ static void dump_put_net_classify_request( const struc
+ {
+     fprintf( stderr, " id=%08x", req->id );
+     fprintf( stderr, ", verdict=%d", req->verdict );
++    dump_varargs_bytes( ", redirect=", cur_size );
+ }
+ 
+ static void dump_put_net_stream_request( const struct put_net_stream_request *req )
+@@ -3950,12 +3952,58 @@ static void dump_wait_net_classify_request( const stru
+ static void dump_wait_net_classify_request( const struct wait_net_classify_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
+-    dump_varargs_bytes( ", addr=", cur_size );
+ }
+ 
+ static void dump_wait_net_classify_reply( const struct wait_net_classify_reply *req )
+ {
+     fprintf( stderr, " event=%04x", req->event );
++}
++
++static void dump_filter_net_datagram_request( const struct filter_net_datagram_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", id=%08x", req->id );
++    fprintf( stderr, ", addr_len=%u", req->addr_len );
++    fprintf( stderr, ", with_data=%d", req->with_data );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_filter_net_datagram_reply( const struct filter_net_datagram_reply *req )
++{
++    fprintf( stderr, " event=%04x", req->event );
++    fprintf( stderr, ", id=%08x", req->id );
++    fprintf( stderr, ", state=%08x", req->state );
++    dump_varargs_bytes( ", addr=", cur_size );
++}
++
++static void dump_get_net_datagram_request( const struct get_net_datagram_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", peek=%d", req->peek );
++}
++
++static void dump_get_net_datagram_reply( const struct get_net_datagram_reply *req )
++{
++    fprintf( stderr, " addr_len=%u", req->addr_len );
++    fprintf( stderr, ", control_len=%u", req->control_len );
++    fprintf( stderr, ", msg_flags=%d", req->msg_flags );
++    fprintf( stderr, ", total=%u", req->total );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_inject_net_datagram_request( const struct inject_net_datagram_request *req )
++{
++    dump_varargs_bytes( " datagram=", cur_size );
++}
++
++static void dump_get_net_endpoints_request( const struct get_net_endpoints_request *req )
++{
++}
++
++static void dump_get_net_endpoints_reply( const struct get_net_endpoints_reply *req )
++{
++    fprintf( stderr, " count=%08x", req->count );
++    dump_varargs_bytes( ", endpoints=", cur_size );
+ }
+ 
+ static void dump_get_kernel_modules_request( const struct get_kernel_modules_request *req )
+@@ -4327,6 +4375,10 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_put_net_classify_request,
+     (dump_func)dump_put_net_stream_request,
+     (dump_func)dump_wait_net_classify_request,
++    (dump_func)dump_filter_net_datagram_request,
++    (dump_func)dump_get_net_datagram_request,
++    (dump_func)dump_inject_net_datagram_request,
++    (dump_func)dump_get_net_endpoints_request,
+     (dump_func)dump_get_kernel_modules_request,
+ };
+ 
+@@ -4687,6 +4739,10 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] 
+     NULL,
+     NULL,
+     (dump_func)dump_wait_net_classify_reply,
++    (dump_func)dump_filter_net_datagram_reply,
++    (dump_func)dump_get_net_datagram_reply,
++    NULL,
++    (dump_func)dump_get_net_endpoints_reply,
+     (dump_func)dump_get_kernel_modules_reply,
+ };
+ 
+@@ -5047,6 +5103,10 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "put_net_classify",
+     "put_net_stream",
+     "wait_net_classify",
++    "filter_net_datagram",
++    "get_net_datagram",
++    "inject_net_datagram",
++    "get_net_endpoints",
+     "get_kernel_modules",
+ };
+ 
+diff --git a/server/sock.c b/server/sock.c
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -118,6 +118,7 @@
+ #include "thread.h"
+ #include "request.h"
+ #include "user.h"
++#include "wine/net_filter.h"
+ 
+ #if defined(linux) && !defined(IP_UNICAST_IF)
+ #define IP_UNICAST_IF 50
+@@ -304,6 +305,27 @@ struct sock
+     struct net_stream  *stream;      /* the way of its data through network filter drivers */
+     int                 no_stream;   /* the program may have the descriptor already */
+     unsigned int        process_id;  /* of the process that listens or connects */
++    unsigned int        binder_id;   /* of the one that has bound it */
++    struct list         net_entry;   /* in the list of all sockets */
++    unsigned int        endpoint;    /* what network filter drivers know it by */
++    unsigned int        parent;      /* endpoint of the listening socket that it comes from */
++    struct net_flow    *flow;        /* its connection */
++    struct net_classify *establishing; /* the drivers hear of the connection */
++    struct list         peers;       /* addresses with which it exchanges datagrams */
++    unsigned int        peer_count;
++    struct list         datagrams;   /* received and shown to the drivers, see net_datagram.h */
++    unsigned int        datagram_count;
++    data_size_t         datagram_size;
++    struct list         sent;        /* datagrams the drivers look at before they are sent */
++    unsigned int        sent_count;
++    unsigned int        signaled : 1; /* the program is about to hear of a datagram */
++    unsigned int        full : 1;    /* the system keeps what arrives until there is room here */
++    unsigned int        marked : 1;  /* ntdll knows that datagrams may be here */
++    unsigned int        backlog;     /* connections that may wait here */
++    unsigned int        closes : 1;  /* the drivers have to hear of its end */
++    unsigned int        releases : 1; /* and of that of its address */
++    unsigned int        redirected : 1; /* connected to another address than the program wanted */
++    struct wine_net_redirect redirect;
+ };
+ 
+ static int is_tcp_socket( struct sock *sock )
+@@ -805,6 +827,9 @@ void sock_init(void)
+     }
+ }
+ 
++static int select_net_connections( struct sock *sock, int events );
++static int select_net_datagram( struct sock *sock, int events );
++
+ static void sock_reselect( struct sock *sock )
+ {
+     int ev = sock_get_poll_events( sock->fd );
+@@ -812,6 +837,8 @@ static void sock_reselect( struct sock *sock )
+     if (debug_level)
+         fprintf(stderr,"sock_reselect(%p): new mask %x\n", sock, ev);
+ 
++    if (ev > 0 && (ev & POLLIN) && !list_empty( &sock->datagrams )) ev = select_net_datagram( sock, ev );
++    if (ev > 0 && (ev & POLLIN) && sock->state == SOCK_LISTENING) ev = select_net_connections( sock, ev );
+     set_fd_events( sock->fd, ev );
+ }
+ 
+@@ -1285,6 +1312,8 @@ static int sock_dispatch_asyncs( struct sock *sock, in
+         if (async_waiting( &sock->read_q ))
+         {
+             if (debug_level) fprintf( stderr, "activating read queue for socket %p\n", sock );
++            /* ntdll has to know where to take the data from */
++            async_set_alert_info( &sock->read_q, !list_empty( &sock->datagrams ) );
+             async_wake_up( &sock->read_q, STATUS_ALERTED );
+         }
+         event &= ~(POLLIN | POLLPRI);
+@@ -1395,6 +1424,7 @@ static void sock_dispatch_events( struct sock *sock, e
+ 
+ #include "net_filter.h"
+ #include "net_stream.h"
++#include "net_datagram.h"
+ 
+ static void sock_poll_event( struct fd *fd, int event )
+ {
+@@ -1426,6 +1456,21 @@ static void sock_poll_event( struct fd *fd, int event 
+         }
+         else if (event & POLLOUT)
+         {
++            int allowed = check_net_connection( sock );
++
++            if (!allowed)
++            {
++                event = 0;
++                break;
++            }
++            if (allowed < 0)
++            {
++                reset_net_connection( sock );
++                sock->state = SOCK_UNCONNECTED;
++                sock->errors[AFD_POLL_BIT_CONNECT_ERR] = error = EACCES;
++                event = POLLERR;
++                break;
++            }
+             sock->state = SOCK_CONNECTED;
+             sock->connect_time = current_time;
+             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
+@@ -1434,7 +1479,7 @@ static void sock_poll_event( struct fd *fd, int event 
+         break;
+ 
+     case SOCK_LISTENING:
+-        if ((event & POLLIN) && net_filter_wants( sock, WINE_NET_ACCEPT ))
++        if ((event & POLLIN) && wants_net_connections( sock ))
+         {
+             take_net_connections( sock );
+             event &= ~POLLIN;
+@@ -1446,6 +1491,12 @@ static void sock_poll_event( struct fd *fd, int event 
+     case SOCK_CONNECTIONLESS:
+         if (sock->reset)
+             event &= ~(POLLIN | POLLERR | POLLHUP);
++        if (filters_net_datagrams( sock ))
++        {
++            if (event & POLLIN) take_net_datagrams( sock );
++            event &= ~POLLIN;
++            if (has_net_datagram( sock )) event |= POLLIN;
++        }
+ 
+         if (sock->type == WS_SOCK_STREAM && (event & POLLIN))
+         {
+@@ -1572,7 +1623,7 @@ static int sock_get_poll_events( struct fd *fd )
+         return -1;
+ 
+     case SOCK_CONNECTING:
+-        return POLLOUT;
++        return sock->establishing && !sock->establishing->verdict ? 0 : POLLOUT;
+ 
+     case SOCK_LISTENING:
+         if (!list_empty( &sock->accept_list ) || (mask & AFD_POLL_ACCEPT))
+@@ -1764,8 +1815,11 @@ static void sock_destroy( struct object *obj )
+ 
+     if ( sock->deferred )
+         release_object( sock->deferred );
+-    free_net_classifies( sock );
++    list_remove( &sock->net_entry );
++    free_net_datagrams( sock );
++    end_net_socket( sock );
+     close_net_stream_program( sock );
++    free_net_classifies( sock );
+ 
+     async_wake_up( &sock->ifchange_q, STATUS_CANCELLED );
+     sock_release_ifchange( sock );
+@@ -1832,10 +1886,7 @@ static struct sock *create_socket(void)
+     init_async_queue( &sock->poll_q );
+     memset( sock->errors, 0, sizeof(sock->errors) );
+     list_init( &sock->accept_list );
+-    list_init( &sock->classifies );
+-    sock->stream = NULL;
+-    sock->no_stream = 0;
+-    sock->process_id = 0;
++    init_net_filter( sock );
+     return sock;
+ }
+ 
+@@ -2076,7 +2127,7 @@ static int init_socket( struct sock *sock, int family,
+ }
+ 
+ /* accepts a socket and inits it */
+-static int accept_new_fd( struct sock *sock )
++static int accept_new_fd( struct sock *sock, struct net_accepted *accepted )
+ {
+ 
+     /* Try to accept(2). We can't be safe that this an already connected socket
+@@ -2087,10 +2138,11 @@ static int accept_new_fd( struct sock *sock )
+     socklen_t slen = sizeof(saddr);
+     int acceptfd, more;
+ 
+-    if (net_filter_wants( sock, WINE_NET_ACCEPT ) || has_net_connection( sock ))
++    memset( accepted, 0, sizeof(*accepted) );
++    if (wants_net_connections( sock ) || has_net_connection( sock ))
+     {
+         take_net_connections( sock );
+-        if ((acceptfd = get_net_connection( sock, &more )) == -1) set_error( STATUS_DEVICE_NOT_READY );
++        if ((acceptfd = get_net_connection( sock, accepted, &more )) == -1) set_error( STATUS_DEVICE_NOT_READY );
+         else if (more) signal_net_accept( sock );
+         return acceptfd;
+     }
+@@ -2118,11 +2170,13 @@ static struct sock *accept_socket( struct sock *sock )
+     else
+     {
+         union unix_sockaddr unix_addr;
++        struct net_accepted accepted;
+         socklen_t unix_len;
+ 
+-        if ((acceptfd = accept_new_fd( sock )) == -1) return NULL;
++        if ((acceptfd = accept_new_fd( sock, &accepted )) == -1) return NULL;
+         if (!(acceptsock = create_socket()))
+         {
++            end_net_flow( accepted.flow );
+             close( acceptfd );
+             return NULL;
+         }
+@@ -2144,6 +2198,7 @@ static struct sock *accept_socket( struct sock *sock )
+         acceptsock->sndtimeo            = sock->sndtimeo;
+         acceptsock->rcvtimeo            = sock->rcvtimeo;
+         acceptsock->connect_time        = current_time;
++        take_net_accepted( acceptsock, sock, &accepted );
+ 
+         if (sock->event) acceptsock->event = (struct event *)grab_object( sock->event );
+         if (!(acceptsock->fd = create_anonymous_fd( &sock_fd_ops, acceptfd, &acceptsock->obj,
+@@ -2152,7 +2207,6 @@ static struct sock *accept_socket( struct sock *sock )
+             release_object( acceptsock );
+             return NULL;
+         }
+-        acceptsock->process_id = sock->process_id;
+         unix_len = sizeof(unix_addr);
+         if (!getsockname( acceptfd, &unix_addr.addr, &unix_len ))
+         {
+@@ -2178,6 +2232,7 @@ static int accept_into_socket( struct sock *sock, stru
+     socklen_t unix_len;
+     int acceptfd;
+     struct fd *newfd;
++    struct net_accepted accepted;
+ 
+     if (get_unix_fd( sock->fd ) == -1) return FALSE;
+ 
+@@ -2190,18 +2245,26 @@ static int accept_into_socket( struct sock *sock, stru
+ 
+         set_fd_user( newfd, &sock_fd_ops, &acceptsock->obj );
+ 
++        accepted.endpoint = sock->deferred->endpoint;
++        accepted.flow = sock->deferred->flow;
++        sock->deferred->flow = NULL;
++        sock->deferred->closes = 0;
+         release_object( sock->deferred );
+         sock->deferred = NULL;
+     }
+     else
+     {
+-        if ((acceptfd = accept_new_fd( sock )) == -1)
++        if ((acceptfd = accept_new_fd( sock, &accepted )) == -1)
+             return FALSE;
+ 
+         if (!(newfd = create_anonymous_fd( &sock_fd_ops, acceptfd, &acceptsock->obj,
+                                             get_fd_options( acceptsock->fd ) )))
++        {
++            end_net_flow( accepted.flow );
+             return FALSE;
++        }
+     }
++    take_net_accepted( acceptsock, sock, &accepted );
+     acceptsock->state = SOCK_CONNECTED;
+     acceptsock->bound = 1;
+     acceptsock->pending_events = 0;
+@@ -2225,7 +2288,6 @@ static int accept_into_socket( struct sock *sock, stru
+                                                             &acceptsock->peer_addr.addr,
+                                                             sizeof(acceptsock->peer_addr) );
+     }
+-    acceptsock->process_id = sock->process_id;
+     start_net_stream( acceptsock, 0 );
+ 
+     clear_error();
+@@ -2743,7 +2805,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+             return;
+         }
+ 
+-        if (!check_net_filter( sock, WINE_NET_LISTEN, &sock->addr.addr, NULL )) return;
++        if (!check_net_filter( sock, WINE_NET_LISTEN, &sock->addr.addr )) return;
+ 
+         sock->process_id = current->process->id;
+         if (listen( unix_fd, params->backlog ) < 0)
+@@ -2753,6 +2815,8 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+         }
+ 
+         sock->state = SOCK_LISTENING;
++        sock->backlog = params->backlog > 0 ? min( params->backlog, NET_MAX_BACKLOG ) : NET_MAX_BACKLOG;
++        sock->closes = 1;
+ 
+         /* a listening socket can no longer be accepted into */
+         allow_fd_caching( sock->fd );
+@@ -2769,7 +2833,8 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+         union unix_sockaddr unix_addr, peer_addr;
+         struct connect_req *req;
+         socklen_t unix_len;
+-        int send_len, ret;
++        int send_len, ret, redirected;
++        struct wine_net_redirect redirect;
+ 
+         if (get_req_data_size() < sizeof(*params) ||
+             get_req_data_size() - sizeof(*params) < params->addr_len)
+@@ -2825,8 +2890,18 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+-        if (!check_net_filter( sock, WINE_NET_CONNECT, &sock->addr.addr, addr )) return;
++        redirected = 0;
++        if (!check_net_connect( sock, addr, &redirected, &redirect )) return;
++        if (redirected)
++        {
++            union win_sockaddr target;
+ 
++            memset( &target, 0, sizeof(target) );
++            memcpy( &target, addr, min( params->addr_len, sizeof(target) ));
++            set_net_address( &target, &redirect );
++            unix_len = sockaddr_to_unix( &target.addr, params->addr_len, &unix_addr );
++        }
++
+         if (sock->state == SOCK_UNCONNECTED) /* clear events */
+         {
+             sock->pending_events &= ~AFD_POLL_CONNECT_ERR;
+@@ -2835,7 +2910,10 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+         if (unix_addr.addr.sa_family == AF_INET && !memcmp( &unix_addr.in.sin_addr, magic_loopback_addr, 4 ))
+             unix_addr.in.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+ 
+-        memcpy( &peer_addr, &unix_addr, sizeof(unix_addr) );
++        /* the program does not learn that it goes elsewhere */
++        if (redirected) sockaddr_to_unix( addr, params->addr_len, &peer_addr );
++        else memcpy( &peer_addr, &unix_addr, sizeof(unix_addr) );
++        if (is_tcp_socket( sock )) end_net_connection( sock );
+         ret = connect( unix_fd, &unix_addr.addr, unix_len );
+ #ifdef __APPLE__
+         if (ret < 0 && errno == EINVAL && sock->connect_tried && sock->type == WS_SOCK_STREAM
+@@ -2881,12 +2959,17 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+ 
+         /* a connected or connecting socket can no longer be accepted into, but
+          * its data may get another way when it is connected */
+-        if (!wants_net_stream( sock ))
++        if (!wants_net_stream( sock ) && !net_filter_wants( sock, WINE_NET_ESTABLISHED ))
+         {
+             allow_fd_caching( sock->fd );
+             sock->no_stream = 1;
+         }
+         sock->process_id = current->process->id;
++        sock->redirected = redirected;
++        if (redirected) sock->redirect = redirect;
++        sock->parent = 0;
++        if (is_tcp_socket( sock ) || is_datagram_socket( sock )) sock->closes = 1;
++        if (!ret && is_tcp_socket( sock ) && net_filter_wants( sock, WINE_NET_ESTABLISHED )) ret = -1;  /* the drivers are asked first */
+ 
+         unix_len = sizeof(unix_addr);
+         getsockname( unix_fd, &unix_addr.addr, &unix_len );
+@@ -3163,7 +3246,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+-        if (!check_net_filter( sock, WINE_NET_BIND, &params->addr, NULL )) return;
++        if (!check_net_filter( sock, WINE_NET_BIND, &params->addr )) return;
+         bind_addr = unix_addr;
+ 
+         if (unix_addr.addr.sa_family == AF_INET)
+@@ -3258,6 +3341,9 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t co
+ 
+         sock->bound = 1;
+         sock->user_bound = 1;
++        sock->process_id = sock->binder_id = current->process->id;
++        sock->releases = 1;
++        if (is_datagram_socket( sock )) sock->closes = 1;
+ 
+         unix_len = sizeof(bind_addr);
+         if (!getsockname( unix_fd, &bind_addr.addr, &unix_len ))
+@@ -4076,6 +4162,12 @@ DECL_HANDLER(recv_socket)
+         status = STATUS_PIPE_DISCONNECTED;
+     else if (sock->reset)
+         status = STATUS_CONNECTION_RESET;
++    else if (filters_net_datagrams( sock ))
++    {
++        reply->filtered = 1;
++        take_net_datagrams( sock );
++        if (has_net_datagram( sock ) && !async_queued( &sock->read_q )) status = STATUS_ALERTED;
++    }
+     else if (!async_queued( &sock->read_q ))
+     {
+         /* If read_q is not empty, we cannot really tell if the already queued
+@@ -4158,30 +4250,14 @@ DECL_HANDLER(send_socket)
+     if (!sock) return;
+     fd = sock->fd;
+ 
+-    if ((sock->type == WS_SOCK_DGRAM || sock->type == WS_SOCK_RAW) && !(req->flags & SERVER_SOCKET_IO_FILTERED) && net_filter_wants( sock, WINE_NET_CONNECT ))
++    if (!(req->flags & SERVER_SOCKET_IO_FILTERED) && wants_net_datagram( sock ))
+     {
+         set_error( STATUS_MORE_PROCESSING_REQUIRED );
+         release_object( sock );
+         return;
+     }
+ 
+-    if (sock->type == WS_SOCK_DGRAM && !sock->bound)
+-    {
+-        union unix_sockaddr unix_addr;
+-        socklen_t unix_len;
+-        int unix_fd = get_unix_fd( fd );
+-
+-        unix_len = get_unix_sockaddr_any( &unix_addr, sock->family );
+-        if (bind( unix_fd, &unix_addr.addr, unix_len ) < 0)
+-            bind_errno = errno;
+-
+-        if (getsockname( unix_fd, &unix_addr.addr, &unix_len ) >= 0)
+-        {
+-            sock->addr_len = sockaddr_from_unix( &unix_addr, &sock->addr.addr, sizeof(sock->addr) );
+-            sock->bound = 1;
+-        }
+-        else if (!bind_errno) bind_errno = errno;
+-    }
++    if (sock->type == WS_SOCK_DGRAM && !sock->bound) bind_errno = bind_datagram_socket( sock );
+ 
+     if (!force_async && !sock->nonblocking && is_fd_overlapped( fd ))
+         timeout = (timeout_t)sock->sndtimeo * -10000;
+diff --git a/server/symlink.c b/server/symlink.c
+--- a/server/symlink.c
++++ b/server/symlink.c
+@@ -211,12 +211,11 @@ DECL_HANDLER(create_symlink)
+ /* Image and mapped-file queries return a native device name. The fd retains
+  * its DOS name for Win32 callers. Translate a real drive link only, without
+  * assuming that a drive letter is a particular HarddiskVolume number. */
+-data_size_t reply_native_file_name( struct unicode_str name, unsigned int overflow )
++WCHAR *get_native_file_name( struct unicode_str name, data_size_t *len )
+ {
+     static const WCHAR dos[] = {'\\','?','?','\\'};
+     static const WCHAR device[] = {'\\','D','e','v','i','c','e','\\'};
+     struct symlink *link = NULL;
+-    data_size_t len = name.len;
+     const data_size_t prefix = 6 * sizeof(WCHAR);
+     WCHAR *data;
+ 
+@@ -235,15 +234,30 @@ data_size_t reply_native_file_name( struct unicode_str
+             link = NULL;
+         }
+     }
+-    if (link) len = link->len + name.len - prefix;
+-    if (len > get_reply_max_size()) set_error( overflow );
+-    else if (!link) set_reply_data( name.str, name.len );
+-    else if ((data = set_reply_data_size( len )))
++    if (!link)
++    {
++        *len = name.len;
++        return memdup( name.str, name.len );
++    }
++    *len = link->len + name.len - prefix;
++    if ((data = mem_alloc( *len )))
+     {
+         memcpy( data, link->target, link->len );
+         memcpy( data + link->len / sizeof(WCHAR), name.str + 6, name.len - prefix );
+     }
+-    if (link) release_object( link );
++    release_object( link );
++    return data;
++}
++
++data_size_t reply_native_file_name( struct unicode_str name, unsigned int overflow )
++{
++    data_size_t len;
++    WCHAR *data = get_native_file_name( name, &len );
++
++    if (!data) return 0;
++    if (len > get_reply_max_size()) set_error( overflow );
++    else set_reply_data( data, len );
++    free( data );
+     return len;
+ }
+ 

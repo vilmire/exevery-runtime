@@ -1,0 +1,241 @@
+win32u: send WM_ERASEBKGND to windows of other processes.
+
+A DC is good in its own process only, so the message carries the region that is to
+be erased, and the receiver gets a DC of its own with it. The painter waits 200 ms
+once for a thread that hangs, and not again until the server knows about it.
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -1927,7 +1927,71 @@
+     }
+     return client_rgn;
+ }
++
++/* The threads of other processes that did not answer a WM_ERASEBKGND lately. The server takes
++ * a thread for hung after 5 seconds and refuses such messages then; until it does, the painter
++ * must not wait for each window of that thread again. */
++#define HUNG_THREAD_DELAY 5000
++static struct { DWORD tid; ULONG tick; } hung_threads[4];
++static pthread_mutex_t hung_threads_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static BOOL is_thread_hung( DWORD tid )
++{
++    ULONG now = NtGetTickCount();
++    BOOL ret = FALSE;
++    unsigned int i;
+ 
++    pthread_mutex_lock( &hung_threads_lock );
++    for (i = 0; i < ARRAY_SIZE(hung_threads); i++)
++        if (hung_threads[i].tid == tid && now - hung_threads[i].tick < HUNG_THREAD_DELAY) ret = TRUE;
++    pthread_mutex_unlock( &hung_threads_lock );
++    return ret;
++}
++
++static void set_thread_hung( DWORD tid )
++{
++    ULONG now = NtGetTickCount();
++    unsigned int i, oldest = 0;
++
++    pthread_mutex_lock( &hung_threads_lock );
++    for (i = 0; i < ARRAY_SIZE(hung_threads); i++)
++    {
++        if (hung_threads[i].tid == tid || !hung_threads[i].tid)
++        {
++            oldest = i;
++            break;
++        }
++        if (now - hung_threads[i].tick > now - hung_threads[oldest].tick) oldest = i;
++    }
++    hung_threads[oldest].tid = tid;
++    hung_threads[oldest].tick = now;
++    pthread_mutex_unlock( &hung_threads_lock );
++}
++
++static BOOL send_erase_message( HWND hwnd, HDC hdc )
++{
++    BOOL other_process, ret = FALSE;
++    DWORD pid = 0, tid, error;
++
++    tid = get_window_thread( hwnd, &pid );
++    other_process = pid != GetCurrentProcessId();
++    if (other_process && is_thread_hung( tid )) return FALSE;
++
++    /* the window's own answer may be 0 too, and leaves the error alone */
++    error = RtlGetLastWin32Error();
++    RtlSetLastWin32Error( 0 );
++    /* don't wait long for a window of another thread, which may be hung */
++    if (send_message_timeout( hwnd, WM_ERASEBKGND, (WPARAM)hdc, 0, SMTO_ABORTIFHUNG,
++                              other_process ? 200 : 1000, FALSE )) ret = TRUE;
++    else if (RtlGetLastWin32Error() == ERROR_TIMEOUT)
++    {
++        ERR( "WM_ERASEBKGND to %p timed out\n", hwnd );
++        if (other_process) set_thread_hung( tid );
++    }
++    RtlSetLastWin32Error( error );
++    return ret;
++}
++
+ /***********************************************************************
+  *           send_erase
+  *
+@@ -1954,15 +2018,8 @@
+ 
+             if (flags & UPDATE_ERASE)
+             {
+-                /* don't erase if the clip box is empty, and don't wait long
+-                 * for a window of another thread, which may be hung */
+-                if (type != NULLREGION)
+-                {
+-                    need_erase = !send_message_timeout( hwnd, WM_ERASEBKGND, (WPARAM)hdc, 0,
+-                                                        SMTO_ABORTIFHUNG, 1000, FALSE );
+-                    if (need_erase && RtlGetLastWin32Error() == ERROR_TIMEOUT)
+-                        ERR( "WM_ERASEBKGND to %p timed out\n", hwnd );
+-                }
++                /* don't erase if the clip box is empty */
++                if (type != NULLREGION) need_erase = !send_erase_message( hwnd, hdc );
+             }
+             if (!hdc_ret) release_dc( hwnd, hdc, TRUE );
+         }
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -293,6 +293,13 @@
+ C_ASSERT( sizeof(struct packed_MDICREATESTRUCTW) >= sizeof(MDICREATESTRUCTW) );
+ C_ASSERT( sizeof(struct packed_COMBOBOXINFO) >= sizeof(COMBOBOXINFO) );
+ C_ASSERT( sizeof(struct packed_hook_extra_info) >= sizeof(struct hook_extra_info) );
++
++/* what the DC of WM_ERASEBKGND can paint to, in screen coordinates */
++struct packed_erase_clip
++{
++    UINT count;    /* ~0u if it is not known */
++    RECT rects[32];
++};
+ 
+ union packed_structs
+ {
+@@ -310,6 +317,7 @@
+     struct packed_MDICREATESTRUCTW mcs;
+     struct packed_COMBOBOXINFO cbi;
+     struct packed_hook_extra_info hook;
++    struct packed_erase_clip erase;
+ };
+ 
+ /* description of the data fields that need to be packed along with a sent message */
+@@ -563,8 +571,50 @@
+ {
+     if (!hwnd_filter || hwnd_filter == get_desktop_window()) return TRUE;
+     return (msg->hwnd == hwnd_filter || is_child( hwnd_filter, msg->hwnd ));
++}
++
++static UINT get_erase_clip( HDC hdc, struct packed_erase_clip *clip )
++{
++    char buffer[sizeof(RGNDATAHEADER) + sizeof(clip->rects)];
++    RGNDATA *data = (RGNDATA *)buffer;
++    HRGN rgn = NtGdiCreateRectRgn( 0, 0, 0, 0 );
++
++    clip->count = ~0u;
++    if (NtGdiGetRandomRgn( hdc, rgn, SYSRGN ) > 0)
++    {
++        if (NtGdiGetRegionData( rgn, sizeof(buffer), data ))
++        {
++            clip->count = data->rdh.nCount;
++            memcpy( clip->rects, data->Buffer, clip->count * sizeof(RECT) );
++        }
++        else
++        {
++            clip->count = 1;
++            NtGdiGetRgnBox( rgn, clip->rects );
++        }
++    }
++    NtGdiDeleteObjectApp( rgn );
++    return clip->count == ~0u ? 0 : clip->count;
+ }
+ 
++static HRGN create_erase_clip( const struct packed_erase_clip *clip, size_t size )
++{
++    HRGN rgn, rect;
++    UINT i;
++
++    if (size < offsetof( struct packed_erase_clip, rects ) || clip->count > ARRAY_SIZE(clip->rects) ||
++        size < offsetof( struct packed_erase_clip, rects[clip->count] )) return 0;
++    rgn = NtGdiCreateRectRgn( 0, 0, 0, 0 );
++    rect = NtGdiCreateRectRgn( 0, 0, 0, 0 );
++    for (i = 0; i < clip->count; i++)
++    {
++        NtGdiSetRectRgn( rect, clip->rects[i].left, clip->rects[i].top, clip->rects[i].right, clip->rects[i].bottom );
++        NtGdiCombineRgn( rgn, rgn, rect, RGN_OR );
++    }
++    NtGdiDeleteObjectApp( rect );
++    return rgn;
++}
++
+ /***********************************************************************
+  *           unpack_message
+  *
+@@ -578,6 +628,9 @@
+ 
+     switch(message)
+     {
++     case WM_ERASEBKGND:
++         *wparam = (WPARAM)create_erase_clip( &ps->erase, size );  /* peek_message makes the DC */
++         return TRUE;
+      case WM_NCCREATE:
+      case WM_CREATE:
+      {
+@@ -948,7 +1001,6 @@
+     case WM_SETFONT:
+     case WM_GETFONT:
+     /* these contain an HDC */
+-    case WM_ERASEBKGND:
+     case WM_ICONERASEBKGND:
+     case WM_CTLCOLORMSGBOX:
+     case WM_CTLCOLOREDIT:
+@@ -1020,6 +1072,10 @@
+         if (!IS_INTRESOURCE(cs->lpszClass)) push_string( data, cs->lpszClass );
+         return sizeof(data->ps.cs);
+     }
++    case WM_ERASEBKGND:  /* a DC is good in its own process only; the receiver makes one like it */
++        push_data( data, &data->ps.erase,
++                   offsetof( struct packed_erase_clip, rects[get_erase_clip( (HDC)wparam, &data->ps.erase )] ));
++        return 0;
+     case WM_GETTEXT:
+     case WM_ASKCBFORMATNAME:
+         return wparam * sizeof(WCHAR);
+@@ -1301,7 +1357,6 @@
+     case WM_SETFONT:
+     case WM_GETFONT:
+     /* these contain an HDC */
+-    case WM_ERASEBKGND:
+     case WM_ICONERASEBKGND:
+     case WM_CTLCOLORMSGBOX:
+     case WM_CTLCOLOREDIT:
+@@ -3012,6 +3067,7 @@
+     struct user_thread_info *thread_info = get_user_thread_info();
+     HANDLE idle_event = thread_info->idle_event;
+     struct received_message_info info;
++    HDC erase_dc;
+     unsigned int hw_id = 0;  /* id of previous hardware message */
+     unsigned char buffer_init[1024];
+     size_t buffer_size = sizeof(buffer_init);
+@@ -3303,6 +3359,14 @@
+             thread_info->client_info->msg_source = msg_source_unavailable;
+             call_hooks( WH_GETMESSAGE, HC_ACTION, flags & PM_REMOVE, (LPARAM)msg, sizeof(*msg) );
+             return 1;
++        }
++
++        erase_dc = 0;
++        if (info.type == MSG_OTHER_PROCESS && info.msg.message == WM_ERASEBKGND)
++        {
++            HRGN clip = (HRGN)info.msg.wParam;
++            erase_dc = NtUserGetDCEx( info.msg.hwnd, clip, DCX_CACHE | DCX_USESTYLE | (clip ? DCX_INTERSECTRGN : 0) );
++            info.msg.wParam = (WPARAM)erase_dc;
+         }
+ 
+         /* if we get here, we have a sent message; call the window procedure */
+@@ -3311,6 +3375,7 @@
+         result = call_window_proc( info.msg.hwnd, info.msg.message, info.msg.wParam,
+                                    info.msg.lParam, info.type, FALSE, WMCHAR_MAP_RECVMESSAGE,
+                                    info.type == MSG_ASCII );
++        if (erase_dc) NtUserReleaseDC( info.msg.hwnd, erase_dc );
+         if (thread_info->receive_info == &info)
+             reply_winproc_result( result, info.msg.hwnd, info.msg.message,
+                                   info.msg.wParam, info.msg.lParam );
